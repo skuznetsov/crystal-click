@@ -2029,8 +2029,9 @@ requests an owned snapshot from `shard.bytes` to retain the event and a
 second snapshot just to compute its length. The expanded `doc` intervals
 in marks 0–3 sum to 1,491,606 bytes (1.42 MiB) for that second copy. The
 first candidate is to take the length from the retained snapshot and keep
-the existing ownership and validation. Its latency impact remains to be
-measured. The [sparse capture](../src/crystal_click/compact_part_physical_window_capture.cr)
+the existing ownership and validation. See the
+[single-snapshot results](#single-snapshot-mrk4-object-framing). The
+[sparse capture](../src/crystal_click/compact_part_physical_window_capture.cr)
 also deep-copies the freshly returned granules into its private mark map.
 Retaining that map directly is another candidate while keeping the public
 snapshot accessors detached.
@@ -2053,6 +2054,71 @@ disagreement in a filtered-out row.
 | Paired stock and allocation report | `0bcfdf3e81806010f867863bedb3ebe062bf2efa43c3f26dfc8f7d5154d4b2de` |
 | Stock probe corruption controls | `e18365fb423a31406b382382447e9641fd1709073ce70a1b5d982434bb6a24d7` |
 | Grouped Release spec output | `3af287a6a1919d8c81bc7d11e53449e671ea13680f09ab0a1a335d2acff3dc60` |
+
+### Single-snapshot MRK4 object framing
+
+The MRK4 framer now accounts for tape length from the detached payload it
+retains for each event. Previously it requested a second detached payload
+to obtain that length. The framer retains the same event, callback and
+wire-budget checks. In this fixture the four expanded `doc` mark ranges
+sum to 1,491,606 bytes of avoided copying per scan.
+
+The stock and optimized Crystal Release probes start from `8fe517e` and
+differ only in the framer change. Both use Boehm GC and read an isolated
+copy with all 13 part files byte-identical to the official ClickHouse
+26.10.1.1201 server's live part. The filter, marks, RowBinary oracle and
+clock boundaries match the [baseline](#filtered-overflow-baseline-at-51ce410).
+The server clock includes its SQL pipeline. Crystal also checks the original
+row offsets and compares SharedData Copy and Data before delivery.
+
+Each campaign alternates the worker order across four passes and opens
+fresh Crystal probes for each of eight blocks per pass and worker count.
+Each block runs two warmup triples and six timed triples, with all six
+engine orders present in the timed triples. The campaigns each provide
+192 timed samples per engine and worker count. Every timed and warmup
+sample matched the exact RowBinary oracle. The one-minute host load fell
+from 19.47 to 17.92 during the first campaign and from 9.88 to 9.22 during
+the repeat. Four untimed query and thread log witnesses confirmed four
+selected marks and one 8,192-row reader or four 2,048-row readers.
+
+| Campaign | Workers | Crystal read stock → optimized p50 / p95, ms | Crystal stock through RowBinary p50 / p95, ms | Crystal optimized through RowBinary p50 / p95, ms | ClickHouse Server through RowBinary p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 14.980 / 17.211 → 14.189 / 16.692 | 18.881 / 21.546 | 18.231 / 21.249 | 18.638 / 19.192 |
+| First | 4 | 14.659 / 17.504 → 12.995 / 16.964 | 18.809 / 22.192 | 16.849 / 21.813 | 18.184 / 19.085 |
+| Repeat | 1 | 14.611 / 17.655 → 13.797 / 17.586 | 18.532 / 22.337 | 17.637 / 22.018 | 18.405 / 19.868 |
+| Repeat | 4 | 13.464 / 16.304 → 13.081 / 16.373 | 17.143 / 20.606 | 17.137 / 20.461 | 17.942 / 18.708 |
+
+Allocated bytes decreased in all 768 timed Crystal pairs. Paired median
+savings were 1.42 MiB at both worker counts in both campaigns, about 5.7%
+of read allocations. In the repeat, the median allocation fell from 24.88
+to 23.46 MiB at one worker and 24.89 to 23.47 MiB at four. Median Boehm
+collections fell from 5 to 4 and from 6 to 5, respectively.
+
+The one-worker read median improved by 5.3% and 5.6% across campaigns.
+The four-worker median improved by 11.4% in the first campaign and 2.8%
+in the repeat. Four-worker read p95 fell 3.1% in the first campaign and
+rose 0.4% in the repeat. Several passes had a higher candidate median and
+the four-worker combined median was nearly tied in the repeat, with a
+paired median difference of +0.120 ms. These latencies are specific to
+this workload and shared host. In the repeat the optimized combined p50
+was 4.2% and 4.5% below the server at one and four workers. The
+corresponding p95 was 10.8% and 9.4% above it.
+
+The grouped Release suite passed 91 examples, including both native
+fixtures and the MRK3, MRK4 and physical window capture specs. The optimized
+probe rejected the post-open frame checksum mutations at offsets 0 and
+30,030 and a valid-checksum Copy/Data disagreement at both worker counts.
+The disagreement produced zero delivery callbacks.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `8fe517e` Release filter probe | `761ef87e3fddaadb4aca11b465f6c959c2c55130615ffe2b02b50cf206bb75be` |
+| Single-snapshot Release filter probe | `d330c1fea9a1c25ab64a6ed69e76387a8b213c08ab72111c6784c8cedd8ae46d` |
+| First interleaved report | `a344548f2db35a656c0fa5d5fcd3413adaba10a047e48ec07259c7b2cf69fae3` |
+| Repeat interleaved report | `c39b9da6de3c7608a96bee4c802843eb9febf2fe1c12c980975bf8d0c0941896` |
+| ClickHouse query and thread log witnesses | `81488f32f2761718d78caaa9ed2b1013cdeee2199fc60bcc6c5c631598f12bb7` |
+| Optimized probe corruption controls | `31cb2cbcbaedf04f3674688281d81d954253f7997a1ae59a7cfd276f0df45fda` |
+| Grouped Release spec output | `904168940a0cc9b6024f0d2e338437c3b19c00b36da2e06d532fe2b6ebd95b85` |
 
 ### Previous shared-plan diagnostics
 

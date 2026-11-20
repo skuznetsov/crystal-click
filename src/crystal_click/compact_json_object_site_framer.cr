@@ -60,8 +60,9 @@ module CrystalClick
             raise(CorruptPartError.new("Compact mrk4 static JSON callback roster duplicates a stream name"))
           end
           detached_name = String.new(name.to_slice)
-          @events << {detached_name, shard.bytes}
-          @tape_size = checked_add(@tape_size, shard.bytes.size.to_u64)
+          detached_bytes = shard.bytes
+          @events << {detached_name, detached_bytes}
+          @tape_size = checked_add(@tape_size, detached_bytes.size.to_u64)
         end
       else
         unless shards.size == 1 && shards[0].stream_name.nil?
