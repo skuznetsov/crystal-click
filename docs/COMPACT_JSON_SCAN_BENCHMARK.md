@@ -2032,9 +2032,9 @@ first candidate is to take the length from the retained snapshot and keep
 the existing ownership and validation. See the
 [single-snapshot results](#single-snapshot-mrk4-object-framing). The
 [sparse capture](../src/crystal_click/compact_part_physical_window_capture.cr)
-also deep-copies the freshly returned granules into its private mark map.
-Retaining that map directly is another candidate while keeping the public
-snapshot accessors detached.
+also deep-copied the freshly returned granules into its private mark map.
+See the [granule map results](#reuse-the-sparse-compact-json-granule-map)
+for the effect of retaining the map directly.
 
 With one and four workers, the stock probe rejected post-open checksum
 mutations at offsets 0 and 30,030 in `data.bin`. The second mutation
@@ -2119,6 +2119,71 @@ The disagreement produced zero delivery callbacks.
 | ClickHouse query and thread log witnesses | `81488f32f2761718d78caaa9ed2b1013cdeee2199fc60bcc6c5c631598f12bb7` |
 | Optimized probe corruption controls | `31cb2cbcbaedf04f3674688281d81d954253f7997a1ae59a7cfd276f0df45fda` |
 | Grouped Release spec output | `904168940a0cc9b6024f0d2e338437c3b19c00b36da2e06d532fe2b6ebd95b85` |
+
+### Reuse the sparse Compact JSON granule map
+
+The sparse capture takes ownership of the freshly authenticated map via
+`read_selected_column` after validating the mark keys. The private map
+retains 1,491,606 bytes of decoded `doc` payload across the four selected
+marks. The prior constructor copied those bytes into a second map. Public
+accessors return detached snapshots.
+
+The Crystal probes start from `0ab3fad` and differ only in sparse capture
+ownership. Both use Crystal 1.22.3 Release and Boehm GC. This run uses the
+official ClickHouse 26.9.22.1 server. The 13 files of its live
+overflow part match the Crystal fixture byte for byte, including the pinned
+`data.bin` and `data.mrk4` hashes. All three arms read marks 0–3, filter on
+`id % 4 = 0`, and return 2,048 rows and 482,839 RowBinary bytes with the
+[pinned digest](../scripts/compact_json_filter_scan_benchmark.py). Every
+Crystal sample also checks the original row offsets and uses the masked route.
+
+The [server SQL and clock boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+apply here. The server clock includes the SQL pipeline through buffered
+RowBinary output. Crystal validates SharedData Copy and Data and rechecks
+the source before batch delivery. The Crystal read-only clock ends before
+serialization. The [matched storage contract](#matched-storage-measurement-for-filtered-json)
+defines equivalent checks for a direct `readRows` comparison.
+
+Four passes alternate one and four workers on the M2 Max. Each pass and
+worker count has eight blocks with two warmup triples and six timed triples,
+one per engine order. The p50 is the median and the p95 uses nearest rank
+over 192 timed samples per arm and worker count. One-minute load sampled at
+block boundaries ranged from 8.45 to 8.76. Untimed ClickHouse query and
+thread logs recorded four selected marks and one 8,192-row reader or four
+2,048-row readers, respectively.
+
+| Workers | Crystal read p50 / p95, ms before → after | Crystal through RowBinary p50 / p95, ms before → after | ClickHouse through RowBinary p50 / p95, ms | Crystal after vs ClickHouse p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.265 / 17.685 → 13.603 / 17.749 | 18.267 / 22.015 → 17.567 / 22.338 | 18.825 / 21.008 | −6.7% / +6.3% |
+| 4 | 13.731 / 16.520 → 12.729 / 15.686 | 17.665 / 21.256 → 16.755 / 20.013 | 18.330 / 19.808 | −8.6% / +1.0% |
+
+| Workers | Median Boehm allocation per read, MiB before → after | Median paired bytes saved | Median collections per read before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 23.458 → 22.008 | 1,520,240 | 4 → 3 |
+| 4 | 23.462 → 22.013 | 1,522,528 | 5 → 4 |
+
+Every timed Crystal pair allocated fewer bytes, with median savings of 6.2%
+at either worker count. The read p50 fell 4.6% at one worker and 7.3% at four.
+The pooled read p95 rose 0.4% at one and fell 5% at four. Per-pass read
+p95 deltas changed sign at both worker counts on the shared host.
+
+Untimed diagnostics recorded 16 LZ4 frame decodes per scan in both
+builds at both worker counts. Both builds rejected post-open checksum
+mutations at offsets 0 and 30,030 in `data.bin`, including the Data-only
+frame, and a valid-checksum Copy/Data disagreement with zero callbacks.
+The grouped Release suite passed 61 examples with both native fixtures.
+It exercises detached sparse snapshots, a Copy/Data disagreement in a
+filtered-out row, and source revalidation between callbacks.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `0ab3fad` Release filter probe | `3427b8f84fce07b0069dcdf40fd3b76190ab7a44e6d77e378fe29b9c52ba1c` |
+| Granule map Release filter probe | `e1376d111d9e5874ed07ec69b1c1ad3ee248eaf7a4f5037664607fb8eebef095` |
+| Official ClickHouse 26.9.22.1 binary | `88f17f9235c8a0f65b84a05f0ac2f7d70983d4f2b7f9c4def854ae3163422288` |
+| Interleaved timing report | `6cc115ac4766eb74cc8a1bc9c4a3e755ce88fdea238d1bc65e81b42284f1fc37` |
+| Timed and warmup records | `e797d666fad2f1de9ac0b55a693a966b008c2da39a5f0e9292c5a5f9c657f523` |
+| ClickHouse query and thread log witnesses | `c4565f172b06b8c2d1e853f0466c6632111f04aca7cc4e7e831bf72ee6929526` |
+| Native corruption and frame-count controls | `bc7cbf096b1767c6bd66dafd88308a3acbe5aeedd58cbb7d165513bd4e984e42` |
 
 ### Previous shared-plan diagnostics
 

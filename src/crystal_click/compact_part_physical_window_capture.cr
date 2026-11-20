@@ -41,16 +41,18 @@ module CrystalClick
       @window = nil
       @extra_windows = Hash(String, CompactPartPhysicalWindow).new
       @sparse_column = String.new(column_name.to_slice)
-      @sparse_granules = Hash(Int32, CompactPartPhysicalGranule).new(initial_capacity: sparse_granules.size)
       previous_mark = -1_i32
       sparse_granules.keys.sort.each do |mark|
         granule = sparse_granules[mark]
         unless mark > previous_mark && mark < @physical.granule_count && granule.mark == mark
           raise CorruptPartError.new("Compact selected source capture has an invalid absolute mark")
         end
-        @sparse_granules.not_nil![mark] = granule.detached_copy
         previous_mark = mark
       end
+      # This private constructor receives a fresh map from read_selected_column.
+      # Its granules have no escaped aliases, so retaining it avoids duplicating
+      # every selected shard while public snapshot accessors remain detached.
+      @sparse_granules = sparse_granules
       @authenticated_frames = authenticated_frames.dup
     end
 

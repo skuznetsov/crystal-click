@@ -253,6 +253,60 @@ describe "Compact physical window source capture" do
     end
   end
 
+  it "keeps sparse capture payloads private from outward snapshots" do
+    parent = File.tempname("crystal-click-sparse-window-capture-")
+    part_path = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      compact_window_capture_write(part_path)
+
+      physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      mark_index = 1_i32
+      capture = CrystalClick::CompactPartPhysicalWindowCapture.read_selected_column(
+        physical,
+        CompactPartWriterW278Fixture::ROOT_COLUMN,
+        [mark_index],
+      )
+      capture.sparse?.should be_true
+      capture.selected_mark_indices.should eq([mark_index])
+      capture.selected_mark_indices_match?([mark_index]).should be_true
+
+      source = capture.granule_at(mark_index)
+      source.shard_count.should be > 0
+      shard_index = (0...source.shard_count).find do |index|
+        !source.shard_bytes_at(index).empty?
+      end || raise "W278 sparse fixture has no nonempty selected shard"
+      source_shard = source.shards[shard_index]
+      expected_name = source_shard.stream_name
+      expected_bytes = source_shard.bytes
+
+      # Both public paths return detached owners. Mutating them must not alter
+      # the sparse capture retained for later authenticated preparation.
+      outward_root_bytes = capture.root_mark_shard_bytes_at(mark_index, shard_index)
+      outward_root_bytes[0] ^= 0x01_u8
+      capture.root_mark_shard_bytes_at(mark_index, shard_index).should eq(expected_bytes)
+      outward_granule = capture.granule_at(mark_index)
+      outward_shards = outward_granule.shards
+      outward_name = outward_shards[shard_index].stream_name.not_nil!
+      outward_name.to_unsafe[0] = 'x'.ord.to_u8
+      outward_bytes = outward_shards[shard_index].bytes
+      outward_bytes[0] ^= 0x01_u8
+
+      retained = capture.granule_at(mark_index)
+      retained.shards[shard_index].stream_name.should eq(expected_name)
+      retained.shard_bytes_at(shard_index).should eq(expected_bytes)
+      capture.root_mark_shard_bytes_at(mark_index, shard_index).should eq(expected_bytes)
+      compact_window_capture_framer(
+        physical,
+        capture,
+        mark_index,
+        retained.shards,
+      ).should be_a(CrystalClick::CompactJsonObjectSiteFramer)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   it "accounts captured coordinate owners exactly under a finite transport budget" do
     parent = File.tempname("crystal-click-physical-window-budget-")
     part_path = File.join(parent, "all_1_1_0")
