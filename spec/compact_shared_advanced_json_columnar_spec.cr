@@ -2024,7 +2024,7 @@ describe "Compact shared Advanced root JSON columnar batches" do
   end
 end
 
-private def cjcv_official_fixture_probe(part : String, oracle_path : String) : Nil
+private def cjcv_official_fixture_probe(part : String, oracle_path : String, require_overflow_snapshot : Bool) : Nil
   table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "doc"])
   table.column_types.any? { |name, type| name == "doc" && type.starts_with?("JSON(") }.should be_true
   expected_rowbinary = File.read(oracle_path)
@@ -2035,9 +2035,12 @@ private def cjcv_official_fixture_probe(part : String, oracle_path : String) : N
     actual_bytes = IO::Memory.new
     observed_ids = [] of UInt64
     observed_documents = 0_u64
+    overflow_snapshot = nil.as(CrystalClick::CompactJsonColumnarBatch?)
     table.scan_compact_json_columnar(workers: workers, batch_rows: 128) do |batch|
       ids = batch.uint64_column("id")
       ids.size.should eq(batch.row_count)
+      overflow_zero = batch.column_for("overflow_0")
+      overflow_one = batch.column_for("overflow_1")
       rank = batch.column_for("rank").not_nil!
       rank.has_nullable_uint32_lane?.should be_true
       rank.nullable_uint32_lane_active?.should be_true
@@ -2047,6 +2050,11 @@ private def cjcv_official_fixture_probe(part : String, oracle_path : String) : N
       rank_nulls.size.should eq(batch.row_count)
       batch.row_count.times do |row|
         id = ids[row]
+        if id == 0_u64 && overflow_zero && overflow_one
+          cjcv_assert_borrowed_string_cell!(overflow_zero, row, "spill-0-00".to_slice)
+          cjcv_assert_borrowed_string_cell!(overflow_one, row, "spill-1-00".to_slice)
+          overflow_snapshot = batch.snapshot
+        end
         expected_null = id % 7_u64 == 0_u64
         rank_nulls[row].should eq(expected_null ? 1_u8 : 0_u8)
         unless expected_null
@@ -2057,6 +2065,11 @@ private def cjcv_official_fixture_probe(part : String, oracle_path : String) : N
         actual_bytes.write_bytes(id, IO::ByteFormat::LittleEndian)
         actual_bytes.write(CompactJsonColumnarGuardFixture.rowbinary_from_batch(batch, row))
       end
+    end
+    if require_overflow_snapshot
+      snapshot = overflow_snapshot || raise("overflow fixture did not capture its borrowed String snapshot")
+      cjcv_assert_owned_string_snapshot!(snapshot, "overflow_0", 0, "spill-0-00".to_slice)
+      cjcv_assert_owned_string_snapshot!(snapshot, "overflow_1", 0, "spill-1-00".to_slice)
     end
     observed_documents.should eq(expected_rows)
     observed_ids.size.to_u64.should eq(expected_rows)
@@ -2084,7 +2097,7 @@ if fixture_root = ENV["CRYSTAL_CLICK_COLUMNAR_JSON_FIXTURE_ROOT"]?
       it "matches the pinned RowBinary oracle and id/doc order for #{directory}" do
         part = File.join(fixture_root, directory, "0_1_1_0")
         oracle = File.join(fixture_root, directory, "0_1_1_0.rowbinary")
-        cjcv_official_fixture_probe(part, oracle)
+        cjcv_official_fixture_probe(part, oracle, directory == "overflow-fixture")
       end
     end
 

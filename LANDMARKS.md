@@ -150,6 +150,12 @@
   materialize independent values. The pinned overflow scan allocated about
   1.25 MiB less at both worker counts. Refresh the [inline Bool comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#inline-dynamic-bool-cells-in-filtered-compact-json)
   after changes to Dynamic mark dispatch, cell ownership, or Boehm.
+- A one-mark Dynamic path with only an ordinary `String` arm borrows read-only
+  spans when SharedVariant is empty. String lane validation and accounting include
+  rejected rows. On the pinned overflow part this removed another 2.69 MiB of
+  read allocation per scan and brought the RowBinary median within 2.4% of
+  ClickHouse Server in the longer confirmation. Refresh the [Dynamic String comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#ordinary-dynamic-string-slices-in-filtered-compact-json)
+  after changes to String arm dispatch, source mapping, workspace, or Boehm.
 
 ## Compressed Compact aggregate projection indexes — W301
 

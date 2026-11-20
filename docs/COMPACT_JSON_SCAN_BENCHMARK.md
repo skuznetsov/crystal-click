@@ -1868,6 +1868,85 @@ and `X-ClickHouse-Summary.elapsed_ns` from the server.
 | Grouped spec output | `36aae7b365f870001dbcde6b11ff42f19ea8025c71a02d12b3f724d62d16149d` |
 | Checksum and Copy/Data rejection controls | `e94c18dd3f3b581a99a41046dd706a03589a362c1b66f8f5034e6ab277bceaae` |
 
+### Ordinary Dynamic String slices in filtered Compact JSON
+
+An exact one-mark ordinary Dynamic path with a single `String` arm and
+zero SharedVariant values borrows read-only spans from the prepared mark.
+The decoder consumes both String stream profiles through the existing Bulk
+role cursors, validates the empty SharedVariant lane, and maps the complete
+String lane to source rows before emitting cells. The assembly budget counts
+all decoded strings, including rejected rows. A missing path stays distinct
+from an empty String, and snapshots detach from the prepared mark. Mixed arms
+and populated SharedVariant lanes keep the generic decoder.
+
+The pinned overflow part carries two such paths, `overflow_0` and
+`overflow_1`, with 16,384 ordinary String values across four marks. The
+benchmark pairs `48b1c12` with the borrowed String build and ClickHouse
+26.10.1.1201. It uses the same Release flags, enabled Boehm, `id % 4 = 0`,
+and four 2,048-row marks as the
+[inline Bool comparison](#inline-dynamic-bool-cells-in-filtered-compact-json).
+The three arms ran in sequence with all six order permutations per block.
+Each pass ran eight blocks of six timed cycles and two warmup cycles per
+block. The first run used two passes per worker count and the confirmation
+used four. The one-minute host load averages moved from 19.96 to 19.10 in
+the first run and from 16.70 to 19.80 in the confirmation.
+
+| Run | Workers | Samples per arm | Crystal read p50 / p95, ms before → after | Boehm read allocation p50, MiB before → after |
+| --- | ---: | ---: | ---: | ---: |
+| First | 1 | 96 | 18.016 / 24.517 → 15.431 / 21.477 | 27.570 → 24.883 |
+| First | 4 | 96 | 16.266 / 22.193 → 14.405 / 18.445 | 27.576 → 24.886 |
+| Confirmation | 1 | 192 | 17.756 / 21.643 → 14.899 / 20.139 | 27.570 → 24.883 |
+| Confirmation | 4 | 192 | 17.120 / 27.814 → 14.597 / 32.444 | 27.579 → 24.888 |
+
+Across both runs the paired median read time fell by 2.409 ms and 2.312 ms
+with one and four workers respectively. Read allocation fell in all 576
+pairs by a paired median of about 2.69 MiB at each worker count. In the
+confirmation the median number of read GC collections moved from 8 to 5
+with one worker and from 5 to 6 with four.
+
+| Run | Workers | Crystal read + RowBinary p50 / p95, ms before → after | ClickHouse Server p50 / p95, ms | Updated Crystal / ClickHouse Server p50 / p95 |
+| --- | ---: | ---: | ---: | ---: |
+| First | 1 | 22.581 / 29.371 → 19.525 / 38.501 | 18.659 / 22.375 | 1.046 / 1.721 |
+| First | 4 | 20.489 / 27.706 → 18.131 / 22.275 | 18.269 / 20.144 | 0.992 / 1.106 |
+| Confirmation | 1 | 22.211 / 29.253 → 18.801 / 24.643 | 18.592 / 21.704 | 1.011 / 1.135 |
+| Confirmation | 4 | 21.314 / 35.729 → 18.766 / 37.160 | 18.329 / 29.933 | 1.024 / 1.241 |
+
+The four-worker median lead in the first run reversed in the confirmation.
+The combined wall clock includes both reading and serialization. The
+interstage interval with the Boehm statistics calls stayed below 0.002 ms
+in every timed sample of the first run. The slowest one-worker samples
+included spikes in both measured stages. Four-worker tail latency also
+varied across passes. The last confirmation pass reached 73.332 ms p95
+for Crystal and 92.640 ms p95 for ClickHouse Server.
+
+All 1,728 timed samples and 576 warmups matched the exact 482,839 RowBinary
+bytes for the same 2,048 source rows. Crystal also checked the original part
+offsets for every sample. The 36 untimed log witnesses showed one ClickHouse
+reader scanning 8,192 rows or four readers scanning 2,048 rows each, with
+four marks selected. The server clock includes the SQL pipeline through
+buffered RowBinary, and the Crystal scan verifies Copy/Data and rechecks its
+source before delivery. The
+[checked `readRows` interval](#matched-storage-measurement-for-filtered-json)
+requires an equivalent native validation path before a storage-only ratio
+can be measured.
+
+The final Release build rejected four frame-checksum mutations and two
+valid-checksum Copy/Data mismatches in rejected rows at the tested worker
+counts. The latter failed before the first callback. The grouped suite
+passed 97 examples, covering both native JSON layouts, detached overflow
+snapshots, the complete-lane workspace bound, and both String profiles.
+Repeat with the two filter probes and the same
+[server query, settings and output oracle](#filtered-rowbinary-comparison-with-clickhouse-server).
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `48b1c12` Release probe | `17b6c9efcdb8c8f5e0d6265836e8e5cabfba487aec0db59c4265e06fe66b0961` |
+| Borrowed Dynamic String Release probe | `5f7a82b3d3e6aa2160e89066fd406ca62ab3b98b921377a8d9b5e9541f3348a4` |
+| First interleaved run | `b8db283b59ac96b31f1d4d8f7b5e9355732bf62618fbdcb959fc3134b9b90b76` |
+| Four-pass confirmation | `b1f1a77063d305404778e6f706f89d9c4ed6c17e6b408b1d48058efc8192b86a` |
+| Grouped spec output | `2594093216179b0d60c07ab63479f2257d1d178f49966881c8c2be5d91145934` |
+| Final checksum and Copy/Data rejection controls | `9ba4a9b15143060a1ee7de176618a6807218764c2f1f15cd268261a858a3e80c` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

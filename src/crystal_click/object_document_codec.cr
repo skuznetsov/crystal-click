@@ -940,7 +940,7 @@ module CrystalClick
       end
 
       typed_rows = Hash(String, Array(Array(BinaryValue))).new
-      columnar_typed_string_elements = 0_u64
+      columnar_borrowed_string_elements = 0_u64
       dynamic_rows = Hash(String, Array(Array(BinaryValue))).new
       typed_schema.each do |path, type|
         if type.contains_dynamic?
@@ -1097,8 +1097,8 @@ module CrystalClick
                   live_string_workspace,
                 )
               end
-              columnar_typed_string_elements = checked_add(
-                columnar_typed_string_elements,
+              columnar_borrowed_string_elements = checked_add(
+                columnar_borrowed_string_elements,
                 rows_per_mark[selected_first],
                 false,
               )
@@ -1141,20 +1141,50 @@ module CrystalClick
           }
         end
         if grid = occurrence_grid
-          dynamic_rows[path] = DynamicValueCodec.decode_child_site_with_budget(
-            structure_set.dynamic_for(path),
-            streams.dynamic_for(path),
-            grid,
-            budget,
-            first_mark: selected_first,
-            mark_count: selected_count,
-            profile: profile,
-            json_object_leaf_plans: json_leaf_plans,
-            inferred_actual_root_depth: inferred_actual_root_depth,
-            child_shared_profile: shared_profile,
-            physical_json_object_leaf_loader: physical_loader,
-            columnar_bool_cache: !columnar.nil?,
-          )
+          if target = columnar
+            output = target[:output]
+            column = output.column_for(path) ||
+                     raise CorruptPartError.new("Dynamic Compact JSON path is outside the sealed columnar roster")
+            live_rows_workspace = ordinary_columnar_shell_workspace_bytes(typed_rows, dynamic_rows)
+            string_target = DynamicColumnarStringTarget.new(output, column, live_rows_workspace)
+            decoded_rows, borrowed_string_count = DynamicValueCodec.decode_columnar_child_site_with_budget(
+              structure_set.dynamic_for(path),
+              streams.dynamic_for(path),
+              grid,
+              budget,
+              string_target,
+              first_mark: selected_first,
+              mark_count: selected_count,
+              profile: profile,
+              json_object_leaf_plans: json_leaf_plans,
+              inferred_actual_root_depth: inferred_actual_root_depth,
+              child_shared_profile: shared_profile,
+              physical_json_object_leaf_loader: physical_loader,
+            )
+            if count = borrowed_string_count
+              columnar_borrowed_string_elements = checked_add(
+                columnar_borrowed_string_elements,
+                count,
+                false,
+              )
+            else
+              dynamic_rows[path] = decoded_rows
+            end
+          else
+            dynamic_rows[path] = DynamicValueCodec.decode_child_site_with_budget(
+              structure_set.dynamic_for(path),
+              streams.dynamic_for(path),
+              grid,
+              budget,
+              first_mark: selected_first,
+              mark_count: selected_count,
+              profile: profile,
+              json_object_leaf_plans: json_leaf_plans,
+              inferred_actual_root_depth: inferred_actual_root_depth,
+              child_shared_profile: shared_profile,
+              physical_json_object_leaf_loader: physical_loader,
+            )
+          end
         else
           dynamic_rows[path] = DynamicValueCodec.decode_with_budget(
             structure_set.dynamic_for(path),
@@ -1178,7 +1208,7 @@ module CrystalClick
           typed_rows,
           dynamic_rows,
           budget,
-          columnar_typed_string_elements,
+          columnar_borrowed_string_elements,
         )
         return [] of Array(ObjectDocument)
       end
@@ -1297,8 +1327,8 @@ module CrystalClick
           output.append_column_cell!(column, row, cell)
         end
       end
-      # Preserve the established assembly phase for typed String path counts,
-      # including rows omitted from a filtered output window.
+      # Preserve the established assembly phase for borrowed String path
+      # counts, including rows omitted from a filtered output window.
       budget.charge_elements(borrowed_elements) if borrowed_elements > 0_u64
       output.validate_workspace!(ordinary_columnar_shell_workspace_bytes(typed_rows, dynamic_rows))
     end

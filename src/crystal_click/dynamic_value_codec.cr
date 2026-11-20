@@ -317,7 +317,7 @@ module CrystalClick
         child_shared_profile,
         physical_json_object_leaf_loader,
         columnar_bool_cache,
-      )
+      )[0]
     end
 
     # Child-site decoder that validates its complete physical/logical mark grid
@@ -352,6 +352,45 @@ module CrystalClick
         child_shared_profile,
         physical_json_object_leaf_loader,
         columnar_bool_cache,
+      )[0]
+    end
+
+    # Columnar root Dynamic entry point. Exact one-mark ordinary String paths
+    # may return borrowed lane spans through the target; every other shape
+    # returns its ordinary owned-value rows unchanged.
+    # :nodoc:
+    def self.decode_columnar_child_site_with_budget(
+      structure : DynamicStructure,
+      streams : DynamicValueStreams,
+      grid : StorageOccurrenceGrid,
+      budget : BinaryCodecBudget,
+      target : DynamicColumnarStringTarget,
+      first_mark : Int = 0,
+      mark_count : Int? = nil,
+      profile : BinaryBulkProfile = BinaryBulkProfile.single_stream,
+      json_object_leaf_plans : Array(Tuple(BinaryDynamicJsonLeafKey, ObjectDocumentPlan)) = [] of Tuple(BinaryDynamicJsonLeafKey, ObjectDocumentPlan),
+      inferred_actual_root_depth : Int32 = 1_i32,
+      child_shared_profile : BinaryBulkProfile = profile,
+      physical_json_object_leaf_loader : Proc(
+        BinaryDynamicJsonLeafKey, DynamicJsonObjectBinding, StorageOccurrenceGrid, Int32,
+        BinaryCodecBudget, Array(Array(ObjectDocument)),
+      )? = nil,
+      columnar_bool_cache : Bool = true,
+    ) : Tuple(Array(Array(BinaryValue)), UInt64?)
+      decode_core_with_budget(
+        structure,
+        streams,
+        budget,
+        first_mark,
+        mark_count,
+        profile,
+        grid,
+        json_object_leaf_plans,
+        inferred_actual_root_depth,
+        child_shared_profile,
+        physical_json_object_leaf_loader,
+        columnar_bool_cache,
+        target,
       )
     end
 
@@ -371,7 +410,8 @@ module CrystalClick
         BinaryCodecBudget, Array(Array(ObjectDocument)),
       )?,
       columnar_bool_cache : Bool,
-    ) : Array(Array(BinaryValue))
+      columnar_string_target : DynamicColumnarStringTarget? = nil,
+    ) : Tuple(Array(Array(BinaryValue)), UInt64?)
       if budget.writing?
         raise ArgumentError.new("Dynamic value decode requires a reading budget")
       end
@@ -491,6 +531,19 @@ module CrystalClick
           columnar_bool_arm = structure.canonical_index_for(bool_type)
         end
       end
+      columnar_string_arm = -1
+      if columnar_string_target && real_marks == 1 && selected_first == 0 && selected_count == 1 &&
+         selected_marks == 1 && json_object_leaf_plans.empty? &&
+         physical_json_object_leaf_loader.nil? && structure.type_count == 1
+        string_type = structure.type_at(0)
+        if string_type.tag == BinaryDataType::TAG_STRING && string_type.child_count == 0 &&
+           selected_schedules.all? { |schedule| schedule.arm_count_at(shared_index) == 0_u64 }
+          candidate_arm = structure.canonical_index_for(string_type)
+          if streams.arm(variant_names[candidate_arm]).mark_count == real_marks
+            columnar_string_arm = candidate_arm
+          end
+        end
+      end
 
       # The generic arm decoder expects one count per physical mark. For
       # ordinary arms, selected-window schedules populate their absolute mark
@@ -500,6 +553,8 @@ module CrystalClick
       budget.ensure_future_nodes(variant_count.to_u64)
       budget.ensure_future_elements(variant_count.to_u64)
       decoded_arms = Array(Array(Array(BinaryValue))).new(variant_count)
+      columnar_string_slices = nil.as(Slice(Bytes)?)
+      columnar_string_rows = nil.as(Slice(Int32)?)
       shared_string = BinaryDataType.primitive("String")
       variant_names.each_with_index do |name, arm_index|
         type = if arm_index == shared_index
@@ -550,6 +605,29 @@ module CrystalClick
                        shared_value_depth_origin: inferred_actual_root_depth,
                      )
                      slice_rows(all_arm_rows, selected_first, selected_count, budget)
+                   elsif arm_index == columnar_string_arm
+                     target = columnar_string_target || corrupt!("columnar Dynamic String arm has no output target")
+                     rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
+                     string_count = rows_per_mark[selected_first]
+                     if string_count > Int32::MAX.to_u64
+                       corrupt!("columnar Dynamic String row count exceeds its supported destination domain")
+                     end
+                     target.preflight(string_count)
+                     string_slices = Slice(Bytes).new(string_count.to_i) { Bytes.empty }
+                     string_rows = Slice(Int32).new(string_count.to_i) { -1_i32 }
+                     BinaryBulkDecoder.decode_compact_columnar_string_slices(
+                       type,
+                       streams.arm(name),
+                       rows_per_mark,
+                       budget,
+                       string_slices,
+                       first_mark: selected_first,
+                       mark_count: selected_count,
+                       profile: profile,
+                     )
+                     columnar_string_slices = string_slices
+                     columnar_string_rows = string_rows
+                     Array(Array(BinaryValue)).new(selected_marks) { [] of BinaryValue }
                    else
                      rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
                      if arm_index == columnar_bool_arm
@@ -621,7 +699,8 @@ module CrystalClick
       budget.ensure_future_elements(selected_marks.to_u64 + total_rows)
       budget.visit_node(1)
 
-      result = Array(Array(BinaryValue)).new(selected_marks)
+      result = Array(Array(BinaryValue)).new(columnar_string_arm >= 0 ? 0 : selected_marks)
+      next_columnar_string_rank = 0
       selected_schedules.each_with_index do |schedule, selected_index|
         row_count = schedule.row_count
         if schedule.rank_count != row_count
@@ -632,12 +711,16 @@ module CrystalClick
         end
         budget.charge_node
         budget.charge_elements(1_u64)
-        mark_values = Array(BinaryValue).new(row_count)
+        mark_values = if columnar_string_arm < 0
+                        Array(BinaryValue).new(row_count)
+                      else
+                        [] of BinaryValue
+                      end
         row_count.times do |row_index|
           budget.charge_node
           tag = schedule.tag_at(row_index)
           if tag == NULL_TAG
-            mark_values << BinaryValue.null
+            mark_values << BinaryValue.null if columnar_string_arm < 0
             next
           end
           arm_index = tag.to_i32
@@ -645,16 +728,44 @@ module CrystalClick
             corrupt!("Dynamic row tag is outside the canonical roster")
           end
           rank = schedule.rank_at(row_index) || corrupt_rank!("non-NULL Dynamic row has no arm rank")
-          lane = decoded_arms[arm_index][selected_index]
-          if rank < 0 || rank >= lane.size
-            corrupt!("Dynamic row rank is outside its selected arm mark")
+          if columnar_string_arm >= 0
+            unless arm_index == columnar_string_arm
+              corrupt!("columnar Dynamic String schedule selected a non-String arm")
+            end
+            slices = columnar_string_slices || corrupt!("columnar Dynamic String lane is missing")
+            source_rows = columnar_string_rows || corrupt!("columnar Dynamic String rank map is missing")
+            if rank < 0 || rank >= slices.size
+              corrupt!("Dynamic row rank is outside its selected String arm mark")
+            end
+            unless rank == next_columnar_string_rank
+              corrupt!("Dynamic String arm ranks are not in source-row order")
+            end
+            source_rows[rank] = row_index
+            next_columnar_string_rank += 1
+          else
+            lane = decoded_arms[arm_index][selected_index]
+            if rank < 0 || rank >= lane.size
+              corrupt!("Dynamic row rank is outside its selected arm mark")
+            end
+            mark_values << lane[rank]
           end
-          mark_values << lane[rank]
         end
         budget.charge_elements(row_count.to_u64)
-        result << mark_values
+        result << mark_values if columnar_string_arm < 0
       end
-      result
+      if columnar_string_arm >= 0
+        slices = columnar_string_slices || corrupt!("columnar Dynamic String lane is missing")
+        source_rows = columnar_string_rows || corrupt!("columnar Dynamic String rank map is missing")
+        unless next_columnar_string_rank == slices.size
+          corrupt!("Dynamic String arm rank count disagrees with its selected lane")
+        end
+        budget.ensure_future_elements(slices.size.to_u64)
+        target = columnar_string_target || corrupt!("columnar Dynamic String arm has no output target")
+        target.emit(slices, source_rows)
+        {result, slices.size.to_u64}
+      else
+        {result, nil}
+      end
     end
 
     private def self.validate_selection(
