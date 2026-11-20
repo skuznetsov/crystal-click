@@ -746,15 +746,20 @@ module CrystalClick
         granule = if dense_granules = granules
                     dense_granules[mark_index]
                   else
-                    capture.granule_at(mark_index)
+                    capture.selected_granule_for_reader(mark_index)
                   end
         unless granule.mark == mark_index && granule.row_count == @mark_row_counts[mark_index]
           raise CorruptPartError.new("Compact static JSON physical window differs from its validated mark grid")
         end
         site_identity = "#{@manifest.physical_prefix}:mark=#{mark_index}"
+        shards = if sparse_capture
+                   granule.shards_for_authenticated_reader
+                 else
+                   granule.shards
+                 end
         framer = CompactJsonObjectSiteFramer.new(
           @context.mode,
-          granule.shards,
+          shards,
           budget,
           @context,
           site_identity,

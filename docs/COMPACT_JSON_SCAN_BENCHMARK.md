@@ -2306,6 +2306,133 @@ reading an isolated copy with the first checksum byte flipped.
 | Crystal corruption controls | `119e1ed498cbab8100ac8f567779467252f46f5d2b95e3adfde535989ed28e92` |
 | ClickHouse corruption control | `edfcf854f675d37ed64d455685881c3f75b230ec1ab9a07610c3119cc898d8c8` |
 
+### Reuse authenticated sparse JSON shards
+
+The allocation probe starts from `ecd419e` with Crystal 1.22.3 Release,
+`-Dpreview_mt -Dexecution_context`, and Boehm enabled. It samples
+`GC.stats.total_bytes` at stage boundaries in a disposable build. The
+table partitions one measured single-worker read after two warmups on
+the pinned overflow part. The instrumented scan allocated 23,080,720
+bytes, within 0.05% of its uninstrumented counterpart. Both matched the
+RowBinary oracle and physical row offsets.
+
+| Read stage | Allocated MiB |
+| --- | ---: |
+| Selected JSON capture | 4.52 |
+| Sparse granule and shard roster detachment | 2.89 |
+| Framer event and cursor snapshots | 2.93 |
+| Remaining per-mark parsing and preparation | 4.85 |
+| Other coordinator preparation | 0.67 |
+| Worker mark decode | 6.07 |
+| Other read work | 0.08 |
+| Total | 22.01 |
+
+Coordinator preparation accounted for 15.86 MiB across the first five
+rows. The sparse granule lookup allocated 1,510,928 bytes and the shard
+getter allocated 1,517,168 bytes. Each preserved another copy of the
+same 1,491,606 bytes of selected JSON substreams.
+
+Sparse preparation now takes the capture-owned granule and a private
+copy of its shard reference array through namespace-protected accessors.
+The coordinate context retains the original shard owners for its byte
+and mark checks. The framer still detaches its parser inputs. Public
+granule, shard, and byte accessors continue to return detached snapshots.
+
+#### Interleaved Release comparison
+
+Stock `ecd419e`, the sparse-shard change, and official ClickHouse
+`26.11.1.2919` ran on the same M2 Max. All 13 original files in the
+overflow part matched the server's attached copy before and after the
+run. The masked `id % 4 = 0` scan selected marks 0–3 and returned 2,048
+ordered rows and 482,839 RowBinary bytes in every sample. Crystal also
+verified physical row offsets and worker assignments. Six untimed query
+log witnesses confirmed four selected marks and one or four active
+ClickHouse readers for the two worker settings.
+
+Four passes alternated worker counts. Each pass used eight blocks per
+count, with two warmup triples and all six engine orders as timed
+triples. The table uses the median and nearest-rank p95 over 192 timed
+samples per arm and worker count. The shared host's one-minute load
+averages at pass boundaries ranged from 12.01 to 13.08.
+
+The [server SQL and clock boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+apply. The two clocks end at buffered RowBinary. ClickHouse includes the
+SQL pipeline with `checksum_on_read=1`. Crystal includes source
+revalidation and Copy/Data checks across all rows of the selected marks.
+
+| Workers | Stock p50 / p95, ms | Reused shards p50 / p95, ms | CH 26.11 p50 / p95, ms | Reused shards / CH p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 15.904 / 17.499 | 15.325 / 16.458 | 7.043 / 7.439 | 2.18 / 2.21 |
+| 4 | 14.357 / 16.701 | 14.387 / 16.271 | 6.668 / 7.153 | 2.16 / 2.27 |
+
+| Workers | Crystal read p50 / p95, ms before → after | Median Boehm allocation per read, MiB before → after | Median collections per read before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 14.435 / 16.084 → 13.823 / 14.933 | 22.011 → 19.111 | 5 → 5 |
+| 4 | 12.742 / 14.678 → 12.641 / 14.794 | 22.017 → 19.114 | 5 → 4 |
+
+Every timed Crystal pair saved allocations. The median paired savings
+were 3,040,624 and 3,038,472 bytes at one and four workers, respectively.
+Time through RowBinary improved by 3.6% at p50 and 6.0% at p95 with one
+worker, with improvements in all four passes. At four workers the
+pooled p50 moved by +0.2%, the pooled p95 by −2.6%, and both per-pass
+deltas changed sign.
+
+Untimed corruption checks on the candidate rejected bad compressed
+checksums at offsets 0 and 30,030 and valid-checksum Copy/Data
+disagreements with zero callbacks at one and four workers. The grouped
+Release suite passed all 79 examples with the regular and overflow
+native fixtures. It covered detached sparse snapshots, filtered-out
+Copy/Data corruption, and source revalidation between callbacks.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock Release filter probe | `08b931f3ad97fdf9a9d9a13c93c66d3d4c8cf061ed12fafb14ab5168616cccd8` |
+| Sparse-shard Release filter probe | `11babaa1258d1a920e9ec26c3e8cb325fc48fe97048e9be4c7b0603909e19430` |
+| Allocation stage samples | `9673d9b782610610b5f500caae754b4bd35e505175056a3d1c53bc61aa530fa1` |
+| Interleaved timing report | `acf6b34c2267dc03ca9405b5e031117a308552d62e850bc7d6da17b72f328cf2` |
+| Timed and warmup records | `1252ff9b35dcc0fbe14c1ce7f1d5a829443e8157d8a057aa71def4520427dca5` |
+| ClickHouse query and thread log witnesses | `861fe3747ab34d027ee4bd91dc0f441ebb1b1ee0f35d2d1dcbfdcfbb04f9a98b` |
+| Candidate corruption controls | `03d5dee887de2c1359200c046489240af2d568bbf708bc8ff56fcfffd5abf9b1` |
+| Candidate four-worker checksum controls | `a0bf07eabce9b32da2d7cdd6522c73a508ad67ca1d5e453caed83b5eac365bf2` |
+| ClickHouse byte-zero checksum control | `96e277d375e974569be0ddba0328643d201a1623cb5bf053a18180d8f5895415` |
+| ClickHouse Data-only checksum control | `f7bd70d49fdd57d49f4a17620969d9b35267e15628cb06924712c54fa1459638` |
+| Crystal LZ4 frame diagnostics | `5c45405f9578679512331fab82e93e1aa14a3c60bc5dd13beb6d7e6824e7d45f` |
+
+#### Differences from ClickHouse 26.11 on this part
+
+Untimed Crystal diagnostics recorded 16 LZ4 frames and 1,557,142 decoded
+bytes in both builds at either worker count. The MRK4 offsets and frame
+headers place `id` in four frames and `doc` in twelve. Four of the twelve
+carry only `doc.object_shared_data.1.data`, one 73,772-byte decoded
+interval per mark. Crystal captures those intervals to check SharedData
+Copy against Data across each selected mark. ClickHouse logs twelve
+total compressed blocks for the same query. Its
+[Compact reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/Storages/MergeTree/MergeTreeReaderCompact.cpp#L260-L270)
+supplies a substream mark seek callback, so its
+[SharedData reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1475-L1483)
+can skip flattened per-path Data on a full-column read. It loads
+[Copy values in bulk](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1700-L1709)
+into the output String column. With a flipped checksum byte at offset
+0 in a separate attached part, ClickHouse returned `CHECKSUM_DOESNT_MATCH`.
+With only byte 30,030 flipped, it returned the exact RowBinary oracle at
+both worker counts. That byte belongs to the Data-only frame at mark 0.
+The end-to-end ratio also includes different preparation, validation,
+filtering, and serialization work.
+
+An internal framer and cursor could share the scan's authenticated
+slices while keeping detached public snapshots. Capture also builds
+fresh ranges, shard owners, and then detached granules. Transferring
+ownership from range decoding into a scan-local allocation could avoid
+copies at these boundaries. A separate worker-side target is the array
+of decoded comparison values built for each SharedData path. A streaming
+comparison or worker-owned buffer can preserve presence, type, and value
+checks for all rows and append only selected cells. Measure these changes
+independently before moving data-dependent mark preparation off the
+coordinator. Parallel preparation must still authenticate the entire
+selected grid before delivery. The physical `id` and `doc` frame sets
+are disjoint on this fixture. A shared decompression workspace could
+reuse buffers across these two reads.
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

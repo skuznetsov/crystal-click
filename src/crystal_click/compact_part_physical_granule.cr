@@ -21,6 +21,15 @@ module CrystalClick
       @shards.map(&.detached_copy)
     end
 
+    # Namespace-protected reader path for the authenticated assembly path.
+    # The returned roster is independent, while shard owners stay borrowed
+    # and may be retained internally by the framer coordinate context. Callers
+    # must not mutate or expose shard owners or their stream names. Public
+    # shards remains a deep detached snapshot.
+    protected def shards_for_authenticated_reader : Array(CompactPartPhysicalShard)
+      @shards.dup
+    end
+
     def shard_count : Int32
       @shards.size
     end

@@ -185,8 +185,17 @@ module CrystalClick
         end
         return window.granule_at(mark_index)
       end
-      granules = @sparse_granules || raise(CorruptPartError.new("Compact selected capture has no mark map"))
-      granules[mark_index.to_i32]?.try(&.detached_copy) ||
+      selected_granule_for_reader(mark_index).detached_copy
+    end
+
+    # Namespace-protected reader path for assembling an already-authenticated
+    # sparse capture. Internal framer setup may retain this granule and its
+    # shard owners; it must not mutate or expose them. Public callers continue
+    # to receive the detached copy from granule_at.
+    protected def selected_granule_for_reader(mark_index : Int) : CompactPartPhysicalGranule
+      granules = @sparse_granules ||
+                 raise(CorruptPartError.new("Compact selected capture has no mark map"))
+      granules[mark_index.to_i32]? ||
         raise(ArgumentError.new("Compact source capture does not contain the selected mark"))
     end
 
