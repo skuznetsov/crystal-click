@@ -344,6 +344,90 @@ private module CompactJsonOrdinaryStringBorrowFixture
   end
 end
 
+private module CompactJsonDynamicBoolFixture
+  extend self
+
+  COLUMN       = "root_json"
+  KEY          = "pk"
+  SITE         = "root"
+  DYNAMIC_PATH = "flag"
+  ROW_COUNT    = 4
+
+  def uint64 : CrystalClick::BinaryDataType
+    CrystalClick::BinaryDataType.primitive("UInt64")
+  end
+
+  def bool : CrystalClick::BinaryDataType
+    CrystalClick::BinaryDataType.primitive("Bool")
+  end
+
+  def json_type : CrystalClick::BinaryDataType
+    CrystalClick::BinaryDataType.json(
+      max_dynamic_paths: 4,
+      max_dynamic_types: 2,
+      typed_paths: {"id" => uint64} of String => CrystalClick::BinaryDataType,
+    )
+  end
+
+  def schema : CrystalClick::StorageColumnSchema
+    CrystalClick::CompactJsonColumnAdapter.schema_for_json_declaration(json_type.name) ||
+      raise CrystalClick::UnsupportedFormatError.new("Dynamic Bool fixture JSON schema was not admitted")
+  end
+
+  def context : CrystalClick::CompactJsonWriteContext
+    object = CrystalClick::ObjectStructure.new(
+      [DYNAMIC_PATH] of String,
+      version: 4_u64,
+      shared_data_version: 2_u64,
+      bucket_count: 2_u64,
+      statistics: CrystalClick::StructureStatistics.new([3_u64] of UInt64, [] of CrystalClick::StructureStatistic),
+    )
+    dynamic = CrystalClick::DynamicStructure.new(
+      [bool] of CrystalClick::BinaryDataType,
+      CrystalClick::StructureStatistics.new([3_u64, 0_u64] of UInt64, [] of CrystalClick::StructureStatistic),
+    )
+    structures = CrystalClick::ObjectDynamicStructureSet.new(
+      object,
+      {DYNAMIC_PATH => dynamic} of String => CrystalClick::DynamicStructure,
+    )
+    plan = CrystalClick::ObjectDocumentPlan.new(structures, schema.object_schema.typed_paths)
+    CrystalClick::CompactJsonWriteContext.new({SITE => plan} of String => CrystalClick::ObjectDocumentPlan)
+  end
+
+  def documents : Array(CrystalClick::ObjectDocument)
+    Array(CrystalClick::ObjectDocument).new(ROW_COUNT) do |row|
+      fields = {"id" => CrystalClick::BinaryValue.uint64((row + 1).to_u64)} of String => CrystalClick::BinaryValue
+      case row
+      when 0, 2
+        fields[DYNAMIC_PATH] = CrystalClick::BinaryValue.bool(true)
+      when 1
+        fields[DYNAMIC_PATH] = CrystalClick::BinaryValue.bool(false)
+      end
+      CrystalClick::ObjectDocument.new(fields)
+    end
+  end
+
+  def write_part(path : String) : String
+    rows = documents.map { |document| CrystalClick::StorageColumnValue.object_document(document) }.to_a
+    json_column = CrystalClick::CompactPartColumn.json(
+      COLUMN,
+      schema,
+      [rows] of Array(CrystalClick::StorageColumnValue),
+      context,
+    )
+    keys = Slice(UInt64).new(ROW_COUNT) { |index| index.to_u64 + 1_u64 }
+    CrystalClick::CompactPartWriter.write_uint64_columns(
+      path,
+      KEY,
+      keys,
+      [json_column] of CrystalClick::CompactPartColumn,
+      rows_per_mark: ROW_COUNT,
+      frame_bytes: 4096,
+      mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+    )
+  end
+end
+
 private def cjcv_assert_borrowed_string_cell!(
   column : CrystalClick::CompactJsonColumnarColumn,
   row : Int,
@@ -899,6 +983,67 @@ describe "Compact shared Advanced root JSON columnar batches" do
         filtered_payload.as_string.to_slice.to_a.should eq(CompactJsonOrdinaryStringBorrowFixture.payload_bytes.to_a)
         filtered_snapshot.column_for(CompactJsonOrdinaryStringBorrowFixture::DYNAMIC_PATH).not_nil!.value_at(1).should be_nil
       end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "keeps cached Dynamic Bool values inline without exposing shared instances" do
+    parent = File.tempname("compact-json-dynamic-bool-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonDynamicBoolFixture.write_part(part)
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactJsonDynamicBoolFixture::KEY, CompactJsonDynamicBoolFixture::COLUMN],
+      )
+
+      full_callbacks = 0
+      table.scan_compact_json_columnar(workers: 1, batch_rows: CompactJsonDynamicBoolFixture::ROW_COUNT) do |batch|
+        full_callbacks += 1
+        flags = batch.column_for(CompactJsonDynamicBoolFixture::DYNAMIC_PATH).not_nil!
+        [0, 1, 2].each do |row|
+          value = flags.value_at(row).not_nil!
+          value.type.tag.should eq(CrystalClick::BinaryDataType::TAG_BOOL)
+          value.as_bool.should eq(row != 1)
+        end
+        flags.value_at(0).not_nil!.same?(flags.value_at(2).not_nil!).should be_false
+        flags.with_cell_at(0) do |cell|
+          cell.bool_value?.should eq(true)
+          cell.owned_value?.should be_nil
+        end.should be_true
+        flags.with_cell_at(1) do |cell|
+          cell.bool_value?.should eq(false)
+          cell.owned_value?.should be_nil
+        end.should be_true
+        flags.present_at?(3).should be_false
+        flags.value_at(3).should be_nil
+      end
+      full_callbacks.should eq(1)
+
+      filtered_callbacks = 0
+      snapshot = nil.as(CrystalClick::CompactJsonColumnarBatch?)
+      table.scan_compact_json_filtered_rows(
+        CompactJsonDynamicBoolFixture::KEY,
+        ->(key : UInt64) { key == 1_u64 || key == 3_u64 },
+        1,
+      ) do |batch, original_rows|
+        filtered_callbacks += 1
+        original_rows.to_a.should eq([0_i32, 2_i32])
+        flags = batch.column_for(CompactJsonDynamicBoolFixture::DYNAMIC_PATH).not_nil!
+        first = flags.value_at(0).not_nil!
+        second = flags.value_at(1).not_nil!
+        first.as_bool.should be_true
+        second.as_bool.should be_true
+        first.same?(second).should be_false
+        snapshot = batch.snapshot
+      end
+      filtered_callbacks.should eq(1)
+      retained = snapshot.not_nil!.column_for(CompactJsonDynamicBoolFixture::DYNAMIC_PATH).not_nil!
+      retained.value_at(0).not_nil!.as_bool.should be_true
+      retained.value_at(1).not_nil!.as_bool.should be_true
+      retained.value_at(0).not_nil!.same?(retained.value_at(1).not_nil!).should be_false
     ensure
       FileUtils.rm_rf(parent)
     end

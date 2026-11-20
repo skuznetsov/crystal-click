@@ -145,6 +145,11 @@
   scans at both worker counts. Four-worker mark-only latency varied across
   runs. Refresh the [declared String comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#declared-string-slices-in-filtered-scans)
   after changes to String ownership, workspace, scan scheduling, or Boehm.
+- A Bool-only ordinary Dynamic path with zero SharedVariant rows in the
+  selected marks can use inline columnar cells. Public access and snapshots
+  materialize independent values. The pinned overflow scan allocated about
+  1.25 MiB less at both worker counts. Refresh the [inline Bool comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#inline-dynamic-bool-cells-in-filtered-compact-json)
+  after changes to Dynamic mark dispatch, cell ownership, or Boehm.
 
 ## Compressed Compact aggregate projection indexes — W301
 

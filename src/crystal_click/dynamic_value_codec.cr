@@ -302,6 +302,7 @@ module CrystalClick
         BinaryDynamicJsonLeafKey, DynamicJsonObjectBinding, StorageOccurrenceGrid, Int32,
         BinaryCodecBudget, Array(Array(ObjectDocument)),
       )? = nil,
+      columnar_bool_cache : Bool = false,
     ) : Array(Array(BinaryValue))
       decode_core_with_budget(
         structure,
@@ -315,6 +316,7 @@ module CrystalClick
         inferred_actual_root_depth,
         child_shared_profile,
         physical_json_object_leaf_loader,
+        columnar_bool_cache,
       )
     end
 
@@ -335,6 +337,7 @@ module CrystalClick
         BinaryDynamicJsonLeafKey, DynamicJsonObjectBinding, StorageOccurrenceGrid, Int32,
         BinaryCodecBudget, Array(Array(ObjectDocument)),
       )? = nil,
+      columnar_bool_cache : Bool = false,
     ) : Array(Array(BinaryValue))
       decode_core_with_budget(
         structure,
@@ -348,6 +351,7 @@ module CrystalClick
         inferred_actual_root_depth,
         child_shared_profile,
         physical_json_object_leaf_loader,
+        columnar_bool_cache,
       )
     end
 
@@ -366,6 +370,7 @@ module CrystalClick
         BinaryDynamicJsonLeafKey, DynamicJsonObjectBinding, StorageOccurrenceGrid, Int32,
         BinaryCodecBudget, Array(Array(ObjectDocument)),
       )?,
+      columnar_bool_cache : Bool,
     ) : Array(Array(BinaryValue))
       if budget.writing?
         raise ArgumentError.new("Dynamic value decode requires a reading budget")
@@ -478,6 +483,14 @@ module CrystalClick
                            end
       selected_marks = selected_schedules.size
       shared_index = structure.shared_index
+      columnar_bool_arm = -1
+      if columnar_bool_cache && structure.type_count == 1
+        bool_type = structure.type_at(0)
+        if bool_type.tag == BinaryDataType::TAG_BOOL && bool_type.child_count == 0 &&
+           selected_schedules.all? { |schedule| schedule.arm_count_at(shared_index) == 0_u64 }
+          columnar_bool_arm = structure.canonical_index_for(bool_type)
+        end
+      end
 
       # The generic arm decoder expects one count per physical mark. For
       # ordinary arms, selected-window schedules populate their absolute mark
@@ -539,16 +552,30 @@ module CrystalClick
                      slice_rows(all_arm_rows, selected_first, selected_count, budget)
                    else
                      rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
-                     BinaryBulkCodec.decode_with_budget(
-                       type,
-                       streams.arm(name),
-                       rows_per_mark,
-                       budget,
-                       first_mark: selected_first,
-                       mark_count: selected_count,
-                       profile: profile,
-                       shared_value_depth_origin: arm_depth_origin,
-                     )
+                     if arm_index == columnar_bool_arm
+                       BinaryBulkDecoder.decode(
+                         type,
+                         streams.arm(name),
+                         rows_per_mark,
+                         budget,
+                         selected_first,
+                         selected_count,
+                         profile,
+                         shared_value_depth_origin: arm_depth_origin,
+                         reuse_bool_values: true,
+                       )
+                     else
+                       BinaryBulkCodec.decode_with_budget(
+                         type,
+                         streams.arm(name),
+                         rows_per_mark,
+                         budget,
+                         first_mark: selected_first,
+                         mark_count: selected_count,
+                         profile: profile,
+                         shared_value_depth_origin: arm_depth_origin,
+                       )
+                     end
                    end
         if arm_rows.size != selected_marks
           corrupt!("Dynamic bulk arm selection disagrees with discriminator schedules")

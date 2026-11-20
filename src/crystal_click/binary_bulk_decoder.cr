@@ -1,6 +1,21 @@
 module CrystalClick
   # Recursive reader for the normalized per-mark physical-lane profile.
   module BinaryBulkDecoder
+    private COLUMNAR_BOOL_TYPE   = BinaryDataType.primitive("Bool")
+    private COLUMNAR_BOOL_VALUES = {
+      BinaryValue.bool(COLUMNAR_BOOL_TYPE, false),
+      BinaryValue.bool(COLUMNAR_BOOL_TYPE, true),
+    }
+
+    # :nodoc:
+    # Identify only the immutable values emitted by the admitted columnar
+    # Bool lane. Generic fallback values remain owned BinaryValues.
+    def self.cached_columnar_bool_value?(value : BinaryValue) : Bool?
+      return false if value.same?(COLUMNAR_BOOL_VALUES[0])
+      return true if value.same?(COLUMNAR_BOOL_VALUES[1])
+      nil
+    end
+
     # Decode one exact Nullable(UInt32) root directly into caller-owned native
     # buffers. The ordinary decoder remains the reference path for every
     # other type and for callers that need BinaryValue ownership.
@@ -56,6 +71,7 @@ module CrystalClick
       json_object_reader : BinaryDynamicBulkJsonObjectReader? = nil,
       shared_value_depth_origin : Int = 1,
       json_leaf_key : BinaryDynamicJsonLeafKey? = nil,
+      reuse_bool_values : Bool = false,
     ) : Array(Array(BinaryValue))
       decode_internal(
         type,
@@ -70,6 +86,9 @@ module CrystalClick
         shared_value_depth_origin,
         json_leaf_key,
         BinaryValue,
+        nil,
+        nil,
+        reuse_bool_values,
       )
     end
 
@@ -171,12 +190,22 @@ module CrystalClick
       row_type : T.class,
       nullable_uint32_target : Tuple(Slice(UInt32), Slice(UInt8))? = nil,
       string_slice_target : Slice(Bytes)? = nil,
+      reuse_bool_values : Bool = false,
     ) : Array(Array(T)) forall T
       if type.geometry_storage_variant?
         raise UnsupportedFormatError.new("Geometry's fixed-order storage Variant cannot be decoded independently")
       end
       unless !budget.writing?
         raise ArgumentError.new("binary bulk decoder requires a read-direction budget")
+      end
+      columnar_bool_values = nil.as(Tuple(BinaryValue, BinaryValue)?)
+      if reuse_bool_values
+        unless T == BinaryValue && type.tag == BinaryDataType::TAG_BOOL && type.child_count == 0 &&
+               dynamic_plan.nil? && json_object_reader.nil? && json_leaf_key.nil? &&
+               nullable_uint32_target.nil? && string_slice_target.nil?
+          raise ArgumentError.new("columnar Bool cache requires an exact ordinary Bool root")
+        end
+        columnar_bool_values = COLUMNAR_BOOL_VALUES
       end
       # Generic bulk visits are root-relative (root=1). The shared scalar
       # helper adds this origin to that relative Dynamic depth; Object typed
@@ -402,6 +431,7 @@ module CrystalClick
               shared_value_depth_origin,
               dynamic_read_bindings,
               scalar_read_binding,
+              columnar_bool_values,
             ).as(T)
           {% else %}
             unless type.tag == BinaryDataType::TAG_DYNAMIC
@@ -935,6 +965,7 @@ module CrystalClick
       shared_value_depth_origin : Int = 1,
       dynamic_read_bindings : DynamicMarkReadBindings? = nil,
       scalar_read_binding : DynamicArmReadBinding? = nil,
+      columnar_bool_values : Tuple(BinaryValue, BinaryValue)? = nil,
     ) : BinaryValue
       if type.tag == BinaryDataType::TAG_LOW_CARDINALITY
         traversal.ensure_depth(depth)
@@ -1038,7 +1069,12 @@ module CrystalClick
                   else
                     context_for_path_role(contexts, path, ".data", nil, traversal.budget, dynamic_plan)
                   end
-        BinaryValue.bool(type, BoolValueCodec.decode(context.read_byte))
+        bool_value = BoolValueCodec.decode(context.read_byte)
+        if values = columnar_bool_values
+          bool_value ? values[1] : values[0]
+        else
+          BinaryValue.bool(type, bool_value)
+        end
       when BinaryDataType::TAG_NOTHING
         context = if binding = scalar_read_binding
                     work = binding.data_path_work || corrupt!("Dynamic scalar arm has no bound data work")

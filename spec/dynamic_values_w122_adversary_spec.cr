@@ -89,6 +89,95 @@ describe "W122 independent Dynamic shared-envelope and late-failure attack" do
     decoded[1].is_null?.should be_true
   end
 
+  it "reuses canonical Bool values only for the columnar Bool-only arm" do
+    bool_type = CrystalClick::BinaryDataType.primitive("Bool")
+    structure = CrystalClick::DynamicStructure.new([bool_type])
+    values = [[
+      CrystalClick::BinaryValue.bool(true),
+      CrystalClick::BinaryValue.bool(false),
+      CrystalClick::BinaryValue.bool(true),
+      CrystalClick::BinaryValue.null,
+    ]]
+    encoded = CrystalClick::DynamicValueCodec.encode(structure, values)
+    limits = CrystalClick::BinaryCodecLimits.new(max_depth: 64, max_nodes: 1000, max_elements: 1000, max_bytes: 1024)
+    ordinary_budget = CrystalClick::BinaryCodecBudget.new(limits)
+    columnar_budget = CrystalClick::BinaryCodecBudget.new(limits)
+
+    ordinary = CrystalClick::DynamicValueCodec.decode_with_budget(structure, encoded, ordinary_budget)
+    columnar = CrystalClick::DynamicValueCodec.decode_with_budget(
+      structure,
+      encoded,
+      columnar_budget,
+      columnar_bool_cache: true,
+    )
+
+    normalized = ->(marks : Array(Array(CrystalClick::BinaryValue))) do
+      marks.map { |mark| mark.map { |value| {value.type, value.is_null?, value.is_null? ? nil : value.as_bool} } }
+    end
+    normalized.call(columnar).should eq(normalized.call(ordinary))
+    ordinary[0][0].same?(ordinary[0][2]).should be_false
+    columnar[0][0].same?(columnar[0][2]).should be_true
+    CrystalClick::BinaryBulkDecoder.cached_columnar_bool_value?(columnar[0][0]).should eq(true)
+    CrystalClick::BinaryBulkDecoder.cached_columnar_bool_value?(columnar[0][1]).should eq(false)
+    CrystalClick::BinaryBulkDecoder.cached_columnar_bool_value?(ordinary[0][0]).should be_nil
+    columnar[0][3].type.tag.should eq(CrystalClick::BinaryDataType::TAG_NOTHING)
+    columnar[0][3].is_null?.should be_true
+    {columnar_budget.node_count, columnar_budget.element_count, columnar_budget.wire_byte_count}.should eq(
+      {ordinary_budget.node_count, ordinary_budget.element_count, ordinary_budget.wire_byte_count},
+    )
+
+    # Any SharedVariant occurrence disables identity reuse for the whole
+    # selected Dynamic window, while preserving the ordinary decode result.
+    spill_values = [[
+      CrystalClick::BinaryValue.bool(true),
+      CrystalClick::BinaryValue.int64(7_i64),
+      CrystalClick::BinaryValue.bool(true),
+    ]]
+    spill_encoded = CrystalClick::DynamicValueCodec.encode(structure, spill_values)
+    spill_ordinary = CrystalClick::DynamicValueCodec.decode(structure, spill_encoded).first
+    spill_columnar = CrystalClick::DynamicValueCodec.decode_with_budget(
+      structure,
+      spill_encoded,
+      CrystalClick::BinaryCodecBudget.new(limits),
+      columnar_bool_cache: true,
+    ).first
+    spill_columnar.size.should eq(spill_ordinary.size)
+    spill_columnar.each_with_index do |value, row|
+      expected = spill_ordinary[row]
+      value.type.should eq(expected.type)
+      value.is_null?.should eq(expected.is_null?)
+      case value.type.tag
+      when CrystalClick::BinaryDataType::TAG_BOOL
+        value.as_bool.should eq(expected.as_bool)
+      when CrystalClick::BinaryDataType::TAG_INT64
+        value.as_int64.should eq(expected.as_int64)
+      end
+    end
+    spill_columnar[0].same?(spill_columnar[2]).should be_false
+    CrystalClick::BinaryBulkDecoder.cached_columnar_bool_value?(spill_columnar[0]).should be_nil
+
+    # The complete source-mark Bool lane is consumed before row filtering, so
+    # extra bytes cannot be hidden by a later output mask.
+    extra_bool = CrystalClick::BinaryBulkStreams.new(1, {
+      "root.data" => CrystalClick::BinaryBulkStream.new(Bytes[1_u8, 0_u8, 1_u8, 0_u8], [0_u64, 4_u64]),
+    })
+    malformed = CrystalClick::DynamicValueStreams.new(encoded.discriminators, {
+      "Bool"          => extra_bool,
+      "SharedVariant" => encoded.arm("SharedVariant"),
+    })
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::DynamicValueCodec.decode(structure, malformed)
+    end
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::DynamicValueCodec.decode_with_budget(
+        structure,
+        malformed,
+        CrystalClick::BinaryCodecBudget.new(limits),
+        columnar_bool_cache: true,
+      )
+    end
+  end
+
   it "refuses NULL aliases inside shared envelopes and top-level Nullable input" do
     structure = CrystalClick::DynamicStructure.new([] of CrystalClick::BinaryDataType)
     discriminator = CrystalClick::DynamicDiscriminatorStream.new(Bytes[0, 0, 0, 0, 0, 0, 0, 0, 0], [

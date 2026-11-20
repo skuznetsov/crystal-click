@@ -164,6 +164,8 @@ module CompactJsonFilterScanProbe
   private def write_json_cell(io : IO, cell : CrystalClick::CompactJsonColumnarCell) : Nil
     if bytes = cell.borrowed_string_bytes?
       JSON.build(io) { |json| json.string { |escaped| escaped.write(bytes) } }
+    elsif !(bool_value = cell.bool_value?).nil?
+      io << (bool_value ? "true" : "false")
     else
       write_binary_value(io, cell.materialize)
     end

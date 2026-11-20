@@ -1153,6 +1153,7 @@ module CrystalClick
             inferred_actual_root_depth: inferred_actual_root_depth,
             child_shared_profile: shared_profile,
             physical_json_object_leaf_loader: physical_loader,
+            columnar_bool_cache: !columnar.nil?,
           )
         else
           dynamic_rows[path] = DynamicValueCodec.decode_with_budget(
@@ -1166,6 +1167,7 @@ module CrystalClick
             inferred_actual_root_depth: inferred_actual_root_depth,
             child_shared_profile: shared_profile,
             physical_json_object_leaf_loader: physical_loader,
+            columnar_bool_cache: !columnar.nil?,
           )
         end
       end
@@ -1286,7 +1288,13 @@ module CrystalClick
         marks[0].each_with_index do |value, row|
           next if value.type.tag == BinaryDataType::TAG_NOTHING && value.is_null?
           budget.charge_elements(1_u64)
-          output.append_column_value!(column, row, value)
+          cached_bool = BinaryBulkDecoder.cached_columnar_bool_value?(value)
+          cell = if cached_bool.nil?
+                   CompactJsonColumnarCell.owned(value)
+                 else
+                   CompactJsonColumnarCell.bool(cached_bool)
+                 end
+          output.append_column_cell!(column, row, cell)
         end
       end
       # Preserve the established assembly phase for typed String path counts,

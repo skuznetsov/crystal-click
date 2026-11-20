@@ -1795,6 +1795,79 @@ filtered-out row before delivering a batch. A mutation after decoding and
 before delivery also exercises the source recheck. A paired run with
 these checks is needed for a filtered JSON storage p50/p95 ratio.
 
+### Inline Dynamic Bool cells in filtered Compact JSON
+
+The ordinary Dynamic decoder can reuse two immutable internal values for
+a Bool-only path with zero SharedVariant rows in the selected mark window.
+Bulk decoding still consumes every source Bool byte and checks the mark
+extent and codec budget. Columnar assembly stores these Bool scalars inline.
+Reading a public `BinaryValue` or taking a snapshot materializes independent
+owned values. The filter probe serializes inline scalars directly to JSON.
+
+The comparison pairs Crystal `a272c34` and the inline Bool build with
+ClickHouse 26.10.1.1201 on the pinned overflow part. The `masked` route
+and server query use `id % 4 = 0` and produce 482,839 ordered RowBinary
+bytes from 2,048 of the 8,192 source rows. All four 2,048-row marks are
+selected. Crystal uses the same Release flags and Boehm configuration as
+the [declared String comparison](#declared-string-slices-in-filtered-scans).
+The server uses the same query and clocks as the
+[filtered RowBinary comparison](#filtered-rowbinary-comparison-with-clickhouse-server).
+
+Two passes at each worker count ran eight blocks of six timed cycles each.
+Each block reopened the two Crystal probes within the default consumptive
+transport budget, retained the workers and buffers, then ran two warmup
+cycles. A cycle ran all three arms in sequence, with all six arm orders
+used once per timed block. The host one-minute load average went from
+15.45 to 18.05. The table pools 96 timed scans per arm and worker count
+using the sample median and nearest-rank p95.
+
+| Workers | Crystal read p50 / p95, ms before → after | Boehm read allocation p50, MiB before → after | Read GC collections p50 before → after |
+|---:|---:|---:|---:|
+| 1 | 18.588 / 21.784 → 16.128 / 19.811 | 28.822 → 27.572 | 9 → 6 |
+| 4 | 17.598 / 22.428 → 16.910 / 20.418 | 28.826 → 27.579 | 4 → 5 |
+
+The paired median read deltas were −1.971 ms with one worker and −0.767 ms
+with four. Allocations fell in all 192 pairs by a paired median of about
+1.25 MiB at each worker count. Four-worker read p95 fell in both passes.
+One-worker read p95 fell from 21.993 to 19.811 ms in the first pass and
+rose from 19.572 to 19.754 ms in the second pass.
+
+| Workers | Crystal read + RowBinary p50 / p95, ms before → after | ClickHouse Server p50 / p95, ms | Updated Crystal / ClickHouse Server p50 / p95 |
+|---:|---:|---:|---:|
+| 1 | 22.914 / 26.849 → 20.533 / 24.490 | 18.580 / 19.357 | 1.105 / 1.265 |
+| 4 | 22.073 / 26.781 → 20.949 / 25.017 | 18.335 / 19.625 | 1.143 / 1.275 |
+
+All 576 timed samples and 192 warmups produced the exact filtered RowBinary
+export. Crystal also verified the original part offsets on every sample.
+Three untimed query-log and thread-log trials per pass and worker count
+confirmed four selected marks, with one reader returning all 8,192 source
+rows or four readers returning 2,048 source rows each. The server clock
+includes SQL execution and ends before the buffered response is sent.
+The Crystal clock includes Copy/Data validation and source rechecks.
+An equivalent checked `readRows` comparator for this workload remains open.
+
+Both Crystal builds rejected the touched-frame and Data-only checksum
+mutations at both worker counts. A mismatch in a rejected row with valid
+frame checksums stopped all four Copy/Data control runs before the first
+callback. The grouped suite passed 81 examples, including callback source
+rechecks and the two native JSON layouts used for these fixtures.
+
+To repeat, build the filter probe at `a272c34` and at the inline Bool
+revision with the [filter-first flags](#filter-first-advanced-root-json-scan).
+Use the pinned `spread` oracle and `scan masked` per cycle with each probe,
+alongside the [server query and settings](#filtered-rowbinary-comparison-with-clickhouse-server).
+Collect `read_wall_ns`, `scan_and_serialize_ns`,
+`gc_read_allocated_bytes_delta`, and `gc_read_collections` from both probes
+and `X-ClickHouse-Summary.elapsed_ns` from the server.
+
+| Evidence | SHA-256 |
+|---|---|
+| `a272c34` Release probe | `ba3e4b7e8f48b887ed1c270d951e72b71adfb637e07ade112867c011ab5ea564` |
+| Inline Bool Release probe | `17b6c9efcdb8c8f5e0d6265836e8e5cabfba487aec0db59c4265e06fe66b0961` |
+| Interleaved timing and worker receipts | `c691924cfd29da1de553e00ca46c60280aa4f91d51ee3be899018c238b36710f` |
+| Grouped spec output | `36aae7b365f870001dbcde6b11ff42f19ea8025c71a02d12b3f724d62d16149d` |
+| Checksum and Copy/Data rejection controls | `e94c18dd3f3b581a99a41046dd706a03589a362c1b66f8f5034e6ab277bceaae` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical
