@@ -440,14 +440,6 @@ module CompactJSONScanProbe
     nil
   end
 
-  def self.write_json_value(io : IO, cell : CrystalClick::CompactJsonColumnarCell) : Nil
-    if bytes = cell.borrowed_string_bytes?
-      JSON.build(io) { |json| json.string { |escaped| escaped.write(bytes) } }
-    else
-      write_json_value(io, cell.materialize)
-    end
-  end
-
   def self.document_json(document : CrystalClick::ObjectDocument) : String
     io = IO::Memory.new
     io << '{'
@@ -578,7 +570,7 @@ module CompactJSONScanProbe
 
   def self.serialize_columnar(completed : Array(WorkerResult)) : Tuple(Bytes, Int32)
     output = IO::Memory.new
-    json = IO::Memory.new
+    writer = CrystalClick::CompactJsonColumnarRowBinaryWriter.new
     rows = 0
     completed.each do |result|
       batches = result.columnar_mark_batches || raise CrystalClick::CorruptPartError.new("columnar worker omitted its batches")
@@ -588,43 +580,7 @@ module CompactJSONScanProbe
           raise CrystalClick::CorruptPartError.new("columnar id/doc row counts differ")
         end
         batch.row_count.times do |row|
-          json.clear
-          json << '{'
-          emitted = false
-          batch.column_count.times do |index|
-            column = batch.column_at(index)
-            if column.nullable_uint32_lane_active?
-              values = column.nullable_uint32_values
-              nulls = column.nullable_uint32_nulls
-              unless values.size == batch.row_count && nulls.size == batch.row_count
-                raise CrystalClick::CorruptPartError.new("columnar Nullable(UInt32) row counts differ")
-              end
-              json << ',' if emitted
-              column.path.to_json(json)
-              json << ':'
-              case nulls[row]
-              when 0_u8
-                json << values[row].to_s
-              when 1_u8
-                json << "null"
-              else
-                raise CrystalClick::CorruptPartError.new("columnar Nullable(UInt32) null map is malformed")
-              end
-              emitted = true
-            else
-              column.with_cell_at(row) do |cell|
-                json << ',' if emitted
-                column.path.to_json(json)
-                json << ':'
-                write_json_value(json, cell)
-                emitted = true
-              end
-            end
-          end
-          json << '}'
-          output.write_bytes(ids[row], IO::ByteFormat::LittleEndian)
-          write_varuint(output, json.size.to_u64)
-          output.write(json.to_slice)
+          writer.write_row(output, ids[row], batch, row)
           rows += 1
         end
       end

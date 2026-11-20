@@ -2240,6 +2240,72 @@ The 26.11 binary SHA-256 is
 The interleaved report SHA-256 is
 `5b7a03ba64a3d6d5842d69d425d2ca0b5dab09e1c554173d694c1113d9104f7b`.
 
+### Reusable columnar RowBinary writer
+
+[`CompactJsonColumnarRowBinaryWriter`](../src/crystal_click/compact_json_columnar_rowbinary_writer.cr)
+reuses one JSON builder and row buffer for an ordered columnar scan. It
+writes borrowed SharedData String slices through the existing JSON byte
+escaper while the batch owns them. Keys and numeric values also use the
+reused builder. The same writer serves filtered and full columnar output.
+
+The interleaved comparison used stock `763c04e`, its writer-only variant,
+and official ClickHouse `26.11.1.2919` on the same M2 Max. Both Crystal
+probes used Crystal 1.22.3 Release, `-Dpreview_mt -Dexecution_context`,
+and Boehm GC. They read the pinned overflow part using the masked
+`id % 4 = 0` route on marks 0–3. All 13 original files matched the
+server's attached copy before and after the run. The
+[server SQL and clock boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+apply here. Crystal's interval includes Copy/Data verification. The
+ClickHouse interval includes the SQL pipeline through buffered RowBinary.
+
+Four passes alternated one and four workers. Each worker count and pass
+used eight blocks with two warmup triples and all six engine orders as
+timed triples. All 1,152 timed samples and 384 warmups produced 2,048
+ordered rows and 482,839 bytes matching the pinned RowBinary SHA-256.
+Crystal also checked the original row offsets and worker assignments.
+p50 is the median and p95 uses nearest rank over 192 timed samples per
+arm and worker count. One-minute host load was 8.82 at start and 9.41 at
+finish.
+
+| Workers | Stock p50 / p95, ms | Reused writer p50 / p95, ms | CH 26.11 p50 / p95, ms | Reused vs stock p50 / p95 | Reused / CH p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19.098 / 23.612 | 16.553 / 21.326 | 7.282 / 9.665 | −13.3% / −9.7% | 2.27 / 2.21 |
+| 4 | 16.267 / 20.777 | 15.151 / 17.314 | 6.914 / 8.095 | −6.9% / −16.7% | 2.19 / 2.14 |
+
+| Workers | Serialization p50 / p95, ms before → after | Median serialization allocations, MiB | Median scan and serialization allocations, MiB | Median collections during serialization |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.190 / 5.228 → 1.506 / 2.556 | 8.084 → 1.063 | 30.092 → 23.073 | 2 → 0 |
+| 4 | 3.880 / 5.115 → 1.565 / 2.214 | 8.084 → 1.063 | 30.097 → 23.075 | 2 → 0 |
+
+Both probes took the same additional `GC.stats.total_bytes` and
+`GC.prof_stats.gc_no` snapshots after the serialization and combined
+clocks stopped. The new writer saved 7,361,320 and 7,361,976 bytes in the
+median paired serialization at one and four workers, respectively.
+Reading still allocated about 22 MiB per scan. Read-only p50 / p95 moved
+from 14.915 / 18.430 to 15.018 / 19.508 ms at one worker and from
+12.510 / 15.922 to 13.346 / 15.717 ms at four. Combined p50 and p95
+improved in all four passes at each worker count.
+
+Six untimed ClickHouse query and thread logs showed four selected marks,
+8,192 selected rows, 136,154 compressed bytes, and 12 compressed blocks.
+They recorded one and four threads with positive read rows for the
+respective worker settings. Both Crystal builds rejected post-open
+checksum mutations at offsets 0 and 30,030 and a valid-checksum Copy/Data
+disagreement before any callback at each worker count. The full columnar
+probe matched the 8,192-row unfiltered oracle with the reused writer at
+both worker counts. ClickHouse reported `CHECKSUM_DOESNT_MATCH` when
+reading an isolated copy with the first checksum byte flipped.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock Release filter probe | `6495c5c14166457949593658c50a6c183e81114e3895cd108b54b25607eac167` |
+| Reused writer Release filter probe | `8132f3bbdb4a0624be6f00ff928613c752ff356f63a81ecfc170a3a040dc24b9` |
+| Interleaved timing report | `af36d548f595ebc7666526b0026ed98652e8882110d19fdcf999fe53266670b5` |
+| Timed and warmup records | `bf9eea1d1a22ec27f814e91f810f9e73a77eba11db91fe3c9f90fd47f0d95acb` |
+| ClickHouse query and thread log witnesses | `37baf4dc08551c666bb9d3cdc8a8398cd3a358b74845cb4fb6c09e8dc18c91d1` |
+| Crystal corruption controls | `119e1ed498cbab8100ac8f567779467252f46f5d2b95e3adfde535989ed28e92` |
+| ClickHouse corruption control | `edfcf854f675d37ed64d455685881c3f75b230ec1ab9a07610c3119cc898d8c8` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

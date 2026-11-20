@@ -119,62 +119,9 @@ module CompactJsonFilterScanProbe
     end
   end
 
-  private def write_varuint(io : IO, original : UInt64) : Nil
-    value = original
-    while value >= 0x80_u64
-      io.write_byte(((value & 0x7f_u64) | 0x80_u64).to_u8)
-      value >>= 7
-    end
-    io.write_byte(value.to_u8)
-  end
-
-  private def uint32_value(value : CrystalClick::BinaryValue) : UInt32
-    unless value.type.tag == CrystalClick::BinaryDataType::TAG_UINT32 && value.byte_size == 4
-      raise CrystalClick::UnsupportedFormatError.new("probe expected UInt32 JSON leaf")
-    end
-    result = 0_u32
-    4.times { |index| result |= value.byte_at(index).to_u32 << (index * 8) }
-    result
-  end
-
-  private def write_binary_value(io : IO, value : CrystalClick::BinaryValue) : Nil
-    return io << "null" if value.is_null?
-
-    case value.type.tag
-    when CrystalClick::BinaryDataType::TAG_UINT32
-      io << uint32_value(value).to_s
-    when CrystalClick::BinaryDataType::TAG_UINT64
-      io << value.as_uint64.to_s
-    when CrystalClick::BinaryDataType::TAG_INT64
-      io << value.as_int64.to_s
-    when CrystalClick::BinaryDataType::TAG_STRING
-      JSON::Any.new(value.as_string).to_json(io)
-    when CrystalClick::BinaryDataType::TAG_BOOL
-      io << (value.as_bool ? "true" : "false")
-    when CrystalClick::BinaryDataType::TAG_NULLABLE
-      write_binary_value(io, value.child_at(0))
-    when CrystalClick::BinaryDataType::TAG_DYNAMIC
-      write_binary_value(io, value.child_at(0))
-    else
-      raise CrystalClick::UnsupportedFormatError.new("probe cannot serialize JSON leaf #{value.type.name}")
-    end
-    nil
-  end
-
-  private def write_json_cell(io : IO, cell : CrystalClick::CompactJsonColumnarCell) : Nil
-    if bytes = cell.borrowed_string_bytes?
-      JSON.build(io) { |json| json.string { |escaped| escaped.write(bytes) } }
-    elsif !(bool_value = cell.bool_value?).nil?
-      io << (bool_value ? "true" : "false")
-    else
-      write_binary_value(io, cell.materialize)
-    end
-    nil
-  end
-
   private def serialize_selected(selected : Array(SelectedMark)) : Bytes
     output = IO::Memory.new
-    json = IO::Memory.new
+    writer = CrystalClick::CompactJsonColumnarRowBinaryWriter.new
     selected.sort_by!(&.mark)
     selected.each do |mark_result|
       batch = mark_result.batch
@@ -184,40 +131,7 @@ module CompactJsonFilterScanProbe
         unless row >= 0 && row < batch.row_count
           raise CrystalClick::CorruptPartError.new("probe filtered row index is outside its decoded mark")
         end
-        json.clear
-        json << '{'
-        emitted = false
-        batch.column_count.times do |index|
-          column = batch.column_at(index)
-          if column.nullable_uint32_lane_active?
-            values = column.nullable_uint32_values
-            nulls = column.nullable_uint32_nulls
-            unless values.size == batch.row_count && nulls.size == batch.row_count
-              raise CrystalClick::CorruptPartError.new("probe Nullable(UInt32) lane row count differs")
-            end
-            json << ',' if emitted
-            column.path.to_json(json)
-            json << ':'
-            case nulls[row]
-            when 0_u8 then json << values[row].to_s
-            when 1_u8 then json << "null"
-            else           raise CrystalClick::CorruptPartError.new("probe Nullable(UInt32) null map is malformed")
-            end
-            emitted = true
-          else
-            column.with_cell_at(row) do |cell|
-              json << ',' if emitted
-              column.path.to_json(json)
-              json << ':'
-              write_json_cell(json, cell)
-              emitted = true
-            end
-          end
-        end
-        json << '}'
-        output.write_bytes(ids[row], IO::ByteFormat::LittleEndian)
-        write_varuint(output, json.size.to_u64)
-        output.write(json.to_slice)
+        writer.write_row(output, ids[row], batch, row)
       end
     end
     output.to_slice
