@@ -1947,6 +1947,113 @@ Repeat with the two filter probes and the same
 | Grouped spec output | `2594093216179b0d60c07ab63479f2257d1d178f49966881c8c2be5d91145934` |
 | Final checksum and Copy/Data rejection controls | `9ba4a9b15143060a1ee7de176618a6807218764c2f1f15cd268261a858a3e80c` |
 
+### Filtered overflow baseline at `51ce410`
+
+The Release Crystal probe at `51ce410` and the official ClickHouse Server
+26.10.1.1201 binary read byte-identical copies of the pinned Compact
+Advanced SharedData overflow part. Both paths selected marks 0–3 and
+returned 2,048 ordered rows (482,839 RowBinary bytes) from 8,192 rows with
+`id % 4 = 0`. The [server query and clocks](#filtered-rowbinary-comparison-with-clickhouse-server)
+match the earlier comparison. Crystal 1.22.3 used Boehm 8.2.12 and the
+`masked` route.
+
+Four passes alternated which worker count ran first. Each pass reopened
+the Crystal probe in eight blocks per worker count, with two warmups and
+six timed cycles per block. The two engines ran sequentially in alternating
+order. The table uses 192 samples per engine and worker count on the same
+Apple M2 Max. Its one-minute load average went from 8.50 to 7.58. All 768
+timed queries and scans and all 256 warmups matched the exact RowBinary
+oracle. Each Crystal sample also checked the original physical row offsets.
+Twenty-four untimed ClickHouse log witnesses confirmed four selected marks
+and either one reader of 8,192 rows or four readers of 2,048 rows each.
+
+| Workers | Crystal read p50 / p95, ms | Crystal serialize p50 / p95, ms | Crystal read + RowBinary p50 / p95, ms | ClickHouse Server p50 / p95, ms | Crystal combined / ClickHouse Server p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 15.141 / 17.650 | 4.041 / 4.892 | 19.215 / 22.200 | 18.482 / 19.108 | 1.040 / 1.162 |
+| 4 | 13.935 / 16.402 | 4.076 / 4.797 | 17.780 / 20.985 | 17.939 / 18.524 | 0.991 / 1.133 |
+
+Four workers improved Crystal read p50 by 1.09× and read p95 by 1.08×.
+Boehm allocated 24.88 and 24.89 MiB at median per read with one and four
+workers, respectively, with six collections at median. The four-worker
+combined median was below the server in two passes and above it in two.
+Its p95 was higher in all four.
+
+The server clock includes SQL planning and execution through buffered
+RowBinary. Crystal's read clock includes the key pass, plan preparation,
+full selected-mark Copy/Data comparison, and source rechecks before delivery.
+The server logged 12 compressed read blocks per witness. The two clocks
+support an output-latency comparison. The
+[matched checked storage interval](#matched-storage-measurement-for-filtered-json)
+still requires a runnable `readRows` adapter that performs equivalent
+validation.
+
+The [filter stage probe](#stage-costs-of-packing-selected-json-rows)
+ran on the same part and `masked` route. Eight blocks alternated the stage
+and stock builds with two warmups and six timed cycles per block. All 192
+timed scans and 64 warmups matched both the RowBinary bytes and the physical
+row offsets. The paired median read overhead from the hooks was 0.281 ms
+at one worker and 0.164 ms at four.
+
+| Stage | One worker p50 / p95, ms | Four workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Predicate and mask on the coordinator | 0.050 / 0.056 | 0.050 / 0.056 |
+| Mark decode | 5.436 / 6.406 | 3.932 / 5.548 |
+| SharedData Copy index scan | 0.708 / 0.737 | 0.325 / 0.411 |
+| SharedData Copy/Data comparison and append | 2.081 / 2.630 | 0.900 / 1.741 |
+| Data parse inside that comparison | 1.270 / 1.801 | 0.686 / 1.532 |
+| Ordinary batch assembly | 0.152 / 0.174 | 0.057 / 0.089 |
+
+For each worker stage, take the maximum over worker slots in each scan
+before computing percentiles. Worker stages can overlap and some stages
+are nested. Use the stock read time for the engine comparison.
+
+A separate single-worker run sampled `GC.stats.total_bytes` at the stage
+boundaries. All 48 stock scans and 48 instrumented scans matched RowBinary
+and the physical row offsets. The paired median instrumentation delta was
+13,584 allocated bytes. The measurements are cumulative allocation per
+read, with nested spans shown separately.
+
+| Stage | Median allocated MiB per read |
+| --- | ---: |
+| Complete read with allocation hooks | 24.90 |
+| Coordinator preparation | 18.72 |
+| Selected JSON capture within preparation | 5.97 |
+| `ensure_prepared!` within preparation | 12.13 |
+| Root Dynamic output paths | 3.09 |
+| Typed paths | 1.58 |
+| SharedData Copy/Data comparison and append | 1.37 |
+
+Preparation accounted for a median 75.2% of allocated bytes. The
+[object site framer](../src/crystal_click/compact_json_object_site_framer.cr)
+requests an owned snapshot from `shard.bytes` to retain the event and a
+second snapshot just to compute its length. The expanded `doc` intervals
+in marks 0–3 sum to 1,491,606 bytes (1.42 MiB) for that second copy. The
+first candidate is to take the length from the retained snapshot and keep
+the existing ownership and validation. Its latency impact remains to be
+measured. The [sparse capture](../src/crystal_click/compact_part_physical_window_capture.cr)
+also deep-copies the freshly returned granules into its private mark map.
+Retaining that map directly is another candidate while keeping the public
+snapshot accessors detached.
+
+With one and four workers, the stock probe rejected post-open checksum
+mutations at offsets 0 and 30,030 in `data.bin`. The second mutation
+covered a Data-only frame. A Copy/Data disagreement with valid checksums
+was rejected before the first public callback at either worker count.
+The grouped Release specs above passed 73 examples with both native
+fixtures, including source mutation between callbacks and Copy/Data
+disagreement in a filtered-out row.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `51ce410` Release filter probe | `a6e5bad1b5f8ac9b476713907d69ec00c1a888f57d06b9f1a689a6f8d51384dc` |
+| Interleaved timing and worker receipts | `30d74265b23ebd14465c936d36be7ef5b11e57a72a805dddc1bd25b845600134` |
+| Filter stage probe | `348b6e451b8c2a06aa484280565301d7634d302fbde3f1cf07fe280f1d02834a` |
+| Paired stock and filter stage report | `d5f5ce1ca9679499f156dbf765d46b2eae06df0e6fb3028adaeba7ca27adfcc6` |
+| Single-worker allocation probe | `8cf6fcbd6da86fec861fbfbb4b8d0af3f7a44ca9e9557abe3789bf2470cd857e` |
+| Paired stock and allocation report | `0bcfdf3e81806010f867863bedb3ebe062bf2efa43c3f26dfc8f7d5154d4b2de` |
+| Stock probe corruption controls | `e18365fb423a31406b382382447e9641fd1709073ce70a1b5d982434bb6a24d7` |
+| Grouped Release spec output | `3af287a6a1919d8c81bc7d11e53449e671ea13680f09ab0a1a335d2acff3dc60` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

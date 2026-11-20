@@ -585,23 +585,25 @@ def install(root: Path) -> None:
     # Ordinary typed and Dynamic arrays are appended to the reusable columnar
     # batch as one coarse span. This call is separate from nullable packing and
     # SharedData companion fill.
-    doc_path = root / "src" / "crystal_click" / "object_document_codec.cr"
-    doc = sources[doc_path] if doc_path in sources else doc_path.read_text()
-    ordinary_call = "        append_ordinary_columns(target[:output], typed_rows, dynamic_rows, budget)\n"
-    ordinary_timed = (
+    replace_once(
+        "src/crystal_click/object_document_codec.cr",
+        "      if target = columnar\n        append_ordinary_columns(",
+        "      if target = columnar\n"
         "        diagnostic_ordinary_assembly_started = Time.instant\n"
-        "        append_ordinary_columns(target[:output], typed_rows, dynamic_rows, budget)\n"
+        "        append_ordinary_columns(",
+    )
+    replace_once(
+        "src/crystal_click/object_document_codec.cr",
+        "        return [] of Array(ObjectDocument)\n"
+        "      end\n\n      shared_rows = if object.shared_data_version == 0_u64\n",
         "        CrystalClick::CompactJSONFilterStageCounters.record!(\n"
         "          \"ordinary_batch_assembly\",\n"
         "          (Time.instant - diagnostic_ordinary_assembly_started).total_nanoseconds.to_u64,\n"
         "          0_u64, 0_u64, {\"selected_mark_count\" => selected_count.to_u64},\n"
         "        )\n"
+        "        return [] of Array(ObjectDocument)\n"
+        "      end\n\n      shared_rows = if object.shared_data_version == 0_u64\n",
     )
-    if ordinary_timed not in doc:
-        if doc.count(ordinary_call) != 1:
-            raise RuntimeError(f"{doc_path}: expected one ordinary column assembly hook site")
-        doc = doc.replace(ordinary_call, ordinary_timed, 1)
-    sources[doc_path] = doc
 
     for path, source in sources.items():
         path.write_text(source)
