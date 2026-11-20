@@ -2185,6 +2185,61 @@ filtered-out row, and source revalidation between callbacks.
 | ClickHouse query and thread log witnesses | `c4565f172b06b8c2d1e853f0466c6632111f04aca7cc4e7e831bf72ee6929526` |
 | Native corruption and frame-count controls | `bc7cbf096b1767c6bd66dafd88308a3acbe5aeedd58cbb7d165513bd4e984e42` |
 
+### Filtered overflow on ClickHouse 26.11
+
+On November 20, 2026, `chctl local install 26.11` selected official macOS
+ARM64 build `26.11.1.2919` (`f18618f`). The comparison interleaved that build,
+official `26.9.22.1` (`163bf6a`), and Crystal `2ddf536` on an M2 Max. The
+Crystal probe used 1.22.3 Release with `-Dpreview_mt -Dexecution_context`
+and Boehm GC enabled.
+
+Both servers attached copies of the pinned overflow part and preserved
+all 13 original files. Both generated identical attachment metadata for
+`_block_offset` and `_block_number`. The
+[server SQL and clock boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+apply here. Each sample evaluated `id % 4 = 0` across 8,192 rows and returned
+the same 2,048 rows and 482,839 RowBinary bytes. Crystal also verified the
+source offsets and checked SharedData Copy against Data. Each server used
+`checksum_on_read=1`. Untimed Crystal controls rejected a post-open
+checksum mutation and a valid-checksum Copy/Data disagreement.
+
+Four passes alternated one and four requested readers. Each pass and
+reader count used eight blocks with two warmup triples and six timed
+triples, one per engine order. There are 192 timed samples per engine and
+reader count. p50 is the median and p95 uses nearest rank.
+
+| Requested readers | CH 26.9 p50 / p95, ms | CH 26.11 p50 / p95, ms | Crystal p50 / p95, ms | CH 26.11 vs 26.9 p50 / p95 | Crystal / CH 26.11 p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 24.461 / 88.961 | 10.228 / 33.966 | 26.566 / 64.178 | −58.2% / −61.8% | 2.60 / 1.89 |
+| 4 | 23.877 / 63.166 | 10.364 / 25.378 | 26.153 / 57.586 | −56.6% / −59.8% | 2.52 / 2.27 |
+
+Crystal read-only p50 / p95 was 19.577 / 45.623 ms at one worker and
+19.124 / 46.341 ms at four, with median Boehm allocations of 22.012 and
+22.015 MiB per read. One-minute host load ranged from 20.18 to 27.34.
+Both ClickHouse percentiles improved in every pass. Crystal's p50 was
+higher than 26.11 in every pass, and the one-worker p95 ordering reversed
+in one pass.
+
+Untimed logs for both server builds show four selected marks, 8,192
+selected rows, 136,154 compressed bytes, and 12 compressed blocks.
+`max_threads=1` used one physical reader. At `max_threads=4`, the smoke
+and diagnostic queries used two to four physical readers across the two
+builds. Crystal assigned one mark to each of its four workers.
+
+In this query, `toJSONString(doc)` reaches the SharedData text path in
+[#128339](https://github.com/ClickHouse/ClickHouse/pull/128339). That path
+serializes the encoded value without constructing a temporary Dynamic
+column for each shared value. The
+[Compact file-order backport](https://github.com/ClickHouse/ClickHouse/pull/133221)
+also ships in this build. The fixture already reads `id` then `doc` in
+physical order. The timing compares whole builds through buffered
+RowBinary and includes the server SQL pipeline.
+
+The 26.11 binary SHA-256 is
+`f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514`.
+The interleaved report SHA-256 is
+`5b7a03ba64a3d6d5842d69d425d2ca0b5dab09e1c554173d694c1113d9104f7b`.
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical
