@@ -60,6 +60,30 @@ def instrument(root: Path) -> Path:
         '    read_started = combined_started\n'
         '    read_signpost = CompactJSONGCProbe.signpost_begin(1_u32, scan_id.to_u64, UInt32::MAX, UInt32::MAX)\n',
     )
+    # Newer probe copies keep the lease in run_scan and the timed body in
+    # run_scan_body. Carry the signpost ID across that boundary so the GC
+    # interval still includes workspace acquisition. Older copies keep both
+    # hooks in run_scan and need no signature change.
+    if '  private def run_scan_body(\n' in source:
+        replace_once(
+            '          worker_thread_ids, verify_copy_data, copy_workspace, combined_started,\n'
+            '          read_started, gc_bytes_before, gc_collections_before,\n',
+            '          worker_thread_ids, verify_copy_data, copy_workspace, combined_started,\n'
+            '          read_started, read_signpost, gc_bytes_before, gc_collections_before,\n',
+        )
+        replace_once(
+            '        worker_thread_ids, verify_copy_data, nil, combined_started, read_started,\n'
+            '        gc_bytes_before, gc_collections_before,\n',
+            '        worker_thread_ids, verify_copy_data, nil, combined_started, read_started, read_signpost,\n'
+            '        gc_bytes_before, gc_collections_before,\n',
+        )
+        replace_once(
+            '    read_started : Time::Instant,\n'
+            '    gc_bytes_before : UInt64,\n',
+            '    read_started : Time::Instant,\n'
+            '    read_signpost : UInt64,\n'
+            '    gc_bytes_before : UInt64,\n',
+        )
     replace_once(
         '    read_wall_ns = (Time.instant - read_started).total_nanoseconds.to_i64\n'
         '    gc_bytes_after_read = GC.stats.total_bytes\n',

@@ -164,6 +164,7 @@ module CrystalClick
       name : String,
       role_view : ObjectSharedInlineRoleReadView,
       codec_budget : BinaryCodecBudget,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     )
       if codec_budget.writing?
         raise ArgumentError.new("inline physical lane read view requires a read-direction codec budget")
@@ -189,7 +190,11 @@ module CrystalClick
         end
         @data = Bytes.empty
       else
-        @data = role_view.materialize_bytes(codec_budget)
+        if workspace = copy_workspace
+          @data = role_view.materialize_bytes(codec_budget, workspace)
+        else
+          @data = role_view.materialize_bytes(codec_budget)
+        end
       end
       @outer_positions = [0_i64, role_size.to_i64]
       @outer_rows = [] of UInt64

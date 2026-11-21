@@ -243,6 +243,58 @@ module CompactJsonFilterScanProbe
     worker_thread_ids : Array(UInt64),
     verify_copy_data : Bool,
   ) : Hash(String, JSON::Any)
+    gc_bytes_before = GC.stats.total_bytes
+    gc_collections_before = GC.prof_stats.gc_no
+    combined_started = Time.instant
+    read_started = combined_started
+
+    {% if flag?(:compact_json_scan_copy_workspace) %}
+      workspace_leased = false
+      sample = owner.with_filtered_json_copy_workspace do |copy_workspace|
+        workspace_leased = !copy_workspace.nil?
+        unless copy_workspace
+          raise CrystalClick::BoundsError.new("probe could not lease the filtered JSON Copy workspace")
+        end
+        run_scan_body(
+          owner, jobs, results, errors, scan_id, workers, route, predicate_name,
+          filtered_oracle, full_oracle_sha256, filtered_oracle_sha256, offsets,
+          worker_thread_ids, verify_copy_data, copy_workspace, combined_started,
+          read_started, gc_bytes_before, gc_collections_before,
+        )
+      end
+      sample["copy_workspace_leased"] = JSON::Any.new(workspace_leased)
+      sample
+    {% else %}
+      run_scan_body(
+        owner, jobs, results, errors, scan_id, workers, route, predicate_name,
+        filtered_oracle, full_oracle_sha256, filtered_oracle_sha256, offsets,
+        worker_thread_ids, verify_copy_data, nil, combined_started, read_started,
+        gc_bytes_before, gc_collections_before,
+      )
+    {% end %}
+  end
+
+  private def run_scan_body(
+    owner : CrystalClick::CompactPartTable,
+    jobs : Array(Channel(ScanJob)),
+    results : Channel(WorkerResult),
+    errors : Channel(Exception),
+    scan_id : Int32,
+    workers : Int32,
+    route : String,
+    predicate_name : String,
+    filtered_oracle : Bytes,
+    full_oracle_sha256 : String,
+    filtered_oracle_sha256 : String,
+    offsets : Array(UInt64),
+    worker_thread_ids : Array(UInt64),
+    verify_copy_data : Bool,
+    copy_workspace : T,
+    combined_started : Time::Instant,
+    read_started : Time::Instant,
+    gc_bytes_before : UInt64,
+    gc_collections_before : UInt64,
+  ) : Hash(String, JSON::Any) forall T
     filter_evaluations = 0_i64
     predicate : Proc(UInt64, Bool) = ->(value : UInt64) do
       filter_evaluations += 1_i64
@@ -252,11 +304,6 @@ module CompactJsonFilterScanProbe
     {% if flag?(:compact_json_scan_diagnostic) %}
       CrystalClick::CompactJSONScanProbeCounters.reset!
     {% end %}
-    gc_bytes_before = GC.stats.total_bytes
-    gc_collections_before = GC.prof_stats.gc_no
-    combined_started = Time.instant
-    read_started = combined_started
-
     eager_plan = nil.as(CrystalClick::CompactStaticJsonAdvancedPartPlan?)
     filtered_plan = nil.as(CrystalClick::CompactFilteredJsonPartPlan?)
     json_plan = nil.as(CrystalClick::CompactStaticJsonAdvancedPartPlan?)
@@ -269,7 +316,14 @@ module CompactJsonFilterScanProbe
       json_plan = plan
       marks = MARKS.dup
     else
-      filtered = owner.prepare_filtered_advanced_json_scan("id", predicate, verify_copy_data: verify_copy_data)
+      filtered = {% if flag?(:compact_json_scan_copy_workspace) %}
+                   owner.prepare_filtered_advanced_json_scan(
+                     "id", predicate, verify_copy_data: verify_copy_data,
+                     copy_workspace: copy_workspace,
+                   )
+                 {% else %}
+                   owner.prepare_filtered_advanced_json_scan("id", predicate, verify_copy_data: verify_copy_data)
+                 {% end %}
       filtered_plan = filtered
       marks = filtered.mark_indices
       json_plan = filtered.json_plan

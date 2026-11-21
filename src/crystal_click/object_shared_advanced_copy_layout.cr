@@ -205,6 +205,7 @@ module CrystalClick
       bucket_parents : Array(Array(ObjectSharedPhysicalParentMark)),
       expected_parent_rows : Array(UInt64),
       budget : BinaryCodecBudget,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : Array(Array(ObjectSharedCopyStreams))
       if budget.writing?
         raise ArgumentError.new("inline Object shared Copy decode requires a read-direction budget")
@@ -234,7 +235,7 @@ module CrystalClick
 
       readers = Hash(String, ObjectSharedPhysicalLaneReader).new(initial_capacity: COPY_LANES.size)
       COPY_LANES.each do |name|
-        readers[name] = ObjectSharedPhysicalLaneReader.new(name, views[name], budget)
+        readers[name] = ObjectSharedPhysicalLaneReader.new(name, views[name], budget, copy_workspace)
       end
       sizes_reader = readers["sizes"]
       indexes_reader = readers["indexes"]

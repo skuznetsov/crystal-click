@@ -2937,6 +2937,98 @@ before delivery. The positive strict controls matched RowBinary and offsets.
 | Repeat stock campaign and server log witnesses | `d42ddd3bbe4eb5b4391cec1c7c9442900d16006778ed792ea3ac3f3be6357ad9` |
 | Checksum, Copy/Data, and strict RowBinary controls | `72be4ee2467182b80bdb994fcacce7746f9fc583e6235944925a225d7f601286` |
 
+### SharedData Copy materialization slab
+
+Filtered Compact JSON scans lease one process-wide Copy workspace. Its lazy
+512 KiB slab provides disjoint slices for the first detached snapshots of the
+`sizes`, `indexes`, and `values` roles. Each role still copies the authenticated
+callback bytes. The existing full-lane path keeps the slice through decode and
+callback consumption. The scan returns the workspace after delivery ends and
+parallel workers have stopped. Overlapping scans and lanes beyond the
+remaining slab capacity use private detached buffers. The cache has a
+separate fixed bound and the reader still charges logical bytes to the
+existing decode and materialization limits.
+
+The retained-worker probe uses the workspace when built with
+`-Dcompact_json_scan_copy_workspace`. Build the same probe source against
+`0fd101d` without that flag for the baseline. Both arms time the filter and
+preparation, decode, per-batch source checks, and ordered RowBinary output.
+The candidate also times workspace acquisition. Exact oracle comparison,
+source-offset verification, and lease return follow the timing boundary.
+The ClickHouse server interval uses `X-ClickHouse-Summary.elapsed_ns` and
+includes SQL execution and RowBinary formatting. Both clocks exclude client
+startup and HTTP transfer.
+
+The two campaigns used Crystal 1.22.3 Release with `-Dpreview_mt` and
+`-Dexecution_context`, Boehm 8.2.12, and ClickHouse 26.11.1.2919 on the same
+M2 Max. Each used byte-identical copies of all 13 files in overflow part
+`0_1_1_0`. The masked route scanned marks 0–3 with `id % 4 = 0` and
+returned 2,048 ordered rows and 482,839 RowBinary bytes. The server used
+the [same SQL, checksum and cache settings](#filtered-rowbinary-comparison-with-clickhouse-server).
+Its query logs reported 8,192 source rows, four marks, 12 compressed blocks,
+and 1,262,054 decompressed bytes for every query. The output and original
+Crystal row offsets matched the pinned oracles on every sample.
+
+Each campaign used four passes of eight blocks per worker count. Both
+Crystal processes retained their workers and arenas across two warmups and
+six timed scans per block. The three arms ran sequentially in all six
+orders within each block. The table uses medians and nearest-rank p95.
+Four-reader rows use matched triples whose server thread logs showed four
+positive readers with one mark each. In the repeat every requested
+four-reader query used four readers.
+
+| Campaign | Readers | Timed triples | Baseline p50 / p95, ms | Slab p50 / p95, ms | ClickHouse p50 / p95, ms | Slab / ClickHouse p50 / p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 8.468 / 9.702 | 8.395 / 9.644 | 7.414 / 8.316 | 1.13 / 1.16 |
+| First | 4 requested | 192 | 8.084 / 9.518 | 8.222 / 10.470 | 6.995 / 8.138 | 1.18 / 1.29 |
+| First | 4 physical | 184 | 8.078 / 9.466 | 8.236 / 10.470 | 6.980 / 7.945 | 1.18 / 1.32 |
+| Repeat | 1 | 192 | 8.652 / 12.657 | 8.778 / 13.299 | 7.451 / 11.006 | 1.18 / 1.21 |
+| Repeat | 4 physical | 192 | 8.197 / 10.089 | 8.497 / 10.101 | 7.003 / 8.549 | 1.21 / 1.18 |
+
+Allocations and collections below cover the read interval before RowBinary
+serialization. The median allocation reduction was 399–403 KiB per warm
+scan (4.5–4.6%). The process also retains up to 512 KiB for the slab.
+
+| Campaign | Physical readers | Median allocated bytes before → after | Total Boehm collections before → after |
+| --- | ---: | ---: | ---: |
+| First | 1 | 9,018,296 → 8,605,992 | 253 → 186 |
+| First | 4 | 9,024,456 → 8,615,400 | 273 → 343 |
+| Repeat | 1 | 9,017,856 → 8,606,976 | 257 → 213 |
+| Repeat | 4 | 9,024,272 → 8,614,160 | 270 → 388 |
+
+At four physical readers, p50 rose by 2.0% and 3.7%. The p95 rose by
+10.6% in the first campaign and by 0.1% in the repeat. At one reader, p50
+changed by −0.9% and +1.5%, and p95 changed by −0.6% and +5.1%. The higher
+four-reader collection counts were observed alongside the allocation
+reduction in both campaigns. The host's one-minute load average ranged
+from 16.62 to 17.29 in the first and 23.28 to 26.32 in the repeat.
+
+Within the Crystal read interval at four readers, p50/p95 moved from
+6.459/7.939 to 6.637/8.912 ms, then from 6.581/8.125 to 6.820/8.360 ms.
+RowBinary serialization p50 moved from 1.452 to 1.439 ms and from 1.457 to
+1.434 ms in those cohorts.
+
+The grouped [Release checks](#filter-first-advanced-root-json-scan)
+passed 145 examples with both native fixture roots enabled. They cover
+reuse across worker counts, nested and aborted scans, Copy snapshot
+ownership, and the fallback when a role exceeds the remaining slab space.
+
+At one and four workers the candidate rejected post-admission checksum
+mutations in the key frame and a required JSON frame. A checksum mutation
+in the Data-only frame preserved exact lazy RowBinary and row offsets and
+failed the strict scan. Positive strict scans produced the same RowBinary,
+and a valid-checksum Copy/Data mismatch failed before delivery. All 12
+controls used the timed candidate binary.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Baseline Crystal probe | `857e13ce8e00c749712f96ba332cee54d0206586100cef51702cc39811d9f30d` |
+| Slab Crystal probe | `0f2f3e8650ae978e9aa61e8dc9cd2c053ee9a17721b8d1e769d8f5dc6b763495` |
+| ClickHouse binary | `f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514` |
+| First campaign samples joined with reader witnesses | `d46f96f969b7906d4dad56134bf8a8554accacb15ab9227d4d07b1b6c2c95f69` |
+| Repeat campaign samples joined with reader witnesses | `a4cd9484a9d69c53153d0fa61b82fd85fb4026157d3735e92ce302cdf4de562b` |
+| Checksum, Copy/Data, and strict RowBinary controls | `6e1add913862e41296425d8674b194e510f335aca0ac7b78490b38582923037d` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

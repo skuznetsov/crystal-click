@@ -24,6 +24,7 @@ module CrystalClick
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
       verify_copy_data : Bool = true,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : ObjectSharedAdvancedInlinePrepared
       artifacts = ObjectSharedAdvancedInlineDecoder.prepare_raw_inline(
         prefix,
@@ -33,6 +34,7 @@ module CrystalClick
         role_bindings,
         callback_pairs,
         verify_copy_data,
+        copy_workspace,
       )
       seal(
         prefix,

@@ -40,12 +40,51 @@ module CrystalClick
       scan_filtered_json(filter_column, predicate, workers, decode_selected_rows: true, verify_copy_data: verify_copy_data) { |batch, rows| yield batch, rows }
     end
 
+    # :nodoc:
+    # The caller must keep this lease across the full lifetime of every batch
+    # and any serialization or validation that consumes its borrowed cells.
+    def with_filtered_json_copy_workspace(&block : ObjectSharedAdvancedCopyWorkspace? -> T) : T forall T
+      workspace = ObjectSharedAdvancedCopyWorkspace.try_acquire
+      completed = false
+      begin
+        result = yield workspace
+        completed = true
+        result
+      ensure
+        if workspace
+          ObjectSharedAdvancedCopyWorkspace.release(workspace, retain: completed)
+        end
+      end
+    end
+
     private def scan_filtered_json(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       workers : Int,
       decode_selected_rows : Bool,
       verify_copy_data : Bool,
+      & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
+    ) : Nil
+      with_filtered_json_copy_workspace do |copy_workspace|
+        scan_filtered_json_with_workspace(
+          filter_column,
+          predicate,
+          workers,
+          decode_selected_rows: decode_selected_rows,
+          verify_copy_data: verify_copy_data,
+          copy_workspace: copy_workspace,
+        ) { |batch, rows| yield batch, rows }
+      end
+      nil
+    end
+
+    private def scan_filtered_json_with_workspace(
+      filter_column : String,
+      predicate : Proc(UInt64, Bool),
+      workers : Int,
+      decode_selected_rows : Bool,
+      verify_copy_data : Bool,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace?,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
       TypedPartTable.validate_parallel_workers!(workers)
@@ -57,7 +96,12 @@ module CrystalClick
         end
       {% end %}
 
-      filtered = prepare_filtered_advanced_json_scan(filter_column, predicate, verify_copy_data: verify_copy_data)
+      filtered = prepare_filtered_advanced_json_scan(
+        filter_column,
+        predicate,
+        verify_copy_data: verify_copy_data,
+        copy_workspace: copy_workspace,
+      )
       unless plan = filtered.json_plan
         filtered.validate_source!
         return
@@ -95,11 +139,15 @@ module CrystalClick
 
     # :nodoc:
     # Prepare an authenticated selection for callers that manage their own
-    # reusable worker contexts and columnar outputs.
+    # reusable worker contexts and columnar outputs. Without `copy_workspace`,
+    # prepared owners detach Copy bytes and may outlive this call. When supplied,
+    # the caller must hold `with_filtered_json_copy_workspace` through every
+    # worker join and the last callback or serialization that reads its batches.
     def prepare_filtered_advanced_json_scan(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       verify_copy_data : Bool = false,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : CompactFilteredJsonPartPlan
       unless shared_advanced_json_scan_candidate? && @readers.size == 1 && @readers[0][0] == filter_column
         raise UnsupportedFormatError.new("filtered Compact JSON scan requires one Advanced JSON root and the ordinary UInt64 filter column")
@@ -112,7 +160,13 @@ module CrystalClick
         end
         nil
       end
-      @json_readers[0].prepare_filtered_advanced_json_scan(observer, filter_column, predicate, verify_copy_data: verify_copy_data)
+      @json_readers[0].prepare_filtered_advanced_json_scan(
+        observer,
+        filter_column,
+        predicate,
+        verify_copy_data: verify_copy_data,
+        copy_workspace: copy_workspace,
+      )
     end
 
     private def filtered_json_workspace_limit : UInt64

@@ -31,6 +31,7 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil)? = nil,
       schedule : CompactJsonObjectRoleSchedule? = nil,
       verify_copy_data : Bool = true,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : CompactStaticJsonAdvancedPreparedMark
       nested_context = prefix.nested_context
       if budget.writing? || nested_context.writing?
@@ -90,6 +91,7 @@ module CrystalClick
         role_bindings,
         callback_pairs,
         verify_copy_data,
+        copy_workspace,
       )
       typed_schema = prefix.typed_schema_for(budget)
       logical_rows = grid.logical_occurrences_at(0)

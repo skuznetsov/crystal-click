@@ -512,24 +512,20 @@ def install(root: Path) -> None:
         )
         probe = probe.replace(marker, marker + require_line, 1)
 
-    run_scan_marker = (
+    scan_counter_reset = (
         "    {% if flag?(:compact_json_scan_diagnostic) %}\n"
         "      CrystalClick::CompactJSONScanProbeCounters.reset!\n"
         "    {% end %}\n"
-        "    gc_bytes_before = GC.stats.total_bytes\n"
     )
-    run_scan_replacement = (
-        "    {% if flag?(:compact_json_scan_diagnostic) %}\n"
-        "      CrystalClick::CompactJSONScanProbeCounters.reset!\n"
-        "    {% end %}\n"
-        "    {% if flag?(:compact_json_filter_stage_diagnostic) %}\n"
-        "      CrystalClick::CompactJSONFilterStageCounters.reset!\n"
-        "    {% end %}\n"
-        "    gc_bytes_before = GC.stats.total_bytes\n"
+    scan_counter_reset_with_stage = (
+        scan_counter_reset
+        + "    {% if flag?(:compact_json_filter_stage_diagnostic) %}\n"
+        + "      CrystalClick::CompactJSONFilterStageCounters.reset!\n"
+        + "    {% end %}\n"
     )
-    if probe.count(run_scan_marker) != 1:
+    if probe.count(scan_counter_reset) != 1:
         raise RuntimeError(f"{probe_path}: expected one per-scan stage reset site")
-    probe = probe.replace(run_scan_marker, run_scan_replacement, 1)
+    probe = probe.replace(scan_counter_reset, scan_counter_reset_with_stage, 1)
 
     # Measure the whole production mark decode call as the worker contribution.
     mark_start = '              if job.route == "masked"\n                filtered = job.filtered_plan ||\n'

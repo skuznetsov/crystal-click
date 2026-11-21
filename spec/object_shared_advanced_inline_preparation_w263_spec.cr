@@ -491,32 +491,97 @@ describe "Object shared advanced inline preparation (W263)" do
   end
 
   it "owns raw Copy bytes independently of the captured input after preparation" do
-    {2_u64, 3_u64}.each do |version|
-      fixture = w263_inline_preparation_fixture(version)
-      prefix = fixture[:prefix]
-      prepared = CrystalClick::ObjectSharedAdvancedInlineDecoder.prepare_inline(
-        prefix,
-        fixture[:physical_plan],
-        fixture[:grid],
-        fixture[:read_budget],
-      )
-      copy_slice = nil.as(CrystalClick::ObjectSharedInlineCallbackReadSlice?)
-      prefix.body_callback_slice_count.times do |index|
-        slice = prefix.body_callback_slice_at(index)
-        copy_slice = slice if slice.callback_name == ".child.object_shared_data.copy.values"
-      end
-      source = (copy_slice || raise "captured shared Copy values callback is absent").bytes
-      source[1].should eq(CrystalClick::BinaryDataType::TAG_STRING)
-      # This mutation is after preparation: unlike the semantic-delay control,
-      # it tests ownership of the prepared snapshot, not framing acceptance.
-      source[1] = 0xff_u8
+    {false, true}.each do |use_workspace|
+      {2_u64, 3_u64}.each do |version|
+        fixture = w263_inline_preparation_fixture(version)
+        prefix = fixture[:prefix]
+        workspace = if use_workspace
+                      CrystalClick::ObjectSharedAdvancedCopyWorkspace.try_acquire ||
+                        raise "inline Copy workspace is unexpectedly leased"
+                    end
+        completed = false
+        begin
+          prepared = CrystalClick::ObjectSharedAdvancedInlineDecoder.prepare_inline(
+            prefix,
+            fixture[:physical_plan],
+            fixture[:grid],
+            fixture[:read_budget],
+            copy_workspace: workspace,
+          )
+          copy_slice = nil.as(CrystalClick::ObjectSharedInlineCallbackReadSlice?)
+          prefix.body_callback_slice_count.times do |index|
+            slice = prefix.body_callback_slice_at(index)
+            copy_slice = slice if slice.callback_name == ".child.object_shared_data.copy.values"
+          end
+          source = (copy_slice || raise "captured shared Copy values callback is absent").bytes
+          source[1].should eq(CrystalClick::BinaryDataType::TAG_STRING)
+          # This mutation is after preparation: unlike the semantic-delay control,
+          # it tests ownership of the prepared snapshot, not framing acceptance.
+          source[1] = 0xff_u8
 
-      rows = CrystalClick::ObjectSharedAdvancedInlineDecoder.decode_prepared(
-        prepared,
-        fixture[:read_budget],
+          rows = CrystalClick::ObjectSharedAdvancedInlineDecoder.decode_prepared(
+            prepared,
+            fixture[:read_budget],
+          )
+          rows[0][0].entry_at(0).value.as_string.should eq("first")
+          rows[0][2].entry_at(0).value.as_string.should eq("second")
+          completed = true
+        ensure
+          if workspace
+            CrystalClick::ObjectSharedAdvancedCopyWorkspace.release(workspace, retain: completed)
+          end
+        end
+      end
+    end
+  end
+
+  it "falls back to detached bytes when a role cannot fit without overwriting a live slab span" do
+    workspace = CrystalClick::ObjectSharedAdvancedCopyWorkspace.try_acquire ||
+                raise "inline Copy workspace is unexpectedly leased"
+    completed = false
+    begin
+      fixture = w263_inline_preparation_fixture(2_u64)
+      prefix = fixture[:prefix]
+      segment = nil.as(CrystalClick::ObjectSharedInlineCallbackReadSlice?)
+      prefix.body_callback_slice_count.times do |index|
+        candidate = prefix.body_callback_slice_at(index)
+        if candidate.callback_name == ".child.object_shared_data.copy.values"
+          segment = candidate
+        end
+      end
+      copy_segment = segment || raise "captured shared Copy values callback is absent"
+      copy_segment.byte_size.should be > 8
+
+      live_span_size = CrystalClick::ObjectSharedAdvancedCopyWorkspace::MAX_SLAB_BYTES.to_u64 - 8_u64
+      live_span = workspace.reserve(live_span_size) || raise "bounded workspace reservation unexpectedly failed"
+      sentinel = live_span[0, 4]
+      sentinel.copy_from(Bytes[0x21_u8, 0x22_u8, 0x23_u8, 0x24_u8])
+      workspace.reserve(copy_segment.byte_size.to_u64).should be_nil
+
+      budget = fixture[:read_budget]
+      view = CrystalClick::ObjectSharedInlineRoleReadView.from_captured_schedule(
+        "copy.values",
+        [copy_segment.canonical_name],
+        [copy_segment.callback_name],
+        [copy_segment],
+        budget,
       )
-      rows[0][0].entry_at(0).value.as_string.should eq("first")
-      rows[0][2].entry_at(0).value.as_string.should eq("second")
+      detached = view.materialize_bytes(budget, workspace)
+      source_copy = copy_segment.bytes.to_a
+      detached.to_a.should eq(source_copy)
+      detached.to_unsafe.should_not eq(copy_segment.bytes.to_unsafe)
+      live_start = live_span.to_unsafe.address.to_u64
+      live_end = live_start + CrystalClick::ObjectSharedAdvancedCopyWorkspace::MAX_SLAB_BYTES.to_u64
+      detached_start = detached.to_unsafe.address.to_u64
+      detached_end = detached_start + detached.size.to_u64
+      (detached_end <= live_start || detached_start >= live_end).should be_true
+      sentinel.should eq(Bytes[0x21_u8, 0x22_u8, 0x23_u8, 0x24_u8])
+      source_byte = copy_segment.bytes[0]
+      copy_segment.bytes[0] = source_byte ^ 0xff_u8
+      detached[0].should eq(source_byte)
+      completed = true
+    ensure
+      CrystalClick::ObjectSharedAdvancedCopyWorkspace.release(workspace, retain: completed)
     end
   end
 end

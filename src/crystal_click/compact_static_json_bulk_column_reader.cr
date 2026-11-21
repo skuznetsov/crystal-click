@@ -243,6 +243,7 @@ module CrystalClick
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       verify_copy_data : Bool = false,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : CompactFilteredJsonPartPlan
       unless @context.mode.mrk4? && @codec_budget.nil? && advanced_shared_plan_candidate?
         raise UnsupportedFormatError.new("filtered Compact JSON scans require an Advanced MRK4 root Object")
@@ -418,6 +419,7 @@ module CrystalClick
         window_capture: json_capture,
         selected_mark_indices: mark_indices,
         verify_copy_data: verify_copy_data,
+        copy_workspace: copy_workspace,
       )
       unless owners
         raise UnsupportedFormatError.new("selected Compact JSON mark does not use the Advanced shared layout")
@@ -727,6 +729,7 @@ module CrystalClick
       window_capture : CompactPartPhysicalWindowCapture? = nil,
       selected_mark_indices : Array(Int32)? = nil,
       verify_copy_data : Bool = true,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : Array(CompactStaticJsonAdvancedPreparedMark)?
       base_workspace = retained_workspace_bytes
       physical_workspace = window_capture.try(&.retained_workspace_bytes) || checked_add(
@@ -914,6 +917,7 @@ module CrystalClick
             owner_observer,
             schedule,
             verify_copy_data,
+            copy_workspace,
           )
           unless mark_owner.logical_row_count == granule.row_count
             raise CorruptPartError.new("Advanced Compact prepared mark returned the wrong row count")

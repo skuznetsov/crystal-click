@@ -3041,5 +3041,70 @@ if fixture_root = ENV["CRYSTAL_CLICK_COLUMNAR_JSON_FIXTURE_ROOT"]?
       File.read(File.join(part, "checksums.txt")).should eq(checksums_before)
       Digest::SHA256.hexdigest(File.read(data_path)).should eq(data_hash_before)
     end
+
+    it "reuses the filtered Copy slab without overwriting nested or failed scans" do
+      part = File.join(fixture_root, "overflow-fixture", "0_1_1_0")
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "doc"])
+      predicate = ->(id : UInt64) { id % 4_u64 == 0_u64 }
+      first_pointer = nil.as(Pointer(UInt8)?)
+
+      2.times do |iteration|
+        table.scan_compact_json_filtered("id", predicate, workers: iteration == 0 ? 4 : 1) do |batch, _rows|
+          next unless batch.mark_index == 1_i32
+
+          overflow = batch.column_for("overflow_2").not_nil!
+          overflow.with_cell_at(0) do |cell|
+            held = cell.borrowed_string_bytes? || raise("expected a borrowed filtered Copy String")
+            held_copy = held.to_a
+            pointer = held.to_unsafe
+            held.should eq("spill-2-27".to_slice)
+            if previous_pointer = first_pointer
+              pointer.should eq(previous_pointer)
+            else
+              first_pointer = pointer
+            end
+
+            if iteration == 0
+              nested_predicate = ->(id : UInt64) { id // 2048_u64 == 3_u64 && id % 4_u64 == 0_u64 }
+              nested_callbacks = 0
+              table.scan_compact_json_filtered("id", nested_predicate, workers: 1) do |nested_batch, _nested_rows|
+                nested_callbacks += 1
+                nested_overflow = nested_batch.column_for("overflow_2").not_nil!
+                nested_overflow.with_cell_at(0) do |nested_cell|
+                  nested_bytes = nested_cell.borrowed_string_bytes? || raise("expected nested borrowed Copy String")
+                  nested_bytes.should eq("spill-2-38".to_slice)
+                  nested_bytes.to_unsafe.should_not eq(pointer)
+                  nested_bytes.should_not eq(held)
+                end.should be_true
+              end
+              nested_callbacks.should eq(1)
+              held.to_a.should eq(held_copy)
+            end
+          end.should be_true
+        end
+      end
+      first_pointer.should_not be_nil
+
+      callbacks = 0
+      expect_raises(ArgumentError, "intentional filtered callback failure") do
+        table.scan_compact_json_filtered("id", predicate, workers: 4) do |_batch, _rows|
+          callbacks += 1
+          raise ArgumentError.new("intentional filtered callback failure")
+        end
+      end
+      callbacks.should eq(1)
+
+      workspace = CrystalClick::ObjectSharedAdvancedCopyWorkspace.try_acquire ||
+                  raise "filtered Copy workspace was not released after callback failure"
+      CrystalClick::ObjectSharedAdvancedCopyWorkspace.release(workspace, retain: true)
+
+      retry_callbacks = 0
+      table.scan_compact_json_filtered("id", predicate, workers: 1) do |batch, rows|
+        retry_callbacks += 1
+        ids = batch.uint64_column("id")
+        rows.each { |row| predicate.call(ids[row]).should be_true }
+      end
+      retry_callbacks.should eq(4)
+    end
   end
 end

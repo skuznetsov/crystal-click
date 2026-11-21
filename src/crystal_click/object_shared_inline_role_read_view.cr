@@ -154,6 +154,20 @@ module CrystalClick
     end
 
     def materialize_bytes(budget : BinaryCodecBudget) : Bytes
+      materialize_bytes_internal(budget, nil)
+    end
+
+    # :nodoc:
+    # Copies authenticated role bytes into disjoint space owned by one active
+    # filtered scan. Source callback bytes are never retained by the workspace.
+    def materialize_bytes(budget : BinaryCodecBudget, workspace : ObjectSharedAdvancedCopyWorkspace) : Bytes
+      materialize_bytes_internal(budget, workspace)
+    end
+
+    private def materialize_bytes_internal(
+      budget : BinaryCodecBudget,
+      workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
+    ) : Bytes
       size = @byte_size
       unless payload_available?
         raise CorruptPartError.new("inline #{@role_name} role contains an unread callback payload")
@@ -168,14 +182,17 @@ module CrystalClick
         budget.ensure_future_elements(byte_count)
         budget.charge_wire_bytes(byte_count)
         budget.charge_elements(byte_count)
-        return segment.bytes.dup
+        workspace_slice = workspace.try(&.reserve(byte_count))
+        output = workspace_slice || segment.bytes.dup
+        workspace_slice.copy_from(segment.bytes) if workspace_slice && byte_count > 0_u64
+        return output
       end
 
       budget.ensure_wire_bytes(size)
       budget.ensure_future_elements(size)
       budget.charge_wire_bytes(size)
       budget.charge_elements(size)
-      output = Bytes.new(size.to_i32)
+      output = workspace.try(&.reserve(size)) || Bytes.new(size.to_i32)
       cursor = 0
       @segments.each do |segment|
         segment.bytes.each do |byte|

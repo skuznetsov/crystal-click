@@ -40,6 +40,7 @@ module CrystalClick
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
       verify_copy_data : Bool = true,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : ObjectSharedAdvancedInlinePrepared
       ObjectSharedAdvancedInlinePrepared.prepare_from_source(
         prefix,
@@ -49,6 +50,7 @@ module CrystalClick
         role_bindings,
         callback_pairs,
         verify_copy_data,
+        copy_workspace,
       )
     end
 
@@ -63,6 +65,7 @@ module CrystalClick
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
       verify_copy_data : Bool = true,
+      copy_workspace : ObjectSharedAdvancedCopyWorkspace? = nil,
     ) : NamedTuple(
       logical_row_count: UInt64,
       bucket_parents: Array(Array(ObjectSharedPhysicalParentMark)),
@@ -266,6 +269,7 @@ module CrystalClick
         bucket_parents,
         [physical_rows] of UInt64,
         budget,
+        copy_workspace,
       )
       unless copies_by_parent.size == 1
         raise CorruptPartError.new("inline advanced Copy decode returned an invalid physical parent count")
