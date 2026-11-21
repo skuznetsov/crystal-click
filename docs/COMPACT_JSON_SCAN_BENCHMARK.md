@@ -3029,6 +3029,88 @@ controls used the timed candidate binary.
 | Repeat campaign samples joined with reader witnesses | `a4cd9484a9d69c53153d0fa61b82fd85fb4026157d3735e92ce302cdf4de562b` |
 | Checksum, Copy/Data, and strict RowBinary controls | `6e1add913862e41296425d8674b194e510f335aca0ac7b78490b38582923037d` |
 
+#### Boehm pauses and mutex wait with the Copy slab
+
+Both Crystal Release arms use `67dc933` and differ by
+`-Dcompact_json_scan_copy_workspace`. The runs reuse the same overflow part,
+filter, checksum and RowBinary settings described above, with Crystal 1.22.3,
+Boehm 8.2.12, and ClickHouse Server 26.11.1.2919 on the M2 Max. The stock
+timings include reading and RowBinary serialization, including the SQL
+pipeline on the server.
+
+Two initial attempts used a four-mark server read task and the logs showed
+one physical reader at `max_threads=4`. The comparison below uses the
+corrected runs with `merge_tree_min_read_task_size=1`. Each run had 192
+timed triples per requested worker count in balanced order. The four-reader
+subset retains only triples whose server thread log shows four distinct
+2,048-row readers. All 768 queries read 8,192 rows from one part and four
+marks, with 12 compressed blocks. All outputs matched the 2,048-row,
+482,839-byte RowBinary oracle and both Crystal arms matched the original
+row offsets. The 12 separate strict controls also passed, including
+post-open checksum rejection and valid-checksum Copy/Data mismatch rejection.
+
+| Run | Physical readers | Triples | Baseline p50 / p95, ms | Slab p50 / p95, ms | ClickHouse p50 / p95, ms | Slab / ClickHouse p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 8.568 / 10.029 | 8.490 / 9.611 | 7.337 / 8.037 | 1.16 / 1.20 |
+| First | 4 | 186 | 8.332 / 11.257 | 8.380 / 10.191 | 7.050 / 8.000 | 1.19 / 1.27 |
+| Repeat | 1 | 192 | 8.570 / 9.725 | 8.515 / 9.521 | 7.337 / 8.082 | 1.16 / 1.18 |
+| Repeat | 4 | 187 | 8.113 / 9.704 | 8.086 / 10.033 | 6.947 / 7.552 | 1.16 / 1.33 |
+| Pooled | 1 | 384 | 8.569 / 9.887 | 8.505 / 9.602 | 7.337 / 8.041 | 1.16 / 1.19 |
+| Pooled | 4 | 373 | 8.209 / 10.583 | 8.259 / 10.071 | 7.011 / 7.863 | 1.18 / 1.28 |
+
+At four readers, the slab reduced median read allocations by 401 KiB per
+scan, and pooled read collections rose from 611 to 671. The difference in
+end-to-end p50 changed sign (+0.049 and −0.027 ms). Median paired deltas were
++0.112 and −0.020 ms. Both corrected runs stayed within 0.6% at p50.
+
+The callback runs restarted both probes for each of eight blocks with two
+warmup and six timed pairs. The 48 timed samples per arm and worker count
+had exact RowBinary and offsets and zero dropped events. Full-stop time is
+the overlap of the read interval with `POST_STOP_WORLD` through
+`PRE_START_WORLD`. The stop/resume envelope uses `PRE_STOP_WORLD` through
+`POST_START_WORLD`. Both metrics sum overlap per scan before computing
+percentiles.
+
+| Workers | Read-clipped full stop p50 / p95, ms before → slab | Stop/resume envelope p50 / p95, ms before → slab | Read collections before → slab |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.364 / 0.914 → 0.000 / 0.899 | 0.372 / 0.939 → 0.000 / 0.911 | 42 → 19 |
+| 4 | 0.763 / 1.472 → 0.604 / 1.382 | 0.777 / 1.514 → 0.622 / 1.407 | 81 → 71 |
+
+At four workers the callback runs had a median paired read delta of
+−0.054 ms and a median paired delta of −0.130 ms after removing each
+scan's full-stop time. Workspace acquisition p50/p95 was 0.4/0.6 µs.
+
+Separate System Trace captures measured actual scheduler `Blocked` time
+during `BSC_psynch_mutexwait` on the lock used by `_GC_alloc_lock`. The lock
+address is the loaded `libgc` base plus `0x20158` for the pinned arm64
+8.2.12 dylib. The separate Boehm marking mutex is at `0x20088`. The
+reduction joins the waits by process, native worker thread, and mark interval.
+It covers four scans per arm at one worker and two eight-scan blocks per
+arm at four workers, in baseline/slab/slab/baseline order. Waiting in user
+space is outside this measurement.
+
+| Workers | Allocator wait summed across workers p50 / p95, ms before → slab | Allocator wait on the last mark's worker p50 / p95, ms before → slab |
+| ---: | ---: | ---: |
+| 1 | 0.000 / 0.000 → 0.000 / 0.002 | 0.000 / 0.000 → 0.000 / 0.002 |
+| 4 | 0.316 / 3.574 → 1.807 / 3.707 | 0.040 / 1.106 → 0.490 / 1.078 |
+
+The four-worker wait increase occurred during mark decoding in both slab
+blocks. The last worker's median allocator wait was 0.428–0.515 ms across
+the slab blocks and 0.012–0.118 ms across the baseline blocks. The sum
+across workers is thread time. In the same traces the last worker's median
+runnable or preempted time across the read fell from 0.826 to 0.423 ms, and
+traced read p50 fell from 7.037 to 6.872 ms. Aligning the Boehm callbacks
+with the System Trace read signposts gives a full-stop p50 of 0.411 → 0.772 ms,
+in the opposite direction from the separate callback campaign. The earlier
+untraced p50 increase remains unattributed.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock builds, fixture, controls, and reader-log index | `385274dca490f3ad918be4336c9c53e8097b1d424063dba3fa329030f1a653b1` |
+| Corrected triples joined with reader logs | `573b916cddaa4cdd00efe15d2353cf1fb5ceda9af42ba4d15a60ab355b9e5f39` |
+| Callback events and reduction index | `f39e83251196ef0e4c5cbddfed6f0ec110ff42b4e813669b998c21606774ffbc` |
+| System Trace exports and reducer index | `126ba6538bb190359afd955a3930982daf9887898fc15690c70d0f2c2b639eaa` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical
