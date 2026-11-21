@@ -217,24 +217,34 @@ module CrystalClick
         )
       end
 
-      prefix_events = ObjectDocumentInlineCallbackOrder.prefix_callback_events(
-        physical_plan,
-        prefix.plan,
-        prefix.callback_prefix,
-        budget,
-        allow_advanced: advanced,
-        descendants: descendants,
-      )
-      body_events = ObjectDocumentInlineCallbackOrder.body_callback_events(
-        physical_plan,
-        prefix.plan,
-        profile,
-        prefix.callback_prefix,
-        budget,
-        allow_advanced: advanced,
-        include_advanced_shared: true,
-        descendants: descendants,
-      )
+      root_schedule = owner_schedules[root_owner[0]]
+      prefix_events, body_events = if descendants.empty?
+                                     {
+                                       events_for_pairs(root_owner[0], root_schedule.prefix_pairs, budget),
+                                       events_for_pairs(root_owner[0], root_schedule.body_pairs, budget),
+                                     }
+                                   else
+                                     {
+                                       ObjectDocumentInlineCallbackOrder.prefix_callback_events(
+                                         physical_plan,
+                                         prefix.plan,
+                                         prefix.callback_prefix,
+                                         budget,
+                                         allow_advanced: advanced,
+                                         descendants: descendants,
+                                       ),
+                                       ObjectDocumentInlineCallbackOrder.body_callback_events(
+                                         physical_plan,
+                                         prefix.plan,
+                                         profile,
+                                         prefix.callback_prefix,
+                                         budget,
+                                         allow_advanced: advanced,
+                                         include_advanced_shared: true,
+                                         descendants: descendants,
+                                       ),
+                                     }
+                                   end
 
       names = [] of String
       seen = Set(String).new
@@ -261,7 +271,6 @@ module CrystalClick
         end
         names << event[2]
       end
-      root_schedule = owner_schedules[root_owner[0]]
       new(
         root_schedule.prefix_pairs,
         root_schedule.body_pairs,
@@ -272,6 +281,27 @@ module CrystalClick
         advanced,
         owner_schedules,
       )
+    end
+
+    # The owner-local pass above already checked each pair against the parsed
+    # descriptor order and exact physical role. Reuse those pairs when the
+    # validated registry contains only the root owner.
+    private def self.events_for_pairs(
+      owner_root : String,
+      pairs : Array(CallbackPair),
+      budget : BinaryCodecBudget,
+    ) : Array(CallbackEvent)
+      count = pairs.size.to_u64
+      budget.ensure_future_nodes(count)
+      budget.ensure_future_elements(count)
+      count.times { budget.charge_node }
+      budget.charge_elements(count) if count > 0_u64
+
+      events = Array(CallbackEvent).new(pairs.size)
+      pairs.each do |canonical, callback|
+        events << {owner_root, canonical, callback}
+      end
+      events
     end
 
     def owner_for_root(root : String) : OwnerSchedule

@@ -2713,6 +2713,127 @@ strict masked runs matched the RowBinary and source offsets.
 | Mutation controls | `68ad44480b76ab1bb8dbbc0a6dae1068afab1604cdb31954a1688182af404de4` |
 | Strict masked controls | `73f63bd9f32951400515ed5febafb27f8c306a470849b6dc8269d1946d790e50` |
 
+### Sequential Compact JSON preparation
+
+This diagnostic starts from `51011a9` on the same overflow part, with
+the same `id % 4 = 0` predicate, Boehm enabled, and Crystal 1.22.3
+Release flags. Timers in a disposable build split the coordinator's
+preparation interval. Two blocks per worker count ran in `1, 4, 4, 1`
+order, with two warmups and ten timed scans in each block. Every scan
+matched the 482,839-byte RowBinary and its physical row offsets. The
+table reports the median and nearest-rank p95 over 20 scans per count.
+
+| Preparation phase | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Admission fingerprints and filter preflight | 0.195 / 0.373 | 0.195 / 0.398 |
+| Capture and authenticate filter keys | 0.095 / 0.142 | 0.093 / 0.165 |
+| Evaluate predicate and build row selection | 0.054 / 0.068 | 0.053 / 0.060 |
+| Recheck filter key source | 0.181 / 0.280 | 0.181 / 0.241 |
+| Capture and authenticate selected JSON | 0.298 / 0.391 | 0.298 / 0.407 |
+| Prepare the four selected marks | 1.650 / 2.747 | 1.848 / 3.336 |
+| Assemble the part plan | 0.017 / 0.027 | 0.018 / 0.049 |
+| Recheck plan source | 0.233 / 0.355 | 0.238 / 0.426 |
+| Entire filtered plan preparation | 2.827 / 4.063 | 3.284 / 4.826 |
+
+Within mark preparation, the callback schedule phase took 0.435 and
+0.447 ms at p50. Ordinary stream materialization took 0.273 and 0.281 ms,
+and SharedData Copy layout took 0.125 and 0.128 ms. Across the full
+preparation interval, the sampled workspace observer cost was about
+0.03 ms over its 2,065 calls. Phase percentiles can come from different
+scans.
+
+For a single Object owner, preparation now builds its callback events
+from the owner-local prefix and body pairs. Those pairs already match
+the parsed prefix roster and the physical body lane bindings. This
+eliminates repeated descriptor traversals and owner lookups for each
+phase. The reader validates the combined event roster, compares
+it with the physical callback order, and authenticates the required
+source frames. Plans with child Object owners use the recursive
+schedule. The regression spec compares both event phases against that
+schedule on root-only Advanced/MRK4 and MAP/MRK3 parts.
+
+The paired diagnostic alternated the two builds in opposite orders at
+each worker count, with 20 timed scans per build and count. One-minute
+host load was 38.65–40.45. The callback schedule improved in every
+block pair at p50. Entire preparation varied more at four workers.
+
+| Phase | Workers | Baseline p50 / p95, ms | Single-owner reuse p50 / p95, ms |
+| --- | ---: | ---: | ---: |
+| Callback schedules across four marks | 1 | 0.460 / 0.633 | 0.266 / 0.354 |
+| Callback schedules across four marks | 4 | 0.429 / 0.526 | 0.258 / 0.333 |
+| Entire filtered plan preparation | 1 | 3.345 / 4.628 | 3.036 / 4.414 |
+| Entire filtered plan preparation | 4 | 2.904 / 3.928 | 3.110 / 4.061 |
+
+The read interval allocated 9.37 → 9.01 MiB at p50 with one worker and
+9.38 → 9.01 MiB with four. This interval ends before RowBinary
+serialization. Both builds authenticated four key frames and eight
+selected JSON frames in preparation. Each of the 96 scans, including
+warmups, matched RowBinary and physical row offsets.
+
+A finer diagnostic retained both processes and alternated the order
+within each of 48 scan pairs per worker count. The schedule's median
+paired difference was −0.197 ms at one worker and −0.180 ms at four.
+At four, the schedule was faster in all 48 pairs. Entire preparation
+had median paired differences of −0.245 and +0.323 ms. The four-worker
+offset was concentrated in the phase that materializes the prepared
+mark owner, whose p50 went from 0.785 to 1.438 ms. Its SharedData Copy
+layout decode went from 0.123 to 0.809 ms. In the candidate's four-worker
+samples, Copy-layout p50 was 0.120 ms across seven scans with zero Boehm
+collections and 0.820 ms across 41 scans with one collection. Collection
+counts cover the entire read interval, so the timing of pauses within
+preparation remains open.
+
+The stock Release comparison used the same attached Compact overflow
+part, query, and [timing boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+as the previous campaign. It rotated stock `51011a9`, single-owner
+reuse, and ClickHouse 26.11.1.2919 through all six orders with four
+passes, eight blocks per pass, two warmup triples and six timed triples
+per block. Crystal ran with Boehm. ClickHouse used `checksum_on_read=1`.
+The part's 13 files matched before and after timing. Each sample
+returned 2,048 rows and 482,839 exact RowBinary bytes from 8,192 rows
+in four marks. The server logs confirmed 12 compressed blocks and
+1,262,054 uncompressed bytes per logged query. The exact-four summary
+uses matching triples selected by the server's per-thread read logs.
+
+| Readers | Samples per engine | Baseline p50 / p95, ms | Single-owner reuse p50 / p95, ms | ClickHouse p50 / p95, ms | Reuse / ClickHouse p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 192 | 8.709 / 16.343 | 8.372 / 15.580 | 7.286 / 10.576 | 1.15 / 1.47 |
+| 4 requested | 192 | 8.343 / 10.998 | 7.914 / 10.041 | 6.885 / 8.091 | 1.15 / 1.24 |
+| 4 physical | 189 | 8.350 / 10.998 | 7.914 / 10.041 | 6.883 / 7.781 | 1.15 / 1.29 |
+
+The pooled Crystal p50 fell by 3.9% and 5.1% at one and four requested
+workers. It fell in all eight passes. The pooled p95 fell by 4.7% and
+8.7%, with a lower p95 in four of the eight individual passes. The
+Crystal read interval allocated 9.36 → 8.99 MiB at p50 with one worker
+and 9.36 → 9.00 MiB with four. Median read collections fell from two
+to one at both worker counts. The server clock includes the SQL
+pipeline through buffered RowBinary. Crystal's clock includes plan
+preparation, the scan, source rechecks, and RowBinary serialization.
+
+At both worker counts the candidate rejected post-admission mutations
+of the key frame and a required JSON frame. The Data-only mutation
+produced exact RowBinary and source offsets in lazy mode and failed
+checksum validation in strict mode. Strict mode rejected a valid-checksum
+Copy/Data mismatch. Positive strict masked controls passed with exact
+RowBinary and offsets.
+
+With `CRYSTAL_CLICK_COLUMNAR_JSON_FIXTURE_ROOT` pointing to the fixture
+directory containing `fixture` and `overflow-fixture`,
+`crystal spec --release -Dpreview_mt -Dexecution_context spec/compact_shared_advanced_json_columnar_spec.cr`
+passed 33 examples. These include the synthetic callback-order check and
+the native regular and overflow read checks.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Initial phase breakdown | `136c5d03c2a3c532961fe2aeeb7639b6cb46bf255944eadd61cabd401adecba4` |
+| Paired phase diagnostic | `0150feb568c7fd51bf8858fc8daccf268520a1f08b2f3624fada4ab7a30c7dd3` |
+| Retained-process phase diagnostic | `d93377ffcbd7c3d42cd2b17f6cddde0c5028d8585a20748e55cea232d6856f85` |
+| Stock timing report | `19afd4546a4d53b640997fd0fa5f1854af86eea97a764d810ea0c8c55467d78e` |
+| Stock Crystal probe | `65a3e3351e3afa8c31f619958517b6ef56a16e9073bbaebc0ae3271990b6d650` |
+| Single-owner reuse probe | `98ca2e9ff8cc8b7370ff489de39633ae9036975b6158d37977a829a986df685b` |
+| Key and strict Copy/Data controls | `c3ca8b3301c3d7c076c0ba0555f33f90b8dd1a98fca670db46f4d40724783827` |
+| JSON and Data-only frame controls | `84e5c586af3acde70546246c9bce6323aa88a3f23c0134a95fa4fa69225402cb` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

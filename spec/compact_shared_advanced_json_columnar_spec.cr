@@ -47,9 +47,22 @@ private module CompactJsonColumnarGuardFixture
     )
   end
 
+  def map_json_type : CrystalClick::BinaryDataType
+    CrystalClick::BinaryDataType.json(
+      max_dynamic_paths: 0,
+      max_dynamic_types: 0,
+      typed_paths: {"id" => uint64} of String => CrystalClick::BinaryDataType,
+    )
+  end
+
   def schema : CrystalClick::StorageColumnSchema
     CrystalClick::CompactJsonColumnAdapter.schema_for_json_declaration(json_type.name) ||
       raise CrystalClick::UnsupportedFormatError.new("columnar guard JSON schema was not admitted")
+  end
+
+  def map_schema : CrystalClick::StorageColumnSchema
+    CrystalClick::CompactJsonColumnAdapter.schema_for_json_declaration(map_json_type.name) ||
+      raise CrystalClick::UnsupportedFormatError.new("columnar MAP JSON schema was not admitted")
   end
 
   def context(shared_version : UInt64) : CrystalClick::CompactJsonWriteContext
@@ -72,6 +85,28 @@ private module CompactJsonColumnarGuardFixture
       {DYNAMIC_PATH => dynamic} of String => CrystalClick::DynamicStructure,
     )
     plan = CrystalClick::ObjectDocumentPlan.new(structures, schema.object_schema.typed_paths)
+    CrystalClick::CompactJsonWriteContext.new({SITE => plan} of String => CrystalClick::ObjectDocumentPlan)
+  end
+
+  def map_context : CrystalClick::CompactJsonWriteContext
+    object = CrystalClick::ObjectStructure.new(
+      [] of String,
+      version: 4_u64,
+      shared_data_version: 0_u64,
+      bucket_count: 1_u64,
+      statistics: CrystalClick::StructureStatistics.new(
+        [] of UInt64,
+        [] of CrystalClick::StructureStatistic,
+      ),
+    )
+    structures = CrystalClick::ObjectDynamicStructureSet.new(
+      object,
+      Hash(String, CrystalClick::DynamicStructure).new,
+    )
+    plan = CrystalClick::ObjectDocumentPlan.new(
+      structures,
+      {"id" => uint64} of String => CrystalClick::BinaryDataType,
+    )
     CrystalClick::CompactJsonWriteContext.new({SITE => plan} of String => CrystalClick::ObjectDocumentPlan)
   end
 
@@ -126,6 +161,28 @@ private module CompactJsonColumnarGuardFixture
       rows_per_mark: ROWS_PER_MARK,
       frame_bytes: frame_bytes,
       mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+    )
+  end
+
+  def write_map_part(path : String) : String
+    rows = Array(CrystalClick::StorageColumnValue).new(ROW_COUNT)
+    ROW_COUNT.times do |row|
+      document = CrystalClick::ObjectDocument.new(
+        {"id" => CrystalClick::BinaryValue.uint64(row.to_u64 + 1_u64)} of String => CrystalClick::BinaryValue,
+      )
+      rows << CrystalClick::StorageColumnValue.object_document(document)
+    end
+    granules = rows.each_slice(ROWS_PER_MARK).map(&.to_a).to_a
+    json_column = CrystalClick::CompactPartColumn.json(COLUMN, map_schema, granules, map_context)
+    keys = Slice(UInt64).new(ROW_COUNT) { |index| index.to_u64 + 1_u64 }
+    CrystalClick::CompactPartWriter.write_uint64_columns(
+      path,
+      KEY,
+      keys,
+      [json_column] of CrystalClick::CompactPartColumn,
+      rows_per_mark: ROWS_PER_MARK,
+      frame_bytes: 4096,
+      mark_format: CrystalClick::CompactMarkFormat::Mrk3,
     )
   end
 
@@ -1073,7 +1130,124 @@ private def cjcv_scan_filtered(
   nil
 end
 
+private def cjcv_assert_single_root_schedule_matches_flattened(
+  part_path : String,
+  json_type : CrystalClick::BinaryDataType,
+) : Nil
+  limits = CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS
+  physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  granule = physical.read_window(CompactJsonColumnarGuardFixture::COLUMN, 0, 1).granules.first
+  budget = CrystalClick::BinaryCodecBudget.new(limits)
+  profile = CrystalClick::CompactStaticJsonBulkColumnReader.open(
+    part_path,
+    CompactJsonColumnarGuardFixture::COLUMN,
+    json_type,
+  ).ordinary_profile
+  manifest = CrystalClick::CompactStaticJsonSiteManifest.new(
+    CompactJsonColumnarGuardFixture::COLUMN,
+    json_type,
+  )
+  framer = CrystalClick::CompactJsonObjectSiteFramer.new(
+    physical.mode,
+    granule.shards,
+    budget,
+    physical,
+    "#{manifest.physical_prefix}:mark=#{granule.mark}",
+  )
+  prefix = CrystalClick::ObjectDocumentCallbackPrefixReader.read_static_json_prefix(
+    framer,
+    json_type,
+    1_i32,
+    manifest.physical_prefix,
+    manifest.callback_prefix,
+    0_u64,
+    CrystalClick::ObjectSharedNestedSerializationContext.for_read(0_u64, profile),
+    budget,
+    true,
+  )
+  physical_plan = CrystalClick::ObjectDocumentPhysicalPlan.from_escaped_prefix(
+    manifest.physical_prefix,
+    prefix.plan,
+    profile,
+    CrystalClick::BinaryBulkProfile.single_stream,
+    limits,
+    prefix.array_level,
+    typed_descriptor_root_depth: prefix.typed_descriptor_root_depth,
+    inferred_actual_root_depth: prefix.inferred_actual_root_depth,
+    root_dynamic_json_budget: budget,
+  )
+  prefix.bind_physical_plan!(physical_plan)
+  schedule = CrystalClick::CompactJsonObjectRoleSchedule.build(prefix, physical_plan, profile, budget)
+  schedule.owner_schedules.size.should eq(1)
+
+  oracle_budget = CrystalClick::BinaryCodecBudget.new(limits)
+  reference_prefix = CrystalClick::ObjectDocumentInlineCallbackOrder.prefix_callback_events(
+    physical_plan,
+    prefix.plan,
+    prefix.callback_prefix,
+    oracle_budget,
+    allow_advanced: schedule.advanced,
+  )
+  reference_body = CrystalClick::ObjectDocumentInlineCallbackOrder.body_callback_events(
+    physical_plan,
+    prefix.plan,
+    profile,
+    prefix.callback_prefix,
+    oracle_budget,
+    allow_advanced: schedule.advanced,
+    include_advanced_shared: schedule.advanced,
+  )
+  schedule.prefix_events.should eq(reference_prefix)
+  schedule.body_events.should eq(reference_body)
+
+  if physical.mode.mrk4?
+    schedule.advanced.should be_true
+    schedule.begin_body_capture!(budget)
+    schedule.capture_physical_body_events!(framer, budget)
+    schedule.finish_body_capture!(budget)
+    framer.validate_expected_events!(schedule.physical_event_names(budget), schedule.event_names)
+  else
+    prefix.start_body_capture!
+    CrystalClick::CompactJsonObjectMapTapeFramer.capture_body!(
+      prefix,
+      physical_plan,
+      schedule,
+      framer,
+      granule.row_count,
+      profile,
+      limits,
+      budget,
+    )
+    prefix.finish_body_capture!(schedule.body_pairs.size)
+    framer.validate_expected_events!(schedule.event_names)
+  end
+  framer.finish!
+  nil
+end
+
 describe "Compact shared Advanced root JSON columnar batches" do
+  it "matches flattened schedules for root-only Advanced MRK4 and MAP MRK3" do
+    parent = File.tempname("compact-json-single-root-schedule-advanced")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part)
+      cjcv_assert_single_root_schedule_matches_flattened(part, CompactJsonColumnarGuardFixture.json_type)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+
+    parent = File.tempname("compact-json-single-root-schedule-map")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_map_part(part)
+      cjcv_assert_single_root_schedule_matches_flattened(part, CompactJsonColumnarGuardFixture.map_json_type)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   it "matches recursive UInt32 decoding and rejects incomplete direct lanes" do
     type = CompactJsonTypedUInt32Fixture.uint32
     input = [
