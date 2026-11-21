@@ -55,6 +55,20 @@ module CrystalClick
       nil
     end
 
+    # Binds an unread root Data path to the exact logical lane extent without
+    # presenting an omitted payload as authenticated empty bytes. The Compact
+    # source framer separately verifies the physical shard receipt.
+    def validate_unread_path_interval!(relative_start : UInt64, logical_size : UInt64) : Nil
+      unless !@data_lane.payload_available?
+        raise CorruptPartError.new("unread inline interval still has a materialized Data payload")
+      end
+      path_size = self.path_data_size.to_u64
+      if relative_start > path_size || logical_size > path_size - relative_start
+        raise CorruptPartError.new("unread inline interval exceeds its authenticated Data path")
+      end
+      nil
+    end
+
     def absolute_path_offset(relative_offset : UInt64) : Int64
       if relative_offset > self.path_data_size.to_u64 || relative_offset > Int64::MAX.to_u64
         raise CorruptPartError.new("inline callback offset is outside its authenticated path")

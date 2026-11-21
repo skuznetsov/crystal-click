@@ -6,16 +6,19 @@ module CrystalClick
     # mark-local offsets of matching rows. Both views are borrowed for the
     # duration of the callback.
     #
-    # The scan authenticates the key frames used for filtering and checks the
-    # JSON frames and Copy/Data for each selected mark. A compressed frame can
-    # contain bytes from several columns or marks.
+    # The default scan authenticates the key frames used for filtering and
+    # selected root JSON Copy and non-payload streams, while skipping redundant
+    # path Data frames. Set `verify_copy_data: true` to compare Copy with Data
+    # for each selected mark. A compressed frame can contain bytes from several
+    # columns or marks.
     def scan_compact_json_filtered(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       workers : Int = 1,
+      verify_copy_data : Bool = false,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
-      scan_filtered_json(filter_column, predicate, workers, decode_selected_rows: false) { |batch, rows| yield batch, rows }
+      scan_filtered_json(filter_column, predicate, workers, decode_selected_rows: false, verify_copy_data: verify_copy_data) { |batch, rows| yield batch, rows }
     end
 
     # Filter an ordinary UInt64 column and decode JSON into a packed batch
@@ -24,15 +27,17 @@ module CrystalClick
     # mark, and the location fields describe the start of the physical mark.
     # Both views are borrowed for the callback on the caller's fiber.
     #
-    # As in #scan_compact_json_filtered, the scan checks the predicate and
-    # selected JSON frames and compares Copy/Data for the entire selected mark.
+    # As in #scan_compact_json_filtered, the default scan skips redundant path
+    # Data frames. Set `verify_copy_data: true` to compare Copy with Data for
+    # each selected mark.
     def scan_compact_json_filtered_rows(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       workers : Int = 1,
+      verify_copy_data : Bool = false,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
-      scan_filtered_json(filter_column, predicate, workers, decode_selected_rows: true) { |batch, rows| yield batch, rows }
+      scan_filtered_json(filter_column, predicate, workers, decode_selected_rows: true, verify_copy_data: verify_copy_data) { |batch, rows| yield batch, rows }
     end
 
     private def scan_filtered_json(
@@ -40,6 +45,7 @@ module CrystalClick
       predicate : Proc(UInt64, Bool),
       workers : Int,
       decode_selected_rows : Bool,
+      verify_copy_data : Bool,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
       TypedPartTable.validate_parallel_workers!(workers)
@@ -51,7 +57,7 @@ module CrystalClick
         end
       {% end %}
 
-      filtered = prepare_filtered_advanced_json_scan(filter_column, predicate)
+      filtered = prepare_filtered_advanced_json_scan(filter_column, predicate, verify_copy_data: verify_copy_data)
       unless plan = filtered.json_plan
         filtered.validate_source!
         return
@@ -93,6 +99,7 @@ module CrystalClick
     def prepare_filtered_advanced_json_scan(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
+      verify_copy_data : Bool = false,
     ) : CompactFilteredJsonPartPlan
       unless shared_advanced_json_scan_candidate? && @readers.size == 1 && @readers[0][0] == filter_column
         raise UnsupportedFormatError.new("filtered Compact JSON scan requires one Advanced JSON root and the ordinary UInt64 filter column")
@@ -105,7 +112,7 @@ module CrystalClick
         end
         nil
       end
-      @json_readers[0].prepare_filtered_advanced_json_scan(observer, filter_column, predicate)
+      @json_readers[0].prepare_filtered_advanced_json_scan(observer, filter_column, predicate, verify_copy_data: verify_copy_data)
     end
 
     private def filtered_json_workspace_limit : UInt64

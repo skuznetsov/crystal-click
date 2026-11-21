@@ -118,6 +118,39 @@ module CrystalClick
       nil
     end
 
+    # Binds an omitted callback to complete unread shard intervals. This is a
+    # metadata receipt only; it never authenticates absent Data payload bytes.
+    def validate_unread_path_interval!(relative_start : UInt64, logical_size : UInt64) : Nil
+      path_size = @path_data_size.to_u64
+      if relative_start > path_size || logical_size > path_size - relative_start
+        raise CorruptPartError.new("unread callback exceeds its Compact path interval")
+      end
+      relative_end = relative_start + logical_size
+      matched = false
+      covered = 0_u64
+      @shards.each_with_index do |shard, index|
+        shard_start = @path_starts[index]
+        shard_size = (shard.logical_end - shard.logical_start).to_u64
+        shard_end = shard_start + shard_size
+        if shard_size == 0_u64
+          if shard_start >= relative_start && shard_start <= relative_end && !shard.payload_available?
+            matched = true
+          end
+          next
+        end
+        next unless shard_end > relative_start && shard_start < relative_end
+        unless !shard.payload_available? && shard_start >= relative_start && shard_end <= relative_end
+          raise CorruptPartError.new("unread callback does not align with complete omitted Compact shard intervals")
+        end
+        matched = true
+        covered += shard_size
+      end
+      unless matched && covered == logical_size
+        raise CorruptPartError.new("unread callback has no exact omitted Compact shard interval")
+      end
+      nil
+    end
+
     # Resolves a persisted pair in the original Compact data.bin domain, then
     # narrows it to this callback's path-relative interval. Interior bytes may
     # start a later callback; source endpoints and empty points may only be

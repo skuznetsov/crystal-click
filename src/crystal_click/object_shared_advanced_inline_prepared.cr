@@ -11,6 +11,7 @@ module CrystalClick
     @bucket_parents : Array(Array(ObjectSharedPhysicalParentMark))
     @structure_spans : Array(Array(ObjectSharedChunkStructureReadSpan))
     @copies : Array(ObjectSharedCopyStreams)
+    @verify_copy_data : Bool
 
     # The only holder factory accepts authenticated source inputs. Raw decoder
     # artifacts are produced inside this operation and cannot be supplied by a
@@ -22,6 +23,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
+      verify_copy_data : Bool = true,
     ) : ObjectSharedAdvancedInlinePrepared
       artifacts = ObjectSharedAdvancedInlineDecoder.prepare_raw_inline(
         prefix,
@@ -30,6 +32,7 @@ module CrystalClick
         budget,
         role_bindings,
         callback_pairs,
+        verify_copy_data,
       )
       seal(
         prefix,
@@ -40,6 +43,7 @@ module CrystalClick
         artifacts[:bucket_parents],
         artifacts[:structure_spans_by_bucket],
         artifacts[:copies],
+        verify_copy_data,
       )
     end
 
@@ -54,6 +58,7 @@ module CrystalClick
       bucket_parents : Array(Array(ObjectSharedPhysicalParentMark)),
       structure_spans : Array(Array(ObjectSharedChunkStructureReadSpan)),
       copies : Array(ObjectSharedCopyStreams),
+      verify_copy_data : Bool,
     ) : ObjectSharedAdvancedInlinePrepared
       prefix.validate_physical_owner!(physical_plan)
       unless prefix.nested_context.same?(nested_context)
@@ -125,6 +130,7 @@ module CrystalClick
         bucket_parents,
         structure_spans,
         copies,
+        verify_copy_data,
       )
     end
 
@@ -137,6 +143,7 @@ module CrystalClick
       bucket_parents : Array(Array(ObjectSharedPhysicalParentMark)),
       structure_spans : Array(Array(ObjectSharedChunkStructureReadSpan)),
       copies : Array(ObjectSharedCopyStreams),
+      @verify_copy_data : Bool,
     )
       @bucket_parents = bucket_parents.map(&.dup)
       @structure_spans = structure_spans.map(&.dup)
@@ -195,7 +202,8 @@ module CrystalClick
               streams = path.streams
               bytes = checked_add(bytes, string_owner_bytes(path.name_byte_size))
               bytes = checked_add(bytes, instance_sizeof(ObjectSharedPathStreams).to_u64)
-              bytes = checked_add(bytes, checked_add(sizeof(Bytes).to_u64, streams.data_size.to_u64))
+              payload_bytes = streams.data_available? ? streams.data_size.to_u64 : 0_u64
+              bytes = checked_add(bytes, checked_add(sizeof(Bytes).to_u64, payload_bytes))
               bytes = checked_add(bytes, instance_sizeof(Array(ObjectSharedPathSubstreamEvent)).to_u64)
               bytes = checked_add(bytes, checked_multiply(streams.event_count.to_u64,
                 sizeof(ObjectSharedPathSubstreamEvent).to_u64))
@@ -263,6 +271,17 @@ module CrystalClick
       @nested_context
     end
 
+    def verify_copy_data? : Bool
+      @verify_copy_data
+    end
+
+    def validate_full_decode! : Nil
+      unless @verify_copy_data
+        raise CorruptPartError.new("full Object shared decode requires authenticated per-path Data payloads")
+      end
+      nil
+    end
+
     def validate_decode_operation!(budget : BinaryCodecBudget) : Nil
       if budget.writing?
         raise ArgumentError.new("prepared inline Object decode requires a read-direction budget")
@@ -303,7 +322,9 @@ module CrystalClick
         # Count each borrowed callback extent as a logical retained view. The
         # backing shard bytes are also included by the coordinate-context
         # census; that overlap is conservative and does not imply a copy.
-        bytes = checked_add(bytes, slice.byte_size.to_u64)
+        if slice.payload_available?
+          bytes = checked_add(bytes, slice.byte_size.to_u64)
+        end
 
         if seen_contexts.add?(context.object_id)
           bytes = checked_add(bytes, context.retained_workspace_bytes)

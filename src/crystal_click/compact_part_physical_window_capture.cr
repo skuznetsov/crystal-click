@@ -9,7 +9,18 @@ module CrystalClick
     @extra_windows : Hash(String, CompactPartPhysicalWindow)
     @sparse_column : String?
     @sparse_granules : Hash(Int32, CompactPartPhysicalGranule)?
+    @unread_stream_names : Set(String)
     @authenticated_frames : Array(CompressedFrameFingerprint)
+
+    # The admitted root Advanced profile has exactly two physical buckets.
+    # Keep this name authority shared by sparse capture and the authenticated
+    # callback framer that consumes the same capture.
+    def self.root_advanced_data_stream_names(physical_prefix : String) : Array(String)
+      [
+        PhysicalStreamName.append_literal(physical_prefix, ".object_shared_data.0.data"),
+        PhysicalStreamName.append_literal(physical_prefix, ".object_shared_data.1.data"),
+      ] of String
+    end
 
     private def initialize(
       @physical : CompactPartPhysicalContext,
@@ -26,6 +37,7 @@ module CrystalClick
       @extra_windows = extra_windows
       @sparse_column = nil
       @sparse_granules = nil
+      @unread_stream_names = Set(String).new
       @authenticated_frames = authenticated_frames.dup
     end
 
@@ -34,6 +46,7 @@ module CrystalClick
       column_name : String,
       sparse_granules : Hash(Int32, CompactPartPhysicalGranule),
       authenticated_frames : Array(CompressedFrameFingerprint),
+      unread_stream_names : Array(String) = [] of String,
     )
       unless @physical.mode.mrk4? && !column_name.empty? && !sparse_granules.empty?
         raise CorruptPartError.new("Compact selected source capture is empty or not MRK4")
@@ -41,6 +54,16 @@ module CrystalClick
       @window = nil
       @extra_windows = Hash(String, CompactPartPhysicalWindow).new
       @sparse_column = String.new(column_name.to_slice)
+      expected_unread = CompactPartPhysicalWindowCapture.root_advanced_data_stream_names(PhysicalStreamName.escape(column_name))
+      unless unread_stream_names.empty? || unread_stream_names == expected_unread
+        raise ArgumentError.new("Compact selected capture may omit only the exact root Advanced Data roster")
+      end
+      @unread_stream_names = Set(String).new
+      unread_stream_names.each do |name|
+        if name.empty? || !@unread_stream_names.add?(String.new(name.to_slice))
+          raise ArgumentError.new("Compact source capture has an empty or duplicate unread stream name")
+        end
+      end
       previous_mark = -1_i32
       sparse_granules.keys.sort.each do |mark|
         granule = sparse_granules[mark]
@@ -131,13 +154,15 @@ module CrystalClick
       root_column_name : String,
       mark_indices : Array(Int32),
       workspace : CompressedBlock::DecodeWorkspace,
+      omit_stream_names : Array(String) = [] of String,
     ) : CompactPartPhysicalWindowCapture
       granules, fingerprints = physical.read_selected_window_for_capture(
         root_column_name,
         mark_indices,
         workspace,
+        omit_stream_names,
       )
-      new(physical, root_column_name, granules, fingerprints)
+      new(physical, root_column_name, granules, fingerprints, omit_stream_names)
     end
 
     def granules : Array(CompactPartPhysicalGranule)
@@ -172,6 +197,17 @@ module CrystalClick
       name = @window.try(&.column) || @sparse_column ||
              raise(CorruptPartError.new("Compact source capture has no column identity"))
       String.new(name.to_slice)
+    end
+
+    # Exact physical stream names intentionally omitted by this capture. This
+    # is an unread authority receipt, not evidence that their payload bytes
+    # were checked.
+    def unread_stream_name?(name : String) : Bool
+      @unread_stream_names.includes?(name)
+    end
+
+    def unread_stream_names : Array(String)
+      @unread_stream_names.to_a
     end
 
     def validate_physical!(physical : CompactPartPhysicalContext) : Nil
@@ -262,6 +298,7 @@ module CrystalClick
       @extra_windows.each_key { |name| bytes = checked_add(bytes, string_owner_bytes(name)) }
       if column = @sparse_column
         bytes = checked_add(bytes, string_owner_bytes(column))
+        @unread_stream_names.each { |name| bytes = checked_add(bytes, string_owner_bytes(name)) }
         granules = @sparse_granules || raise(CorruptPartError.new("Compact selected capture has no mark map"))
         bytes = checked_add(bytes, instance_sizeof(Hash(Int32, CompactPartPhysicalGranule)).to_u64)
         bytes = checked_add(bytes, checked_multiply(granules.size.to_u64,

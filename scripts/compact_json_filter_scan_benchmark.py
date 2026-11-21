@@ -50,7 +50,10 @@ EXPECTED_PART_FILE_SHA256 = {
     "data.bin": "d99ddd6d2144615388982b267b20f14e4f56e4689f26faea922c2ab3fb5c82d5",
     "data.mrk4": "b5c2c2f6072c7c8c727cc1e73f191a55c16e5cdf0b2a6e4acaf4f1edf07ca27b",
 }
-EXPECTED_FILTERED_LZ4_FRAMES = {"zero": 4, "cluster": 7, "spread": 16, "all": 16}
+EXPECTED_FILTERED_LZ4_FRAMES = {
+    False: {"zero": 4, "cluster": 6, "spread": 12, "all": 12},
+    True: {"zero": 4, "cluster": 7, "spread": 16, "all": 16},
+}
 
 
 def fail(message: str) -> None:
@@ -177,6 +180,9 @@ def validate_sample(sample: dict, predicate: str, route: str, workers: int,
                     expected: dict, expected_full_sha256: str) -> None:
     if sample.get("route") != route or sample.get("predicate") != predicate:
         fail("probe sample route or predicate differs from the requested cell")
+    verify_copy_data = sample.get("verify_copy_data", True)
+    if type(verify_copy_data) is not bool or (route == "eager" and not verify_copy_data):
+        fail("probe returned an invalid SharedData verification policy")
     if sample.get("workers_requested") != workers or sample.get("workers_retained") != workers:
         fail("probe did not retain the requested number of worker contexts")
     retained_threads = sample.get("worker_thread_ids_retained")
@@ -338,11 +344,19 @@ def validate_filter_stage_diagnostics(sample: dict, predicate: str, route: str, 
     else:
         if not isinstance(worker_mark_decode, dict) or worker_mark_decode["calls"] <= 0:
             fail("stage probe did not record worker mark-decode time")
+        verify_copy_data = sample.get("verify_copy_data", True)
         sparse_mask_route = predicate == "spread" and route == "masked"
-        required = (("packed_row_map_build", "copy_dictionary_metadata", "copy_index_scan",
-                     "copy_dictionary_materialization", "copy_row_map_fill", "copy_data_parse",
-                     "copy_data_verify_and_append") if sparse_mask_route else
-                    ("old_copy_row_decode_and_append", "old_data_parse", "old_data_verify"))
+        if not verify_copy_data:
+            required = ("old_copy_row_decode_and_append",)
+            data_stages = ("old_data_parse", "old_data_verify", "copy_data_parse", "copy_data_verify_and_append")
+            if any(stages.get(name, {}).get("calls") for name in data_stages):
+                fail("Copy-only stage probe decoded per-path Data")
+        elif sparse_mask_route:
+            required = ("packed_row_map_build", "copy_dictionary_metadata", "copy_index_scan",
+                        "copy_dictionary_materialization", "copy_row_map_fill", "copy_data_parse",
+                        "copy_data_verify_and_append")
+        else:
+            required = ("old_copy_row_decode_and_append", "old_data_parse", "old_data_verify")
         for name in required:
             if not isinstance(stages.get(name), dict) or stages[name]["calls"] <= 0:
                 fail(f"stage probe did not record required {name} work for {predicate}/{route}")
@@ -554,7 +568,9 @@ def run_diagnostic_matrix(binary: Path, part: Path, oracle: Path, expected: dict
                     if not isinstance(counters, dict):
                         fail("diagnostic probe did not return actual compressed-frame counters")
                     total_lz4 = counters.get("total_lz4_frames")
-                    expected_lz4 = 16 if route == "eager" else EXPECTED_FILTERED_LZ4_FRAMES[predicate]
+                    verify_copy_data = sample.get("verify_copy_data", True)
+                    expected_lz4 = (16 if route == "eager" else
+                                    EXPECTED_FILTERED_LZ4_FRAMES[verify_copy_data][predicate])
                     if total_lz4 != expected_lz4:
                         fail(f"{route}/{predicate}/w{workers} decoded {total_lz4} LZ4 frames, expected {expected_lz4}")
                     if route != "eager" and predicate == "zero":

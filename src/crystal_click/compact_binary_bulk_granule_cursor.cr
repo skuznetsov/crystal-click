@@ -4,7 +4,7 @@ module CrystalClick
   class CompactBinaryBulkGranuleCursor
     @mode : CompactMarkFormat
     @whole : Bytes?
-    @events : Array(Tuple(String, Bytes))
+    @events : Array(Tuple(String, Bytes?, UInt64))
     @event_index : Int32
     @active_name : String?
     @active_bytes : Bytes?
@@ -27,7 +27,7 @@ module CrystalClick
       @borrowed_authenticated_payloads : Bool,
     )
       @whole = nil
-      @events = [] of Tuple(String, Bytes)
+      @events = [] of Tuple(String, Bytes?, UInt64)
       @event_index = 0
       @active_name = nil
       @active_bytes = nil
@@ -45,12 +45,13 @@ module CrystalClick
           end
           detached_name = String.new(name.to_slice)
           observed_events << detached_name
-          bytes = if @borrowed_authenticated_payloads
-                    shard.bytes_for_authenticated_reader
-                  else
-                    shard.bytes
-                  end
-          @events << {detached_name, bytes}
+          if @borrowed_authenticated_payloads
+            bytes = shard.payload_available? ? shard.bytes_for_authenticated_reader : nil
+            @events << {detached_name, bytes, shard.logical_byte_size}
+          else
+            bytes = shard.bytes
+            @events << {detached_name, bytes, bytes.size.to_u64}
+          end
         end
         if expected = expected_events
           unless observed_events == expected
@@ -88,10 +89,26 @@ module CrystalClick
       unless event[0] == name
         raise CorruptPartError.new("Compact mrk4 callback order differs from the selected serializer traversal")
       end
+      bytes = event[1] || raise(CorruptPartError.new("Compact mrk4 callback payload was deliberately not read"))
       @active_name = name
-      @active_bytes = event[1]
+      @active_bytes = bytes
       @position = 0
       nil
+    end
+
+    # Consume one exact name-only Data event. The event is marked consumed in
+    # the frozen source schedule but contributes no authenticated wire bytes.
+    def skip_unread_event(name : String) : UInt64
+      unless @complete_wire_input_charged && @mode.mrk4? && !@active_name && !@active_bytes
+        raise ArgumentError.new("unread Compact callback requires an idle charged MRK4 cursor")
+      end
+      event = @events[@event_index]? ||
+              raise(CorruptPartError.new("Compact mrk4 unread callback is missing from its exact roster"))
+      unless event[0] == name && event[1].nil?
+        raise CorruptPartError.new("Compact callback is not the exact unread payload scheduled for omission")
+      end
+      @event_index += 1
+      event[2]
     end
 
     # First-pass Dynamic discovery cannot know callbacks nested beneath actual
@@ -212,7 +229,7 @@ module CrystalClick
         total = whole.size.to_u64
       else
         @events.each do |event|
-          size = event[1].size.to_u64
+          size = event[1].try(&.size.to_u64) || 0_u64
           if size > UInt64::MAX - total
             raise CorruptPartError.new("Compact granule input byte count overflows UInt64")
           end
@@ -244,7 +261,7 @@ module CrystalClick
       unless event[0] == name
         raise CorruptPartError.new("Compact mrk4 pending callback differs from the selected serializer traversal")
       end
-      bytes = event[1]
+      bytes = event[1] || raise(CorruptPartError.new("Compact mrk4 pending callback payload was deliberately not read"))
       borrowed = Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
       @borrowed_authenticated_payloads ? borrowed.dup : borrowed
     end

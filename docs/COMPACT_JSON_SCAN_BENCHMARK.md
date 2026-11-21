@@ -1788,12 +1788,18 @@ its own interval and compare the bytes and physical row positions afterward.
 
 For the checked scan, both runners verify frame checksums, compare SharedData
 Copy and Data for path presence, exact type, and value across the selected
-marks, and revalidate the source at batch delivery. At each worker count,
+marks, and revalidate the source at batch delivery. In Crystal this is
+`verify_copy_data: true`. At each worker count,
 require both runners to reject a touched-frame checksum mutation, a
 Data-only checksum mutation, and a valid-checksum Copy/Data mismatch in a
 filtered-out row before delivering a batch. A mutation after decoding and
 before delivery also exercises the source recheck. A paired run with
 these checks is needed for a filtered JSON storage p50/p95 ratio.
+
+For a Copy-based comparison, both runners should read only the frames
+required to produce full JSON values from Copy, and reject corruption in
+those frames. Confirm the skipped Data-only frames with separate corruption
+controls and report the cost of any additional metadata or source checks.
 
 ### Inline Dynamic Bool cells in filtered Compact JSON
 
@@ -2407,11 +2413,11 @@ carry only `doc.object_shared_data.1.data`, one 73,772-byte decoded
 interval per mark. Crystal captures those intervals to check SharedData
 Copy against Data across each selected mark. ClickHouse logs twelve
 total compressed blocks for the same query. Its
-[Compact reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/Storages/MergeTree/MergeTreeReaderCompact.cpp#L260-L270)
+[Compact reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/Storages/MergeTree/MergeTreeReaderCompact.cpp#L283-L295)
 supplies a substream mark seek callback, so its
-[SharedData reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1475-L1483)
+[SharedData reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1585-L1651)
 can skip flattened per-path Data on a full-column read. It loads
-[Copy values in bulk](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1700-L1709)
+[Copy values in bulk](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1744-L1802)
 into the output String column. With a flipped checksum byte at offset
 0 in a separate attached part, ClickHouse returned `CHECKSUM_DOESNT_MATCH`.
 With only byte 30,030 flipped, it returned the exact RowBinary oracle at
@@ -2533,6 +2539,78 @@ the layout, typed schema, and callback schedule agree across selected
 marks. To prepare marks in parallel, workers would need to reserve their
 share of the budget before decoding and jointly satisfy the workspace
 bound. The ordered preflight must still pass before publishing any batch.
+
+#### Copy-based filtered JSON reads
+
+The filtered MRK4 Advanced root reads build SharedData from `Copy`.
+Per-path `Data` remains available for explicit `verify_copy_data: true`
+scans. See the [filtered read policy](COMPACT_JSON_READER_FRONTIER.md#copy-based-reads-of-filtered-compact-json)
+for the layout, source validation, and borrowing contract.
+
+Both Crystal builds and ClickHouse Server 26.11.1.2919 used the same
+8,192-row overflow part at marks 0–3. The predicate `id % 4 = 0`
+returns 2,048 rows and 482,839 identical RowBinary bytes. The stock
+Crystal build is `6090e6e`. Crystal runs in Release with Boehm enabled.
+ClickHouse uses `checksum_on_read=1`. Its query and thread logs
+confirmed four selected marks with one or four physical readers.
+
+| Predicate | Stock or strict LZ4 frames | Copy-based LZ4 frames |
+| --- | ---: | ---: |
+| Empty | 4 | 4 |
+| One mark | 7 | 6 |
+| Spread across four marks | 16 | 12 |
+| All rows | 16 | 12 |
+
+On the spread predicate, LZ4 output dropped from 1,557,142 to 1,262,054
+bytes at both worker counts. ClickHouse also reported 12 decompressed
+blocks and 1,262,054 bytes with the same predicate. The instrumented
+Crystal build reported zero per-path Data decodes in both filtered
+APIs. The probe accepts `--verify-copy-data` before `--stdin` for the
+strict interval. Use the [separate LZ4 counter build](#filter-first-advanced-root-json-scan)
+to reproduce these counts.
+
+Native controls corrupted one frame at a time after reader admission.
+At offsets 30,030 and 8,218 the frames respectively contain only Data
+and required JSON bytes. At one and four workers the Copy-based scan
+returned the original RowBinary after the first mutation and rejected
+the second before any batch. Strict mode rejected both mutations and
+a Copy/Data value disagreement with valid frame checksums.
+
+The spread comparison interleaved stock, Copy-based, and server samples
+in all six orders. Four passes at each worker count used eight blocks
+with two warmup triples and six timed triples per block. All 1,536
+outputs matched the pinned RowBinary, including 192 timed samples per
+build and worker count. Both Crystal builds also verified physical row
+offsets. One-minute host load ranged from 9.30 to 9.64.
+
+The [server SQL and clock boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+apply here. Crystal times plan preparation, filtering, ordered delivery
+with source rechecks, and RowBinary serialization. ClickHouse uses the
+server elapsed time through buffered RowBinary and includes its SQL
+pipeline. The figures describe those output paths. A storage-only
+comparison requires a matched filtered `readRows` measurement.
+
+| Workers | Stock p50 / p95, ms | Copy-based p50 / p95, ms | ClickHouse p50 / p95, ms | Copy-based / ClickHouse p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.729 / 11.695 | 8.790 / 9.681 | 6.996 / 7.462 | 1.26 / 1.30 |
+| 4 | 9.979 / 11.021 | 9.134 / 10.364 | 6.600 / 7.077 | 1.38 / 1.46 |
+
+| Workers | Crystal read p50 / p95, ms, stock → Copy-based | Read allocation p50, MiB, stock → Copy-based | Read collections per sample p50 / p95, stock → Copy-based |
+| ---: | ---: | ---: | ---: |
+| 1 | 9.167 / 10.170 → 7.275 / 8.105 | 13.22 → 10.76 | 2 / 4 → 2 / 3 |
+| 4 | 8.474 / 9.496 → 7.599 / 8.898 | 13.22 → 10.77 | 3 / 4 → 2 / 3 |
+
+Copy-based p50 and p95 improved against stock in every pass, and both
+percentiles remained above the server's in every pass. Pooled Copy-based
+p50 fell 18.1% at one worker and 8.5% at four. Moving from one to four
+workers raised Copy-based p50 by 3.9% and p95 by 7.1%. The server gained
+1.06× at p50 and 1.05× at p95 over the same worker counts. Allocation and
+collection counters cover the Crystal read interval up to serialization.
+
+The timed report SHA-256 is
+`0c6be2b276a1947e93a95535a522b1e6db07164381a03ac03a041922763a35e4`.
+The candidate probe SHA-256 is
+`2486998ad0c78a719e954344049311547bd8455f6d36f12eb8fe5f41877843d7`.
 
 ### Previous shared-plan diagnostics
 

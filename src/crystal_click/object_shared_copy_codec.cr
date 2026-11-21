@@ -332,8 +332,9 @@ module CrystalClick
       unless columns_by_index.size == dictionary.path_count
         raise CorruptPartError.new("Object shared Copy column bindings disagree with its chunk dictionary")
       end
-      if row_offset < 0 || row_offset > output.row_count || row_count > output.row_count - row_offset
-        raise CorruptPartError.new("Object shared Copy chunk rows exceed the Compact JSON output window")
+      source_rows = output.source_mark_row_count
+      if row_offset < 0 || row_offset > source_rows || row_count > source_rows - row_offset
+        raise CorruptPartError.new("Object shared Copy chunk rows exceed the Compact JSON source mark")
       end
       binding_workspace_bytes = checked_add(
         instance_sizeof(Array(CompactJsonColumnarColumn)).to_u64,

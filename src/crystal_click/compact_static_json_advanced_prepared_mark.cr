@@ -30,6 +30,7 @@ module CrystalClick
       source_framer : CompactJsonObjectSiteFramer | CompactRecursiveJsonObjectSiteSource,
       workspace_observer : Proc(UInt64, Nil)? = nil,
       schedule : CompactJsonObjectRoleSchedule? = nil,
+      verify_copy_data : Bool = true,
     ) : CompactStaticJsonAdvancedPreparedMark
       nested_context = prefix.nested_context
       if budget.writing? || nested_context.writing?
@@ -88,6 +89,7 @@ module CrystalClick
         budget,
         role_bindings,
         callback_pairs,
+        verify_copy_data,
       )
       typed_schema = prefix.typed_schema_for(budget)
       logical_rows = grid.logical_occurrences_at(0)

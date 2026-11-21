@@ -117,7 +117,7 @@ module CrystalClick
             raise CorruptPartError.new("inline role segments overlap or are out of source order")
           end
         end
-        size = segment.byte_size.to_u64
+        size = segment.logical_byte_size
         if size > UInt64::MAX - total
           raise CorruptPartError.new("inline role byte extent overflows UInt64")
         end
@@ -149,8 +149,15 @@ module CrystalClick
       @segments.all?(&.authenticated_context?)
     end
 
+    def payload_available? : Bool
+      @segments.all?(&.payload_available?)
+    end
+
     def materialize_bytes(budget : BinaryCodecBudget) : Bytes
       size = @byte_size
+      unless payload_available?
+        raise CorruptPartError.new("inline #{@role_name} role contains an unread callback payload")
+      end
       if size > Int32::MAX.to_u64
         raise CorruptPartError.new("inline role exceeds the supported logical byte domain")
       end
@@ -193,7 +200,7 @@ module CrystalClick
           end
           return position.to_i64
         end
-        logical_base += segment.byte_size.to_u64
+        logical_base += segment.logical_byte_size
       end
       raise CorruptPartError.new("inline coordinate is outside the authenticated #{@role_name} role segments")
     end

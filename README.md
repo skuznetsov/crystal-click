@@ -254,8 +254,10 @@ end
 The callback borrows the packed batch and physical offsets until it returns.
 `scan_compact_json_filtered` yields the full mark with the same matching
 offsets. Both scans check the frames read for the key and selected JSON marks
-and compare SharedData Copy and Data across each selected mark before delivery.
-See the [packed-row scan profile](docs/COMPACT_JSON_READER_FRONTIER.md#row-selection-inside-advanced-root-json-marks).
+before delivery. They assemble SharedData from `Copy` and skip its per-path
+`Data` streams. Pass `verify_copy_data: true` to read both representations
+and compare them across each selected mark.
+See the [filtered JSON read policy](docs/COMPACT_JSON_READER_FRONTIER.md#copy-based-reads-of-filtered-compact-json).
 
 `workers: 1` scans serially. For repeated scans of ordinary Wide numeric parts
 with `.mrk2` marks, retain the

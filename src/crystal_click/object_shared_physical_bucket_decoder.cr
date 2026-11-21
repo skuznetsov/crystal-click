@@ -33,6 +33,7 @@ module CrystalClick
       physical_rows : UInt64,
       expected_logical_rows : UInt64,
       codec_budget : BinaryCodecBudget,
+      retain_path_data : Bool = true,
     ) : Tuple(ObjectSharedPhysicalParentMark, Array(ObjectSharedChunkStructureReadSpan))
       validate_inline_request!(version, physical_rows, expected_logical_rows, codec_budget)
       lanes = inline_lanes(role_views, codec_budget)
@@ -42,7 +43,15 @@ module CrystalClick
         codec_budget,
       )
       records = spans.map(&.record)
-      parent = decode_inline_records(version, lanes, records, physical_rows, expected_logical_rows, codec_budget)
+      parent = decode_inline_records(
+        version,
+        lanes,
+        records,
+        physical_rows,
+        expected_logical_rows,
+        codec_budget,
+        retain_path_data,
+      )
       {parent, spans}
     end
 
@@ -101,6 +110,7 @@ module CrystalClick
       physical_rows : UInt64,
       expected_logical_rows : UInt64,
       codec_budget : BinaryCodecBudget,
+      retain_path_data : Bool = true,
     ) : ObjectSharedPhysicalParentMark
       if records.empty?
         raise CorruptPartError.new("inline Object shared bucket has no logical chunk records")
@@ -137,7 +147,10 @@ module CrystalClick
       substreams_lane = lanes["substreams"]
       substreams_marks_lane = lanes["substreams_marks"]
       metadata_lane = lanes["paths_substreams_metadata"]
-      data_bytes = data_lane.borrowed_bytes_for_decode
+      if retain_path_data && !data_lane.payload_available?
+        raise CorruptPartError.new("inline Object shared Data payload is required by strict preparation")
+      end
+      data_bytes = data_lane.payload_available? ? data_lane.borrowed_bytes_for_decode : Bytes.empty
       paths_marks_bytes = paths_marks_lane.borrowed_bytes_for_decode
       substreams_bytes = substreams_lane.borrowed_bytes_for_decode
       substreams_marks_bytes = substreams_marks_lane.borrowed_bytes_for_decode
@@ -178,6 +191,7 @@ module CrystalClick
           true,
           nil,
           true,
+          retain_path_data,
         )
       end
       unless cursors.data == ends.data && cursors.paths_marks == ends.paths_marks &&
@@ -424,6 +438,7 @@ module CrystalClick
       capture_all_paths : Bool,
       selected_path : String?,
       capture_this_parent : Bool,
+      retain_path_data : Bool = true,
     ) : ObjectSharedPhysicalChunk
       if record.row_count > Int32::MAX.to_u64
         raise CorruptPartError.new("Object shared logical chunk row count exceeds Int32")
@@ -493,8 +508,9 @@ module CrystalClick
         end
 
         path_name = record.path_at(path_index)
-        capture_path_data = capture_all_paths ||
-                            (capture_this_parent && selected_path == path_name)
+        retain_path = capture_all_paths ||
+                      (capture_this_parent && selected_path == path_name)
+        capture_path_data = retain_path && retain_path_data
         path = decode_path(
           path_name,
           path_data_start,
@@ -511,6 +527,7 @@ module CrystalClick
           substreams_marks_bytes,
           budget,
           capture_path_data,
+          retain_path,
         )
         if physical_path = path[0]
           paths << physical_path
@@ -549,6 +566,7 @@ module CrystalClick
       substreams_marks_bytes : Bytes,
       budget : BinaryCodecBudget,
       capture_data : Bool,
+      retain_path : Bool,
     ) : Tuple(ObjectSharedPhysicalPath?, Int64, Int64)
       if substreams_start < 0 || substreams_start > substreams_end || substreams_end > substreams_lane.logical_size
         raise CorruptPartError.new("Object shared substream record is outside its physical parent")
@@ -574,10 +592,13 @@ module CrystalClick
       end
 
       path_size = data_end - data_start
-      if path_size < 0 || path_size > data_bytes.size.to_i64 || data_start < 0 || data_end > data_bytes.size
+      if path_size < 0 || data_start < 0 || data_end > data_lane.logical_size
         raise CorruptPartError.new("Object shared path data interval is outside Data")
       end
-      events = capture_data ? Array(ObjectSharedPathSubstreamEvent).new(event_count) : [] of ObjectSharedPathSubstreamEvent
+      if capture_data && (!data_lane.payload_available? || data_end > data_bytes.size)
+        raise CorruptPartError.new("Object shared path Data payload is unavailable during strict decode")
+      end
+      events = retain_path ? Array(ObjectSharedPathSubstreamEvent).new(event_count) : [] of ObjectSharedPathSubstreamEvent
       previous_relative = 0_u64
       event_count.times do |event_index|
         name_size = context.read_var_uint
@@ -603,7 +624,7 @@ module CrystalClick
         budget.visit_node(1)
         begin
           event = ObjectSharedPathSubstreamEvent.new(String.new(name_bytes), relative)
-          events << event if capture_data
+          events << event if retain_path
         rescue ex : ArgumentError
           raise CorruptPartError.new("invalid Object shared callback name: #{ex.message}")
         end
@@ -611,20 +632,28 @@ module CrystalClick
       end
 
       next_substreams = checked_add(substreams_start, context.input_offset.to_i64, "next substream record")
-      if capture_data
+      if retain_path
         coordinate_context = ObjectSharedInlineDataCoordinateContext.new(
           data_lane,
           data_start,
           data_end,
         )
-        # The path owner validates this extent and takes its detached snapshot.
-        streams = ObjectSharedPathStreams.new(
-          data_bytes[data_start.to_i, path_size.to_i],
-          events,
-          coordinate_context,
-          [] of ObjectSharedInlineCallbackRelocation,
-          budget,
-        )
+        streams = if capture_data
+                    ObjectSharedPathStreams.new(
+                      data_bytes[data_start.to_i, path_size.to_i],
+                      events,
+                      coordinate_context,
+                      [] of ObjectSharedInlineCallbackRelocation,
+                      budget,
+                    )
+                  else
+                    ObjectSharedPathStreams.without_data(
+                      path_size.to_i,
+                      events,
+                      coordinate_context,
+                      budget,
+                    )
+                  end
         begin
           {ObjectSharedPhysicalPath.new(name, streams), next_substreams, marks_end}
         rescue ex : ArgumentError

@@ -7,6 +7,10 @@ module CrystalClick
 
     abstract def validate_path_bytes!(relative_start : UInt64, bytes : Bytes, budget : BinaryCodecBudget) : Nil
 
+    def validate_unread_path_interval!(relative_start : UInt64, logical_size : UInt64) : Nil
+      raise CorruptPartError.new("this inline coordinate context cannot authenticate an unread path interval")
+    end
+
     abstract def callback_position(
       pair : Tuple(UInt64, UInt64),
       relative_start : UInt64,

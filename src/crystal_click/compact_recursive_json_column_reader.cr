@@ -314,6 +314,7 @@ module CrystalClick
       observer : Proc(UInt64, Nil),
       filter_column : String,
       predicate : Proc(UInt64, Bool),
+      verify_copy_data : Bool = false,
     ) : CompactFilteredJsonPartPlan
       reader = @root_reader || raise(UnsupportedFormatError.new("filtered Compact JSON scan requires a root Object reader"))
       outer = outer_workspace_without_root_delegate(reader)
@@ -321,7 +322,7 @@ module CrystalClick
         observer.call(checked_add(outer, workspace))
         nil
       end
-      reader.prepare_filtered_advanced_json_scan(delegate_observer, filter_column, predicate)
+      reader.prepare_filtered_advanced_json_scan(delegate_observer, filter_column, predicate, verify_copy_data: verify_copy_data)
     end
 
     # :nodoc:

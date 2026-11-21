@@ -2,6 +2,7 @@ require "./spec_helper"
 require "file_utils"
 require "digest/sha256"
 require "../scripts/support/compact_physical_context_w259_fixture"
+require "./support/compact_part_writer_w279_fixture"
 
 private module CompactJsonColumnarGuardFixture
   extend self
@@ -623,6 +624,179 @@ private def cjcv_touched_frames(
   frames.uniq
 end
 
+private def cjcv_touched_stream_frames(
+  physical : CrystalClick::CompactPartPhysicalContext,
+  column_name : String,
+  mark_index : Int32,
+  stream_name : String,
+) : Array(Int32)
+  granule = physical.read_window(column_name, mark_index, 1).granules.first
+  shard = granule.shards.find { |candidate| candidate.stream_name == stream_name } ||
+          raise "columnar fixture mark #{mark_index} has no #{stream_name} lane"
+  first, limit = physical.frame_index.touched_frame_bounds(shard.logical_start, shard.logical_end)
+  frames = [] of Int32
+  first.upto(limit - 1) do |frame_index|
+    frame = physical.frame_index.frames[frame_index]
+    next unless frame.logical_start >= shard.logical_start && frame.logical_end <= shard.logical_end
+    frames << frame_index
+  end
+  frames.uniq
+end
+
+private def cjcv_shared_chunk_count(
+  part_path : String,
+  mark_index : Int32,
+  bucket_index : Int32,
+) : Int32
+  physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  granule = physical.read_window(CompactJsonColumnarGuardFixture::COLUMN, mark_index, 1).granules.first
+  structure_stream = "#{CompactJsonColumnarGuardFixture::COLUMN}.object_shared_data.#{bucket_index}.structure_prefix"
+  shard = granule.shards.find { |candidate| candidate.stream_name == structure_stream } ||
+          raise "columnar fixture mark #{mark_index} has no #{structure_stream} lane"
+  bytes = shard.bytes
+  cursor = 0_i32
+  rows_seen = 0_u64
+  chunks = 0_i32
+
+  while cursor < bytes.size
+    chunk_rows, cursor = cjcv_read_varuint(bytes, cursor)
+    path_count, cursor = cjcv_read_varuint(bytes, cursor)
+    path_count.times do
+      path_size, cursor = cjcv_read_varuint(bytes, cursor)
+      if path_size > (bytes.size - cursor).to_u64
+        raise "columnar fixture structure prefix contains a truncated path"
+      end
+      cursor += path_size.to_i32
+    end
+    if chunk_rows > UInt64::MAX - rows_seen
+      raise "columnar fixture structure prefix row count overflows"
+    end
+    rows_seen += chunk_rows
+    chunks += 1
+  end
+
+  rows_seen.should eq(CompactJsonColumnarGuardFixture::ROWS_PER_MARK.to_u64)
+  chunks
+end
+
+private def cjcv_read_varuint(bytes : Bytes, offset : Int32) : Tuple(UInt64, Int32)
+  value = 0_u64
+  shift = 0
+  cursor = offset
+  loop do
+    if cursor >= bytes.size || shift >= 64
+      raise "columnar fixture structure prefix contains a truncated varuint"
+    end
+    byte = bytes[cursor]
+    part = (byte & 0x7f_u8).to_u64
+    if shift == 63 && part > 1_u64
+      raise "columnar fixture structure prefix varuint overflows UInt64"
+    end
+    value |= part << shift
+    cursor += 1
+    break if (byte & 0x80_u8) == 0
+    shift += 7
+  end
+  {value, cursor}
+end
+
+private def cjcv_isolated_shared_data_frame(part_path : String, mark_index : Int32) : Int32
+  physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  root = physical.read_window(CompactJsonColumnarGuardFixture::COLUMN, mark_index, 1).granules.first
+  data_prefix = "#{CompactJsonColumnarGuardFixture::COLUMN}.object_shared_data."
+  data_shards = root.shards.select do |shard|
+    name = shard.stream_name || ""
+    name.starts_with?(data_prefix) && name.ends_with?(".data") && shard.logical_start < shard.logical_end
+  end
+  data_shards.should_not be_empty
+
+  non_data_json_shards = root.shards.reject do |shard|
+    name = shard.stream_name || ""
+    name.starts_with?(data_prefix) && name.ends_with?(".data")
+  end
+  key_shards = physical.read_window(CompactJsonColumnarGuardFixture::KEY, mark_index, 1).granules.first.shards
+
+  data_shards.each do |data_shard|
+    first, limit = physical.frame_index.touched_frame_bounds(data_shard.logical_start, data_shard.logical_end)
+    first.upto(limit - 1) do |frame_index|
+      frame = physical.frame_index.frames[frame_index]
+      next unless frame.logical_start >= data_shard.logical_start && frame.logical_end <= data_shard.logical_end
+
+      overlaps_other_json = non_data_json_shards.any? do |shard|
+        frame.logical_start < shard.logical_end && shard.logical_start < frame.logical_end
+      end
+      next if overlaps_other_json
+
+      overlaps_key = key_shards.any? do |shard|
+        frame.logical_start < shard.logical_end && shard.logical_start < frame.logical_end
+      end
+      next if overlaps_key
+
+      return frame_index
+    end
+  end
+
+  raise "columnar fixture has no selected SharedData-only physical frame"
+end
+
+private def cjcv_isolated_nested_shared_data_frame(
+  part_path : String,
+  column_name : String,
+  key_column : String,
+  mark_index : Int32,
+) : Int32
+  physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  root = physical.read_window(column_name, mark_index, 1).granules.first
+  root_data_prefix = "#{column_name}.object_shared_data."
+  child_data_shards = root.shards.select do |shard|
+    name = shard.stream_name || ""
+    name.includes?(".object_shared_data.") && name.ends_with?(".data") &&
+      !name.starts_with?(root_data_prefix) && shard.logical_start < shard.logical_end
+  end
+  child_data_shards.should_not be_empty
+
+  other_json_shards = root.shards.reject do |shard|
+    name = shard.stream_name || ""
+    name.includes?(".object_shared_data.") && name.ends_with?(".data") &&
+      !name.starts_with?(root_data_prefix)
+  end
+  key_shards = physical.read_window(key_column, mark_index, 1).granules.first.shards
+
+  child_data_shards.each do |data_shard|
+    first, limit = physical.frame_index.touched_frame_bounds(data_shard.logical_start, data_shard.logical_end)
+    first.upto(limit - 1) do |frame_index|
+      frame = physical.frame_index.frames[frame_index]
+      next unless frame.logical_start >= data_shard.logical_start && frame.logical_end <= data_shard.logical_end
+
+      overlaps_other_json = other_json_shards.any? do |shard|
+        frame.logical_start < shard.logical_end && shard.logical_start < frame.logical_end
+      end
+      next if overlaps_other_json
+
+      overlaps_key = key_shards.any? do |shard|
+        frame.logical_start < shard.logical_end && shard.logical_start < frame.logical_end
+      end
+      next if overlaps_key
+
+      return frame_index
+    end
+  end
+
+  raise "columnar fixture has no isolated nested SharedData-only physical frame"
+end
+
+private def cjcv_flip_frame_checksum_byte_without_manifest(part_path : String, frame_index : Int32) : Nil
+  physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  frame = physical.frame_index.frames[frame_index]
+  File.open(File.join(part_path, "data.bin"), "r+") do |data|
+    data.seek(frame.compressed_offset)
+    byte = data.read_byte.not_nil!
+    data.seek(frame.compressed_offset)
+    data.write_byte(byte ^ 1_u8)
+  end
+  nil
+end
+
 private def cjcv_find_subslice(haystack : Bytes, needle : Bytes) : Int32?
   return nil if needle.empty? || needle.size > haystack.size
   0.upto(haystack.size - needle.size) do |offset|
@@ -646,14 +820,40 @@ private def cjcv_rewrite_copy_string_byte(
   text : String,
   replacement_byte : UInt8,
 ) : Nil
+  cjcv_rewrite_copy_string_relative_byte(part_path, mark_index, text, 0_i32, replacement_byte)
+end
+
+private def cjcv_rewrite_copy_string_type_tag(
+  part_path : String,
+  mark_index : Int32,
+  text : String,
+  replacement_byte : UInt8,
+) : Nil
+  # Copy wraps a one-byte String type tag and a one-byte String length before
+  # this fixture's short payload, so the type tag is exactly two bytes before
+  # the matching text.
+  cjcv_rewrite_copy_string_relative_byte(part_path, mark_index, text, -2_i32, replacement_byte)
+end
+
+private def cjcv_rewrite_copy_string_relative_byte(
+  part_path : String,
+  mark_index : Int32,
+  text : String,
+  offset_from_text : Int32,
+  replacement_byte : UInt8,
+) : Nil
   copy_values_stream = "#{CompactJsonColumnarGuardFixture::COLUMN}.object_shared_data.copy.values"
   physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
   root = physical.read_window(CompactJsonColumnarGuardFixture::COLUMN, mark_index, 1).granules.first
   copy = root.shards.find do |shard|
     shard.stream_name == copy_values_stream
   end || raise "columnar fixture mark #{mark_index} has no Copy values lane"
-  local_offset = cjcv_find_subslice(copy.bytes, text.to_slice) ||
-                 raise "columnar fixture Copy values lane does not contain #{text.inspect}"
+  text_offset = cjcv_find_subslice(copy.bytes, text.to_slice) ||
+                raise "columnar fixture Copy values lane does not contain #{text.inspect}"
+  local_offset = text_offset + offset_from_text
+  if local_offset < 0 || local_offset >= copy.logical_end - copy.logical_start
+    raise "columnar fixture Copy mutation offset is outside its values lane"
+  end
   logical_offset = copy.logical_start + local_offset.to_i64
 
   data_path = File.join(part_path, "data.bin")
@@ -683,7 +883,7 @@ private def cjcv_rewrite_copy_string_byte(
   CompactPhysicalContextW259Fixture.refresh_checksums(part_path)
 
   # A physical read reopens both checksums and the newly written frame before
-  # the filtered reader is asked to compare Copy with its per-path Data lane.
+  # strict filtered verification compares Copy with its per-path Data lane.
   reopened = CrystalClick::CompactPartPhysicalContext.open(part_path)
   reopened.mark_row_counts.should eq(Array(UInt64).new(4) { CompactJsonColumnarGuardFixture::ROWS_PER_MARK.to_u64 })
   verified = reopened.read_window(CompactJsonColumnarGuardFixture::COLUMN, mark_index, 1).granules.first
@@ -795,14 +995,25 @@ private def cjcv_scan_filtered(
   filter_column : String,
   predicate : Proc(UInt64, Bool),
   workers : Int,
+  verify_copy_data : Bool = false,
   & : CrystalClick::CompactJsonColumnarBatch, Slice(Int32) -> Nil
 ) : Nil
   if packed_rows
-    table.scan_compact_json_filtered_rows(filter_column, predicate, workers) do |batch, original_mark_rows|
+    table.scan_compact_json_filtered_rows(
+      filter_column,
+      predicate,
+      workers: workers,
+      verify_copy_data: verify_copy_data,
+    ) do |batch, original_mark_rows|
       yield batch, original_mark_rows
     end
   else
-    table.scan_compact_json_filtered(filter_column, predicate, workers) do |batch, matching_rows|
+    table.scan_compact_json_filtered(
+      filter_column,
+      predicate,
+      workers: workers,
+      verify_copy_data: verify_copy_data,
+    ) do |batch, matching_rows|
       yield batch, matching_rows
     end
   end
@@ -1501,6 +1712,12 @@ describe "Compact shared Advanced root JSON columnar batches" do
       begin
         Dir.mkdir(parent)
         CompactJsonColumnarGuardFixture.write_part(part, shared_version: shared_version)
+        expected_chunks = shared_version == 3_u64 ? 2_i32 : 1_i32
+        (0...(CompactJsonColumnarGuardFixture::ROW_COUNT // CompactJsonColumnarGuardFixture::ROWS_PER_MARK)).each do |mark|
+          [0_i32, 1_i32].each do |bucket|
+            cjcv_shared_chunk_count(part, mark.to_i32, bucket).should eq(expected_chunks)
+          end
+        end
         table = CrystalClick::TypedPartTable.open_selected_typed(
           [part],
           [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
@@ -1751,22 +1968,31 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
-  it "rejects a checksum-corrupt JSON frame in a selected mark before delivery" do
+  it "rejects a checksum-corrupt selected Copy frame before delivery" do
     parent = File.tempname("compact-json-filtered-selected-frame-")
     part = File.join(parent, "all_1_1_0")
     begin
       Dir.mkdir(parent)
-      CompactJsonColumnarGuardFixture.write_part(part, frame_bytes: 512)
+      CompactJsonColumnarGuardFixture.write_part(part, shared_version: 3_u64, frame_bytes: 512)
+      [0_i32, 1_i32].each do |bucket|
+        cjcv_shared_chunk_count(part, 1_i32, bucket).should eq(2_i32)
+      end
       physical = CrystalClick::CompactPartPhysicalContext.open(part)
-      selected_json_frames = cjcv_touched_frames(physical, CompactJsonColumnarGuardFixture::COLUMN, 1_i32)
+      copy_stream = "#{CompactJsonColumnarGuardFixture::COLUMN}.object_shared_data.copy.values"
+      selected_copy_frames = cjcv_touched_stream_frames(
+        physical,
+        CompactJsonColumnarGuardFixture::COLUMN,
+        1_i32,
+        copy_stream,
+      )
       predicate_key_frames = (0_i32...4_i32).flat_map do |mark|
         cjcv_touched_frames(physical, CompactJsonColumnarGuardFixture::KEY, mark)
       end
-      selected_json_only_frames = selected_json_frames.reject do |frame|
+      selected_copy_only_frames = selected_copy_frames.reject do |frame|
         predicate_key_frames.includes?(frame)
       end
-      selected_json_only_frames.should_not be_empty
-      selected_frame = selected_json_only_frames.first
+      selected_copy_only_frames.should_not be_empty
+      selected_frame = selected_copy_only_frames.first
       CompactPhysicalContextW259Fixture.corrupt_frame_payload(part, selected_frame)
       table = CrystalClick::TypedPartTable.open_selected_typed(
         [part],
@@ -1789,7 +2015,111 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
-  it "rejects a valid-checksum Copy and Data disagreement in a selected mark" do
+  it "reads Copy without touching a selected SharedData-only frame" do
+    parent = File.tempname("compact-json-filtered-shared-data-lazy-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part, shared_version: 3_u64, frame_bytes: 32)
+      (0...(CompactJsonColumnarGuardFixture::ROW_COUNT // CompactJsonColumnarGuardFixture::ROWS_PER_MARK)).each do |mark|
+        [0_i32, 1_i32].each do |bucket|
+          cjcv_shared_chunk_count(part, mark.to_i32, bucket).should eq(2_i32)
+        end
+      end
+      data_only_frame = cjcv_isolated_shared_data_frame(part, 1_i32)
+      CompactPhysicalContextW259Fixture.corrupt_frame_payload(part, data_only_frame)
+
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
+      )
+      expected_json = [2_i32, 7_i32].map do |row|
+        CompactJsonColumnarGuardFixture.expected_rowbinary(CompactJsonColumnarGuardFixture.document(row))
+      end
+      predicate = ->(key : UInt64) { key == 3_u64 || key == 8_u64 }
+
+      [false, true].each do |packed_rows|
+        [1, 4].each do |workers|
+          callback_marks = [] of Int32
+          keys_seen = [] of UInt64
+          offsets_seen = [] of Array(Int32)
+          rowbinary_seen = [] of Bytes
+          if packed_rows
+            table.scan_compact_json_filtered_rows(
+              CompactJsonColumnarGuardFixture::KEY,
+              predicate,
+              workers: workers,
+            ) do |batch, original_mark_rows|
+              callback_marks << batch.mark_index
+              offsets_seen << original_mark_rows.to_a
+              batch.row_count.should eq(1)
+              batch.part_row_offset.should eq(batch.mark_index == 1 ? 2_u64 : 6_u64)
+              batch.source_row_offset.should eq(batch.part_row_offset)
+              keys = batch.uint64_column(CompactJsonColumnarGuardFixture::KEY)
+              original_mark_rows.each_with_index do |source_row, packed_row|
+                key = keys[packed_row]
+                keys_seen << key
+                rowbinary_seen << CompactJsonColumnarGuardFixture.rowbinary_from_batch(batch, packed_row)
+                source_row.should eq(key == 3_u64 ? 0_i32 : 1_i32)
+              end
+            end
+          else
+            table.scan_compact_json_filtered(
+              CompactJsonColumnarGuardFixture::KEY,
+              predicate,
+              workers: workers,
+            ) do |batch, matching_rows|
+              callback_marks << batch.mark_index
+              offsets_seen << matching_rows.to_a
+              batch.row_count.should eq(CompactJsonColumnarGuardFixture::ROWS_PER_MARK)
+              batch.part_row_offset.should eq(batch.mark_index == 1 ? 2_u64 : 6_u64)
+              batch.source_row_offset.should eq(batch.part_row_offset)
+              keys = batch.uint64_column(CompactJsonColumnarGuardFixture::KEY)
+              matching_rows.each do |row|
+                keys_seen << keys[row]
+                rowbinary_seen << CompactJsonColumnarGuardFixture.rowbinary_from_batch(batch, row)
+              end
+            end
+          end
+
+          callback_marks.should eq([1_i32, 3_i32])
+          offsets_seen.should eq([[0_i32], [1_i32]])
+          keys_seen.should eq([3_u64, 8_u64])
+          rowbinary_seen.should eq(expected_json)
+        end
+      end
+
+      zero_match_callbacks = 0
+      table.scan_compact_json_filtered(
+        CompactJsonColumnarGuardFixture::KEY,
+        ->(_key : UInt64) { false },
+        workers: 4,
+      ) { |_batch, _matching_rows| zero_match_callbacks += 1 }
+      zero_match_callbacks.should eq(0)
+
+      [false, true].each do |packed_rows|
+        [1, 4].each do |workers|
+          callbacks = 0
+          error = expect_raises(CrystalClick::CorruptPartError) do
+            cjcv_scan_filtered(
+              table,
+              packed_rows,
+              CompactJsonColumnarGuardFixture::KEY,
+              predicate,
+              workers,
+              verify_copy_data: true,
+            ) { |_batch, _rows| callbacks += 1 }
+          end
+          error.message.should eq("compressed frame checksum mismatch")
+          callbacks.should eq(0)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "uses Copy by default and preserves strict and full-scan Data verification" do
     parent = File.tempname("compact-json-filtered-copy-data-")
     part = File.join(parent, "all_1_1_0")
     begin
@@ -1802,24 +2132,145 @@ describe "Compact shared Advanced root JSON columnar batches" do
         [part],
         [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
       )
+      observed = [] of Tuple(UInt64, String, Bytes)
+      table.scan_compact_json_filtered(
+        CompactJsonColumnarGuardFixture::KEY,
+        ->(key : UInt64) { key == 3_u64 },
+        workers: 1,
+      ) do |batch, matching_rows|
+        matching_rows.should eq(Slice[0_i32])
+        keys = batch.uint64_column(CompactJsonColumnarGuardFixture::KEY)
+        matching_rows.each do |row|
+          observed << {
+            keys[row],
+            batch.column_for("beta").not_nil!.value_at(row).not_nil!.as_string,
+            CompactJsonColumnarGuardFixture.rowbinary_from_batch(batch, row),
+          }
+        end
+      end
+      original = CompactJsonColumnarGuardFixture.document(2_i32)
+      changed_fields = Hash(String, CrystalClick::BinaryValue).new
+      original.paths.each { |path| changed_fields[path] = original.value_for(path) }
+      changed_fields["beta"] = CrystalClick::BinaryValue.string("zeta:2:2")
+      expected_copy_row = CompactJsonColumnarGuardFixture.expected_rowbinary(
+        CrystalClick::ObjectDocument.new(changed_fields),
+      )
+      observed.should eq([{3_u64, "zeta:2:2", expected_copy_row}] of Tuple(UInt64, String, Bytes))
+
+      [false, true].each do |packed_rows|
+        callbacks = 0
+        error = expect_raises(CrystalClick::CorruptPartError) do
+          cjcv_scan_filtered(
+            table,
+            packed_rows,
+            CompactJsonColumnarGuardFixture::KEY,
+            ->(key : UInt64) { key == 3_u64 },
+            1,
+            verify_copy_data: true,
+          ) do |_batch, _rows|
+            callbacks += 1
+          end
+        end
+        error.message.should eq("Object shared Copy value disagrees with its per-path Dynamic row")
+        callbacks.should eq(0)
+      end
+
+      projected_rows = [] of UInt64
+      projected_error = expect_raises(CrystalClick::CorruptPartError) do
+        table.scan_compact_json_columnar(workers: 1, batch_rows: 1) do |batch|
+          batch.uint64_column(CompactJsonColumnarGuardFixture::KEY).each do |key|
+            projected_rows << key
+          end
+        end
+      end
+      projected_error.message.should eq("Object shared Copy value disagrees with its per-path Dynamic row")
+      projected_rows.should eq([1_u64, 2_u64])
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "keeps typed-Dynamic JSON child values and verifies child Data under root Copy filtering" do
+    fixture = CompactPartWriterW279Fixture
+    parent = File.tempname("compact-json-filtered-typed-dynamic-json-child-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CrystalClick::CompactPartWriter.write_uint64_columns(
+        part,
+        CompactPartWriterW279Fixture::KEY_NAME,
+        fixture.keys,
+        [fixture.column(0, 2_u64)] of CrystalClick::CompactPartColumn,
+        rows_per_mark: CompactPartWriterW279Fixture::ROWS_PER_MARK,
+        frame_bytes: 64,
+        mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+        variant_discriminator_mode: CrystalClick::CompactVariantDiscriminatorMode::Basic,
+      ).should eq(part)
+
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactPartWriterW279Fixture::KEY_NAME, CompactPartWriterW279Fixture::COLUMN_NAME],
+      )
+      predicate = ->(key : UInt64) { key == 1_u64 || key == 5_u64 || key == 8_u64 }
+      expected_ids = {1_u64 => 11_u64, 5_u64 => 82_u64, 8_u64 => 83_u64}
+      [1, 4].each do |workers|
+        observed = [] of Tuple(UInt64, UInt64, String)
+        table.scan_compact_json_filtered_rows(
+          CompactPartWriterW279Fixture::KEY_NAME,
+          predicate,
+          workers: workers,
+        ) do |batch, source_rows|
+          source_rows.each_with_index do |_source_row, packed_row|
+            key = batch.uint64_column(CompactPartWriterW279Fixture::KEY_NAME)[packed_row]
+            json = batch.column_for(CompactPartWriterW279Fixture::PAYLOAD_PATH).not_nil!.value_at(packed_row).not_nil!
+            if json.type == fixture.dynamic_type
+              json.is_null?.should be_false
+              json.child_count.should eq(1)
+              json = json.child_at(0)
+            end
+            json.type.should eq(fixture.json_type)
+            row = json.json_row
+            child_id = row.value_for("id").not_nil!.as_uint64
+            label = row.value_for("label").not_nil!.as_string
+            child_id.should eq(expected_ids[key])
+            label.should eq("child-#{child_id}")
+            observed << {key, child_id, label}
+          end
+        end
+        observed.should eq([
+          {1_u64, 11_u64, "child-11"},
+          {5_u64, 82_u64, "child-82"},
+          {8_u64, 83_u64, "child-83"},
+        ] of Tuple(UInt64, UInt64, String))
+      end
+
+      child_data_frame = cjcv_isolated_nested_shared_data_frame(
+        part,
+        CompactPartWriterW279Fixture::COLUMN_NAME,
+        CompactPartWriterW279Fixture::KEY_NAME,
+        2_i32,
+      )
+      CompactPhysicalContextW259Fixture.corrupt_frame_payload(part, child_data_frame)
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactPartWriterW279Fixture::KEY_NAME, CompactPartWriterW279Fixture::COLUMN_NAME],
+      )
       callbacks = 0
       error = expect_raises(CrystalClick::CorruptPartError) do
         table.scan_compact_json_filtered(
-          CompactJsonColumnarGuardFixture::KEY,
-          ->(key : UInt64) { key == 3_u64 },
+          CompactPartWriterW279Fixture::KEY_NAME,
+          ->(key : UInt64) { key == 5_u64 },
           workers: 1,
-        ) do |_batch, _indices|
-          callbacks += 1
-        end
+        ) { |_batch, _rows| callbacks += 1 }
       end
-      error.message.should eq("Object shared Copy value disagrees with its per-path Dynamic row")
+      error.message.should eq("compressed frame checksum mismatch")
       callbacks.should eq(0)
     ensure
       FileUtils.rm_rf(parent)
     end
   end
 
-  it "checks rejected sibling Copy rows before emitting packed survivors" do
+  it "strictly checks rejected sibling Copy rows before emitting packed survivors" do
     parent = File.tempname("compact-json-filtered-packed-rejected-copy-row-")
     part = File.join(parent, "all_1_1_0")
     begin
@@ -1843,6 +2294,7 @@ describe "Compact shared Advanced root JSON columnar batches" do
             CompactJsonColumnarGuardFixture::KEY,
             predicate,
             workers: workers,
+            verify_copy_data: true,
           ) do |_batch, _original_mark_rows|
             callbacks += 1
           end
@@ -1850,6 +2302,88 @@ describe "Compact shared Advanced root JSON columnar batches" do
         error.message.should eq("Object shared Copy value disagrees with its per-path Dynamic row")
         callbacks.should eq(0)
       end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects an invalid Copy value on a filtered-out row of a selected mark" do
+    parent = File.tempname("compact-json-filtered-invalid-rejected-copy-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part)
+      # beta:2:3 belongs to key 4, which the predicate rejects while key 3
+      # keeps this physical mark selected. Poison the String envelope tag
+      # without changing the frame shape or the checksummed part manifest.
+      cjcv_rewrite_copy_string_type_tag(part, 1_i32, "beta:2:3", 0xff_u8)
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
+      )
+
+      [false, true].each do |packed_rows|
+        [1, 4].each do |workers|
+          callbacks = 0
+          error = expect_raises(CrystalClick::CorruptPartError) do
+            cjcv_scan_filtered(
+              table,
+              packed_rows,
+              CompactJsonColumnarGuardFixture::KEY,
+              ->(key : UInt64) { key == 3_u64 },
+              workers,
+            ) { |_batch, _rows| callbacks += 1 }
+          end
+          error.message.should eq("unknown or reserved ClickHouse binary DataType tag 0xff")
+          callbacks.should eq(0)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "keeps Copy-backed results stable when a callback mutates an unread Data frame" do
+    parent = File.tempname("compact-json-filtered-callback-data-mutation-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part, frame_bytes: 32)
+      unread_data_frame = cjcv_isolated_shared_data_frame(part, 3_i32)
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
+      )
+      observed_keys = [] of UInt64
+      observed_rowbinary = [] of Bytes
+      retained_snapshot = nil.as(CrystalClick::CompactJsonColumnarBatch?)
+      callbacks = 0
+
+      table.scan_compact_json_filtered(
+        CompactJsonColumnarGuardFixture::KEY,
+        ->(key : UInt64) { key == 3_u64 || key == 8_u64 },
+        workers: 1,
+      ) do |batch, matching_rows|
+        callbacks += 1
+        keys = batch.uint64_column(CompactJsonColumnarGuardFixture::KEY)
+        matching_rows.each do |row|
+          observed_keys << keys[row]
+          observed_rowbinary << CompactJsonColumnarGuardFixture.rowbinary_from_batch(batch, row)
+        end
+        retained_snapshot = batch.snapshot if callbacks == 1
+        cjcv_flip_frame_checksum_byte_without_manifest(part, unread_data_frame) if callbacks == 1
+      end
+
+      callbacks.should eq(2)
+      observed_keys.should eq([3_u64, 8_u64])
+      observed_rowbinary.should eq([2_i32, 7_i32].map do |row|
+        CompactJsonColumnarGuardFixture.expected_rowbinary(CompactJsonColumnarGuardFixture.document(row))
+      end)
+      snapshot = retained_snapshot.not_nil!
+      snapshot.uint64_column(CompactJsonColumnarGuardFixture::KEY).should eq(Slice[3_u64, 4_u64])
+      CompactJsonColumnarGuardFixture.rowbinary_from_batch(snapshot, 0).should eq(
+        CompactJsonColumnarGuardFixture.expected_rowbinary(CompactJsonColumnarGuardFixture.document(2_i32)),
+      )
     ensure
       FileUtils.rm_rf(parent)
     end

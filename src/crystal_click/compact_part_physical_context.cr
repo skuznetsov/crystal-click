@@ -900,7 +900,7 @@ module CrystalClick
       column_name : String,
       mark_indices : Array(Int32),
     ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
-      read_selected_window_with_fingerprints_internal(column_name, mark_indices, nil, false)
+      read_selected_window_with_fingerprints_internal(column_name, mark_indices, nil, false, [] of String)
     end
 
     # Private root-mark capture route. It may transfer fresh read_ranges
@@ -909,8 +909,15 @@ module CrystalClick
       column_name : String,
       mark_indices : Array(Int32),
       workspace : CompressedBlock::DecodeWorkspace?,
+      omit_stream_names : Array(String) = [] of String,
     ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
-      read_selected_window_with_fingerprints_internal(column_name, mark_indices, workspace, true)
+      read_selected_window_with_fingerprints_internal(
+        column_name,
+        mark_indices,
+        workspace,
+        true,
+        omit_stream_names,
+      )
     end
 
     private def read_selected_window_with_fingerprints_internal(
@@ -918,6 +925,7 @@ module CrystalClick
       mark_indices : Array(Int32),
       workspace : CompressedBlock::DecodeWorkspace?,
       take_ownership : Bool,
+      omit_stream_names : Array(String),
     ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("selected Compact source plans require MRK4 marks")
@@ -952,7 +960,28 @@ module CrystalClick
       @budget.preflight_records(descriptor_count + shard_count)
       @budget.reserve_records(descriptor_count)
 
-      ranges = Array({Int64, Int64}).new(shard_count.to_i)
+      omitted_slot_indexes = [] of Int32
+      read_ranges = [] of {Int64, Int64}
+      unless omit_stream_names.empty?
+        omitted_names = Set(String).new
+        omit_stream_names.each do |name|
+          if name.empty? || !omitted_names.add?(name)
+            raise ArgumentError.new("Compact selected capture has an empty or duplicate omitted stream name")
+          end
+        end
+        found_omitted_names = Set(String).new
+        slots.each do |slot|
+          if stream_name = slot.stream_name
+            if omitted_names.includes?(stream_name)
+              found_omitted_names << stream_name
+              omitted_slot_indexes << slot.index
+            end
+          end
+        end
+        unless found_omitted_names == omitted_names
+          raise CorruptPartError.new("Compact selected capture omission differs from its exact physical roster")
+        end
+      end
       mark_indices.each do |mark|
         slots.each do |slot|
           start = @mark_index.position_at(mark, slot.index)
@@ -964,22 +993,28 @@ module CrystalClick
           if finish < start
             raise CorruptPartError.new("Compact selected source slot has descending logical coordinates")
           end
-          ranges << {start, finish}
+          if !omitted_slot_indexes.includes?(slot.index)
+            read_ranges << {start, finish}
+          end
         end
       end
 
       fingerprints = [] of CompressedFrameFingerprint
-      shard_bytes = CompressedMarkReader.read_ranges(
-        @data_input.data_path,
-        @data_input.data_size,
-        ranges,
-        @budget,
-        fingerprints,
-        @mark_index.frame_index,
-        workspace: workspace,
-      )
-      unless shard_bytes.size == ranges.size
-        raise CorruptPartError.new("Compact selected source window returned an incomplete shard set")
+      shard_bytes = if read_ranges.empty?
+                      [] of Bytes
+                    else
+                      CompressedMarkReader.read_ranges(
+                        @data_input.data_path,
+                        @data_input.data_size,
+                        read_ranges,
+                        @budget,
+                        fingerprints,
+                        @mark_index.frame_index,
+                        workspace: workspace,
+                      )
+                    end
+      unless shard_bytes.size == read_ranges.size
+        raise CorruptPartError.new("Compact selected source window returned an incomplete consumed shard set")
       end
 
       selected = Hash(Int32, CompactPartPhysicalGranule).new(initial_capacity: mark_indices.size)
@@ -994,25 +1029,43 @@ module CrystalClick
         rows = @mark_index.row_count_at(mark)
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
-          start, finish = ranges[range_index]
-          shards << if take_ownership
-            CompactPartPhysicalShard.from_owned_bytes(
+          start = @mark_index.position_at(mark, slot.index)
+          finish = if slot.index + 1 < @mark_index.slot_count
+                     @mark_index.position_at(mark, slot.index + 1)
+                   else
+                     @mark_index.position_at(mark + 1, 0)
+                   end
+          if finish < start
+            raise CorruptPartError.new("Compact selected source slot has descending logical coordinates")
+          end
+          if omitted_slot_indexes.includes?(slot.index)
+            shards << CompactPartPhysicalShard.without_payload(
               slot.index,
               slot.stream_name,
               start,
               finish,
-              shard_bytes[range_index],
             )
           else
-            CompactPartPhysicalShard.new(
-              slot.index,
-              slot.stream_name,
-              start,
-              finish,
-              shard_bytes[range_index],
-            )
+            bytes = shard_bytes[range_index]
+            shards << if take_ownership
+              CompactPartPhysicalShard.from_owned_bytes(
+                slot.index,
+                slot.stream_name,
+                start,
+                finish,
+                bytes,
+              )
+            else
+              CompactPartPhysicalShard.new(
+                slot.index,
+                slot.stream_name,
+                start,
+                finish,
+                bytes,
+              )
+            end
+            range_index += 1
           end
-          range_index += 1
         end
         selected[mark] = if take_ownership
                            CompactPartPhysicalGranule.from_owned_shards(mark, row_offset, rows, shards)

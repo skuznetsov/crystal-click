@@ -111,6 +111,7 @@ module CrystalClick
       row_offset : Int32,
       profile : BinaryBulkProfile = ObjectSharedPathCodec::COMPACT_PROFILE,
       nested_context : ObjectSharedNestedSerializationContext? = nil,
+      verify_copy_data : Bool = true,
       &validate_path : String -> Nil
     ) : UInt64
       if budget.writing?
@@ -119,7 +120,7 @@ module CrystalClick
       unless 1 <= bucket_chunks.size <= ObjectSharedBucketLayout::MAX_BUCKET_COUNT
         raise CorruptPartError.new("Object shared advanced chunk has an invalid bucket count")
       end
-      preflight_stream_snapshots!(bucket_chunks, copy, budget)
+      preflight_stream_snapshots!(bucket_chunks, copy, budget, verify_copy_data)
 
       row_count = bucket_chunks[0].row_count
       if row_count > Int32::MAX.to_u64
@@ -131,7 +132,7 @@ module CrystalClick
         yield name
       end
 
-      decoded_rows = if output.selected_mark?
+      decoded_rows = if output.selected_mark? && verify_copy_data
                        copy.decode_selected_references_with_budget(
                          structures,
                          output,
@@ -172,7 +173,7 @@ module CrystalClick
         raise CorruptPartError.new("Object shared Copy row count disagrees with its per-path chunks")
       end
 
-      unless output.selected_mark?
+      if verify_copy_data && !output.selected_mark?
         verify_path_values_in_columns(
           bucket_chunks,
           columns_by_index,
@@ -469,6 +470,7 @@ module CrystalClick
       bucket_chunks : Array(ObjectSharedPhysicalChunk),
       copy : ObjectSharedCopyStreams,
       budget : BinaryCodecBudget,
+      verify_copy_data : Bool = true,
     ) : Nil
       copy_bytes = copy.sizes_size.to_u64 + copy.indexes_size.to_u64 + copy.values_size.to_u64
       path_count = 0_u64
@@ -488,7 +490,10 @@ module CrystalClick
       bucket_chunks.each do |bucket|
         bucket.path_count.times do |index|
           streams = bucket.path_at(index).streams
-          data_size = streams.data_size.to_u64
+          if verify_copy_data && !streams.data_available?
+            raise CorruptPartError.new("strict Object shared verification requires every path Data payload")
+          end
+          data_size = streams.data_available? ? streams.data_size.to_u64 : 0_u64
           if data_size > UInt64::MAX - path_bytes
             raise CorruptPartError.new("Object shared path input bytes overflow UInt64")
           end

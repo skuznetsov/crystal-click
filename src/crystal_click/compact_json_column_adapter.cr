@@ -158,11 +158,12 @@ module CrystalClick
       observer : Proc(UInt64, Nil),
       filter_column : String,
       predicate : Proc(UInt64, Bool),
+      verify_copy_data : Bool = false,
     ) : CompactFilteredJsonPartPlan
       unless @carrier_kind == :object
         raise UnsupportedFormatError.new("filtered Compact JSON scan requires a root Object reader")
       end
-      @reader.prepare_filtered_advanced_json_scan(observer, filter_column, predicate)
+      @reader.prepare_filtered_advanced_json_scan(observer, filter_column, predicate, verify_copy_data: verify_copy_data)
     end
 
     # :nodoc:

@@ -241,6 +241,7 @@ module CompactJsonFilterScanProbe
     filtered_oracle_sha256 : String,
     offsets : Array(UInt64),
     worker_thread_ids : Array(UInt64),
+    verify_copy_data : Bool,
   ) : Hash(String, JSON::Any)
     filter_evaluations = 0_i64
     predicate : Proc(UInt64, Bool) = ->(value : UInt64) do
@@ -268,7 +269,7 @@ module CompactJsonFilterScanProbe
       json_plan = plan
       marks = MARKS.dup
     else
-      filtered = owner.prepare_filtered_advanced_json_scan("id", predicate)
+      filtered = owner.prepare_filtered_advanced_json_scan("id", predicate, verify_copy_data: verify_copy_data)
       filtered_plan = filtered
       marks = filtered.mark_indices
       json_plan = filtered.json_plan
@@ -430,6 +431,7 @@ module CompactJsonFilterScanProbe
       ),
       "filter_evaluations"             => JSON::Any.new(filter_evaluations),
       "json_plan_present"              => JSON::Any.new(!json_plan.nil?),
+      "verify_copy_data"               => JSON::Any.new(route == "eager" || verify_copy_data),
       "json_mark_decode_invocations"   => JSON::Any.new(json_mark_decode_invocations),
       "json_mark_row_counts"           => JSON::Any.new(completed.map { |entry| JSON::Any.new(entry.batch.row_count) }),
       "selected_source_offset_count"   => JSON::Any.new(selected.sum(0_i64) { |entry| entry.rows.size.to_i64 }),
@@ -639,11 +641,11 @@ module CompactJsonFilterScanProbe
     begin
       predicate = ->(value : UInt64) { value >= 2048_u64 && value < 4096_u64 && value % 4_u64 == 0_u64 }
       if route == "masked"
-        table.scan_compact_json_filtered_rows("id", predicate, workers: workers) do |_batch, _rows|
+        table.scan_compact_json_filtered_rows("id", predicate, workers: workers, verify_copy_data: true) do |_batch, _rows|
           callbacks += 1
         end
       else
-        table.scan_compact_json_filtered("id", predicate, workers: workers) do |_batch, _rows|
+        table.scan_compact_json_filtered("id", predicate, workers: workers, verify_copy_data: true) do |_batch, _rows|
           callbacks += 1
         end
       end
@@ -738,7 +740,7 @@ module CompactJsonFilterScanProbe
   end
 
   private def run_interactive(part_path : String, oracle_path : String, filtered_path : String,
-                              workers : Int32, predicate_name : String) : Nil
+                              workers : Int32, predicate_name : String, verify_copy_data : Bool) : Nil
     unless workers == 1 || workers == 4
       raise ArgumentError.new("worker count must be 1 or 4")
     end
@@ -769,7 +771,7 @@ module CompactJsonFilterScanProbe
         end
         route = parts[1] == "lazy" ? "mark_only" : parts[1]
         sample = run_scan(owner, jobs, results, errors, scan_id, workers, route, predicate_name,
-          filtered_oracle, full_oracle_sha256, filtered_oracle_sha256, offsets, worker_thread_ids)
+          filtered_oracle, full_oracle_sha256, filtered_oracle_sha256, offsets, worker_thread_ids, verify_copy_data)
         puts sample.to_json
         STDOUT.flush
         scan_id += 1
@@ -793,11 +795,13 @@ module CompactJsonFilterScanProbe
 
     interactive = ARGV.last? == "--stdin"
     ARGV.pop if interactive
+    verify_copy_data = ARGV.last? == "--verify-copy-data"
+    ARGV.pop if verify_copy_data
     unless interactive && ARGV.size == 5
-      STDERR.puts "usage: compact_json_filter_scan_probe <part-dir> <full-rowbinary-oracle> <filtered-rowbinary-oracle> <workers:1|4> <predicate:zero|cluster|spread|all> --stdin"
+      STDERR.puts "usage: compact_json_filter_scan_probe <part-dir> <full-rowbinary-oracle> <filtered-rowbinary-oracle> <workers:1|4> <predicate:zero|cluster|spread|all> [--verify-copy-data] --stdin"
       exit(2)
     end
-    run_interactive(ARGV[0], ARGV[1], ARGV[2], ARGV[3].to_i32, ARGV[4])
+    run_interactive(ARGV[0], ARGV[1], ARGV[2], ARGV[3].to_i32, ARGV[4], verify_copy_data)
   end
 end
 

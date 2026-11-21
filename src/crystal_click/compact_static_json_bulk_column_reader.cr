@@ -242,6 +242,7 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       filter_column : String,
       predicate : Proc(UInt64, Bool),
+      verify_copy_data : Bool = false,
     ) : CompactFilteredJsonPartPlan
       unless @context.mode.mrk4? && @codec_budget.nil? && advanced_shared_plan_candidate?
         raise UnsupportedFormatError.new("filtered Compact JSON scans require an Advanced MRK4 root Object")
@@ -384,11 +385,13 @@ module CrystalClick
         ),
       ))
 
+      omitted_data_names = verify_copy_data ? [] of String : CompactPartPhysicalWindowCapture.root_advanced_data_stream_names(@manifest.physical_prefix)
       json_capture = CompactPartPhysicalWindowCapture.read_selected_column_for_reader(
         @context,
         @column_name,
         mark_indices,
         decode_workspace.not_nil!,
+        omit_stream_names: omitted_data_names,
       )
       decode_workspace_workspace = decode_workspace_workspace_bytes(decode_workspace)
       workspace_observer.call(checked_add(
@@ -414,6 +417,7 @@ module CrystalClick
         publish_advanced_state: false,
         window_capture: json_capture,
         selected_mark_indices: mark_indices,
+        verify_copy_data: verify_copy_data,
       )
       unless owners
         raise UnsupportedFormatError.new("selected Compact JSON mark does not use the Advanced shared layout")
@@ -722,6 +726,7 @@ module CrystalClick
       publish_advanced_state : Bool = true,
       window_capture : CompactPartPhysicalWindowCapture? = nil,
       selected_mark_indices : Array(Int32)? = nil,
+      verify_copy_data : Bool = true,
     ) : Array(CompactStaticJsonAdvancedPreparedMark)?
       base_workspace = retained_workspace_bytes
       physical_workspace = window_capture.try(&.retained_workspace_bytes) || checked_add(
@@ -908,6 +913,7 @@ module CrystalClick
             framer,
             owner_observer,
             schedule,
+            verify_copy_data,
           )
           unless mark_owner.logical_row_count == granule.row_count
             raise CorruptPartError.new("Advanced Compact prepared mark returned the wrong row count")

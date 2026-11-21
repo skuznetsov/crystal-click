@@ -9,6 +9,7 @@ module CrystalClick
     end
 
     alias Callback = Tuple(String, Bytes)
+    alias CapturedBodyCallback = Tuple(String, Bytes?)
     alias CallbackPair = ObjectDocumentInlineCallbackOrder::CallbackPair
     alias BodyBinding = ObjectDocumentInlineCallbackOrder::BodyLaneBinding
 
@@ -33,7 +34,7 @@ module CrystalClick
     @typed_dynamic_json_prefixes : Hash(String, ObjectSharedPathJsonTapeCodec::PrefixMap)
     @root_dynamic_json_prefixes : Hash(String, ObjectSharedPathJsonTapeCodec::PrefixMap)
     @physical_plan : ObjectDocumentPhysicalPlan?
-    @body_callbacks : Array(Callback)?
+    @body_callbacks : Array(CapturedBodyCallback)?
     @body_callback_slices : Array(ObjectSharedInlineCallbackReadSlice)?
     @role_bindings : Array(BodyBinding)?
     @callback_pairs : Array(CallbackPair)?
@@ -178,7 +179,7 @@ module CrystalClick
       if @body_callbacks || @body_callback_slices
         raise CorruptPartError.new("Object body callbacks were bound more than once")
       end
-      @body_callbacks = callbacks
+      @body_callbacks = callbacks.map { |name, payload| {name, payload.as(Bytes?)} }
       @body_callback_slices = slices
       @body_capture_started = true
       @body_capture_finished = true
@@ -197,7 +198,7 @@ module CrystalClick
     def start_body_capture! : Nil
       preflight_body_capture!
       @body_capture_started = true
-      @body_callbacks = [] of Callback
+      @body_callbacks = [] of CapturedBodyCallback
       @body_callback_slices = [] of ObjectSharedInlineCallbackReadSlice
       nil
     end
@@ -262,7 +263,7 @@ module CrystalClick
       preflight_body_callback!(canonical_name)
       callbacks = @body_callbacks.not_nil!
       slices = @body_callback_slices.not_nil!
-      callbacks << {canonical_name, slice.bytes}
+      callbacks << {canonical_name, slice.payload_available? ? slice.bytes : nil}
       slices << slice
       nil
     end
@@ -270,7 +271,7 @@ module CrystalClick
     def finish_body_capture!(expected_count : Int32) : Nil
       unless @body_capture_started
         if expected_count == 0
-          @body_callbacks = [] of Callback
+          @body_callbacks = [] of CapturedBodyCallback
           @body_callback_slices = [] of ObjectSharedInlineCallbackReadSlice
           @body_capture_started = true
           @body_capture_finished = true
@@ -305,7 +306,22 @@ module CrystalClick
       budget.preflight_children(1_u64)
       budget.charge_wire_bytes(callback[0].bytesize.to_u64)
       budget.charge_node
-      {String.new(callback[0].to_slice), callback[1]}
+      payload = callback[1] || raise(CorruptPartError.new("Object body callback payload was deliberately not read"))
+      {String.new(callback[0].to_slice), payload}
+    end
+
+    # Validates callback identity and charges its node/name without requesting
+    # Data bytes deliberately omitted by the lazy filtered route.
+    def body_callback_name_at(index : Int, budget : BinaryCodecBudget) : String
+      unless @body_capture_finished
+        raise ArgumentError.new("Object body callbacks are not completely captured")
+      end
+      callbacks = @body_callbacks || raise(ArgumentError.new("Object body callbacks have not been captured"))
+      callback = callbacks[index]
+      budget.preflight_children(1_u64)
+      budget.charge_wire_bytes(callback[0].bytesize.to_u64)
+      budget.charge_node
+      String.new(callback[0].to_slice)
     end
 
     def body_callback_slice_count : Int32
@@ -352,22 +368,25 @@ module CrystalClick
         bytes = checked_add(bytes, string_owner_bytes(name))
         bytes = checked_add(bytes, sizeof(Bytes).to_u64 + payload.size.to_u64)
       end
-      bytes = checked_add(bytes, instance_sizeof(Array(Callback)).to_u64)
-      bytes = checked_add(bytes, checked_multiply(callbacks.size.to_u64, sizeof(Callback).to_u64))
+      bytes = checked_add(bytes, instance_sizeof(Array(CapturedBodyCallback)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(callbacks.size.to_u64, sizeof(CapturedBodyCallback).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(ObjectSharedInlineCallbackReadSlice)).to_u64)
       bytes = checked_add(bytes,
         checked_multiply(slices.size.to_u64, sizeof(Pointer(ObjectSharedInlineCallbackReadSlice)).to_u64))
       callbacks.each_with_index do |(name, payload), index|
         slice = slices[index]
-        unless slice.canonical_name == name && slice.bytes.size == payload.size
+        unless slice.canonical_name == name && slice.payload_available? == !payload.nil? &&
+               (payload.nil? || slice.byte_size == payload.size)
           raise CorruptPartError.new("Object callback capture workspace differs from its authenticated slice")
         end
         bytes = checked_add(bytes, string_owner_bytes(name))
-        bytes = checked_add(bytes, sizeof(Bytes).to_u64)
+        bytes = checked_add(bytes, sizeof(Bytes?).to_u64)
         bytes = checked_add(bytes, instance_sizeof(ObjectSharedInlineCallbackReadSlice).to_u64)
         bytes = checked_add(bytes, string_owner_bytes(slice.canonical_name))
         bytes = checked_add(bytes, string_owner_bytes(slice.callback_name))
-        bytes = checked_add(bytes, slice.byte_size.to_u64)
+        if payload
+          bytes = checked_add(bytes, slice.byte_size.to_u64)
+        end
       end
       bytes
     end

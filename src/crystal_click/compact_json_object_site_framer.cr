@@ -4,7 +4,7 @@ module CrystalClick
   # to a parser that returns its own consumed byte count.
   class CompactJsonObjectSiteFramer < ObjectSharedPathCallbackSource
     @cursor : CompactBinaryBulkGranuleCursor
-    @events : Array(Tuple(String, Bytes))
+    @events : Array(Tuple(String, Bytes?, UInt64))
     @event_index : Int32
     @logical_event_names : Array(String)
     @positional_events : Array(Tuple(String, UInt64, UInt64))
@@ -13,6 +13,7 @@ module CrystalClick
     @tape_size : UInt64
     @path_position : UInt64
     @coordinate_context : CompactObjectSharedInlineCoordinateContext?
+    @unread_stream_names : Set(String)
     @budget : BinaryCodecBudget
     @borrowed_authenticated_payloads : Bool
     @borrowed_shard_owner_bytes : UInt64
@@ -40,6 +41,10 @@ module CrystalClick
       @borrowed_authenticated_payloads : Bool,
     )
       @borrowed_shard_owner_bytes = 0_u64
+      @unread_stream_names = Set(String).new
+      if capture = window_capture
+        capture.unread_stream_names.each { |name| @unread_stream_names << name }
+      end
       if @borrowed_authenticated_payloads
         unless mode.mrk4? && window_capture.try(&.sparse?) == true && !physical_context.nil? && !site_identity.nil? && !mark_index.nil?
           raise ArgumentError.new("borrowed Compact JSON payloads require an authenticated sparse MRK4 capture")
@@ -71,7 +76,7 @@ module CrystalClick
                             else
                               nil
                             end
-      @events = Array(Tuple(String, Bytes)).new(mode.mrk4? ? shards.size : 0)
+      @events = Array(Tuple(String, Bytes?, UInt64)).new(mode.mrk4? ? shards.size : 0)
       @tape_size = 0_u64
       if mode.mrk4?
         seen = Set(String).new
@@ -82,9 +87,17 @@ module CrystalClick
             raise(CorruptPartError.new("Compact mrk4 static JSON callback roster duplicates a stream name"))
           end
           detached_name = String.new(name.to_slice)
-          bytes = @borrowed_authenticated_payloads ? shard.bytes_for_authenticated_reader : shard.bytes
-          @events << {detached_name, bytes}
-          @tape_size = checked_add(@tape_size, bytes.size.to_u64)
+          bytes = if shard.payload_available?
+                    @borrowed_authenticated_payloads ? shard.bytes_for_authenticated_reader : shard.bytes
+                  else
+                    unless @borrowed_authenticated_payloads
+                      raise CorruptPartError.new("public Compact callback source cannot contain an unread shard")
+                    end
+                    nil
+                  end
+          logical_size = shard.logical_byte_size
+          @events << {detached_name, bytes, logical_size}
+          @tape_size = checked_add(@tape_size, logical_size)
         end
       else
         unless shards.size == 1 && shards[0].stream_name.nil?
@@ -315,6 +328,30 @@ module CrystalClick
       canonical_name : String,
       callback_name : String,
     ) : ObjectSharedInlineCallbackReadSlice
+      if event = @events[@event_index]?
+        if event[1].nil?
+          unless @unread_stream_names.includes?(physical_name) && physical_name == canonical_name
+            raise CorruptPartError.new("only exact root Advanced Data callback payloads may be omitted")
+          end
+          start = @path_position
+          logical_size = @cursor.skip_unread_event(physical_name)
+          finish = checked_add(start, logical_size)
+          validate_path_extent!(start, finish)
+          @event_index += 1
+          advance_path_position(logical_size)
+          @logical_event_names << String.new(callback_name.to_slice)
+          context = @coordinate_context ||
+                    raise(CorruptPartError.new("unread Compact Data callback has no authenticated root context"))
+          return ObjectSharedInlineCallbackReadSlice.without_payload(
+            canonical_name,
+            callback_name,
+            start,
+            finish,
+            context,
+            @budget,
+          )
+        end
+      end
       bytes = take_inline_fragment_as(physical_name, callback_name)
       relative_start, relative_end = if @coordinate_context
                                        {@path_position - bytes.size.to_u64, @path_position}
@@ -452,8 +489,11 @@ module CrystalClick
         pair = owner.prefix_pairs[owner_index]? ||
                raise(CorruptPartError.new("prepared Compact prefix event exceeds its owner-local schedule"))
         parsed_name, parsed_bytes = owner.prefix.prefix_callback_at(owner_index, budget)
-        event_name, event_bytes = @events[event_index]? ||
-                                  raise(CorruptPartError.new("prepared Compact prefix callback is missing from its source"))
+        source_event = @events[event_index]? ||
+                       raise(CorruptPartError.new("prepared Compact prefix callback is missing from its source"))
+        event_name = source_event[0]
+        event_bytes = source_event[1] ||
+                      raise(CorruptPartError.new("Compact prefix callback payload was not captured"))
         unless pair[0] == event[1] && pair[1] == event[2] && parsed_name == event[1] &&
                event_name == event[1] && @logical_event_names[event_index]? == event[2] &&
                same_bytes?(event_bytes, parsed_bytes)
@@ -480,22 +520,45 @@ module CrystalClick
                raise(CorruptPartError.new("prepared Compact body event exceeds its owner-local schedule"))
         binding = owner.body_bindings[owner_index]? ||
                   raise(CorruptPartError.new("prepared Compact body event has no owner-local role binding"))
-        parsed_name, parsed_bytes = owner.prefix.body_callback_at(owner_index, budget)
+        source_event = @events[event_index]? ||
+                       raise(CorruptPartError.new("prepared Compact body callback is missing from its source"))
+        event_name = source_event[0]
+        event_payload = source_event[1]
+        event_size = source_event[2]
+        parsed_bytes = nil.as(Bytes?)
+        parsed_name = if payload = event_payload
+                        name, bytes = owner.prefix.body_callback_at(owner_index, budget)
+                        parsed_bytes = bytes
+                        name
+                      else
+                        owner.prefix.body_callback_name_at(owner_index, budget)
+                      end
         slice = owner.prefix.body_callback_slice_at(owner_index)
-        event_name, event_bytes = @events[event_index]? ||
-                                  raise(CorruptPartError.new("prepared Compact body callback is missing from its source"))
-        finish = checked_add(path_position, event_bytes.size.to_u64)
+        finish = checked_add(path_position, event_size)
         unless pair[0] == event[1] && pair[1] == event[2] && binding[0] == event[1] &&
                parsed_name == event[1] && event_name == event[1] && @logical_event_names[event_index]? == event[2] &&
                slice.canonical_name == event[1] && slice.callback_name == event[2] &&
-               same_bytes?(event_bytes, parsed_bytes) && same_bytes?(event_bytes, slice.bytes) &&
                slice.context.same?(coordinate_context) && slice.relative_start == path_position &&
-               slice.relative_end == finish
-          raise CorruptPartError.new("prepared Compact body bytes or interval differ from their authenticated callback source")
+               slice.relative_end == finish && slice.logical_byte_size == event_size &&
+               slice.payload_available? == !event_payload.nil?
+          raise CorruptPartError.new("prepared Compact body identity or interval differs from its source schedule")
         end
-        # Revalidate with the same capture budget, not merely a new context
-        # with an equal site label or shard roster.
-        coordinate_context.validate_path_bytes!(slice.relative_start, slice.bytes, budget)
+        if event_payload
+          parsed_payload = parsed_bytes || raise(CorruptPartError.new("prepared Compact body payload is absent from its source"))
+          unless same_bytes?(event_payload, parsed_payload) &&
+                 same_bytes?(event_payload, slice.bytes)
+            raise CorruptPartError.new("prepared Compact body bytes differ from their authenticated source")
+          end
+          # Revalidate with the same capture budget, not merely a new context
+          # with an equal site label or shard roster.
+          coordinate_context.validate_path_bytes!(slice.relative_start, slice.bytes, budget)
+        else
+          unless owner.parent_typed_path.nil? && owner.advanced &&
+                 @unread_stream_names.includes?(event[1])
+            raise CorruptPartError.new("only root Advanced Data callbacks may be retained without payload")
+          end
+          coordinate_context.validate_unread_path_interval!(slice.relative_start, event_size)
+        end
         path_position = finish
         event_index += 1
         body_owner_indices[event[0]] = owner_index + 1
@@ -749,7 +812,8 @@ module CrystalClick
       unless event[0] == expected_name
         raise CorruptPartError.new("Compact mrk4 static JSON callback order differs from the parsed serializer traversal")
       end
-      event
+      bytes = event[1] || raise(CorruptPartError.new("Compact callback payload was deliberately not read"))
+      {event[0], bytes}
     end
 
     private def callback_bytes(bytes : Bytes) : Bytes
@@ -774,6 +838,18 @@ module CrystalClick
       end
       @path_position += consumed.to_u64
       if @path_position > @coordinate_context.not_nil!.path_data_size.to_u64
+        raise CorruptPartError.new("Compact inline callback path exceeds its authenticated shard extent")
+      end
+      nil
+    end
+
+    private def advance_path_position(consumed : UInt64) : Nil
+      return unless context = @coordinate_context
+      if consumed > UInt64::MAX - @path_position
+        raise CorruptPartError.new("Compact inline callback path position overflows")
+      end
+      @path_position += consumed
+      if @path_position > context.path_data_size.to_u64
         raise CorruptPartError.new("Compact inline callback path exceeds its authenticated shard extent")
       end
       nil
@@ -829,12 +905,13 @@ module CrystalClick
     end
 
     private def event_roster_workspace_bytes : UInt64
-      bytes = instance_sizeof(Array(Tuple(String, Bytes))).to_u64
-      bytes = checked_add(bytes, checked_multiply(@events.size.to_u64, sizeof(Tuple(String, Bytes)).to_u64))
-      @events.each do |name, payload|
+      bytes = instance_sizeof(Array(Tuple(String, Bytes?, UInt64))).to_u64
+      bytes = checked_add(bytes,
+        checked_multiply(@events.size.to_u64, sizeof(Tuple(String, Bytes?, UInt64)).to_u64))
+      @events.each do |name, payload, _logical_size|
         bytes = checked_add(bytes, string_owner_bytes(name))
-        bytes = checked_add(bytes, sizeof(Bytes).to_u64)
-        unless @borrowed_authenticated_payloads
+        bytes = checked_add(bytes, sizeof(Bytes?).to_u64 + sizeof(UInt64).to_u64)
+        if payload && !@borrowed_authenticated_payloads
           bytes = checked_add(bytes, payload.size.to_u64)
         end
       end

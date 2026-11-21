@@ -18,7 +18,45 @@ The latest qualification below governs current admission. Older checkpoint
 sections are revision-scoped history; their former refusals and next steps do
 not override a later qualification.
 
+## Copy-based reads of filtered Compact JSON
+
+For an admitted root Advanced JSON scan with MRK4 substream marks, use the
+SharedData structure and `Copy` streams to assemble the full JSON value.
+Select the required physical spans before decompression. A compressed frame
+that also carries required bytes still participates in checksum validation.
+The part's mark and callback metadata must describe the selected grid even
+when the reader leaves a stream unopened.
+ClickHouse uses the same representation for full Advanced JSON values when
+its Compact reader can seek to individual substreams. See the
+[ClickHouse SharedData reader](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationObjectSharedData.cpp#L1585-L1651).
+
+Default to this read policy for `scan_compact_json_filtered` and
+`scan_compact_json_filtered_rows`. Both entry points accept
+`verify_copy_data: true` to read the per-path `Data` and verify agreement on
+every row in the selected marks. Keep existing verification where an
+independent substream seek or the admitted Copy decoder is unavailable.
+Loading a path directly follows that path's serialization. The full-column
+read grants no validation receipt for bytes in skipped frames.
+
+Validate layout, chunk counts, path indexes, payload encodings, and limits
+for the Copy stream. Validate rejected rows inside a selected mark without
+populating output cells for them. Authenticate the predicate and consumed
+JSON frames at read time and again before ordered delivery. Never retry
+malformed input through a different read policy.
+
+Test a corrupt Data-only frame and a corrupt consumed frame on the same
+part. The Copy read returns the original output in the first case and fails
+before delivery in the second. Strict verification rejects both and a
+checksummed Copy/Data mismatch. Cover zero and sparse selections, full and
+packed batches, source mutation, and one and four workers. Compare exact
+RowBinary and source offsets with ClickHouse. Count actual frame inflation
+for the pinned overflow part and run the grouped Release specs. The change
+can be reverted as one commit.
+
 ## Filter-first Advanced root JSON scan
+
+The first filter-first implementation below describes the strict validation
+policy now exposed by `verify_copy_data: true`.
 
 The first filter-first slice targets one regular Compact part with plain MRK4
 marks, one root Advanced JSON column, and one ordinary UInt64 companion. The
@@ -62,17 +100,16 @@ row, including when the mark has gaps. The full-mark API remains available.
 
 Retain the filter-first source receipt, ordered delivery and callback-time
 recheck. Traversal must validate counts and value encodings for rejected rows
-in a selected mark. SharedData Copy and Data must agree even on a rejected
-row. Specialize scalar lanes where the stream supports skipping materialization
-while keeping those checks. Use the existing strict decoder for other shapes.
-The row mask operates after block inflation. A selected mark still needs the
-same authenticated frames for full Copy/Data verification.
+in a selected mark. Strict mode also requires SharedData Copy and Data to
+agree on every row. The row mask operates after block inflation. A selected
+mark needs the same authenticated frames for full Copy/Data verification
+whether its output is packed or complete.
 
-For a partial selection, each output arena reuses a source-to-packed row map
-and a slab of Copy payload coordinates. The slab groups references by physical
-path so the decoder can reconcile them with the path's Data stream before
-appending matches. The output workspace limit covers retained capacity and
-growth. A complete selection uses the full-mark decoder.
+For a partial selection, each output arena reuses a source-to-packed row map.
+The strict decoder also retains a slab of Copy payload coordinates. It groups
+references by physical path so the decoder can reconcile them with the path's
+Data stream before appending matches. The output workspace limit covers
+retained capacity and growth.
 
 Verify packed offsets, column alignment, repeat use, zero and full selection,
 and parallel delivery in the columnar specs. Change Copy on a rejected row in

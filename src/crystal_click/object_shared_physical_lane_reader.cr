@@ -6,6 +6,7 @@ module CrystalClick
   class ObjectSharedPhysicalLaneReader
     @name : String
     @data : Bytes
+    @data_available : Bool
     @outer_positions : Array(Int64)
     @outer_rows : Array(UInt64)
     @data_size : UInt64
@@ -22,6 +23,7 @@ module CrystalClick
       budget.ensure_direction(false)
       @name = String.new(name.to_slice)
       @inline_role_read_view = nil
+      @data_available = true
       @data_size = input.expected_data_size.to_u64
       if expected_parent_rows.empty? || expected_parent_rows.size >= Int32::MAX
         raise CorruptPartError.new("Object shared physical parent grid is empty or oversized")
@@ -141,7 +143,15 @@ module CrystalClick
       @name = String.new(name.to_slice)
       @inline_role_read_view = role_view
       @data_size = role_size
-      @data = role_view.materialize_bytes(codec_budget)
+      @data_available = role_view.payload_available?
+      if @data_available
+        @data = role_view.materialize_bytes(codec_budget)
+      else
+        unless name == "data"
+          raise CorruptPartError.new("only the Object shared Data role may be retained without payload")
+        end
+        @data = Bytes.empty
+      end
       @outer_positions = outer_positions.dup
       @outer_rows = expected_parent_rows.dup
       @index = nil
@@ -172,7 +182,15 @@ module CrystalClick
       @name = String.new(name.to_slice)
       @inline_role_read_view = role_view
       @data_size = role_size
-      @data = role_view.materialize_bytes(codec_budget)
+      @data_available = role_view.payload_available?
+      unless @data_available
+        unless name == "data"
+          raise CorruptPartError.new("only the Object shared Data role may be retained without payload")
+        end
+        @data = Bytes.empty
+      else
+        @data = role_view.materialize_bytes(codec_budget)
+      end
       @outer_positions = [0_i64, role_size.to_i64]
       @outer_rows = [] of UInt64
       @index = nil
@@ -224,7 +242,11 @@ module CrystalClick
     end
 
     def logical_size : Int64
-      @data.size.to_i64
+      @data_available ? @data.size.to_i64 : @data_size.to_i64
+    end
+
+    def payload_available? : Bool
+      @data_available
     end
 
     def name : String
@@ -232,14 +254,23 @@ module CrystalClick
     end
 
     def byte_size : Int32
+      unless @data_available
+        raise CorruptPartError.new("Object shared #{@name} payload was deliberately not read")
+      end
       @data.size
     end
 
     def byte_at(index : Int) : UInt8
+      unless @data_available
+        raise CorruptPartError.new("Object shared #{@name} payload was deliberately not read")
+      end
       @data[index]
     end
 
     def bytes : Bytes
+      unless @data_available
+        raise CorruptPartError.new("Object shared #{@name} payload was deliberately not read")
+      end
       @data.dup
     end
 
@@ -247,6 +278,9 @@ module CrystalClick
     # lane through the reader. Callers must treat the returned bytes as
     # immutable and must not outlive the lane owner.
     def borrowed_bytes_for_decode : Bytes
+      unless @data_available
+        raise CorruptPartError.new("Object shared #{@name} payload was deliberately not read")
+      end
       @data
     end
 

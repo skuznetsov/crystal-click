@@ -39,6 +39,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
+      verify_copy_data : Bool = true,
     ) : ObjectSharedAdvancedInlinePrepared
       ObjectSharedAdvancedInlinePrepared.prepare_from_source(
         prefix,
@@ -47,6 +48,7 @@ module CrystalClick
         budget,
         role_bindings,
         callback_pairs,
+        verify_copy_data,
       )
     end
 
@@ -60,6 +62,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       role_bindings : Array(ObjectDocumentInlineCallbackOrder::BodyLaneBinding)? = nil,
       callback_pairs : Array(ObjectDocumentInlineCallbackOrder::CallbackPair)? = nil,
+      verify_copy_data : Bool = true,
     ) : NamedTuple(
       logical_row_count: UInt64,
       bucket_parents: Array(Array(ObjectSharedPhysicalParentMark)),
@@ -241,6 +244,7 @@ module CrystalClick
           physical_rows,
           logical_rows,
           budget,
+          verify_copy_data,
         )
         bucket_parents << [parent] of ObjectSharedPhysicalParentMark
         structure_spans_by_bucket << structure_spans
@@ -303,6 +307,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
     ) : Array(Array(ObjectSharedMapRow))
       prepared.validate_decode_operation!(budget)
+      prepared.validate_full_decode!
       bucket_count = prepared.bucket_count
       chunk_count = prepared.chunk_count
       logical_rows = prepared.logical_row_count
@@ -363,6 +368,7 @@ module CrystalClick
           observed_rows.to_i32,
           nested_context.profile,
           nested_context,
+          verify_copy_data: prepared.verify_copy_data?,
         ) do |path|
           yield path
         end

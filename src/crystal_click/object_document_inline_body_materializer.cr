@@ -30,7 +30,8 @@ module CrystalClick
       grid.validate_for!(1, budget)
 
       prefix_callbacks = read_prefix_callbacks(prefix, budget)
-      body_callbacks = read_body_callbacks(prefix, budget)
+      body_count = prefix.body_callback_count
+      budget.preflight_children(body_count.to_u64) if body_count > 0
       plan = prefix.plan
       profile = context.profile
       advanced = context.shared_data_version >= 2_u64
@@ -73,9 +74,9 @@ module CrystalClick
                                       )
                                       {roles, pairs}
                                     end
-      unless bound_roles.size == body_callbacks.size &&
-             callback_pairs.size == body_callbacks.size &&
-             prefix.body_callback_slice_count == body_callbacks.size
+      unless bound_roles.size == body_count &&
+             callback_pairs.size == body_count &&
+             prefix.body_callback_slice_count == body_count
         raise CorruptPartError.new("inline Object body callback count does not match its physical lane plan")
       end
       bindings = [] of BodyBinding
@@ -84,15 +85,21 @@ module CrystalClick
         canonical_name, owner_kind, _owner_path, _role = binding
         pair = callback_pairs[index]
         slice = prefix.body_callback_slice_at(index)
-        unless body_callbacks[index][0] == canonical_name &&
+        # The advanced decoder handles these payloads separately. During a
+        # filtered read, a Data callback can have only its source coordinates.
+        ordinary_callback = unless owner_kind == :advanced_bucket || owner_kind == :advanced_copy
+          prefix.body_callback_at(index, budget)
+        end
+        name = ordinary_callback ? ordinary_callback[0] : prefix.body_callback_name_at(index, budget)
+        unless name == canonical_name &&
                pair[0] == canonical_name &&
                slice.canonical_name == canonical_name &&
                slice.callback_name == pair[1]
           raise CorruptPartError.new("inline Object body callback order differs from its physical lane plan")
         end
-        next if owner_kind == :advanced_bucket || owner_kind == :advanced_copy
+        next unless ordinary_callback
         bindings << binding
-        ordinary_callbacks << body_callbacks[index]
+        ordinary_callbacks << ordinary_callback
       end
 
       typed_schema = prefix.typed_schema_for(budget)
@@ -326,19 +333,6 @@ module CrystalClick
           raise CorruptPartError.new("inline Object prefix callback name is duplicated")
         end
         callbacks[name] = bytes
-      end
-      callbacks
-    end
-
-    private def self.read_body_callbacks(
-      prefix : ObjectDocumentCallbackPrefix,
-      budget : BinaryCodecBudget,
-    ) : Array(Tuple(String, Bytes))
-      count = prefix.body_callback_count.to_u64
-      budget.preflight_children(count) if count > 0_u64
-      callbacks = Array(Tuple(String, Bytes)).new(prefix.body_callback_count)
-      prefix.body_callback_count.times do |index|
-        callbacks << prefix.body_callback_at(index, budget)
       end
       callbacks
     end

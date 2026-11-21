@@ -2,26 +2,30 @@ module CrystalClick
   class TypedPartTable
     # Filter the UInt64 selection before decoding the JSON in a single
     # regular Compact part. See CompactPartTable#scan_compact_json_filtered
-    # for the borrowed callback and source verification contract.
+    # for the default skipped path Data frames, strict `verify_copy_data`
+    # option, and borrowed callback contract.
     def scan_compact_json_filtered(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       workers : Int = 1,
+      verify_copy_data : Bool = false,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
-      compact_filtered_json_reader.scan_compact_json_filtered(filter_column, predicate, workers) { |batch, rows| yield batch, rows }
+      compact_filtered_json_reader.scan_compact_json_filtered(filter_column, predicate, workers, verify_copy_data: verify_copy_data) { |batch, rows| yield batch, rows }
     end
 
     # Filter one regular Compact part and yield packed matching rows. See
     # CompactPartTable#scan_compact_json_filtered_rows for source offsets,
-    # borrowing and verification.
+    # borrowing, default skipped path Data frames, and the strict
+    # `verify_copy_data` option.
     def scan_compact_json_filtered_rows(
       filter_column : String,
       predicate : Proc(UInt64, Bool),
       workers : Int = 1,
+      verify_copy_data : Bool = false,
       & : CompactJsonColumnarBatch, Slice(Int32) -> Nil
     ) : Nil
-      compact_filtered_json_reader.scan_compact_json_filtered_rows(filter_column, predicate, workers) { |batch, rows| yield batch, rows }
+      compact_filtered_json_reader.scan_compact_json_filtered_rows(filter_column, predicate, workers, verify_copy_data: verify_copy_data) { |batch, rows| yield batch, rows }
     end
 
     private def compact_filtered_json_reader : CompactPartTable
