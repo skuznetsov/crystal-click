@@ -308,7 +308,7 @@ module CrystalClick
           arm_counts[arm_index] += 1_u64
         end
 
-        schedules << DynamicMarkSchedule.new(
+        schedules << DynamicMarkSchedule.from_owned_ranks(
           mark_index.to_i32,
           first_row + selected_row_offset,
           tags,

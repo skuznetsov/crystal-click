@@ -3252,6 +3252,150 @@ order, with the file contents hashed separately on each line.
 | Eight Boehm callback logs manifest | `1bd25da7badd24b1b09f8bbb8e170538df5dbf043c0bb2d7bee3c5a1e731e61d` |
 | Eight System Trace selected-table exports manifest | `f23e07b96712dd7c03be45bbfe213d18f936eb8772b6dcc6cf234550b3498c64` |
 
+### Bulk role rosters and Dynamic ranks in Compact JSON mark decoding
+
+The allocation profile of `a95355d` found 48 calls to the generic bulk
+decoder per warmed scan. The decoder materialized both the complete role
+list and the ordinary role list for each call. Frame-pointer stacks
+attributed 84 `String.new` calls to each list, and the decoder also built
+empty LowCardinality site, shape, and result collections in this workload.
+
+The ordinary list omits the dictionary and index roles for LowCardinality
+sites. When the two planned role counts match, the decoder uses the complete
+list for grid validation and ordinary traversal and skips building the empty
+LowCardinality plan. When LowCardinality is present, its occurrence schedule
+still validates the shape roles and charges their bytes before ordinary
+decoding. The role count, mark grid, and cursor checks apply on both paths.
+
+The roster-only profile also found sixteen 32 KiB Dynamic rank buffers and
+sixteen same-size copies in the schedule constructor. The discriminator
+decoder hands its freshly filled rank array to the schedule after checking
+the tag domain and operation budget. The ordinary constructor and public
+getters still detach mutable arrays. The schedule also copies the running
+arm offsets, which the decoder updates after publishing each mark.
+
+This run uses the same overflow part, four marks, and `spread` predicate
+(`id % 4 = 0`) as the mixed Dynamic comparison. The Release probes use
+Crystal 1.22.3, LLVM 23.1.5, and Boehm 8.2.12 on the M2 Max, with
+`-Dpreview_mt`, `-Dexecution_context`, and `-Dcompact_json_scan_copy_workspace`.
+Every timed arm and warmup returns the same ordered 2,048 rows and 482,839
+RowBinary bytes. Both Crystal arms also verify the source-row offsets.
+
+Each block restarts both Crystal probes, runs two warmup triples, and times
+six triples in the six possible orders of the two probes and ClickHouse
+26.11.1.2919. One pass consists of eight blocks for each worker count.
+The ClickHouse receipts require one part, four selected marks, twelve
+compressed blocks, and `CompressedReadBufferBytes=1262054`. The reader
+thread receipts must match either one reader processing 8,192 rows or four
+readers processing 2,048 each. The two Crystal samples in a triple share
+the server sample's inclusion criterion.
+
+Crystal measures the scan, delivery checks, and buffered serialization.
+The ClickHouse interval includes SQL execution and buffered RowBinary
+output with `checksum_on_read=1`. The measurements use the
+[filtered RowBinary settings](#filtered-rowbinary-comparison-with-clickhouse-server).
+
+#### Roster reuse in isolation
+
+The first two timing campaigns compare the roster change by itself. Each
+campaign attempts 192 triples per worker count. The repeat alternates which
+worker count goes first on each pass. The median uses all matched triples
+and the p95 uses nearest rank.
+
+| Campaign | Readers | Matched triples | Crystal before p50 / p95, ms | With roster reuse p50 / p95, ms | ClickHouse p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 7.451 / 8.345 | 7.525 / 8.283 | 7.051 / 7.894 |
+| First | 4 | 187 | 6.260 / 8.505 | 6.294 / 10.714 | 6.677 / 7.527 |
+| Repeat | 1 | 192 | 7.545 / 8.812 | 7.526 / 8.688 | 7.107 / 7.769 |
+| Repeat | 4 | 189 | 6.153 / 6.722 | 6.171 / 7.186 | 6.574 / 7.119 |
+
+One-minute host load at the block boundaries ranged from 9.3 to 12.8. The
+four-reader median changed by less than 1% against the Crystal baseline.
+The four-reader p95 rose by 26% in the first campaign and 6.9% in the
+repeat. The first campaign's slowest candidate scans included both read
+and serialization outliers, including slow reads with zero collections.
+
+#### Roster reuse and owned ranks
+
+Both final campaigns alternate worker counts by pass and attempt 192 triples
+at each worker count. One-minute host load at the block boundaries ranged
+from 18.3 to 21.1. The four-reader campaigns excluded nine and ten triples,
+respectively, where the ClickHouse reader assignment differed from the
+requested layout. All outputs, including those triples, matched RowBinary.
+
+| Campaign | Readers | Matched triples | Crystal before p50 / p95, ms | Crystal after p50 / p95, ms | ClickHouse p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 8.194 / 10.452 | 8.235 / 14.782 | 7.821 / 9.567 |
+| First | 4 | 183 | 7.095 / 12.419 | 7.124 / 10.318 | 7.548 / 9.299 |
+| Repeat | 1 | 192 | 7.847 / 10.911 | 7.933 / 10.411 | 7.376 / 9.870 |
+| Repeat | 4 | 182 | 6.717 / 10.746 | 6.631 / 12.357 | 7.172 / 11.171 |
+| Pooled | 1 | 384 | 7.988 / 10.756 | 8.067 / 11.198 | 7.581 / 9.732 |
+| Pooled | 4 | 365 | 6.933 / 11.793 | 6.818 / 10.598 | 7.351 / 9.949 |
+
+The pooled candidate-to-ClickHouse p50 and p95 ratios are 1.064 and 1.151
+at one reader, and 0.927 and 1.065 at four readers. The Crystal median
+changes by +1.0% and -1.7% against its baseline. The separate campaigns
+disagree on the direction of the p95 change against baseline at both
+worker counts. These timings describe the four-mark workload under the
+recorded host load.
+
+The median allocated bytes during the uninstrumented read scope fall from
+6.804 to 6.289 MiB at one worker and from 6.809 to 6.294 MiB at four.
+Across the pooled matched scans, the corresponding read collection totals
+are 264 to 328 and 330 to 264. These counters cover the read stage and
+measure collection frequency.
+
+#### Allocator calls in the four marks
+
+The instrumented probes count Crystal's Boehm `malloc`, `malloc_atomic`,
+and `realloc` calls inside the worker mark decode scopes. Each build and
+worker count ran one cold and three warmed scans with zero dropped events.
+RowBinary and source offsets matched on every scan. The counts and bytes
+were identical at one and four workers.
+
+| Scan | Baseline calls / bytes | Roster reuse calls / bytes | Roster reuse and owned ranks calls / bytes |
+| --- | ---: | ---: | ---: |
+| Cold | 4,234 / 3,491,136 | 3,850 / 3,480,264 | 3,818 / 2,955,592 |
+| Warmed | 3,546 / 1,963,888 | 3,162 / 1,953,016 | 3,130 / 1,428,344 |
+
+Roster reuse saves 384 calls and 10,872 requested bytes per scan. The
+rank handoff saves another 32 calls and 524,672 bytes. This includes
+sixteen atomic requests of 32 KiB each and their sixteen array headers.
+Together the changes save 416 calls (11.7%) and 535,544 bytes (27.3%)
+in each warmed decode. The separate uninstrumented read allocation
+counters also cover scan preparation and delivery.
+
+The candidate passed strict RowBinary and source-offset verification at
+both worker counts. The control scans rejected post-admission checksum
+mutations in the key and a required JSON frame. A mutation in a Data-only
+frame preserved exact lazy output and failed the strict scan. A separate
+valid-checksum Copy/Data disagreement failed before any callbacks.
+ClickHouse `CHECK TABLE` accepted the Compact part after the final campaign.
+
+The combined Release suite passed 108 examples covering Compact JSON
+components, Dynamic bulk decoding and discriminators, aggregate codec
+budgets, selected-window offsets, and detached schedule accessors. A
+separate 109-example Release run verified the roster change with the
+LowCardinality suites before the rank handoff was added.
+
+Build the stock probes from `a95355d` and this revision using the
+[Release commands](#reproduce-the-gc-and-scheduling-measurements) with
+`-Dcompact_json_scan_copy_workspace` added. Use `spread` and send `scan masked`
+to each Crystal probe. Run the strict and mutation checks separately.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Compact `data.bin` | `d99ddd6d2144615388982b267b20f14e4f56e4689f26faea922c2ab3fb5c82d5` |
+| Compact `data.mrk4` | `b5c2c2f6072c7c8c727cc1e73f191a55c16e5cdf0b2a6e4acaf4f1edf07ca27b` |
+| Filtered RowBinary | `527ac21142b66b1a4c51095218c19eab1061fdc365e978f79f9354386aa74dbb` |
+| Baseline Release probe | `285603899940ff7c0d7ca73484a9a88df006efa3315955bfb8bfd21d8aa0b7e1` |
+| Final Release probe | `2bb48690b14f2f106d07d80a3b69c036b58ff9ea3d3aefb2b6aa92e08f11e795` |
+| Roster-reuse campaign reports | `5d1c24b1ca5b9baa4b0170703067b74003d02ff9545a72ac9e49ab86306cea06`, `121af4218d4c6bf823fcce7361bfd8d5b9541f4b17faa0e8857d5baf62cb94e7` |
+| Final campaign reports | `e1c389a1ebbd7cf44995129fc768308ba01fe53c816eaa1d62492c6f48880443`, `adf572f42003fcf0b21476aa61feb37e906268cf32985ee6418d66bf324b62c9` |
+| Final checksum and Copy/Data controls | `bbda17c315c3db35f80aebd5ec143da726c3ca92942545d16c681e47153f8796` |
+| Final allocator events, one and four workers | `5d809cfc0e6b26ce77c437418ea99597f8465f13b7812a241da77f32ef7c3468`, `4aa6f1e599906732c25c04bfad8bf311eacc7fe78c047bff270d15c14e2d1a1c` |
+| Native `CHECK TABLE` result | `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

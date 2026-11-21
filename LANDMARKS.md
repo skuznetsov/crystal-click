@@ -164,6 +164,15 @@
   Four-worker scheduler-blocked allocator wait p50 fell from 1.230 to 0.028 ms
   of summed worker time. Refresh the [mixed Dynamic comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#compact-json-mixed-dynamic-scalar-lanes)
   after changes to lane dispatch, column ownership, or Boehm.
+- The bulk decoder can use the complete role roster for ordinary traversal
+  when the two role counts match. LowCardinality dictionary and index lanes
+  are the only omissions from the ordinary roster. Dynamic discriminator
+  decoding transfers its fresh rank array to the mark schedule while
+  preserving detached public snapshots and independent per-mark arm offsets.
+  The pinned lazy overflow scan reduced mark allocations from 3,546 to
+  3,130 calls and saved 535,544 requested bytes at both worker counts.
+  Refresh the [allocation comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#bulk-role-rosters-and-dynamic-ranks-in-compact-json-mark-decoding)
+  after changes to either role roster, schedule ownership, or Boehm.
 
 ## Compressed Compact aggregate projection indexes — W301
 

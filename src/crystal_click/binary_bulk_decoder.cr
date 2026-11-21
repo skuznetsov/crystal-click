@@ -349,8 +349,10 @@ module CrystalClick
       plan = BinaryBulkTypePlan.new(type, profile, dynamic_plan, budget.limits, false, root_json_bound)
       planned_role_count = plan.role_count
       ordinary_role_count = plan.ordinary_role_count
-      low_cardinality_sites = plan.low_cardinality_sites
-      shape_roles = plan.low_cardinality_shape_roles
+      has_low_cardinality_sites = ordinary_role_count != planned_role_count
+      low_cardinality_plan = if has_low_cardinality_sites
+                               {plan.low_cardinality_sites, plan.low_cardinality_shape_roles}
+                             end
 
       # Offset records and parent-supplied per-mark row counts are metadata.
       # Charge and preflight these before allocating the role roster, contexts,
@@ -369,7 +371,11 @@ module CrystalClick
         corrupt!("binary bulk role plan changed while it was materialized")
       end
       # The admitted QBit roots have no separate stop-site roster.
-      ordinary_roles = qbit_column ? roles : plan.ordinary_roles
+      ordinary_roles = if qbit_column || !has_low_cardinality_sites
+                         roles
+                       else
+                         plan.ordinary_roles
+                       end
       unless streams.role_count == roles.size && streams.mark_count == real_marks
         corrupt!("binary bulk role set or mark domain is incomplete")
       end
@@ -437,28 +443,40 @@ module CrystalClick
       budget.ensure_future_nodes(minimum_nodes)
       budget.ensure_future_elements(minimum_edges)
 
-      low_cardinality_values = BinaryBulkLowCardinalitySiteDecoder.decode(
-        type,
-        low_cardinality_sites,
-        shape_roles,
-        plan.low_cardinality_schedule_grid_count,
-        streams,
-        rows_per_mark,
-        budget,
-        selected_first,
-        selected_count,
-        dynamic_plan
-      )
+      low_cardinality_values = if site_plan = low_cardinality_plan
+                                 BinaryBulkLowCardinalitySiteDecoder.decode(
+                                   type,
+                                   site_plan[0],
+                                   site_plan[1],
+                                   plan.low_cardinality_schedule_grid_count,
+                                   streams,
+                                   rows_per_mark,
+                                   budget,
+                                   selected_first,
+                                   selected_count,
+                                   dynamic_plan
+                                 )
+                               end
 
       if type.tag == BinaryDataType::TAG_LOW_CARDINALITY
         {% if T == BinaryValue %}
-          return low_cardinality_values["root"]? || corrupt!("binary bulk root LowCardinality site is missing")
+          values = low_cardinality_values || corrupt!("binary bulk root LowCardinality site is missing")
+          return values["root"]? || corrupt!("binary bulk root LowCardinality site is missing")
         {% else %}
           corrupt!("path Copy comparison cannot borrow a LowCardinality root")
         {% end %}
       end
 
-      selected_wire_bytes = selected_byte_size(streams, ordinary_roles, shape_roles, selected_first, selected_count)
+      prepaid_shape_roles = if site_plan = low_cardinality_plan
+                              site_plan[1]
+                            end
+      selected_wire_bytes = selected_byte_size(
+        streams,
+        ordinary_roles,
+        prepaid_shape_roles,
+        selected_first,
+        selected_count,
+      )
       budget.ensure_wire_bytes(selected_wire_bytes)
       budget.charge_wire_bytes(selected_wire_bytes)
 
@@ -544,8 +562,10 @@ module CrystalClick
           next
         end
         lc_values_for_mark = Hash(String, Array(BinaryValue)).new
-        low_cardinality_values.each do |path, mark_values|
-          lc_values_for_mark[path] = mark_values[window_offset]
+        if mark_values_by_path = low_cardinality_values
+          mark_values_by_path.each do |path, mark_values|
+            lc_values_for_mark[path] = mark_values[window_offset]
+          end
         end
         lc_cursors = Hash(String, Int32).new(0)
         json_object_reader.try(&.begin_mark(mark))
@@ -901,14 +921,16 @@ module CrystalClick
     private def self.selected_byte_size(
       streams : BinaryBulkStreams,
       roles : Array(String),
-      prepaid_full_roles : Array(String),
+      prepaid_full_roles : Array(String)?,
       first_mark : Int32,
       mark_count : Int32,
     ) : UInt64
       total = 0_u64
       finish = first_mark + mark_count
       roles.each do |role|
-        next if prepaid_full_roles.includes?(role)
+        if prepaid_roles = prepaid_full_roles
+          next if prepaid_roles.includes?(role)
+        end
         stream = streams.stream(role)
         mark = first_mark
         while mark < finish
