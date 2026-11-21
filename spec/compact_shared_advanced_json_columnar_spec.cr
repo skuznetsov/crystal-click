@@ -345,6 +345,35 @@ private module CompactJsonOrdinaryStringBorrowFixture
   end
 end
 
+private module CompactJsonTypedUInt32Fixture
+  extend self
+
+  def uint32 : CrystalClick::BinaryDataType
+    CrystalClick::BinaryDataType.primitive("UInt32")
+  end
+
+  def value(row : Int) : UInt32
+    [0_u32, 0xdead_beef_u32, 17_u32, UInt32::MAX][row]
+  end
+
+  def binary_value(row : Int) : CrystalClick::BinaryValue
+    raw = value(row)
+    bytes = Bytes.new(sizeof(UInt32)) do |index|
+      ((raw >> (index * 8)) & 0xff_u32).to_u8
+    end
+    CrystalClick::BinaryValue.fixed(uint32, bytes)
+  end
+
+  def uint32_value(value : CrystalClick::BinaryValue) : UInt32
+    unless value.type == uint32 && value.byte_size == sizeof(UInt32)
+      raise CrystalClick::UnsupportedFormatError.new("typed UInt32 fixture received a different value")
+    end
+    result = 0_u32
+    sizeof(UInt32).times { |index| result |= value.byte_at(index).to_u32 << (index * 8) }
+    result
+  end
+end
+
 private module CompactJsonDynamicBoolFixture
   extend self
 
@@ -596,6 +625,30 @@ private def cjcv_assert_nullable_uint32_decode_rejects(
       CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
       values,
       nulls,
+    )
+  end
+end
+
+private def cjcv_assert_uint32_decode_rejects(
+  type : CrystalClick::BinaryDataType,
+  streams : CrystalClick::BinaryBulkStreams,
+) : Nil
+  expect_raises(CrystalClick::CorruptPartError) do
+    CrystalClick::BinaryBulkCodec.decode_with_budget(
+      type,
+      streams,
+      [3_u64],
+      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+    )
+  end
+
+  expect_raises(CrystalClick::CorruptPartError) do
+    CrystalClick::BinaryBulkDecoder.decode_uint32_into(
+      type,
+      streams,
+      [3_u64],
+      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+      Slice(UInt32).new(3),
     )
   end
 end
@@ -1021,6 +1074,68 @@ private def cjcv_scan_filtered(
 end
 
 describe "Compact shared Advanced root JSON columnar batches" do
+  it "matches recursive UInt32 decoding and rejects incomplete direct lanes" do
+    type = CompactJsonTypedUInt32Fixture.uint32
+    input = [
+      CompactJsonTypedUInt32Fixture.binary_value(0),
+      CompactJsonTypedUInt32Fixture.binary_value(1),
+      CompactJsonTypedUInt32Fixture.binary_value(2),
+    ] of CrystalClick::BinaryValue
+    encoded = CrystalClick::BinaryBulkCodec.encode(type, [input] of Array(CrystalClick::BinaryValue))
+    encoded.roles.should eq(["root.data"])
+
+    recursive_budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+    recursive = CrystalClick::BinaryBulkCodec.decode_with_budget(type, encoded, [3_u64], recursive_budget)
+    recursive_values = recursive.first.map { |value| CompactJsonTypedUInt32Fixture.uint32_value(value) }
+    recursive_values.should eq([0_u32, 0xdead_beef_u32, 17_u32])
+
+    direct_values = Slice(UInt32).new(3)
+    direct_budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+    CrystalClick::BinaryBulkDecoder.decode_uint32_into(
+      type,
+      encoded,
+      [3_u64],
+      direct_budget,
+      direct_values,
+    )
+    direct_values.to_a.should eq(recursive_values)
+    direct_budget.node_count.should eq(recursive_budget.node_count)
+    direct_budget.element_count.should eq(recursive_budget.element_count)
+    direct_budget.wire_byte_count.should eq(recursive_budget.wire_byte_count)
+
+    short_lane = Bytes.new(encoded.stream("root.data").bytes.size - 1) do |index|
+      encoded.stream("root.data").bytes[index]
+    end
+    cjcv_assert_uint32_decode_rejects(
+      type,
+      cjcv_bulk_stream_variant(encoded, {"root.data" => short_lane} of String => Bytes),
+    )
+
+    extended_lane = Bytes.new(encoded.stream("root.data").bytes.size + 1) do |index|
+      index < encoded.stream("root.data").bytes.size ? encoded.stream("root.data").bytes[index] : 0_u8
+    end
+    cjcv_assert_uint32_decode_rejects(
+      type,
+      cjcv_bulk_stream_variant(encoded, {"root.data" => extended_lane} of String => Bytes),
+    )
+
+    below_lane_limit = CrystalClick::BinaryCodecLimits.new(
+      max_depth: CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS.max_depth,
+      max_nodes: CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS.max_nodes,
+      max_elements: CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS.max_elements,
+      max_bytes: encoded.stream("root.data").bytes.size - 1,
+    )
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::BinaryBulkDecoder.decode_uint32_into(
+        type,
+        encoded,
+        [3_u64],
+        CrystalClick::BinaryCodecBudget.new(below_lane_limit),
+        Slice(UInt32).new(3),
+      )
+    end
+  end
+
   it "matches recursive Nullable(UInt32) decoding while retaining every nested payload byte" do
     type = CompactJsonColumnarGuardFixture.nullable_uint32
     input = [
@@ -2708,6 +2823,7 @@ if fixture_root = ENV["CRYSTAL_CLICK_COLUMNAR_JSON_FIXTURE_ROOT"]?
           rank_values = ranks.nullable_uint32_values
           rank_nulls = ranks.nullable_uint32_nulls
           title = batch.column_for("title").not_nil!
+          tenant_ids = batch.column_for("tenant_id").not_nil!
           dynamic_value = batch.column_for("dynamic_value").not_nil!
           overflow_value = batch.column_for("overflow_0").not_nil!
           batch.row_count.times do |row|
@@ -2721,6 +2837,13 @@ if fixture_root = ENV["CRYSTAL_CLICK_COLUMNAR_JSON_FIXTURE_ROOT"]?
               rank_values[row].should eq((id % 32_768_u64).to_u32)
             end
             title.value_at(row).not_nil!.as_string.should eq("title-#{id.to_s.rjust(6, '0')}")
+            tenant_ids.present_at?(row).should be_true
+            tenant_ids.type_at(row).should eq(CrystalClick::BinaryDataType.primitive("UInt32"))
+            tenant_ids.nullable_at?(row).should be_false
+            tenant_ids.with_cell_at(row) do |cell|
+              cell.uint32_value?.should_not be_nil
+              cell.owned_value?.should be_nil
+            end.should be_true
             spill = overflow_value.value_at(row).not_nil!.as_string
             spill.should eq("spill-0-#{(id % 43_u64).to_s.rjust(2, '0')}")
             dynamic = dynamic_value.value_at(row).not_nil!

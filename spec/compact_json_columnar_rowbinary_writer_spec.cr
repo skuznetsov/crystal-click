@@ -67,6 +67,68 @@ private def cjrwb_reference_frame(id : UInt64, json : Bytes) : Bytes
 end
 
 describe CrystalClick::CompactJsonColumnarRowBinaryWriter do
+  it "keeps typed UInt32 cells inline and snapshots them independently" do
+    uint32 = CrystalClick::BinaryDataType.primitive("UInt32")
+    batch = CrystalClick::CompactJsonColumnarBatch.from_layout(
+      ["metric"],
+      [] of String,
+      {"metric" => uint32} of String => CrystalClick::BinaryDataType,
+      2,
+      4_u64,
+    )
+    batch.begin_mark!(0, "writer", "/writer", 0, 0_u64, 0_u64, 0_u64, 2_u64)
+    values = [0_u32, 0xdead_beef_u32]
+    values.each_with_index do |value, row|
+      batch.append_column_cell!(
+        batch.column_for("metric").not_nil!,
+        row,
+        CrystalClick::CompactJsonColumnarCell.uint32(value),
+      )
+    end
+
+    column = batch.column_for("metric").not_nil!
+    values.each_with_index do |expected, row|
+      column.with_cell_at(row) do |cell|
+        cell.type.should eq(uint32)
+        cell.uint32_value?.should eq(expected)
+        cell.is_null?.should be_false
+        cell.owned_value?.should be_nil
+      end.should be_true
+
+      materialized = column.value_at(row).not_nil!
+      materialized.type.should eq(uint32)
+      materialized.byte_size.should eq(sizeof(UInt32))
+      decoded = 0_u32
+      sizeof(UInt32).times { |index| decoded |= materialized.byte_at(index).to_u32 << (index * 8) }
+      decoded.should eq(expected)
+    end
+
+    writer = CrystalClick::CompactJsonColumnarRowBinaryWriter.new
+    actual = IO::Memory.new
+    expected = IO::Memory.new
+    values.each_with_index do |value, row|
+      writer.write_row(actual, row.to_u64, batch, row)
+      json = IO::Memory.new
+      JSON.build(json) { |builder| builder.object { builder.field("metric") { builder.number(value) } } }
+      expected.write(cjrwb_reference_frame(row.to_u64, json.to_slice))
+    end
+    actual.to_slice.should eq(expected.to_slice)
+
+    snapshot = batch.snapshot
+    GC.collect
+    copied = snapshot.column_for("metric").not_nil!
+    values.each_with_index do |expected, row|
+      copied.with_cell_at(row) do |cell|
+        cell.uint32_value?.should be_nil
+        owned = cell.owned_value?.not_nil!
+        owned.type.should eq(uint32)
+        decoded = 0_u32
+        sizeof(UInt32).times { |index| decoded |= owned.byte_at(index).to_u32 << (index * 8) }
+        decoded.should eq(expected)
+      end.should be_true
+    end
+  end
+
   it "writes exact borrowed bytes and scalar fallbacks, omitting absence but retaining explicit null" do
     payload = Bytes.new(256) { |index| index.to_u8 }
     batch, mutable_nulls = cjrwb_batch(payload)

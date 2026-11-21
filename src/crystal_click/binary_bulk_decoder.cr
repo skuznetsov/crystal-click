@@ -59,6 +59,51 @@ module CrystalClick
       nil
     end
 
+    # Decode one exact UInt32 root into caller-owned native storage.
+    # Compact JSON typed columns use this form to publish inline scalar cells.
+    def self.decode_uint32_into(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      budget : BinaryCodecBudget,
+      destination : Slice(UInt32),
+      first_mark : Int = 0,
+      mark_count : Int = 1,
+      profile : BinaryBulkProfile = BinaryBulkProfile.single_stream,
+    ) : Nil
+      unless uint32_type?(type)
+        raise ArgumentError.new("direct UInt32 decode requires the exact ordinary UInt32 type")
+      end
+      unless streams.mark_count == 1 && rows_per_mark.size == 1 && first_mark == 0 && mark_count == 1
+        raise ArgumentError.new("direct UInt32 decode requires exactly one complete mark")
+      end
+      selected_rows = rows_per_mark[0]
+      if selected_rows > Int32::MAX.to_u64 || destination.size.to_u64 != selected_rows
+        raise ArgumentError.new("direct UInt32 destination must exactly match the selected row count")
+      end
+
+      decode_internal(
+        type,
+        streams,
+        rows_per_mark,
+        budget,
+        first_mark,
+        mark_count,
+        profile,
+        nil,
+        nil,
+        1,
+        nil,
+        BinaryValue,
+        nil,
+        nil,
+        false,
+        nil,
+        uint32_target: destination,
+      )
+      nil
+    end
+
     def self.decode(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
@@ -200,6 +245,7 @@ module CrystalClick
       string_slice_target : Slice(Bytes)? = nil,
       reuse_bool_values : Bool = false,
       path_comparison_rows : Array(T)? = nil,
+      uint32_target : Slice(UInt32)? = nil,
     ) : Array(Array(T)) forall T
       if type.geometry_storage_variant?
         raise UnsupportedFormatError.new("Geometry's fixed-order storage Variant cannot be decoded independently")
@@ -248,6 +294,9 @@ module CrystalClick
       selected_first, selected_count = validate_selection(first_mark, mark_count, real_marks)
       if nullable_uint32_target && !(real_marks == 1 && selected_first == 0 && selected_count == 1)
         raise ArgumentError.new("direct Nullable(UInt32) decode requires exactly one complete mark")
+      end
+      if uint32_target && !(real_marks == 1 && selected_first == 0 && selected_count == 1)
+        raise ArgumentError.new("direct UInt32 decode requires exactly one complete mark")
       end
 
       traversal = BinaryCodecContext.new(budget.limits, nil, false, budget, false, false)
@@ -405,6 +454,19 @@ module CrystalClick
           result << ([] of T)
           next
         end
+        if target = uint32_target
+          unless T == BinaryValue && uint32_type?(type) && nullable_uint32_target.nil? &&
+                 string_slice_target.nil? && dynamic_plan.nil? && json_object_reader.nil? && json_leaf_key.nil?
+            raise ArgumentError.new("direct UInt32 target does not match its decoder type")
+          end
+          unless target.size == root_count
+            raise ArgumentError.new("direct UInt32 target does not match its decoded row count")
+          end
+          decode_uint32_mark!(root_count, contexts, traversal, target)
+          contexts.each_value(&.ensure_consumed)
+          result << ([] of T)
+          next
+        end
         if target = string_slice_target
           unless T == BinaryValue && type.tag == BinaryDataType::TAG_STRING && type.child_count == 0 &&
                  nullable_uint32_target.nil? && dynamic_plan.nil? && json_object_reader.nil? && json_leaf_key.nil?
@@ -502,6 +564,29 @@ module CrystalClick
     private def self.nullable_uint32_type?(type : BinaryDataType) : Bool
       type.tag == BinaryDataType::TAG_NULLABLE && type.child_count == 1 &&
         type.child_at(0).tag == BinaryDataType::TAG_UINT32 && type.child_at(0).child_count == 0
+    end
+
+    private def self.uint32_type?(type : BinaryDataType) : Bool
+      type.tag == BinaryDataType::TAG_UINT32 && type.child_count == 0
+    end
+
+    private def self.decode_uint32_mark!(
+      root_count : Int32,
+      contexts : Hash(String, BinaryCodecContext),
+      traversal : BinaryCodecContext,
+      destination : Slice(UInt32),
+    ) : Nil
+      data = context_for_path_role(contexts, "root", ".data", nil, traversal.budget, nil)
+      root_count.times do |row|
+        traversal.visit_node(1)
+        raw = data.read_slice(sizeof(UInt32).to_u64)
+        value = 0_u32
+        sizeof(UInt32).times do |index|
+          value |= raw[index].to_u32 << (index * 8)
+        end
+        destination[row] = value
+      end
+      nil
     end
 
     private def self.decode_nullable_uint32_mark!(

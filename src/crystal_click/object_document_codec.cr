@@ -1066,6 +1066,40 @@ module CrystalClick
             next
           end
           if target = columnar
+            if type.tag == BinaryDataType::TAG_UINT32 && type.child_count == 0
+              output = target[:output]
+              column = output.column_for(path) ||
+                       raise CorruptPartError.new("typed Compact JSON UInt32 path is outside the sealed columnar roster")
+              uint32_count = rows_per_mark[selected_first]
+              if uint32_count > Int32::MAX.to_u64
+                corrupt!("typed Compact JSON UInt32 row count exceeds its supported destination domain")
+              end
+              lane_workspace = compact_uint32_lane_workspace_bytes(uint32_count)
+              live_rows_workspace = ordinary_columnar_shell_workspace_bytes(typed_rows, dynamic_rows)
+              live_uint32_workspace = checked_add(live_rows_workspace, lane_workspace, false)
+              output.validate_workspace!(live_uint32_workspace)
+              uint32_values = Slice(UInt32).new(uint32_count.to_i)
+              BinaryBulkDecoder.decode_uint32_into(
+                type,
+                streams.typed_for(path),
+                rows_per_mark,
+                budget,
+                uint32_values,
+                first_mark: selected_first,
+                mark_count: selected_count,
+                profile: profile,
+              )
+              budget.charge_elements(uint32_count)
+              uint32_values.each_with_index do |value, row_index|
+                output.append_column_cell!(
+                  column,
+                  row_index,
+                  CompactJsonColumnarCell.uint32(value),
+                  live_uint32_workspace,
+                )
+              end
+              next
+            end
             if type.tag == BinaryDataType::TAG_STRING && type.child_count == 0
               output = target[:output]
               column = output.column_for(path) ||
@@ -1355,6 +1389,10 @@ module CrystalClick
 
     private def self.compact_string_lane_workspace_bytes(row_count : UInt64) : UInt64
       checked_multiply(row_count, sizeof(Bytes).to_u64, false)
+    end
+
+    private def self.compact_uint32_lane_workspace_bytes(row_count : UInt64) : UInt64
+      checked_multiply(row_count, sizeof(UInt32).to_u64, false)
     end
 
     private def self.assemble_row_document(

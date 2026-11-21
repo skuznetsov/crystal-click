@@ -2612,6 +2612,107 @@ The timed report SHA-256 is
 The candidate probe SHA-256 is
 `2486998ad0c78a719e954344049311547bd8455f6d36f12eb8fe5f41877843d7`.
 
+#### Worker scaling after Copy-based reads
+
+The Copy-based baseline is `ce89601`. A new stock repeat on the same
+part gave four workers a modest lead. The diagnostic below used the
+same Crystal 1.22.3 Release build flags and Boehm allocator, with phase
+timers in a disposable copy of the filter probe.
+Every scan matched the filtered RowBinary and source offsets.
+
+| Phase | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Prepare selection and JSON plan | 3.39 / 4.74 | 3.24 / 4.55 |
+| Dispatch jobs | 0.003 / 0.008 | 0.010 / 0.014 |
+| Wait for last worker result | 4.10 / 5.50 | 3.49 / 4.26 |
+| Recheck source before delivery | 0.94 / 1.44 | 0.96 / 2.13 |
+| Scan and serialize | 10.62 / 13.17 | 9.94 / 12.26 |
+
+At four workers the median sum of the four decode windows was about
+13.2 ms, with a 3.45 ms slowest worker window. At one worker the serial
+decode window was 4.04 ms. These are elapsed thread intervals. The
+coordinator allocated about 5.96 MiB in preparation and Boehm recorded
+another 4.73 MiB while the workers decoded. The probe's transport mutex
+switch gave mixed p50 and p95 results. The one-worker control, where
+the switch has no effect on the transport, also varied across runs.
+
+A separate four-worker stack sample found `BinaryBulkDecoder` creating
+`BinaryValue` objects on all decode workers while Boehm refill calls
+waited on the allocator mutex. Symbolized call sites include the typed
+`tenant_id UInt32` decode and the Dynamic decode. The fraction of the
+previous regression attributable to this contention remains open. The
+serial plan preparation and delivery rechecks also limit the available
+speedup.
+
+The typed `UInt32` lane now decodes directly into a native slice and
+publishes inline cells. The decoder accounts for every source row and
+checks the complete stream extent before delivery. RowBinary consumes
+the inline value directly. Public value access and snapshots still
+materialize an owned `BinaryValue`.
+
+The comparison uses the same `id % 4 = 0` predicate, ordered RowBinary
+query, and [timing boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+above. Crystal runs in `--release -Dpreview_mt -Dexecution_context` with
+Boehm enabled. ClickHouse uses `checksum_on_read=1`, a 2,048-row block
+size, concurrent-read thresholds of zero, and a minimum read task of
+one mark. Query, condition, and uncompressed caches and read-in-order
+optimizations are disabled. Each timed server query logs its actual
+reader count. The log join runs after timing. Every logged query must
+read 8,192 rows across four marks and decompress 12 blocks totaling
+1,262,054 bytes. Every Crystal scan also checks the mark assignments
+and physical row offsets. Both engines produce the exact 482,839-byte
+RowBinary result.
+
+Each campaign rotated the three engines through all six orders, with
+192 timed samples per engine at each worker setting. At four requested
+readers, the engine can finish all four marks using fewer distinct
+threads. The exact-four row retains each complete timing triple whose
+ClickHouse sample used four physical readers.
+
+| Campaign and readers | Samples per engine | Stock p50 / p95, ms | Inline UInt32 p50 / p95, ms | ClickHouse p50 / p95, ms | Inline / ClickHouse |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First, 1 | 192 | 12.792 / 36.512 | 12.772 / 33.636 | 9.669 / 30.004 | 1.32 / 1.12 |
+| First, 4 requested | 192 | 14.196 / 30.068 | 12.225 / 31.855 | 9.741 / 22.331 | 1.26 / 1.43 |
+| First, 4 physical | 133 | 13.475 / 28.775 | 11.484 / 31.408 | 9.067 / 18.424 | 1.27 / 1.70 |
+| Repeat, 1 | 192 | 10.103 / 16.814 | 9.819 / 16.500 | 7.603 / 11.800 | 1.29 / 1.40 |
+| Repeat, 4 requested | 192 | 9.728 / 14.684 | 8.391 / 11.333 | 7.261 / 9.688 | 1.16 / 1.17 |
+| Repeat, 4 physical | 179 | 9.727 / 14.091 | 8.335 / 11.829 | 7.232 / 9.688 | 1.15 / 1.22 |
+
+At four workers, combined p50 improved by 13.9% in the first campaign
+and 13.7% in the repeat. The median improved in all eight passes. The
+pooled combined p95 rose 5.9% in the first campaign and fell 22.8% in
+the repeat. Six of the eight passes had a lower p95. Four-worker read
+p50 / p95 fell from 11.847 / 26.666 to 9.759 / 25.239 ms in the first
+campaign, and from 7.876 / 13.076 to 6.679 / 9.375 ms in the repeat.
+The one-minute host load was 23.31–32.75 and 16.23–18.55, respectively.
+On the repeat, moving from one to four Crystal workers gave 1.17× at
+p50 and 1.46× at p95 for scan and serialization.
+
+Read allocations fell in all 768 stock/candidate pairs. At four
+workers the median went from about 10.77 to 9.36 MiB in both campaigns.
+Boehm recorded one collection at p50 and two at p95 in both
+four-worker builds. That counter covers the read before serialization.
+The p95 of the combined output path remains sensitive to the run.
+
+The Release fixture suite passed 192 examples. At each worker count
+the candidate rejected mutations in the key and required JSON frames,
+returned exact RowBinary in lazy mode with a mutated Data-only frame,
+and rejected that frame in strict mode. Strict mode also rejected a
+valid-checksum Copy/Data disagreement with zero callbacks. Positive
+strict masked runs matched the RowBinary and source offsets.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Phase timing report | `28d685a3aae542633d89a6f8f0e4be9e37b4b8c5f0bc5e34afed56353b9a5f48` |
+| Four-worker stack sample | `7e57555c8e1e35e067e73d1fe41bbb35c29cef459027231b4a0262d56541f9e8` |
+| Stock probe | `9cce69c8a8a4f5508930c60b0b975d8ca4e438419c8b723f5c3aebe468a6b460` |
+| Inline UInt32 probe | `36d20451e8ab783679b6b5f5331219010a6139f7caf8a773306f73c5eb08b627` |
+| ClickHouse 26.11.1.2919 | `f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514` |
+| First timing report | `73509e57d0dff9cab5ad2ad5094d01cecce5647282fe6d63b1137a2ad9557811` |
+| Repeat timing report | `f694ff2c620c34b2889396fb56e39dee08c3c7c7e528c37bb02ee7fe130410f1` |
+| Mutation controls | `68ad44480b76ab1bb8dbbc0a6dae1068afab1604cdb31954a1688182af404de4` |
+| Strict masked controls | `73f63bd9f32951400515ed5febafb27f8c306a470849b6dc8269d1946d790e50` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical
