@@ -257,13 +257,20 @@ module CrystalClick
       budget.ensure_future_elements(expected_parent_rows.size.to_u64)
       budget.ensure_future_nodes(total_chunks)
 
+      single_chunk = total_chunks == 1_u64
       result = Array(Array(ObjectSharedCopyStreams)).new(expected_parent_rows.size)
       extents.each do |parent_extents|
         parent_streams = Array(ObjectSharedCopyStreams).new(parent_extents.size)
         parent_extents.each do |extent|
-          sizes = lane_slice(sizes_reader, extent.sizes_start, extent.sizes_size)
-          indexes = lane_slice(indexes_reader, extent.indexes_start, extent.indexes_size)
-          values = lane_slice(values_reader, extent.values_start, extent.values_size)
+          sizes = inline_copy_lane_slice(
+            sizes_reader, extent.sizes_start, extent.sizes_size, single_chunk,
+          )
+          indexes = inline_copy_lane_slice(
+            indexes_reader, extent.indexes_start, extent.indexes_size, single_chunk,
+          )
+          values = inline_copy_lane_slice(
+            values_reader, extent.values_start, extent.values_size, single_chunk,
+          )
           parent_streams << ObjectSharedCopyStreams.take_detached(sizes, indexes, values)
           budget.charge_node
         end
@@ -733,6 +740,22 @@ module CrystalClick
         raise CorruptPartError.new("Object shared Copy chunk slice is outside its lane")
       end
       reader.borrowed_bytes_for_decode[start, size].dup
+    end
+
+    private def self.inline_copy_lane_slice(
+      reader : ObjectSharedPhysicalLaneReader,
+      start : Int32,
+      size : Int32,
+      single_chunk : Bool,
+    ) : Bytes
+      if single_chunk && start == 0 && size > 0 && size == reader.byte_size
+        # The inline role reader materialized this detached lane from its
+        # callback view. A sole full-lane chunk can retain it directly; partial
+        # chunks keep private copies so they cannot overlap each other.
+        reader.borrowed_bytes_for_decode
+      else
+        lane_slice(reader, start, size)
+      end
     end
 
     private def self.read_u64_le(

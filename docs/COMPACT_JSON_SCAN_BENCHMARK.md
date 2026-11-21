@@ -2834,6 +2834,109 @@ the native regular and overflow read checks.
 | Key and strict Copy/Data controls | `c3ca8b3301c3d7c076c0ba0555f33f90b8dd1a98fca670db46f4d40724783827` |
 | JSON and Data-only frame controls | `84e5c586af3acde70546246c9bce6323aa88a3f23c0134a95fa4fa69225402cb` |
 
+### SharedData Copy ownership and Boehm pauses
+
+The `a63e641` baseline materialized each authenticated inline Copy role in a
+detached buffer, then copied each checked chunk extent into its final owner.
+The reader now lets a sole chunk retain a detached allocation when its extent
+covers the entire nonempty role. Partial extents and multi-chunk layouts keep
+independent chunk buffers. Extent validation and decode budget charges still
+cover the same logical work.
+
+Each of the four marks in the pinned overflow part has one chunk. Its three
+Copy roles occupy 16,384 bytes for sizes, 6,144 for indexes, and 79,872 for
+values. Retaining the three buffers removes 409,600 bytes of copying per scan.
+The chunk owner's `Slice` keeps each detached GC allocation live after the
+local lane reader goes away.
+
+Boehm 8.2.12 collection callbacks recorded collector events and thread IDs
+in a preallocated native buffer. A separate instrumented Release build
+recorded the Copy layout, role materialization, extent scan, chunk snapshot,
+and per-worker Copy decode intervals. The pause window uses
+`GC_EVENT_PRE_STOP_WORLD` through `GC_EVENT_POST_START_WORLD`. Scans ran the
+masked `id % 4 = 0` path with normal collections enabled and verified the
+ordered RowBinary output and physical row offsets.
+
+In the baseline trace, with 48 timed scans per worker count, zero one-worker
+scans overlapped a pause in Copy layout preparation. At four workers, 22 scans
+overlapped. Across those 22 scans the median pause overlap summed across
+marks was 0.805 ms. Copy layout p50 was 1.122 ms with overlap and 0.130 ms
+without overlap. The preparation thread completed 24 collections inside
+role materialization and 11 inside chunk snapshots. The later worker Copy
+decode spans overlapped a pause in one of the 48 four-worker scans.
+
+The paired diagnostic re-ran the baseline and the updated reader, with
+48 timed scans per build and worker count. The table sums each phase across
+the four marks before computing percentiles. The snapshot interval includes
+construction of the chunk owner.
+
+| Workers | Copy layout p50 / p95, ms before → after | Chunk snapshots p50 / p95, ms before → after | Collections inside role materialization | Collections inside chunk snapshots |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.134 / 0.179 → 0.116 / 0.154 | 0.0164 / 0.0307 → 0.0006 / 0.0008 | 0 → 1 | 0 → 0 |
+| 4 | 0.155 / 1.312 → 0.327 / 0.971 | 0.0191 / 0.6736 → 0.0006 / 0.0010 | 13 → 24 | 14 → 0 |
+
+Four-worker Copy layout pauses overlapped 19 of 48 scans before the change
+and 24 after. All 24 candidate overlaps occurred during role materialization.
+The initial snapshot keeps the prepared chunks independent of mutable callback
+buffers. Across the whole four-worker read interval, the instrumented runs
+recorded 93 → 127 collections. The eliminated snapshot allocations reduced
+Copy layout p95 in the trace while collections continued elsewhere.
+
+The stock builds used Crystal 1.22.3 in Release with `-Dpreview_mt`,
+`-Dexecution_context`, and Boehm 8.2.12 on an Apple M2 Max. ClickHouse
+26.11.1.2919 used the same [SQL and output timing boundaries](#filtered-rowbinary-comparison-with-clickhouse-server)
+with `checksum_on_read=1` and query, query-condition, uncompressed, and
+deserialization-prefix caches disabled. All three arms used byte-identical
+copies of the 13 part files and selected marks 0–3. Each scan checked the
+2,048 ordered rows and 482,839 bytes of RowBinary. Each Crystal scan also
+checked the original row offsets. Query and thread logs confirmed 8,192
+source rows, four marks, 12 compressed blocks and 1,262,054 uncompressed
+bytes per server query.
+
+Each campaign ran four passes of eight blocks with two warmup triples and
+six timed triples per block. Within a triple the three arms ran sequentially,
+and each block used all six timing orders. Both Crystal readers started
+fresh for each block and retained their workers and arenas across its eight
+scans, within the default consumptive transport budget. The table uses the
+median and nearest-rank p95. The rows for four physical readers use matching
+triples where the server's thread log showed four positive readers, one mark
+each.
+
+| Campaign | Readers | Timed triples | Baseline p50 / p95, ms | Full-lane reuse p50 / p95, ms | ClickHouse p50 / p95, ms | Reuse / ClickHouse p50 / p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 10.051 / 18.224 | 10.432 / 19.349 | 8.702 / 14.046 | 1.20 / 1.38 |
+| First | 4 requested | 192 | 9.535 / 18.235 | 9.430 / 18.672 | 8.510 / 11.231 | 1.11 / 1.66 |
+| First | 4 physical | 158 | 9.377 / 18.202 | 9.096 / 17.222 | 8.320 / 11.068 | 1.09 / 1.56 |
+| Repeat | 1 | 192 | 8.854 / 12.123 | 9.096 / 12.480 | 7.777 / 9.468 | 1.17 / 1.32 |
+| Repeat | 4 requested | 192 | 8.576 / 16.009 | 8.456 / 15.162 | 7.767 / 11.274 | 1.09 / 1.34 |
+| Repeat | 4 physical | 174 | 8.488 / 13.281 | 8.340 / 15.832 | 7.714 / 10.728 | 1.08 / 1.48 |
+
+Median Boehm allocations in the stock read interval fell by about 400 KiB
+at both worker counts in both campaigns. Allocation sampling ends before
+RowBinary serialization. Four physical readers gained 3.0% and 1.7% at p50.
+Their p95 fell 5.4% in the first campaign and rose 19.2% in the repeat.
+The one-worker p50 rose 3.8% and 2.7%, and p95 rose 6.2% and 3.0%.
+The one-minute host load ranged from 19.70 to 21.77 in the first campaign
+and 18.92 to 21.06 in the repeat.
+
+The grouped [Release checks](#filter-first-advanced-root-json-scan)
+passed 143 examples with both native fixture roots enabled. At one and
+four workers, the candidate rejected post-admission mutations in the key
+and required JSON frames. A mutation in the omitted Data-only frame left
+lazy RowBinary and source offsets exact and failed checksum validation in
+strict mode. Strict mode also rejected a valid-checksum Copy/Data mismatch
+before delivery. The positive strict controls matched RowBinary and offsets.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Baseline-only diagnostic samples | `894e364581bcc40f3322235a849b8b6ccc72a40ee50c7eb5e703ab8e2a91b2d7` |
+| Paired diagnostic samples | `7649ad16726e13fa09a1a470aced453b85337e7442496c827560e2bff6e0e943` |
+| Paired four-worker baseline events | `4ba9104445a1e8d8935493dbb0f41e109b4aae6c04cd958713350fc5dcd647ad` |
+| Paired four-worker reuse events | `e5d42ad502b231c2cd9321fd0ac2c6fefc3fa39ae654a748b15011fbf6c521d6` |
+| First stock campaign and server log witnesses | `be8d2efb435bc921ac4b11fca45ec02cf1c36486ba5779ae4a6ad7c3e35aab26` |
+| Repeat stock campaign and server log witnesses | `d42ddd3bbe4eb5b4391cec1c7c9442900d16006778ed792ea3ac3f3be6357ad9` |
+| Checksum, Copy/Data, and strict RowBinary controls | `72be4ee2467182b80bdb994fcacce7746f9fc583e6235944925a225d7f601286` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical
