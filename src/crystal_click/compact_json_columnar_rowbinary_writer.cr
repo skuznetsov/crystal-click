@@ -4,7 +4,7 @@ module CrystalClick
   # Writes one flat JSON row from the admitted columns in a columnar batch.
   # Sparse missing cells are omitted, active Nullable(UInt32) lanes retain
   # explicit nulls, and borrowed Strings are consumed before this call returns.
-  # Supported leaves are borrowed String, inline UInt32, and Bool cells, plus
+  # Supported leaves are borrowed String, inline UInt32, Int64, and Bool cells, plus
   # owned UInt32, UInt64, Int64, String, Bool, NULL, Nullable, and Dynamic
   # scalar values.
   # This reusable writer is caller-owned and must not be shared concurrently.
@@ -69,6 +69,8 @@ module CrystalClick
         @json.string { |escaped| escaped.write(bytes) }
       else
         if value = cell.uint32_value?
+          @json.number(value)
+        elsif value = cell.int64_value?
           @json.number(value)
         else
           case bool_value = cell.bool_value?

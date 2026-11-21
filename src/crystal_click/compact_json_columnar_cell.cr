@@ -6,11 +6,12 @@ module CrystalClick
   struct CompactJsonColumnarCell
     STRING_TYPE = BinaryDataType.primitive("String")
     BOOL_TYPE   = BinaryDataType.primitive("Bool")
+    INT64_TYPE  = BinaryDataType.primitive("Int64")
     UINT32_TYPE = BinaryDataType.primitive("UInt32")
 
-    @value : BinaryValue | Bytes | Bool | UInt32
+    @value : BinaryValue | Bytes | Bool | Int64 | UInt32
 
-    private def initialize(@value : BinaryValue | Bytes | Bool | UInt32)
+    private def initialize(@value : BinaryValue | Bytes | Bool | Int64 | UInt32)
     end
 
     def self.owned(value : BinaryValue) : CompactJsonColumnarCell
@@ -30,6 +31,11 @@ module CrystalClick
       new(value)
     end
 
+    # Retain a mixed Dynamic Int64 as an inline scalar.
+    def self.int64(value : Int64) : CompactJsonColumnarCell
+      new(value)
+    end
+
     # Store an exact typed UInt32 as an inline scalar representation.
     def self.uint32(value : UInt32) : CompactJsonColumnarCell
       new(value)
@@ -43,6 +49,8 @@ module CrystalClick
         STRING_TYPE
       when Bool
         BOOL_TYPE
+      when Int64
+        INT64_TYPE
       when UInt32
         UINT32_TYPE
       else
@@ -54,7 +62,7 @@ module CrystalClick
       case value = @value
       when BinaryValue
         value.is_null?
-      when Bytes, Bool, UInt32
+      when Bytes, Bool, Int64, UInt32
         false
       else
         raise "invalid Compact JSON column cell representation"
@@ -72,6 +80,8 @@ module CrystalClick
         BinaryValue.string(STRING_TYPE, value)
       when Bool
         BinaryValue.bool(BOOL_TYPE, value)
+      when Int64
+        BinaryValue.int64(value)
       when UInt32
         bytes = Bytes.new(sizeof(UInt32)) do |index|
           ((value >> (index * 8)) & 0xff_u32).to_u8
@@ -100,6 +110,11 @@ module CrystalClick
     # directly. A value of false is distinguished from a non-Bool cell by nil.
     def bool_value? : Bool?
       @value.as?(Bool)
+    end
+
+    # Internal scalar view. Zero is a valid Int64 value.
+    def int64_value? : Int64?
+      @value.as?(Int64)
     end
 
     # Internal scalar view. Nil identifies another cell representation.

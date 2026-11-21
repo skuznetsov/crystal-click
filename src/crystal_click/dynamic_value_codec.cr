@@ -356,15 +356,16 @@ module CrystalClick
     end
 
     # Columnar root Dynamic entry point. Exact one-mark ordinary String paths
-    # may return borrowed lane spans through the target; every other shape
-    # returns its ordinary owned-value rows unchanged.
+    # and the narrow mixed String/Int64 scalar profile may write direct values
+    # through the target; every other shape returns its ordinary owned-value
+    # rows unchanged.
     # :nodoc:
     def self.decode_columnar_child_site_with_budget(
       structure : DynamicStructure,
       streams : DynamicValueStreams,
       grid : StorageOccurrenceGrid,
       budget : BinaryCodecBudget,
-      target : DynamicColumnarStringTarget,
+      target : DynamicColumnarScalarTarget,
       first_mark : Int = 0,
       mark_count : Int? = nil,
       profile : BinaryBulkProfile = BinaryBulkProfile.single_stream,
@@ -410,7 +411,7 @@ module CrystalClick
         BinaryCodecBudget, Array(Array(ObjectDocument)),
       )?,
       columnar_bool_cache : Bool,
-      columnar_string_target : DynamicColumnarStringTarget? = nil,
+      columnar_scalar_target : DynamicColumnarScalarTarget? = nil,
     ) : Tuple(Array(Array(BinaryValue)), UInt64?)
       if budget.writing?
         raise ArgumentError.new("Dynamic value decode requires a reading budget")
@@ -532,7 +533,7 @@ module CrystalClick
         end
       end
       columnar_string_arm = -1
-      if columnar_string_target && real_marks == 1 && selected_first == 0 && selected_count == 1 &&
+      if columnar_scalar_target && real_marks == 1 && selected_first == 0 && selected_count == 1 &&
          selected_marks == 1 && json_object_leaf_plans.empty? &&
          physical_json_object_leaf_loader.nil? && structure.type_count == 1
         string_type = structure.type_at(0)
@@ -543,6 +544,55 @@ module CrystalClick
             columnar_string_arm = candidate_arm
           end
         end
+      end
+      columnar_mixed_string_arm = -1
+      columnar_mixed_int64_arm = -1
+      if columnar_string_arm < 0 && columnar_scalar_target && real_marks == 1 &&
+         selected_first == 0 && selected_count == 1 && selected_marks == 1 &&
+         json_object_leaf_plans.empty? && physical_json_object_leaf_loader.nil? &&
+         structure.type_count == 2
+        first_type = structure.type_at(0)
+        second_type = structure.type_at(1)
+        exact_string_int64_pair = if first_type.tag == BinaryDataType::TAG_STRING && first_type.child_count == 0 &&
+                                     second_type.tag == BinaryDataType::TAG_INT64 && second_type.child_count == 0
+                                    {first_type, second_type}
+                                  elsif second_type.tag == BinaryDataType::TAG_STRING && second_type.child_count == 0 &&
+                                        first_type.tag == BinaryDataType::TAG_INT64 && first_type.child_count == 0
+                                    {second_type, first_type}
+                                  else
+                                    nil
+                                  end
+        if pair = exact_string_int64_pair
+          candidate_string_arm = structure.canonical_index_for(pair[0])
+          candidate_int64_arm = structure.canonical_index_for(pair[1])
+          if streams.arm(variant_names[candidate_string_arm]).mark_count == real_marks &&
+             streams.arm(variant_names[candidate_int64_arm]).mark_count == real_marks &&
+             selected_schedules.all? { |schedule| schedule.arm_count_at(shared_index) == 0_u64 }
+            columnar_mixed_string_arm = candidate_string_arm
+            columnar_mixed_int64_arm = candidate_int64_arm
+          end
+        end
+      end
+
+      columnar_mixed_string_count = 0_u64
+      columnar_mixed_int64_count = 0_u64
+      columnar_mixed_element_count = 0_u64
+      columnar_mixed_workspace_bytes = 0_u64
+      if columnar_mixed_string_arm >= 0
+        schedule = selected_schedules[0]
+        columnar_mixed_string_count = schedule.arm_count_at(columnar_mixed_string_arm)
+        columnar_mixed_int64_count = schedule.arm_count_at(columnar_mixed_int64_arm)
+        if columnar_mixed_string_count > Int32::MAX.to_u64 ||
+           columnar_mixed_int64_count > Int32::MAX.to_u64
+          corrupt!("mixed Dynamic scalar arm count exceeds its supported destination domain")
+        end
+        columnar_mixed_element_count = columnar_mixed_string_count + columnar_mixed_int64_count
+        budget.ensure_future_elements(columnar_mixed_element_count)
+        target = columnar_scalar_target || corrupt!("mixed Dynamic scalar lanes have no output target")
+        columnar_mixed_workspace_bytes = target.preflight_mixed(
+          columnar_mixed_string_count,
+          columnar_mixed_int64_count,
+        )
       end
 
       # The generic arm decoder expects one count per physical mark. For
@@ -555,6 +605,7 @@ module CrystalClick
       decoded_arms = Array(Array(Array(BinaryValue))).new(variant_count)
       columnar_string_slices = nil.as(Slice(Bytes)?)
       columnar_string_rows = nil.as(Slice(Int32)?)
+      columnar_mixed_int64_values = nil.as(Slice(Int64)?)
       shared_string = BinaryDataType.primitive("String")
       variant_names.each_with_index do |name, arm_index|
         type = if arm_index == shared_index
@@ -606,7 +657,7 @@ module CrystalClick
                      )
                      slice_rows(all_arm_rows, selected_first, selected_count, budget)
                    elsif arm_index == columnar_string_arm
-                     target = columnar_string_target || corrupt!("columnar Dynamic String arm has no output target")
+                     target = columnar_scalar_target || corrupt!("columnar Dynamic String arm has no output target")
                      rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
                      string_count = rows_per_mark[selected_first]
                      if string_count > Int32::MAX.to_u64
@@ -627,6 +678,44 @@ module CrystalClick
                      )
                      columnar_string_slices = string_slices
                      columnar_string_rows = string_rows
+                     Array(Array(BinaryValue)).new(selected_marks) { [] of BinaryValue }
+                   elsif columnar_mixed_string_arm >= 0 && arm_index == columnar_mixed_string_arm
+                     rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
+                     string_count = rows_per_mark[selected_first]
+                     if string_count != columnar_mixed_string_count
+                       corrupt!("mixed Dynamic String lane count differs from its discriminator schedule")
+                     end
+                     string_slices = Slice(Bytes).new(string_count.to_i) { Bytes.empty }
+                     BinaryBulkDecoder.decode_compact_columnar_string_slices(
+                       type,
+                       streams.arm(name),
+                       rows_per_mark,
+                       budget,
+                       string_slices,
+                       first_mark: selected_first,
+                       mark_count: selected_count,
+                       profile: profile,
+                     )
+                     columnar_string_slices = string_slices
+                     Array(Array(BinaryValue)).new(selected_marks) { [] of BinaryValue }
+                   elsif columnar_mixed_int64_arm >= 0 && arm_index == columnar_mixed_int64_arm
+                     rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
+                     int64_count = rows_per_mark[selected_first]
+                     if int64_count != columnar_mixed_int64_count
+                       corrupt!("mixed Dynamic Int64 lane count differs from its discriminator schedule")
+                     end
+                     int64_values = Slice(Int64).new(int64_count.to_i)
+                     BinaryBulkDecoder.decode_compact_columnar_int64_values(
+                       type,
+                       streams.arm(name),
+                       rows_per_mark,
+                       budget,
+                       int64_values,
+                       first_mark: selected_first,
+                       mark_count: selected_count,
+                       profile: profile,
+                     )
+                     columnar_mixed_int64_values = int64_values
                      Array(Array(BinaryValue)).new(selected_marks) { [] of BinaryValue }
                    else
                      rows_per_mark = arm_rows_per_mark(selected_schedules, arm_index, real_marks, budget)
@@ -699,8 +788,11 @@ module CrystalClick
       budget.ensure_future_elements(selected_marks.to_u64 + total_rows)
       budget.visit_node(1)
 
-      result = Array(Array(BinaryValue)).new(columnar_string_arm >= 0 ? 0 : selected_marks)
+      direct_columnar = columnar_string_arm >= 0 || columnar_mixed_string_arm >= 0
+      result = Array(Array(BinaryValue)).new(direct_columnar ? 0 : selected_marks)
       next_columnar_string_rank = 0
+      next_mixed_string_rank = 0
+      next_mixed_int64_rank = 0
       selected_schedules.each_with_index do |schedule, selected_index|
         row_count = schedule.row_count
         if schedule.rank_count != row_count
@@ -711,16 +803,12 @@ module CrystalClick
         end
         budget.charge_node
         budget.charge_elements(1_u64)
-        mark_values = if columnar_string_arm < 0
-                        Array(BinaryValue).new(row_count)
-                      else
-                        [] of BinaryValue
-                      end
+        mark_values = direct_columnar ? [] of BinaryValue : Array(BinaryValue).new(row_count)
         row_count.times do |row_index|
           budget.charge_node
           tag = schedule.tag_at(row_index)
           if tag == NULL_TAG
-            mark_values << BinaryValue.null if columnar_string_arm < 0
+            mark_values << BinaryValue.null unless direct_columnar
             next
           end
           arm_index = tag.to_i32
@@ -742,6 +830,28 @@ module CrystalClick
             end
             source_rows[rank] = row_index
             next_columnar_string_rank += 1
+          elsif columnar_mixed_string_arm >= 0
+            if arm_index == columnar_mixed_string_arm
+              slices = columnar_string_slices || corrupt!("mixed Dynamic String lane is missing")
+              if rank < 0 || rank >= slices.size
+                corrupt!("Dynamic row rank is outside its mixed String arm mark")
+              end
+              unless rank == next_mixed_string_rank
+                corrupt!("mixed Dynamic String arm ranks are not in source-row order")
+              end
+              next_mixed_string_rank += 1
+            elsif arm_index == columnar_mixed_int64_arm
+              values = columnar_mixed_int64_values || corrupt!("mixed Dynamic Int64 lane is missing")
+              if rank < 0 || rank >= values.size
+                corrupt!("Dynamic row rank is outside its mixed Int64 arm mark")
+              end
+              unless rank == next_mixed_int64_rank
+                corrupt!("mixed Dynamic Int64 arm ranks are not in source-row order")
+              end
+              next_mixed_int64_rank += 1
+            else
+              corrupt!("mixed Dynamic scalar schedule selected an unsupported arm")
+            end
           else
             lane = decoded_arms[arm_index][selected_index]
             if rank < 0 || rank >= lane.size
@@ -751,7 +861,7 @@ module CrystalClick
           end
         end
         budget.charge_elements(row_count.to_u64)
-        result << mark_values if columnar_string_arm < 0
+        result << mark_values unless direct_columnar
       end
       if columnar_string_arm >= 0
         slices = columnar_string_slices || corrupt!("columnar Dynamic String lane is missing")
@@ -760,9 +870,36 @@ module CrystalClick
           corrupt!("Dynamic String arm rank count disagrees with its selected lane")
         end
         budget.ensure_future_elements(slices.size.to_u64)
-        target = columnar_string_target || corrupt!("columnar Dynamic String arm has no output target")
+        target = columnar_scalar_target || corrupt!("columnar Dynamic String arm has no output target")
         target.emit(slices, source_rows)
         {result, slices.size.to_u64}
+      elsif columnar_mixed_string_arm >= 0
+        string_slices = columnar_string_slices || corrupt!("mixed Dynamic String lane is missing")
+        int64_values = columnar_mixed_int64_values || corrupt!("mixed Dynamic Int64 lane is missing")
+        unless next_mixed_string_rank == string_slices.size && next_mixed_int64_rank == int64_values.size
+          corrupt!("mixed Dynamic arm rank counts disagree with their selected lanes")
+        end
+        direct_target = columnar_scalar_target || corrupt!("mixed Dynamic scalar lanes have no output target")
+        selected_schedules.each do |schedule|
+          string_rank = 0
+          int64_rank = 0
+          schedule.row_count.times do |row_index|
+            tag = schedule.tag_at(row_index)
+            next if tag == NULL_TAG
+            arm_index = tag.to_i32
+            if arm_index == columnar_mixed_string_arm
+              direct_target.emit_string(row_index, string_slices[string_rank], columnar_mixed_workspace_bytes)
+              string_rank += 1
+            elsif arm_index == columnar_mixed_int64_arm
+              direct_target.emit_int64(row_index, int64_values[int64_rank], columnar_mixed_workspace_bytes)
+              int64_rank += 1
+            end
+          end
+          unless string_rank == string_slices.size && int64_rank == int64_values.size
+            corrupt!("mixed Dynamic emission ranks disagree with their selected lanes")
+          end
+        end
+        {result, columnar_mixed_element_count}
       else
         {result, nil}
       end

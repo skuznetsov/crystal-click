@@ -548,6 +548,22 @@ private def cjcv_assert_owned_string_snapshot!(
   nil
 end
 
+private def cjcv_assert_inline_int64_cell!(
+  column : CrystalClick::CompactJsonColumnarColumn,
+  row : Int,
+  expected : Int64,
+) : Nil
+  observed = false
+  column.with_cell_at(row) do |cell|
+    cell.type.tag.should eq(CrystalClick::BinaryDataType::TAG_INT64)
+    cell.owned_value?.should be_nil
+    cell.materialize.as_int64.should eq(expected)
+    observed = true
+  end.should be_true
+  observed.should be_true
+  nil
+end
+
 private def cjcv_full_ordinary_string_snapshot(
   part : String,
 ) : CrystalClick::CompactJsonColumnarBatch
@@ -567,13 +583,17 @@ private def cjcv_full_ordinary_string_snapshot(
       ids[row].should eq((101 + source_row).to_u64)
       cjcv_assert_borrowed_string_cell!(title, row, CompactJsonOrdinaryStringBorrowFixture.title_bytes(source_row.to_i32))
       if source_row == 1
-        value = payload.value_at(row).not_nil!
-        value.type.tag.should eq(CrystalClick::BinaryDataType::TAG_INT64)
-        value.as_int64.should eq(-7_i64)
+        cjcv_assert_inline_int64_cell!(payload, row, -7_i64)
+        actual = IO::Memory.new
+        CrystalClick::CompactJsonColumnarRowBinaryWriter.new.write_row(actual, ids[row], batch, row)
+        expected = IO::Memory.new
+        expected.write_bytes(ids[row], IO::ByteFormat::LittleEndian)
+        expected.write(CompactJsonColumnarGuardFixture.expected_rowbinary(
+          CompactJsonOrdinaryStringBorrowFixture.documents[source_row],
+        ))
+        actual.to_slice.to_a.should eq(expected.to_slice.to_a)
       elsif source_row == 0
-        value = payload.value_at(row).not_nil!
-        value.type.tag.should eq(CrystalClick::BinaryDataType::TAG_STRING)
-        value.as_string.to_slice.to_a.should eq(CompactJsonOrdinaryStringBorrowFixture.payload_bytes.to_a)
+        cjcv_assert_borrowed_string_cell!(payload, row, CompactJsonOrdinaryStringBorrowFixture.payload_bytes)
       else
         payload.present_at?(row).should be_false
         payload.value_at(row).should be_nil
@@ -612,9 +632,7 @@ private def cjcv_filtered_ordinary_string_snapshot(
     end
 
     payload = batch.column_for(CompactJsonOrdinaryStringBorrowFixture::DYNAMIC_PATH).not_nil!
-    payload_value = payload.value_at(0).not_nil!
-    payload_value.type.tag.should eq(CrystalClick::BinaryDataType::TAG_STRING)
-    payload_value.as_string.to_slice.to_a.should eq(CompactJsonOrdinaryStringBorrowFixture.payload_bytes.to_a)
+    cjcv_assert_borrowed_string_cell!(payload, 0, CompactJsonOrdinaryStringBorrowFixture.payload_bytes)
     payload.present_at?(1).should be_false
     payload.value_at(1).should be_nil
     snapshot = batch.snapshot
@@ -1310,6 +1328,62 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
+  it "matches recursive Int64 decoding for extremes and rejects incomplete direct lanes" do
+    type = CrystalClick::BinaryDataType.primitive("Int64")
+    input = [
+      CrystalClick::BinaryValue.int64(Int64::MIN),
+      CrystalClick::BinaryValue.int64(-7_i64),
+      CrystalClick::BinaryValue.int64(Int64::MAX),
+    ] of CrystalClick::BinaryValue
+    encoded = CrystalClick::BinaryBulkCodec.encode(type, [input] of Array(CrystalClick::BinaryValue))
+    encoded.roles.should eq(["root.data"])
+
+    recursive_budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+    recursive = CrystalClick::BinaryBulkCodec.decode_with_budget(type, encoded, [3_u64], recursive_budget)
+    recursive_values = recursive.first.map(&.as_int64)
+    recursive_values.should eq([Int64::MIN, -7_i64, Int64::MAX])
+
+    direct_values = Slice(Int64).new(3)
+    direct_budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+    CrystalClick::BinaryBulkDecoder.decode_compact_columnar_int64_values(
+      type,
+      encoded,
+      [3_u64],
+      direct_budget,
+      direct_values,
+    )
+    direct_values.to_a.should eq(recursive_values)
+    direct_budget.node_count.should eq(recursive_budget.node_count)
+    direct_budget.element_count.should eq(recursive_budget.element_count)
+    direct_budget.wire_byte_count.should eq(recursive_budget.wire_byte_count)
+
+    short_lane = Bytes.new(encoded.stream("root.data").bytes.size - 1) do |index|
+      encoded.stream("root.data").bytes[index]
+    end
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::BinaryBulkDecoder.decode_compact_columnar_int64_values(
+        type,
+        cjcv_bulk_stream_variant(encoded, {"root.data" => short_lane} of String => Bytes),
+        [3_u64],
+        CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+        Slice(Int64).new(3),
+      )
+    end
+
+    extended_lane = Bytes.new(encoded.stream("root.data").bytes.size + 1) do |index|
+      index < encoded.stream("root.data").bytes.size ? encoded.stream("root.data").bytes[index] : 0_u8
+    end
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::BinaryBulkDecoder.decode_compact_columnar_int64_values(
+        type,
+        cjcv_bulk_stream_variant(encoded, {"root.data" => extended_lane} of String => Bytes),
+        [3_u64],
+        CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+        Slice(Int64).new(3),
+      )
+    end
+  end
+
   it "matches recursive Nullable(UInt32) decoding while retaining every nested payload byte" do
     type = CompactJsonColumnarGuardFixture.nullable_uint32
     input = [
@@ -1433,7 +1507,7 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
-  it "borrows ordinary String lanes through full and masked scans and detaches snapshots" do
+  it "borrows mixed Dynamic String lanes through full and masked scans and detaches snapshots" do
     parent = File.tempname("compact-json-ordinary-string-borrow-")
     begin
       Dir.mkdir(parent)
@@ -1486,6 +1560,83 @@ describe "Compact shared Advanced root JSON columnar batches" do
     ensure
       FileUtils.rm_rf(parent)
     end
+  end
+
+  it "validates an unselected mixed Dynamic Int64 lane before emitting selected Strings" do
+    string_type = CrystalClick::BinaryDataType.primitive("String")
+    int64_type = CrystalClick::BinaryDataType.primitive("Int64")
+    structure = CrystalClick::DynamicStructure.new(
+      [string_type, int64_type] of CrystalClick::BinaryDataType,
+      CrystalClick::StructureStatistics.new([1_u64, 0_u64, 1_u64] of UInt64, [] of CrystalClick::StructureStatistic),
+    )
+    values = [[
+      CrystalClick::BinaryValue.string(string_type, "selected".to_slice),
+      CrystalClick::BinaryValue.int64(-7_i64),
+      CrystalClick::BinaryValue.null,
+    ] of CrystalClick::BinaryValue]
+    encoded = CrystalClick::DynamicValueCodec.encode(structure, values)
+
+    discriminator = encoded.discriminators
+    discriminator_bytes = discriminator.bytes
+    mode = CrystalClick::DynamicDiscriminatorBodyValidator.read_mode(discriminator)
+    header_bytes = CrystalClick::DynamicDiscriminatorCodec::HEADER_BYTES.to_i
+    discriminator_body = discriminator_bytes[header_bytes, discriminator_bytes.size - header_bytes]
+    layout = CrystalClick::DynamicDiscriminatorBodyValidator.inspect_body(mode, discriminator_body, 3_u64)
+    layout[0].should eq(CrystalClick::DynamicDiscriminatorBodyValidator::COMPACT_ROW_TAGS)
+    CrystalClick::DynamicDiscriminatorBodyValidator.tag_at(discriminator_body, layout, 2).should eq(
+      CrystalClick::DynamicDiscriminatorCodec::NULL_TAG,
+    )
+    int64_arm = structure.canonical_index_for(int64_type).to_u8
+    discriminator_bytes[header_bytes + layout[1] + 2] = int64_arm
+    malformed_discriminator = CrystalClick::DynamicDiscriminatorStream.new(discriminator_bytes, discriminator.marks)
+
+    arms = Hash(String, CrystalClick::BinaryBulkStreams).new
+    structure.canonical_variant_names.each do |name|
+      arms[name] = encoded.arm(name)
+    end
+    malformed = CrystalClick::DynamicValueStreams.new(malformed_discriminator, arms)
+
+    budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+    grid = CrystalClick::StorageOccurrenceGrid.new([3_u64], [3_u64], budget)
+    fallback_types = Hash(String, CrystalClick::BinaryDataType).new
+    batch = CrystalClick::CompactJsonColumnarBatch.from_layout(
+      ["payload"] of String,
+      [] of String,
+      fallback_types,
+      max_rows: 3,
+      max_cells: 3_u64,
+    )
+    batch.begin_selected_mark!(
+      0,
+      "part",
+      "part",
+      0,
+      0_u64,
+      0_u64,
+      0_u64,
+      3_u64,
+      Slice(Int32).new(1) { 0_i32 },
+    )
+    target = CrystalClick::DynamicColumnarScalarTarget.new(
+      batch,
+      batch.column_for("payload").not_nil!,
+      0_u64,
+    )
+
+    # The output mask keeps only source row 0 (String). Source row 2 is also
+    # changed to Int64, so its lane count exceeds the complete encoded data.
+    # Decoding must reject that unselected value before any direct emission.
+    error = expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::DynamicValueCodec.decode_columnar_child_site_with_budget(
+        structure,
+        malformed,
+        grid,
+        budget,
+        target,
+      )
+    end
+    error.message.should eq("binary codec input is too short for declared metadata count")
+    batch.column_for("payload").not_nil!.present_at?(0).should be_false
   end
 
   it "keeps cached Dynamic Bool values inline without exposing shared instances" do

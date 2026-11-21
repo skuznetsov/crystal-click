@@ -3111,6 +3111,147 @@ untraced p50 increase remains unattributed.
 | Callback events and reduction index | `f39e83251196ef0e4c5cbddfed6f0ec110ff42b4e813669b998c21606774ffbc` |
 | System Trace exports and reducer index | `126ba6538bb190359afd955a3930982daf9887898fc15690c70d0f2c2b639eaa` |
 
+### Compact JSON mixed Dynamic scalar lanes
+
+For a complete Compact JSON mark with ordinary `String` and `Int64` arms
+and an empty SharedVariant lane, the columnar decoder borrows read-only
+String spans from the prepared input and stores signed integers inline.
+It consumes both physical lanes through the bulk codec and checks all
+source ranks before emitting cells in row order. The workspace budget
+covers both temporary slices. Public value access and detached snapshots
+materialize owned values. The generic decoder handles the other Dynamic
+layouts, including populated SharedVariant lanes and bound JSON children.
+
+Both Release probes use `-Dpreview_mt`, `-Dexecution_context`, and
+`-Dcompact_json_scan_copy_workspace` with Boehm 8.2.12. The baseline is
+`427f6d6`. The masked scan evaluates `id % 4 = 0` on the four marks of
+the pinned Compact overflow part. Crystal times preparation, reading,
+delivery checks and buffered RowBinary serialization. The ClickHouse
+26.11.1.2919 clock covers SQL execution and buffered RowBinary output.
+The server uses `checksum_on_read=1` and
+`merge_tree_min_read_task_size=1`. [SQL and cache settings](#filtered-rowbinary-comparison-with-clickhouse-server)
+
+The comparison requires four selected marks and twelve compressed blocks in
+`system.query_log`, plus one physical reader of 8,192 rows or four readers of
+2,048 rows each in `system.query_thread_log`. Every timed arm is checked against
+the same 2,048-row, 482,839-byte RowBinary oracle. Both Crystal arms also
+check the original source-row offsets of all four batches.
+
+The Crystal probes use the `spread` predicate and `scan masked` command.
+Each timing block restarts both probes, runs two warmup triples, and measures
+six triples. The order cycles through the six permutations of the three
+arms. A triple enters the matched cohort when its ClickHouse reader count
+and part counters pass the checks above. The p50 is the median and the p95
+uses nearest rank.
+
+| Campaign | Physical readers | Matched triples | Crystal before p50 / p95, ms | Crystal after p50 / p95, ms | ClickHouse p50 / p95, ms | Crystal after / ClickHouse p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 1 | 192 | 11.482 / 23.961 | 10.297 / 27.254 | 9.444 / 25.149 | 1.09 / 1.08 |
+| First | 4 | 176 | 8.767 / 16.370 | 7.088 / 10.433 | 7.449 / 11.209 | 0.95 / 0.93 |
+| Repeat | 1 | 192 | 8.393 / 9.516 | 7.856 / 9.044 | 7.378 / 7.848 | 1.06 / 1.15 |
+| Repeat | 4 | 188 | 8.417 / 10.864 | 6.647 / 8.232 | 7.037 / 7.814 | 0.94 / 1.05 |
+| Pooled | 1 | 384 | 9.038 / 20.193 | 8.399 / 19.902 | 7.686 / 17.807 | 1.09 / 1.12 |
+| Pooled | 4 | 364 | 8.545 / 12.860 | 6.854 / 9.708 | 7.219 / 9.157 | 0.95 / 1.06 |
+
+The one-minute host load at timing block boundaries ranged from 30.0 to
+50.0. At four readers the candidate median was below ClickHouse in both
+campaigns. The p95 difference against ClickHouse changed sign. Candidate
+latency was below the baseline in 345 of 364 matched four-reader triples.
+At one reader the change in p95 against the baseline also changed sign.
+
+| Readers | Boehm read allocation p50 before → after, MiB | Pooled read collections before → after |
+| ---: | ---: | ---: |
+| 1 | 8.209 → 6.803 | 409 → 324 |
+| 4 | 8.217 → 6.806 | 712 → 355 |
+
+At both worker counts the timed candidate binary rejected post-admission
+checksum mutations in the key and a required JSON frame. The same mutation
+in the Data-only frame preserved exact lazy results and failed the strict
+scan. Positive strict scans matched RowBinary and original row offsets. A
+valid-checksum Copy/Data mismatch failed before delivery. The columnar specs
+also check that a truncated Int64 lane fails before emitting any selected
+Strings, even when the mask drops every Int64. They cover signed extremes,
+source rank validation, and detached snapshots of borrowed String cells.
+The source part's file hashes stayed unchanged, and ClickHouse `CHECK TABLE`
+validated the part after the repeat. The focused Release suite passed all
+36 examples with the slab flag. The documented 14-file Release suite passed
+147 examples with the default workspace behavior.
+
+#### Allocation profile inside mark decoding
+
+Separate instrumented builds count calls through Crystal's Boehm `malloc`,
+`malloc_atomic`, and `realloc` wrappers during worker mark decoding. The
+lazy masked route and a separate strict mark-only control recorded all four
+marks, with zero overflow or dropped records. One cold and three warmed
+scans per build and worker count matched RowBinary and original row offsets.
+These calls and requested bytes cover worker mark scopes.
+
+| Warmed scan scope | Calls before | Calls after | Requested bytes before | Requested bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| All four marks, lazy masked | 19,926 | 3,546 | 3,295,372 | 1,963,896 |
+| All four marks, strict mark-only | 25,854 | 9,474 | 4,065,976 | 2,734,500 |
+| Mixed Dynamic path | 16,964 | 584 | 1,729,884 | 398,408 |
+| SharedData, lazy masked | 212 | 212 | 7,900 | 7,900 |
+
+Both worker counts produced the same totals. Before the change, the String
+arm made 8,448 calls and the Int64 arm made 8,304. The mixed path removed
+16,380 calls per scan while continuing to validate the rejected Int64 rows.
+That accounts for an 82.2% drop in allocation calls inside warmed lazy mark
+decoding.
+
+#### Boehm pauses and allocator blocking
+
+The trace builds ran the same lazy scan with Boehm callbacks and signposts.
+For each worker count, four captures ran in baseline, candidate, candidate,
+baseline order. Each attached process discarded two warmups and recorded
+eight scans, yielding 16 measured scans per arm and worker count. Every
+scan matched RowBinary and the source offsets. No callback records were lost.
+
+Full-stop time sums the overlap of the read scope with the interval from
+`POST_STOP_WORLD` to `PRE_START_WORLD`. The reducer pairs the main fiber's
+read markers by scan ID because it can resume on another thread.
+
+| Workers | Read-clipped full stop before p50 / p95, ms | After p50 / p95, ms | Read collections before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.197 / 2.346 | 0.313 / 0.802 | 14 → 15 |
+| 4 | 0.724 / 1.800 | 0.345 / 0.855 | 24 → 11 |
+
+Allocator wait uses scheduler `Blocked` intervals that overlap
+`BSC_psynch_mutexwait` on the pinned Boehm `_GC_alloc_lock` address, clipped
+to decode marks on the same native thread. The allocator mutex is at the
+loaded arm64 libgc base plus `0x20158`. The marking mutex uses `0x20088`.
+Scheduler states covered all measured mark intervals with zero gaps or
+overlaps. The first wait metric sums thread time across workers. The second
+keeps the mark that finished last in each scan.
+
+| Workers | Allocator wait summed across workers p50 / p95, ms before → after | Allocator wait in the last mark p50 / p95, ms before → after |
+| ---: | ---: | ---: |
+| 1 | 0.000 / 0.000 → 0.000 / 0.000 | 0.000 / 0.000 → 0.000 / 0.000 |
+| 4 | 1.230 / 3.426 → 0.028 / 0.815 | 0.259 / 1.016 → 0.007 / 0.787 |
+
+At four workers the baseline block medians were 0.363 and 1.991 ms. The
+candidate block medians were 0.081 and 0.008 ms. These waits and the GC
+pauses are measured under tracing and can overlap. The p95 is the maximum
+of the 16 samples in each pooled trace arm.
+
+The [GC and scheduling reproduction commands](#reproduce-the-gc-and-scheduling-measurements)
+apply to both source trees with `-Dcompact_json_scan_copy_workspace` added.
+Send only `scan masked` to collect the lazy comparison. The candidate probe
+predates local variable, comment, and diagnostic message edits.
+Manifest hashes use SHA-256 output over the listed raw files in basename
+order, with the file contents hashed separately on each line.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Baseline Release probe | `badfeaac0cfd99fdefd9affad5cddb257ccd65c05b7aae01d6ad24dcff7ed5e3` |
+| Candidate Release probe | `418b80c64172e483e3dfbc64ab6caafa0d2f14499dbb09289dd58e7e5bcc25ba` |
+| First stock campaign report | `245160bf059a9bde72d2fbfb6ad5671b7d78638cc5f067d0acaf145193413535` |
+| Repeat stock campaign report | `ab8b0e215587c63c0515aa662b04a8c3037091e25598092c84446738eef743ba` |
+| Checksum and Copy/Data controls | `836395e7961229a2e3dd4bb9a07201849444a09302cbefdcc056614fdc1303f4` |
+| Four masked allocator-event logs manifest | `0fce110605f00d09fea60c44927858e1a9ec3c485168ba516b55241ea5e31984` |
+| Eight Boehm callback logs manifest | `1bd25da7badd24b1b09f8bbb8e170538df5dbf043c0bb2d7bee3c5a1e731e61d` |
+| Eight System Trace selected-table exports manifest | `f23e07b96712dd7c03be45bbfe213d18f936eb8772b6dcc6cf234550b3498c64` |
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

@@ -156,6 +156,14 @@
   read allocation per scan and brought the RowBinary median within 2.4% of
   ClickHouse Server in the longer confirmation. Refresh the [Dynamic String comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#ordinary-dynamic-string-slices-in-filtered-compact-json)
   after changes to String arm dispatch, source mapping, workspace, or Boehm.
+- A complete Compact JSON mark with ordinary `String` and `Int64` Dynamic
+  arms and an empty SharedVariant lane can borrow String spans and retain
+  Int64 inline. The decoder validates both lanes before emitting any cells
+  for that path. On the pinned overflow part this lowered lazy masked worker
+  allocation calls from 19,926 to 3,546 per warmed scan at both worker counts.
+  Four-worker scheduler-blocked allocator wait p50 fell from 1.230 to 0.028 ms
+  of summed worker time. Refresh the [mixed Dynamic comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#compact-json-mixed-dynamic-scalar-lanes)
+  after changes to lane dispatch, column ownership, or Boehm.
 
 ## Compressed Compact aggregate projection indexes — W301
 

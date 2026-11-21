@@ -228,6 +228,47 @@ module CrystalClick
       nil
     end
 
+    # Mixed Compact JSON Dynamic lanes can retain exact Int64 values inline.
+    # The complete lane is consumed through the same role cursors and budget
+    # checks as the ordinary BinaryValue decoder.
+    def self.decode_compact_columnar_int64_values(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      budget : BinaryCodecBudget,
+      destination : Slice(Int64),
+      first_mark : Int = 0,
+      mark_count : Int = 1,
+      profile : BinaryBulkProfile = BinaryBulkProfile.single_stream,
+    ) : Nil
+      unless int64_type?(type)
+        raise ArgumentError.new("Compact columnar Int64 decode requires an exact Int64 leaf")
+      end
+      unless streams.mark_count == 1 && rows_per_mark.size == 1 && first_mark == 0 && mark_count == 1
+        raise ArgumentError.new("Compact columnar Int64 decode requires exactly one complete mark")
+      end
+      unless destination.size.to_u64 == rows_per_mark[0]
+        raise ArgumentError.new("Compact columnar Int64 destination must match the complete mark row count")
+      end
+
+      decode_internal(
+        type,
+        streams,
+        rows_per_mark,
+        budget,
+        first_mark,
+        mark_count,
+        profile,
+        nil,
+        nil,
+        1,
+        nil,
+        BinaryValue,
+        int64_target: destination,
+      )
+      nil
+    end
+
     private def self.decode_internal(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
@@ -246,6 +287,7 @@ module CrystalClick
       reuse_bool_values : Bool = false,
       path_comparison_rows : Array(T)? = nil,
       uint32_target : Slice(UInt32)? = nil,
+      int64_target : Slice(Int64)? = nil,
     ) : Array(Array(T)) forall T
       if type.geometry_storage_variant?
         raise UnsupportedFormatError.new("Geometry's fixed-order storage Variant cannot be decoded independently")
@@ -297,6 +339,9 @@ module CrystalClick
       end
       if uint32_target && !(real_marks == 1 && selected_first == 0 && selected_count == 1)
         raise ArgumentError.new("direct UInt32 decode requires exactly one complete mark")
+      end
+      if int64_target && !(real_marks == 1 && selected_first == 0 && selected_count == 1)
+        raise ArgumentError.new("direct Int64 decode requires exactly one complete mark")
       end
 
       traversal = BinaryCodecContext.new(budget.limits, nil, false, budget, false, false)
@@ -467,6 +512,20 @@ module CrystalClick
           result << ([] of T)
           next
         end
+        if target = int64_target
+          unless T == BinaryValue && int64_type?(type) && nullable_uint32_target.nil? &&
+                 string_slice_target.nil? && uint32_target.nil? && dynamic_plan.nil? &&
+                 json_object_reader.nil? && json_leaf_key.nil?
+            raise ArgumentError.new("direct Int64 target does not match its exact leaf decoder")
+          end
+          unless target.size == root_count
+            raise ArgumentError.new("direct Int64 target does not match its decoded row count")
+          end
+          decode_int64_mark!(root_count, contexts, traversal, target)
+          contexts.each_value(&.ensure_consumed)
+          result << ([] of T)
+          next
+        end
         if target = string_slice_target
           unless T == BinaryValue && type.tag == BinaryDataType::TAG_STRING && type.child_count == 0 &&
                  nullable_uint32_target.nil? && dynamic_plan.nil? && json_object_reader.nil? && json_leaf_key.nil?
@@ -570,6 +629,10 @@ module CrystalClick
       type.tag == BinaryDataType::TAG_UINT32 && type.child_count == 0
     end
 
+    private def self.int64_type?(type : BinaryDataType) : Bool
+      type.tag == BinaryDataType::TAG_INT64 && type.child_count == 0
+    end
+
     private def self.decode_uint32_mark!(
       root_count : Int32,
       contexts : Hash(String, BinaryCodecContext),
@@ -585,6 +648,20 @@ module CrystalClick
           value |= raw[index].to_u32 << (index * 8)
         end
         destination[row] = value
+      end
+      nil
+    end
+
+    private def self.decode_int64_mark!(
+      root_count : Int32,
+      contexts : Hash(String, BinaryCodecContext),
+      traversal : BinaryCodecContext,
+      destination : Slice(Int64),
+    ) : Nil
+      data = context_for_path_role(contexts, "root", ".data", nil, traversal.budget, nil)
+      root_count.times do |row|
+        traversal.visit_node(1)
+        destination[row] = read_u64(data).unsafe_as(Int64)
       end
       nil
     end
