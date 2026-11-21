@@ -12,7 +12,7 @@ module CrystalClick
     private alias CompactColumnReader = CompactBinaryBulkColumnReader | CompactDynamicBulkColumnReader
     private alias SelectedReader = {String, String, BinaryDataType, CompactColumnReader}
     private alias SelectedCarrier = CompactJsonColumnMark
-    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Slice(UInt64)
+    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64)
     private alias MaterializedMark = {Array(CompactBinaryMarkCarrier), Array(SelectedCarrier), Array(Slice(UInt32)), UInt64}
     private EMPTY_JSON_UINT32_PATH_VALUES = [] of Slice(UInt32)
 
@@ -687,6 +687,7 @@ module CrystalClick
     ) : Nil
       selected_cursor = 0
       part_row_offset = 0_u64
+      low_cardinality_scan_cache = low_cardinality_string_scan_cache_candidate(advanced_json_plan)
       @mark_row_counts.each_with_index do |mark_rows, mark_index|
         if mark_rows > UInt64::MAX - part_row_offset
           raise CorruptPartError.new("Compact part row offset overflows")
@@ -719,6 +720,7 @@ module CrystalClick
           scan_image,
           object_document_workspace,
           advanced_json_plan,
+          low_cardinality_scan_cache,
         )
         cursor = row_start
         while cursor < row_end
@@ -733,7 +735,15 @@ module CrystalClick
             json_carriers,
             path_values,
           ) do |batch|
-            advanced_json_plan.try(&.validate_source!) if guard_delivery
+            if guard_delivery
+              if cache = low_cardinality_scan_cache
+                if source_info = cache.source_info
+                  reader = @readers[cache.reader_index][3].as(CompactBinaryBulkColumnReader)
+                  reader.validate_low_cardinality_string_scan_source!(source_info)
+                end
+              end
+              advanced_json_plan.try(&.validate_source!)
+            end
             yield batch
           end
           cursor += slice_rows
@@ -754,6 +764,31 @@ module CrystalClick
       return provided if provided
       return nil unless reusable_uint64_scan?
       CompactUInt64ScanWorkspace.new
+    end
+
+    private def low_cardinality_string_scan_cache_candidate(
+      advanced_json_plan : CompactStaticJsonAdvancedPartPlan?,
+    ) : CompactLowCardinalityStringScanCache?
+      return nil if advanced_json_plan
+      return nil unless @json_readers.empty? && @json_uint32_path_readers.empty?
+      return nil if @readers.empty? || @direct_uint64_readers.size != @readers.size
+
+      low_cardinality_index = nil.as(Int32?)
+      @readers.each_with_index do |entry, reader_index|
+        if entry[2].name == "LowCardinality(String)"
+          return nil if low_cardinality_index
+          return nil unless entry[3].is_a?(CompactBinaryBulkColumnReader)
+          low_cardinality_index = reader_index.to_i32
+        else
+          return nil unless @direct_uint64_readers[reader_index] && entry[2].name == "UInt64"
+          return nil if projection_aggregate_state?(entry[0], entry[1])
+        end
+      end
+
+      reader_index = low_cardinality_index || return nil
+      max_materialized_rows = @mark_row_counts.max || 0_u64
+      return nil if max_materialized_rows == 0_u64
+      CompactLowCardinalityStringScanCache.new(reader_index, max_materialized_rows)
     end
 
     private def reusable_direct_uint64_column_count : Int32
@@ -844,6 +879,7 @@ module CrystalClick
       scan_image : CompactUInt64ScanImage?,
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
+      low_cardinality_scan_cache : CompactLowCardinalityStringScanCache? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -858,6 +894,9 @@ module CrystalClick
       end
       @json_uint32_path_readers.each do |reader|
         retained_workspace = checked_add(retained_workspace, reader.retained_workspace_bytes)
+      end
+      if cache = low_cardinality_scan_cache
+        retained_workspace = checked_add(retained_workspace, cache.retained_workspace_bytes)
       end
       retained_workspace = checked_add(retained_workspace, compact_json_uint32_path_mark_workspace_bytes(mark_index))
       retained_workspace = checked_add(retained_workspace, direct_mark_workspace_bytes)
@@ -896,6 +935,55 @@ module CrystalClick
         raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
       end
       remaining_bytes -= retained_workspace
+
+      # Prepare the full LC schedule only after a selected mark reaches
+      # materialization. The conservative preflight happens before read_window,
+      # so an unsafe workspace combination falls back without consuming extra
+      # transport budget or replaying a callback.
+      if cache = low_cardinality_scan_cache
+        unless cache.disabled
+          unless cache.plan
+            reader = @readers[cache.reader_index][3].as(CompactBinaryBulkColumnReader)
+            build_upper = reader.low_cardinality_string_scan_build_workspace_upper_bound
+            plan_upper = reader.low_cardinality_string_scan_plan_workspace_upper_bound
+            max_mark_rows = cache.max_materialized_rows
+            lc_output_upper = checked_add(
+              instance_sizeof(Array(String)).to_u64,
+              max_mark_rows * sizeof(Pointer(String)).to_u64,
+            )
+            direct_count = @direct_uint64_readers.count { |direct| direct }.to_u64
+            direct_output_upper = max_mark_rows * direct_count * 2_u64 * sizeof(UInt64).to_u64
+            plan_plus_output_upper = checked_add(
+              plan_upper,
+              checked_add(lc_output_upper, direct_output_upper),
+            )
+            required_upper = build_upper ? (build_upper > plan_plus_output_upper ? build_upper : plan_plus_output_upper) : nil
+            if !required_upper || required_upper.not_nil! > remaining_bytes
+              cache.disable!
+            else
+              available_workspace = remaining_bytes
+              workspace_observer = ->(current_workspace : UInt64) do
+                if current_workspace > available_workspace
+                  raise CorruptPartError.new("Compact LowCardinality plan exceeds aggregate materialization limit")
+                end
+                nil
+              end
+              plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer)
+              plan_bytes = plan.retained_workspace_bytes
+              if plan_bytes > plan_upper
+                raise CorruptPartError.new("Compact LowCardinality plan exceeded its workspace preflight")
+              end
+              retained_plan_bytes = plan_bytes
+              if retained_plan_bytes > remaining_bytes
+                raise CorruptPartError.new("Compact LowCardinality plan exceeds aggregate materialization limit")
+              end
+              remaining_bytes -= retained_plan_bytes
+              retained_workspace = checked_add(retained_workspace, retained_plan_bytes)
+              cache.publish!(plan, source_info)
+            end
+          end
+        end
+      end
 
       # The scan-wide schedule gate above authenticates every selected JSON
       # grid before mark callbacks. Root Object wrappers reserve from that
@@ -964,6 +1052,21 @@ module CrystalClick
       reusable_slot = 0
 
       @readers.each_with_index do |entry, reader_index|
+        if cache = low_cardinality_scan_cache
+          if reader_index == cache.reader_index
+            if plan = cache.plan
+              output_bytes = plan.materialized_mark_workspace_bytes(mark_index)
+              if output_bytes > remaining_bytes
+                raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+              end
+              remaining_bytes -= output_bytes
+              retained_total = checked_add(retained_total, output_bytes)
+              values_by_column << plan.gather_mark(mark_index)
+              next
+            end
+          end
+        end
+
         if @direct_uint64_readers[reader_index]
           if rows > UInt64::MAX // sizeof(UInt64).to_u64
             raise CorruptPartError.new("Compact UInt64 mark materialization charge overflows")
@@ -1060,6 +1163,7 @@ module CrystalClick
         slice_rows = (rows - cursor) < WidePartTable::MAX_BATCH_ROWS.to_u64 ? (rows - cursor) : WidePartTable::MAX_BATCH_ROWS.to_u64
         @readers.each_with_index do |entry, column_index|
           next if values_by_column[column_index].is_a?(Slice(UInt64))
+          next if values_by_column[column_index].is_a?(Array(String))
           # Dynamic already has its exact BinaryValue carrier; installing the
           # borrowed slice does not allocate a second typed owner.
           next if entry[2].contains_dynamic?
@@ -1187,6 +1291,10 @@ module CrystalClick
           if values = carrier.as?(Slice(UInt64))
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_uint64_values(entry[0], slice, rows.to_i32)
+          elsif values = carrier.as?(Array(String))
+            batch.retain_binary_value_typed_owner(values)
+            slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
+            batch.install_compact_string_values(entry[0], entry[2].name, slice, rows.to_i32)
           else
             values = carrier.as(Array(BinaryValue))
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)

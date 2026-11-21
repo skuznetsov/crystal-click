@@ -664,6 +664,97 @@ module CrystalClick
       bytes
     end
 
+    # Static Compact's exact root LC<String> plan is limited to a scan whose
+    # other selected lanes are direct UInt64 carriers. This preflight bounds
+    # the retained index/key owners before any full-grid payload read.
+    def low_cardinality_string_scan_plan_workspace_upper_bound : UInt64
+      require_low_cardinality_string_scan_profile!
+      marks = @mark_count.to_u64
+      key_cap = @limits.max_nodes.to_u64 < @limits.max_elements.to_u64 ? @limits.max_nodes.to_u64 : @limits.max_elements.to_u64
+      key_cap = @logical_read_bytes if @logical_read_bytes < key_cap
+      bytes = checked_multiply(@logical_read_bytes, 2_u64)
+      bytes = checked_add(bytes, checked_multiply(marks, 128_u64))
+      bytes = checked_add(bytes, checked_multiply(key_cap,
+        (instance_sizeof(String) + sizeof(Pointer(String))).to_u64))
+      checked_add(bytes, 1_024_u64)
+    end
+
+    # Conservative peak for the complete physical window and normalizer lane
+    # builders. The caller combines this with retained plan state before
+    # reading, so a workspace-only ineligibility falls back without charging
+    # a second transport attempt.
+    def low_cardinality_string_scan_build_workspace_upper_bound : UInt64?
+      require_low_cardinality_string_scan_profile!
+      setup_workspace = @normalizer.setup_workspace_upper_bound || return nil
+      normalizer_peak = physical_window_workspace_bytes(@mark_count)
+      normalizer_peak = checked_add(normalizer_peak, checked_multiply(@logical_read_bytes, 5_u64))
+      normalizer_peak = checked_add(normalizer_peak, checked_multiply(@mark_count.to_u64, 256_u64))
+      normalizer_peak = checked_add(normalizer_peak, setup_workspace)
+      normalizer_peak = checked_add(normalizer_peak, 4_096_u64)
+
+      plan_peak = checked_add(
+        low_cardinality_string_scan_plan_workspace_upper_bound,
+        checked_add(
+          checked_add(@logical_read_bytes, setup_workspace),
+          checked_add(
+            checked_add(
+              checked_multiply(@mark_count.to_u64, 256_u64),
+              checked_multiply(key_count_upper_bound, 64_u64),
+            ),
+            4_096_u64,
+          ),
+        ),
+      )
+      normalizer_peak > plan_peak ? normalizer_peak : plan_peak
+    end
+
+    private def key_count_upper_bound : UInt64
+      count = @limits.max_nodes.to_u64 < @limits.max_elements.to_u64 ? @limits.max_nodes.to_u64 : @limits.max_elements.to_u64
+      @logical_read_bytes < count ? @logical_read_bytes : count
+    end
+
+    # Prepare the complete schedule from one authenticated physical snapshot.
+    # The returned plan owns its dictionary strings and validated index spans;
+    # later mark callbacks do not re-open or reparse the LC lanes.
+    def prepare_low_cardinality_string_scan_plan(
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {BinaryLowCardinalityStringScanPlan, File::Info}
+      require_low_cardinality_string_scan_profile!
+      source_info = data_file_info
+      codec_budget = BinaryCodecBudget.new(@limits)
+      normalized, rows, _ = read_normalized_window(0, @mark_count, codec_budget, workspace_observer)
+      unless rows == @mark_row_counts
+        raise CorruptPartError.new("Compact LowCardinality scan plan has a mismatched parent mark grid")
+      end
+      plan = BinaryLowCardinalityStorageDecoder.prepare_root_string_scan_plan(
+        @type,
+        normalized,
+        rows,
+        codec_budget,
+      )
+      current_info = data_file_info
+      unless source_info.same_file?(current_info) &&
+             source_info.size == current_info.size &&
+             source_info.modification_time == current_info.modification_time
+        raise CorruptPartError.new("Compact data source changed while preparing LowCardinality scan plan")
+      end
+      {plan, source_info}
+    end
+
+    # Recheck the data file at callback boundaries while this scan-local plan
+    # borrows its authenticated snapshot. Full frame checksums were verified
+    # during preparation; size and mtime detect ordinary in-place/replacement
+    # changes without decompressing the complete grid again.
+    def validate_low_cardinality_string_scan_source!(expected_info : File::Info) : Nil
+      current_info = data_file_info
+      unless expected_info.same_file?(current_info) &&
+             expected_info.size == current_info.size &&
+             expected_info.modification_time == current_info.modification_time
+        raise CorruptPartError.new("Compact data source changed during LowCardinality scan")
+      end
+      nil
+    end
+
     private def validate_selection!(first_mark : Int, mark_count : Int) : Nil
       first = first_mark.to_i128
       count = mark_count.to_i128
@@ -672,6 +763,27 @@ module CrystalClick
         raise ArgumentError.new("Compact selected mark range is outside the physical grid")
       end
       nil
+    end
+
+    private def require_low_cardinality_string_scan_profile! : Nil
+      unless @projection_aggregate_descriptor.nil? &&
+             @schema_declaration == "LowCardinality(String)" &&
+             @type.name == "LowCardinality(String)"
+        raise UnsupportedFormatError.new("Compact scan plan requires exact root LowCardinality(String)")
+      end
+      nil
+    end
+
+    private def data_file_info : File::Info
+      path = @context.data_path
+      info = File.info?(path, follow_symlinks: false) ||
+             raise(CorruptPartError.new("Compact data source is missing or inaccessible"))
+      unless info.type.file? && info.size == @context.data_size
+        raise CorruptPartError.new("Compact data source size or file type changed during LowCardinality scan")
+      end
+      info
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot inspect Compact data source")
     end
 
     private def selected_rows(first_mark : Int, count : Int) : Array(UInt64)

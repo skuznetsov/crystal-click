@@ -18,6 +18,16 @@
   mark. Complete LZ4 and ZSTD frames decode into typed storage after checksum
   verification. Refresh the [slab comparison and Boehm counters](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-compact-decode-storage)
   after changing frame transport, slab lifetime, or the callback handshake.
+- A Compact typed scan with one root `LowCardinality(String)` column and
+  optional ordinary `UInt64` companions can retain one validated dictionary
+  and packed-index plan per part within the working-memory bound. The plan
+  retains each granule's own dictionary and authenticates the complete grid
+  before delivery. On the 16-mark native MRK4 fixture, scan plus RowBinary
+  p50 fell from 21.616 to 3.354 ms and Boehm allocation fell 93.9%. Including
+  admission, the Crystal p50 was 4.587 ms versus 2.004 ms for the ClickHouse
+  26.11.1.2919 query. See the [matched comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-dictionary-reuse).
+  Refresh after changing dictionary or index ownership, checksums, source
+  lifetime, the fixture, or the timing boundaries.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

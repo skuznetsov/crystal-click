@@ -55,6 +55,12 @@ module CrystalClick
       checked_add(bytes, checked_add(instance_sizeof(String).to_u64, checked_add(@column.bytesize.to_u64, 1_u64)))
     end
 
+    # Setup-owner upper bound used by scan-level preflights before the
+    # normalizer starts allocating plans, callback rosters, and escaped names.
+    def setup_workspace_upper_bound : UInt64?
+      estimated_setup_workspace_bytes(@type)
+    end
+
     # Returns the normalized streams and the detached parent-row grid for the
     # supplied window. The caller chooses a complete part window when the
     # descriptor contains LowCardinality state that requires full-grid replay.

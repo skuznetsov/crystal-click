@@ -2237,6 +2237,74 @@ the `id, doc` subset directly with native `readRows`. It reports separate
 read and RowBinary serialization times, whole-grid validation counts, and
 physical substream selection results.
 
+### Compact LowCardinality(String) dictionary reuse
+
+An eligible Compact typed scan prepares the root `LowCardinality(String)`
+schedule once per part. The shared decoder validates each granule's dictionary
+and packed row indices against the complete mark grid before the first batch.
+Each selected granule gathers string references directly from its own dictionary.
+The plan is local to the scan. It supports a single selected root
+`LowCardinality(String)` column with optional ordinary `UInt64` companions.
+Selections outside this profile or above the workspace preflight use the
+regular reader. The source guard checks the data file identity, size and
+modification time before batch delivery.
+
+The comparison uses the same native LZ4 Compact MRK4 part in both engines.
+The part has 14 columns, 32,768 rows and 16 positive marks of 2,048 rows each.
+The selection reads `id UInt64` and `lc LowCardinality(String)` in key order.
+The `lc` values cycle through 64 strings from `group-00` to `group-63`.
+The live and detached copies match for all 11 part files. The sorted,
+compact JSON manifest of paths, sizes and hashes has SHA-256
+`691d7149766b1d2701c9d5bcdc6c2b621bf93d75e9194a0420120a6d89494d17`.
+The 557,056-byte RowBinary oracle has SHA-256
+`7f9800e3de1827e6b05965b9c70222cf0cf6b81c5b84160d63cf68b2563cbd30`.
+
+The Crystal probe opens a fresh `TypedPartTable` with `open_selected_typed`
+and serializes `scan_typed_parallel(1)` into a reusable memory buffer. Its
+admission and scan-plus-serialization timers run separately. The ClickHouse
+26.11.1.2919 probe runs `SELECT id, lc ... ORDER BY id FORMAT RowBinary` with
+`max_threads=1` and uses server elapsed time from the buffered HTTP response.
+The query runs with checksum verification enabled and query, uncompressed,
+filesystem, and deserialization-prefix caches disabled. `EXPLAIN PIPELINE`
+shows reading in primary-key order. This timing includes the native SQL pipeline.
+Both probes compare the ordered bytes to the oracle after their timers end.
+
+The warm-cache run used ten warmup rounds and 100 randomized rounds on an
+M2 Max. The Crystal baseline is `8bfd60bb` and both Crystal builds use
+1.22.3 Release with Boehm 8.2.12. Percentiles use the nearest rank.
+
+| Operation | Baseline p50 / p95, ms | Reuse p50 / p95, ms | ClickHouse p50 / p95, ms |
+| --- | ---: | ---: | ---: |
+| Crystal part admission | 0.874 / 1.043 | 1.217 / 1.412 | |
+| Crystal scan and RowBinary | 21.616 / 22.314 | 3.354 / 3.645 | |
+| Crystal admission plus scan and RowBinary | 22.504 / 23.267 | 4.587 / 4.926 | |
+| ClickHouse server elapsed time | | | 2.004 / 2.245 |
+
+Crystal reduced scan and RowBinary time by 6.44× at p50 and 6.12× at p95.
+With admission included, Crystal took 2.29× and 2.19× the native query
+time at those percentiles. The scoped comparison is one worker on this part.
+
+| Crystal scan and RowBinary memory | Baseline p50 / p95 | Reuse p50 / p95 |
+| --- | ---: | ---: |
+| Boehm allocated MiB | 28.074 / 28.085 | 1.709 / 1.721 |
+| Boehm collections | 12 / 13 | 2 / 3 |
+
+In five separate ClickHouse queries with `memory_profiler_sample_probability=1`
+and the same 4 MiB response buffer, positive `MemorySample` events had a
+median sum of 5.946 MiB and a median count of 3,349. ClickHouse measures
+query-tracked memory events. Crystal reports process Boehm allocation bytes
+for the measured interval.
+
+The [focused spec](../spec/compact_static_low_cardinality_scan_cache_spec.cr)
+counted one full-grid read and one dictionary capture per granule per scan
+on MRK3 and MRK4. A native-part probe flipped a checksum byte in the last
+LowCardinality frame and requested only the first row. The scan raised a
+checksum error before its first callback. The full warmup and timing matrix
+matched the RowBinary oracle in all 330 runs. `CHECK TABLE` passed after the
+run and all 11 files still matched the original manifest. Refresh the
+comparison after changing dictionary or index ownership, frame verification,
+the fixture, the allocator, or the timer boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

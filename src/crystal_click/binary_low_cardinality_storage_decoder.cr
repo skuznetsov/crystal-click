@@ -20,6 +20,7 @@ module CrystalClick
       getter additional_count : UInt64
       getter global_count : UInt64
       getter dictionary_start : UInt64?
+      getter row_ids_start : UInt64
 
       def initialize(
         @flags : UInt64,
@@ -28,6 +29,7 @@ module CrystalClick
         @additional_count : UInt64,
         @global_count : UInt64,
         @dictionary_start : UInt64?,
+        @row_ids_start : UInt64,
       )
       end
     end
@@ -57,6 +59,32 @@ module CrystalClick
       decode_internal(type, streams, occurrences_per_mark, budget, first_mark, mark_count, true)
     end
 
+    # Compact's exact root String profile uses one additional-only dictionary
+    # per nonempty mark. This entrypoint runs the common complete-grid state,
+    # duplicate-key, frame-lane and index validation once, then keeps only the
+    # validated dictionaries and packed ID spans for later mark gathering.
+    def self.prepare_root_string_scan_plan(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      occurrences_per_mark : Array(UInt64),
+      budget : BinaryCodecBudget,
+    ) : BinaryLowCardinalityStringScanPlan
+      unless type.name == "LowCardinality(String)"
+        raise UnsupportedFormatError.new("Compact LowCardinality scan plan requires exact root LowCardinality(String)")
+      end
+      unless streams.role_count == 2 &&
+             streams.roles == [BinaryLowCardinalityStorageStreams::DICTIONARY_ROLE,
+                               BinaryLowCardinalityStorageStreams::INDEX_ROLE]
+        corrupt!("LowCardinality physical role set is incomplete")
+      end
+      plan = BinaryLowCardinalityStringScanPlan.new(
+        streams.stream(BinaryLowCardinalityStorageStreams::INDEX_ROLE),
+      )
+      decode_internal(type, streams, occurrences_per_mark, budget, 0, 0, false, plan)
+      plan.complete!(budget)
+      plan
+    end
+
     private def self.decode_internal(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
@@ -65,6 +93,7 @@ module CrystalClick
       first_mark : Int,
       mark_count : Int?,
       prevalidated_type : Bool,
+      string_scan_plan : BinaryLowCardinalityStringScanPlan? = nil,
     ) : Array(Array(BinaryValue))
       unless !budget.writing?
         raise ArgumentError.new("LowCardinality storage decoder requires a read-direction budget")
@@ -101,6 +130,7 @@ module CrystalClick
       budget.ensure_future_elements(metadata)
       budget.charge_elements(metadata)
       metadata.times { budget.charge_node }
+      string_scan_plan.try(&.reserve_marks!)
 
       selected_rows = 0_u64
       occurrences_per_mark.each do |count|
@@ -142,7 +172,7 @@ module CrystalClick
           unless finish == start
             corrupt!("zero-occurrence LowCardinality mark has index bytes")
           end
-          plans << IndexPlan.new(0_u64, 1, 0_u64, 0_u64, active_global_count || 0_u64, nil)
+          plans << IndexPlan.new(0_u64, 1, 0_u64, 0_u64, active_global_count || 0_u64, nil, start)
           next
         end
         if finish - start < 16_u64
@@ -159,6 +189,9 @@ module CrystalClick
         global = (flags & BinaryLowCardinalityStorageStreams::GLOBAL_BIT) != 0_u64
         additional = (flags & BinaryLowCardinalityStorageStreams::ADDITIONAL_BIT) != 0_u64
         update = (flags & BinaryLowCardinalityStorageStreams::UPDATE_BIT) != 0_u64
+        if string_scan_plan && (!additional || global || !update)
+          corrupt!("Compact root LowCardinality(String) requires per-mark additional-only dictionary updates")
+        end
         if update && !global && !additional
           corrupt!("LowCardinality dictionary update has no dictionary source")
         end
@@ -210,6 +243,7 @@ module CrystalClick
           corrupt!("LowCardinality index row count does not match its mark")
         end
         id_bytes = mul(row_count, width.to_u64)
+        row_ids_start = add(start, context.input_offset.to_u64)
         context.ensure_remaining_input_bytes(id_bytes)
         maximum_id = if global
                        additional ? add(global_count, additional_count) : global_count
@@ -223,7 +257,7 @@ module CrystalClick
           end
         end
         context.ensure_consumed
-        plans << IndexPlan.new(flags, width, row_count, additional_count, global_count, dictionary_start)
+        plans << IndexPlan.new(flags, width, row_count, additional_count, global_count, dictionary_start, row_ids_start)
       end
 
       records.each do |record|
@@ -256,6 +290,9 @@ module CrystalClick
         plan = plans[mark]
         is_selected = mark >= selected_first && mark < selected_end
         if plan.row_count == 0_u64
+          string_scan_plan.try do |scan_plan|
+            scan_plan.add_mark([] of String, plan.row_ids_start, plan.width, 0_u64)
+          end
           result << ([] of BinaryValue) if is_selected
           next
         end
@@ -283,6 +320,9 @@ module CrystalClick
         additional = (flags & BinaryLowCardinalityStorageStreams::ADDITIONAL_BIT) != 0_u64
 
         additional_values = [] of BinaryValue
+        captured_strings = if string_scan_plan
+                             Array(String).new(plan.additional_count.to_i)
+                           end
         if additional
           count = BinaryLowCardinalityStorageStreams.read_u64(context)
           unless count == plan.additional_count
@@ -292,7 +332,8 @@ module CrystalClick
             context,
             scalar_type,
             count,
-            nullable && !global
+            nullable && !global,
+            captured_strings,
           )
         end
         rows = BinaryLowCardinalityStorageStreams.read_u64(context)
@@ -300,39 +341,52 @@ module CrystalClick
           corrupt!("LowCardinality index row count changed after preflight")
         end
 
+        string_scan_plan.try do |scan_plan|
+          scan_plan.add_mark(
+            captured_strings || corrupt!("Compact LowCardinality dictionary capture is unavailable"),
+            plan.row_ids_start,
+            width,
+            rows,
+          )
+        end
+
         selected_values = if is_selected
                             Array(BinaryValue).new(rows.to_i32)
                           else
                             nil
                           end
-        rows.times do
-          id = BinaryLowCardinalityStorageStreams.read_index(context, width)
-          if is_selected
-            value = if global
-                      global_values = active_values || corrupt!("LowCardinality global dictionary is unavailable")
-                      if id < global_values.size.to_u64
-                        nullable ? wrap_nullable(type, id, global_values) : BinaryValue.low_cardinality(type, global_values[id.to_i])
-                      else
-                        unless additional && id - global_values.size.to_u64 < additional_values.size.to_u64
-                          corrupt!("LowCardinality additional index is outside its key range")
+        if string_scan_plan
+          context.read_slice(mul(rows, width.to_u64))
+        else
+          rows.times do
+            id = BinaryLowCardinalityStorageStreams.read_index(context, width)
+            if is_selected
+              value = if global
+                        global_values = active_values || corrupt!("LowCardinality global dictionary is unavailable")
+                        if id < global_values.size.to_u64
+                          nullable ? wrap_nullable(type, id, global_values) : BinaryValue.low_cardinality(type, global_values[id.to_i])
+                        else
+                          unless additional && id - global_values.size.to_u64 < additional_values.size.to_u64
+                            corrupt!("LowCardinality additional index is outside its key range")
+                          end
+                          scalar = additional_values[(id - global_values.size.to_u64).to_i]
+                          child = nullable ? BinaryValue.nullable(type.child_at(0), scalar) : scalar
+                          BinaryValue.low_cardinality(type, child)
                         end
-                        scalar = additional_values[(id - global_values.size.to_u64).to_i]
-                        child = nullable ? BinaryValue.nullable(type.child_at(0), scalar) : scalar
-                        BinaryValue.low_cardinality(type, child)
-                      end
-                    else
-                      unless additional && id < additional_values.size.to_u64
-                        corrupt!("LowCardinality additional-only index is outside its key range")
-                      end
-                      if nullable && id == 0_u64
-                        BinaryValue.low_cardinality(type, BinaryValue.nullable(type.child_at(0)))
                       else
-                        scalar = additional_values[id.to_i]
-                        child = nullable ? BinaryValue.nullable(type.child_at(0), scalar) : scalar
-                        BinaryValue.low_cardinality(type, child)
+                        unless additional && id < additional_values.size.to_u64
+                          corrupt!("LowCardinality additional-only index is outside its key range")
+                        end
+                        if nullable && id == 0_u64
+                          BinaryValue.low_cardinality(type, BinaryValue.nullable(type.child_at(0)))
+                        else
+                          scalar = additional_values[id.to_i]
+                          child = nullable ? BinaryValue.nullable(type.child_at(0), scalar) : scalar
+                          BinaryValue.low_cardinality(type, child)
+                        end
                       end
-                    end
-            selected_values.not_nil! << value
+              selected_values.not_nil! << value
+            end
           end
         end
         context.ensure_consumed
@@ -426,8 +480,9 @@ module CrystalClick
       scalar_type : BinaryDataType,
       count : UInt64,
       nullable_implicit_null : Bool,
+      captured_strings : Array(String)? = nil,
     ) : Array(BinaryValue)
-      keys = Array(BinaryValue).new(count.to_i32)
+      keys = captured_strings ? nil.as(Array(BinaryValue)?) : Array(BinaryValue).new(count.to_i32).as(Array(BinaryValue)?)
       seen = Hash(String, Bool).new
       count.times do |index|
         key = BinaryLowCardinalityStorageStreams.read_scalar(scalar_type, context)
@@ -436,7 +491,7 @@ module CrystalClick
         # identify a non-NULL dictionary entry and are excluded from the
         # duplicate-key set. Global+additional records have no implicit NULL.
         if nullable_implicit_null && index == 0_u64
-          keys << key
+          keys.try(&.<< key)
           next
         end
         physical = BinaryLowCardinalityStorageStreams.scalar_bytes(key)
@@ -444,9 +499,15 @@ module CrystalClick
           corrupt!("LowCardinality additional-key record contains duplicate keys")
         end
         seen[physical] = true
-        keys << key
+        captured_strings.try do |strings|
+          unless scalar_type.tag == BinaryDataType::TAG_STRING
+            corrupt!("Compact string plan encountered a non-String dictionary key")
+          end
+          strings << physical
+        end
+        keys.try(&.<< key)
       end
-      keys
+      keys || ([] of BinaryValue)
     end
 
     private def self.skip_scalar(type : BinaryDataType, context : BinaryCodecContext) : Nil
