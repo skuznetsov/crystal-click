@@ -84,6 +84,29 @@ and four workers. A spread mask that keeps one row in four while visiting all
 marks isolates work inside the decoder from mark pruning. The isolated reader
 change can be reverted as one commit if validation or compatibility regresses.
 
+### Sparse mark buffer ownership
+
+For validated sparse root JSON scans, the selected capture owns fresh range
+buffers. The framer and bulk cursor may borrow their checked extents while the
+capture is alive. Public snapshots and callback-visible values must remain
+independent of source storage. Keep the complete selected-mark preflight,
+source revalidation before callbacks, and the existing shared codec budgets.
+The predicate and JSON captures may share one exclusive decode workspace.
+Charge its retained capacity while it spans both captures. A complete frame
+with one destination can decode directly into its fresh range buffer.
+Overlapping ranges still get independently writable results.
+Copy/Data comparison scratch may retain capacity between paths and marks
+if it clears borrowed references between paths and charges retained workspace
+to the existing limit.
+
+Run the physical capture and columnar Release specs with the pinned overflow
+fixture. Check public snapshot isolation, source mutation, workspace limits,
+and an exception followed by a retry on the same arena. The malformed Copy
+entry in a rejected row must still refuse the batch. Compare clean builds
+before and after on the same marks with one and four workers, Boehm enabled,
+and exact RowBinary and physical offsets. Revert the optimization as one
+commit if those invariants regress.
+
 ## Recursive/public/offline checkpoint — qualified within scope
 
 Qualification over `39b16a039e78806be3df4a9f31e0b198055b0160`:

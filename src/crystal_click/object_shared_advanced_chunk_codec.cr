@@ -676,48 +676,44 @@ module CrystalClick
       # arrays. Each path decoder then charges its own recursive Data parse.
       slots.times { budget.charge_node }
       binding_bytes = column_bindings_workspace_bytes(path_count)
-      decoded_rows_bytes = checked_workspace_add(
-        instance_sizeof(Array(ObjectSharedPathComparisonValue)).to_u64,
-        checked_multiply(
-          row_count.to_u64,
-          sizeof(ObjectSharedPathComparisonValue).to_u64,
-          false,
-          "path compare row slots",
-        ),
-        "path compare workspace",
-      )
-      compare_workspace_bytes = checked_workspace_add(
-        binding_bytes,
-        decoded_rows_bytes,
-        "path compare workspace",
-      )
 
       dictionary_index = 0
       bucket_chunks.each do |bucket|
         bucket.path_count.times do |path_index|
           path = bucket.path_at(path_index)
           column = columns_by_index[dictionary_index]
-          output.validate_workspace!(compare_workspace_bytes)
-          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)
-
-          row_index = 0
-          column.each_cell_representation_in_range(row_offset, row_count) do |copy_row, copy_cell|
-            while row_index < row_count && row_offset + row_index < copy_row
-              ensure_absent_path_value!(decoded.row_at(row_index))
-              row_index += 1
+          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|
+            comparison = decode_path_for_column_verification(
+              path,
+              row_count,
+              budget,
+              profile,
+              nested_context,
+              comparison_rows,
+            )
+            begin
+              row_index = 0
+              column.each_cell_representation_in_range(row_offset, row_count) do |copy_row, copy_cell|
+                while row_index < row_count && row_offset + row_index < copy_row
+                  ensure_absent_path_value!(comparison.row_at(row_index))
+                  row_index += 1
+                end
+                unless row_index < row_count && row_offset + row_index == copy_row
+                  raise CorruptPartError.new("Object shared Copy column contains duplicate or out-of-range rows")
+                end
+                dynamic_value = comparison.row_at(row_index)
+                unless copy_value_matches_dynamic?(copy_cell, dynamic_value, budget)
+                  raise CorruptPartError.new("Object shared Copy value disagrees with its per-path Dynamic row")
+                end
+                row_index += 1
+              end
+              while row_index < row_count
+                ensure_absent_path_value!(comparison.row_at(row_index))
+                row_index += 1
+              end
+            ensure
+              comparison.release!
             end
-            unless row_index < row_count && row_offset + row_index == copy_row
-              raise CorruptPartError.new("Object shared Copy column contains duplicate or out-of-range rows")
-            end
-            dynamic_value = decoded.row_at(row_index)
-            unless copy_value_matches_dynamic?(copy_cell, dynamic_value, budget)
-              raise CorruptPartError.new("Object shared Copy value disagrees with its per-path Dynamic row")
-            end
-            row_index += 1
-          end
-          while row_index < row_count
-            ensure_absent_path_value!(decoded.row_at(row_index))
-            row_index += 1
           end
           dictionary_index += 1
         end
@@ -749,17 +745,6 @@ module CrystalClick
       slots.times { budget.charge_node }
 
       binding_bytes = column_bindings_workspace_bytes(path_count)
-      decoded_rows_bytes = checked_workspace_add(
-        instance_sizeof(Array(ObjectSharedPathComparisonValue)).to_u64,
-        checked_multiply(
-          row_count.to_u64,
-          sizeof(ObjectSharedPathComparisonValue).to_u64,
-          false,
-          "path compare row slots",
-        ),
-        "path compare workspace",
-      )
-      compare_workspace_bytes = checked_workspace_add(binding_bytes, decoded_rows_bytes, "path compare workspace")
 
       dictionary_index = 0
       bucket_chunks.each do |bucket|
@@ -767,36 +752,47 @@ module CrystalClick
           path = bucket.path_at(path_index)
           column = columns_by_index[dictionary_index]
           references = output.selected_copy_references_for_path(dictionary_index.to_i32)
-          output.validate_workspace!(compare_workspace_bytes)
-          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)
-
-          reference_index = 0
-          row_index = 0
-          while row_index < row_count
-            reference = references[reference_index]?
-            if reference && reference.row_index < row_index
-              raise CorruptPartError.new("Object shared Copy reference rows are not in order")
-            end
-            if reference && reference.row_index == row_index
-              cell = ObjectSharedCopyCodec.decode_selected_reference_value(
-                values_context,
-                values_lane,
-                reference,
-                budget,
-              )
-              dynamic_value = decoded.row_at(row_index)
-              unless copy_value_matches_dynamic?(cell, dynamic_value, budget)
-                raise CorruptPartError.new("Object shared Copy value disagrees with its per-path Dynamic row")
+          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|
+            comparison = decode_path_for_column_verification(
+              path,
+              row_count,
+              budget,
+              profile,
+              nested_context,
+              comparison_rows,
+            )
+            begin
+              reference_index = 0
+              row_index = 0
+              while row_index < row_count
+                reference = references[reference_index]?
+                if reference && reference.row_index < row_index
+                  raise CorruptPartError.new("Object shared Copy reference rows are not in order")
+                end
+                if reference && reference.row_index == row_index
+                  cell = ObjectSharedCopyCodec.decode_selected_reference_value(
+                    values_context,
+                    values_lane,
+                    reference,
+                    budget,
+                  )
+                  dynamic_value = comparison.row_at(row_index)
+                  unless copy_value_matches_dynamic?(cell, dynamic_value, budget)
+                    raise CorruptPartError.new("Object shared Copy value disagrees with its per-path Dynamic row")
+                  end
+                  output.append_column_cell!(column, row_offset + row_index, cell, binding_bytes)
+                  reference_index += 1
+                else
+                  ensure_absent_path_value!(comparison.row_at(row_index))
+                end
+                row_index += 1
               end
-              output.append_column_cell!(column, row_offset + row_index, cell, compare_workspace_bytes)
-              reference_index += 1
-            else
-              ensure_absent_path_value!(decoded.row_at(row_index))
+              unless reference_index == references.size
+                raise CorruptPartError.new("Object shared Copy reference has no corresponding per-path Dynamic row")
+              end
+            ensure
+              comparison.release!
             end
-            row_index += 1
-          end
-          unless reference_index == references.size
-            raise CorruptPartError.new("Object shared Copy reference has no corresponding per-path Dynamic row")
           end
           dictionary_index += 1
         end
@@ -866,6 +862,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       profile : BinaryBulkProfile,
       nested_context : ObjectSharedNestedSerializationContext?,
+      comparison_rows : Array(ObjectSharedPathComparisonValue),
     ) : ObjectSharedPathComparisonResult
       streams = path.streams
       budget.ensure_wire_bytes(streams.data_size.to_u64)
@@ -880,6 +877,7 @@ module CrystalClick
                     context,
                     profile,
                     streams.coordinate_context,
+                    comparison_rows,
                   )
                 else
                   ObjectSharedPathCodec.decode_for_copy_verification_with_structures_with_budget(
@@ -889,6 +887,7 @@ module CrystalClick
                     DYNAMIC_TYPE,
                     budget,
                     profile: profile,
+                    comparison_rows: comparison_rows,
                   )
                 end
       unless decoded.row_count == row_count

@@ -248,6 +248,8 @@ module CrystalClick
         budget,
       )
       output_bytes = total_extent_bytes(extents)
+      # Preserve the existing budget for inline Copy materialization. Each
+      # chunk owner can adopt the fresh lane buffers without copying them again.
       materialization_work = checked_multiply(output_bytes, 2_u64, false,
         "inline Copy detached stream materialization")
       budget.ensure_wire_bytes(materialization_work)
@@ -262,7 +264,7 @@ module CrystalClick
           sizes = lane_slice(sizes_reader, extent.sizes_start, extent.sizes_size)
           indexes = lane_slice(indexes_reader, extent.indexes_start, extent.indexes_size)
           values = lane_slice(values_reader, extent.values_start, extent.values_size)
-          parent_streams << ObjectSharedCopyStreams.new(sizes, indexes, values)
+          parent_streams << ObjectSharedCopyStreams.take_detached(sizes, indexes, values)
           budget.charge_node
         end
         result << parent_streams
@@ -730,7 +732,7 @@ module CrystalClick
       if start < 0 || size < 0 || start > reader.byte_size - size
         raise CorruptPartError.new("Object shared Copy chunk slice is outside its lane")
       end
-      Bytes.new(size) { |index| reader.byte_at(start + index) }
+      reader.borrowed_bytes_for_decode[start, size].dup
     end
 
     private def self.read_u64_le(

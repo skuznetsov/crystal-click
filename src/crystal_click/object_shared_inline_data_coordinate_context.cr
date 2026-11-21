@@ -48,10 +48,9 @@ module CrystalClick
       budget.ensure_wire_bytes(byte_count)
       budget.charge_wire_bytes(byte_count) if byte_count > 0_u64
       absolute_start = self.absolute_path_offset(relative_start)
-      bytes.each_with_index do |byte, index|
-        unless @data_lane.byte_at(absolute_start.to_i + index) == byte
-          raise CorruptPartError.new("inline bytes differ from their authenticated Data interval")
-        end
+      authenticated = @data_lane.borrowed_bytes_for_decode[absolute_start.to_i, bytes.size]
+      unless authenticated == bytes
+        raise CorruptPartError.new("inline bytes differ from their authenticated Data interval")
       end
       nil
     end

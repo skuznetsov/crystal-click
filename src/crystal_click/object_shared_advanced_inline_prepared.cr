@@ -289,19 +289,13 @@ module CrystalClick
 
       bytes = 0_u64
       compact_slice_retained = false
-      seen_contexts = Hash(UInt64, Bool).new
+      seen_contexts = Set(UInt64).new
       slice_count.times do |index|
         slice = @prefix.body_callback_slice_at(index)
         next unless slice.authenticated_context?
 
         context = slice.context
-        compact_bytes = if context.is_a?(CompactObjectSharedInlineCoordinateContext)
-                          context.as(CompactObjectSharedInlineCoordinateContext).retained_workspace_bytes
-                        elsif context.is_a?(CompactRecursiveObjectSharedInlineCoordinateContext)
-                          context.as(CompactRecursiveObjectSharedInlineCoordinateContext).retained_workspace_bytes
-                        else
-                          next
-                        end
+        next unless context.is_a?(CompactObjectSharedInlineCoordinateContext) || context.is_a?(CompactRecursiveObjectSharedInlineCoordinateContext)
         compact_slice_retained = true
         bytes = checked_add(bytes, instance_sizeof(ObjectSharedInlineCallbackReadSlice).to_u64)
         bytes = checked_add(bytes, string_owner_bytes(slice.canonical_name.bytesize))
@@ -311,10 +305,8 @@ module CrystalClick
         # census; that overlap is conservative and does not imply a copy.
         bytes = checked_add(bytes, slice.byte_size.to_u64)
 
-        identity = context.object_id
-        unless seen_contexts.has_key?(identity)
-          seen_contexts[identity] = true
-          bytes = checked_add(bytes, compact_bytes)
+        if seen_contexts.add?(context.object_id)
+          bytes = checked_add(bytes, context.retained_workspace_bytes)
         end
       end
 

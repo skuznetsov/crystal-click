@@ -11,6 +11,17 @@ module CrystalClick
       @values = Bytes.new(values.size) { |index| values[index] }
     end
 
+    # The inline layout decoder provides fresh, dedicated buffers for each lane.
+    protected def self.take_detached(sizes : Bytes, indexes : Bytes, values : Bytes) : self
+      new(detached_sizes: sizes, detached_indexes: indexes, detached_values: values)
+    end
+
+    private def initialize(*, detached_sizes : Bytes, detached_indexes : Bytes, detached_values : Bytes)
+      @sizes = detached_sizes
+      @indexes = detached_indexes
+      @values = detached_values
+    end
+
     def sizes : Bytes
       Bytes.new(@sizes.size) { |index| @sizes[index] }
     end

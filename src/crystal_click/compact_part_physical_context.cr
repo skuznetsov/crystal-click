@@ -738,6 +738,15 @@ module CrystalClick
     def read_complete_windows_with_fingerprints(
       column_names : Array(String),
     ) : Tuple(Hash(String, CompactPartPhysicalWindow), Array(CompressedFrameFingerprint))
+      read_complete_windows_with_fingerprints_for_capture(column_names, nil)
+    end
+
+    # Reuses a reader-owned decoder workspace for sequential authenticated
+    # captures. Public full-window reads keep the original detached path.
+    protected def read_complete_windows_with_fingerprints_for_capture(
+      column_names : Array(String),
+      workspace : CompressedBlock::DecodeWorkspace?,
+    ) : Tuple(Hash(String, CompactPartPhysicalWindow), Array(CompressedFrameFingerprint))
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("shared Compact source plans require MRK4 marks")
       end
@@ -802,6 +811,7 @@ module CrystalClick
         @budget,
         fingerprints,
         @mark_index.frame_index,
+        workspace: workspace,
       )
       unless shard_bytes.size == ranges.size
         raise CorruptPartError.new("Compact shared source plan returned an incomplete shard set")
@@ -890,6 +900,25 @@ module CrystalClick
       column_name : String,
       mark_indices : Array(Int32),
     ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
+      read_selected_window_with_fingerprints_internal(column_name, mark_indices, nil, false)
+    end
+
+    # Private root-mark capture route. It may transfer fresh read_ranges
+    # outputs into the sparse snapshot, while public calls remain detached.
+    protected def read_selected_window_for_capture(
+      column_name : String,
+      mark_indices : Array(Int32),
+      workspace : CompressedBlock::DecodeWorkspace?,
+    ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
+      read_selected_window_with_fingerprints_internal(column_name, mark_indices, workspace, true)
+    end
+
+    private def read_selected_window_with_fingerprints_internal(
+      column_name : String,
+      mark_indices : Array(Int32),
+      workspace : CompressedBlock::DecodeWorkspace?,
+      take_ownership : Bool,
+    ) : Tuple(Hash(Int32, CompactPartPhysicalGranule), Array(CompressedFrameFingerprint))
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("selected Compact source plans require MRK4 marks")
       end
@@ -947,6 +976,7 @@ module CrystalClick
         @budget,
         fingerprints,
         @mark_index.frame_index,
+        workspace: workspace,
       )
       unless shard_bytes.size == ranges.size
         raise CorruptPartError.new("Compact selected source window returned an incomplete shard set")
@@ -954,21 +984,41 @@ module CrystalClick
 
       selected = Hash(Int32, CompactPartPhysicalGranule).new(initial_capacity: mark_indices.size)
       range_index = 0
+      next_row_mark = 0
+      row_offset = 0_u64
       mark_indices.each do |mark|
+        while next_row_mark < mark
+          row_offset = checked_add(row_offset, @mark_index.row_count_at(next_row_mark))
+          next_row_mark += 1
+        end
         rows = @mark_index.row_count_at(mark)
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
           start, finish = ranges[range_index]
-          shards << CompactPartPhysicalShard.new(
-            slot.index,
-            slot.stream_name,
-            start,
-            finish,
-            shard_bytes[range_index],
-          )
+          shards << if take_ownership
+            CompactPartPhysicalShard.from_owned_bytes(
+              slot.index,
+              slot.stream_name,
+              start,
+              finish,
+              shard_bytes[range_index],
+            )
+          else
+            CompactPartPhysicalShard.new(
+              slot.index,
+              slot.stream_name,
+              start,
+              finish,
+              shard_bytes[range_index],
+            )
+          end
           range_index += 1
         end
-        selected[mark] = CompactPartPhysicalGranule.new(mark, row_offset_at(mark), rows, shards)
+        selected[mark] = if take_ownership
+                           CompactPartPhysicalGranule.from_owned_shards(mark, row_offset, rows, shards)
+                         else
+                           CompactPartPhysicalGranule.new(mark, row_offset, rows, shards)
+                         end
       end
       {selected, fingerprints}
     end

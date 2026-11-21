@@ -197,8 +197,11 @@ module CrystalClick
       type : BinaryDataType,
       budget : BinaryCodecBudget,
       profile : BinaryBulkProfile = COMPACT_PROFILE,
+      comparison_rows : Array(ObjectSharedPathComparisonValue)? = nil,
     ) : ObjectSharedPathComparisonResult
-      decode_structures_internal_with_budget(data, events, row_count, type, budget, profile, true).as(ObjectSharedPathComparisonResult)
+      decode_structures_internal_with_budget(
+        data, events, row_count, type, budget, profile, true, comparison_rows,
+      ).as(ObjectSharedPathComparisonResult)
     end
 
     private def self.decode_structures_internal_with_budget(
@@ -209,6 +212,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       profile : BinaryBulkProfile,
       borrow_strings : Bool = false,
+      comparison_rows : Array(ObjectSharedPathComparisonValue)? = nil,
     ) : ObjectSharedPathDecodeResult | ObjectSharedPathComparisonResult
       if budget.writing?
         raise ArgumentError.new("Object shared path decode requires a read-direction budget")
@@ -228,6 +232,9 @@ module CrystalClick
       budget.ensure_future_elements(count)
       budget.ensure_wire_bytes(data.size.to_u64)
       budget.charge_wire_bytes(data.size.to_u64)
+      if comparison_rows && !borrow_strings
+        raise ArgumentError.new("Object shared path comparison rows require the verifier decoder")
+      end
 
       reader = ObjectSharedPathTapeReader.new(data, events, budget)
       decode_prefix_type(type, "root", "", "", 0, 1, reader, budget)
@@ -243,7 +250,17 @@ module CrystalClick
       lanes = reader.bulk_streams
       rows_per_mark = [count] of UInt64
       decoded_rows : Array(BinaryValue) | Array(ObjectSharedPathComparisonValue) = if borrow_strings
-        BinaryBulkDecoder.decode_for_path_copy_verification(type, lanes, rows_per_mark, budget, 0, 1, profile, plan)
+        BinaryBulkDecoder.decode_for_path_copy_verification(
+          type,
+          lanes,
+          rows_per_mark,
+          budget,
+          0,
+          1,
+          profile,
+          plan,
+          destination: comparison_rows,
+        )
       else
         decoded = BinaryBulkDecoder.decode(type, lanes, rows_per_mark, budget, 0, 1, profile, plan)
         unless decoded.size == 1 && decoded[0].size == row_count
@@ -303,9 +320,10 @@ module CrystalClick
       nested_context : ObjectSharedNestedSerializationContext,
       profile : BinaryBulkProfile = COMPACT_PROFILE,
       coordinate_context : ObjectSharedInlineCoordinateContext? = nil,
+      comparison_rows : Array(ObjectSharedPathComparisonValue)? = nil,
     ) : ObjectSharedPathComparisonResult
       decode_json_children_internal_with_budget(
-        data, events, row_count, type, budget, nested_context, profile, coordinate_context, true,
+        data, events, row_count, type, budget, nested_context, profile, coordinate_context, true, comparison_rows,
       ).as(ObjectSharedPathComparisonResult)
     end
 
@@ -319,12 +337,16 @@ module CrystalClick
       profile : BinaryBulkProfile,
       coordinate_context : ObjectSharedInlineCoordinateContext?,
       borrow_strings : Bool,
+      comparison_rows : Array(ObjectSharedPathComparisonValue)? = nil,
     ) : ObjectSharedPathDecodeResult | ObjectSharedPathComparisonResult
       unless !budget.writing? && !nested_context.writing?
         raise ArgumentError.new("Object shared JSON path decode requires read-direction contexts")
       end
       unless nested_context.profile == profile
         raise CorruptPartError.new("Object shared JSON path profile differs from its inherited context")
+      end
+      if comparison_rows && !borrow_strings
+        raise ArgumentError.new("Object shared JSON comparison rows require the verifier decoder")
       end
       validate_root!(type, row_count, budget)
       count = row_count.to_u64
@@ -389,6 +411,7 @@ module CrystalClick
       decoded_rows : Array(BinaryValue) | Array(ObjectSharedPathComparisonValue) = if borrow_strings
         BinaryBulkDecoder.decode_for_path_copy_verification(
           type, lanes, rows_per_mark, budget, 0, 1, profile, plan, json_reader,
+          destination: comparison_rows,
         )
       else
         decoded = BinaryBulkDecoder.decode(

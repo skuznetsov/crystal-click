@@ -45,6 +45,7 @@ module CrystalClick
     @companion_buffer_bytes : UInt64
     @companion_reserved_bytes : UInt64
     @companion_columns_filled : Int32
+    @path_comparison_scratch : ObjectSharedPathComparisonScratch
     @max_cells : UInt64
     getter workspace_limit : UInt64
     @workspace_header_bytes : UInt64
@@ -79,6 +80,7 @@ module CrystalClick
       if companion_columns.size > WidePartTable::MAX_COLUMNS
         raise BoundsError.new("Compact JSON companion roster exceeds its selected-column bound")
       end
+      @path_comparison_scratch = ObjectSharedPathComparisonScratch.new
       @workspace_header_bytes = calculate_header_workspace_bytes(paths, companion_columns, fallback_types, max_rows)
       check_workspace!(@workspace_header_bytes)
 
@@ -194,6 +196,56 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Lease this worker's retained path-value array for one strict Copy/Data
+    # comparison. Capacity growth is checked before allocation and charged for
+    # the exact requested high-water capacity. The mutable array is available
+    # only for the duration of the block; the lease is always cleared on exit.
+    protected def with_path_comparison(
+      required_rows : Int,
+      other_workspace_bytes : UInt64 = 0_u64,
+      &block : Array(ObjectSharedPathComparisonValue) -> T
+    ) : T forall T
+      if required_rows < 0 || required_rows > Int32::MAX
+        raise CorruptPartError.new("Object shared path comparison row count is outside Int32")
+      end
+      current_slots = @path_comparison_scratch.capacity_slots
+      growth = Math.max(0, required_rows - current_slots).to_u64
+      growth_bytes = checked_multiply(growth, sizeof(ObjectSharedPathComparisonValue).to_u64)
+      validate_workspace!(checked_add(other_workspace_bytes, growth_bytes))
+      if required_rows > current_slots
+        @path_comparison_scratch.ensure_capacity!(required_rows)
+        unless @path_comparison_scratch.capacity_slots == required_rows
+          raise CorruptPartError.new("Object shared path comparison scratch capacity changed unexpectedly")
+        end
+      end
+      # Keep lease acquisition outside the ensure. A rejected nested acquisition
+      # must not finish and clear the already-active outer comparison.
+      rows = @path_comparison_scratch.begin_use!
+      begin
+        yield rows
+      ensure
+        @path_comparison_scratch.finish_use!
+      end
+    end
+
+    # :nodoc:
+    # Scalar evidence for targeted workspace/retry specs. The mutable backing
+    # array stays encapsulated by `with_path_comparison`.
+    def path_comparison_capacity_slots : Int32
+      @path_comparison_scratch.capacity_slots
+    end
+
+    # :nodoc:
+    def path_comparison_size : Int32
+      @path_comparison_scratch.size
+    end
+
+    # :nodoc:
+    def path_comparison_active? : Bool
+      @path_comparison_scratch.active?
+    end
+
+    # :nodoc:
     # Drops borrowed leaf references while retaining the sealed shape and its
     # accounted high-water buffer state for the next assigned mark.
     def reset! : Nil
@@ -217,6 +269,7 @@ module CrystalClick
       @cell_payload_bytes = 0_u64
       @companion_reserved_bytes = 0_u64
       @companion_columns_filled = 0_i32
+      @path_comparison_scratch.reset!
       nil
     end
 
@@ -674,8 +727,13 @@ module CrystalClick
         @copy_reference_ranges.size.to_u64,
         sizeof(Int32).to_u64,
       )
+      path_comparison_bytes = checked_multiply(
+        @path_comparison_scratch.capacity_slots.to_u64,
+        sizeof(ObjectSharedPathComparisonValue).to_u64,
+      )
       scratch_bytes = checked_add(selection_bytes,
-        checked_add(copy_reference_bytes, copy_reference_range_bytes))
+        checked_add(path_comparison_bytes,
+          checked_add(copy_reference_bytes, copy_reference_range_bytes)))
       checked_add(@workspace_header_bytes,
         checked_add(scratch_bytes,
           checked_add(@column_buffer_bytes, checked_add(companion_bytes, @cell_payload_bytes))))
@@ -739,6 +797,8 @@ module CrystalClick
       bytes = checked_add(bytes, checked_multiply(companion_columns.size.to_u64, sizeof(Pointer(String)).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(UInt64)).to_u64)
       bytes = checked_add(bytes, checked_multiply(companion_columns.size.to_u64, sizeof(UInt64).to_u64))
+      bytes = checked_add(bytes, instance_sizeof(ObjectSharedPathComparisonScratch).to_u64)
+      bytes = checked_add(bytes, instance_sizeof(Array(ObjectSharedPathComparisonValue)).to_u64)
       # Account for hash slots and key references in both path maps. This is a
       # conservative logical owner estimate, not allocator-capacity/RSS.
       bytes = checked_add(bytes,

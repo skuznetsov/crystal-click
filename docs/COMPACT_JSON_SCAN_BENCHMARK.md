@@ -2433,6 +2433,107 @@ selected grid before delivery. The physical `id` and `doc` frame sets
 are disjoint on this fixture. A shared decompression workspace could
 reuse buffers across these two reads.
 
+### Transfer sparse JSON buffers and reuse comparison storage
+
+Sparse MRK4 capture takes ownership of freshly decoded ranges. The framer
+and bulk cursor share the authenticated shard payloads. Public snapshots
+and escaping parser extents keep their own storage. The key and JSON
+captures share one decode workspace. A complete LZ4 or ZSTD frame with one
+destination decodes directly into that destination. An overlapping or
+partial frame uses the workspace and copies each requested intersection
+into an independent result.
+
+Each columnar arena retains one SharedData path comparison buffer. It
+charges its capacity together with the live path bindings and clears
+value references after every comparison, including exceptions. Prepared
+marks record their checked retained workspace once. Copy/Data verification
+still covers rejected rows inside every selected mark. The coordinator
+authenticates the complete selected mark grid before the first JSON
+callback and rechecks the source at delivery.
+
+#### Interleaved Release results
+
+Crystal `c5bba4a`, this change, and official ClickHouse `26.11.1.2919`
+used the same Compact JSON overflow part on an M2 Max. All 13 original
+part files matched between the local and attached copies before and after
+timing. Both Crystal builds used Crystal 1.22.3 Release,
+`-Dpreview_mt -Dexecution_context`, and Boehm GC. Each run evaluated
+`id % 4 = 0` on the 8,192 rows in marks 0–3 and returned the same 2,048
+ordered rows and 482,839 bytes. Every sample matched the RowBinary
+oracle `527ac21142b66b1a4c51095218c19eab1061fdc365e978f79f9354386aa74dbb`.
+Crystal also checked the source offsets and verified that the workers
+covered each mark exactly once. Untimed ClickHouse logs confirmed four
+marks and one or four readers.
+
+Four passes alternated the worker count. Each pass used eight blocks
+per count, with two warmup triples and all six engine orders as timed
+triples per block. Each cell has 192 timed samples. The one-minute
+system load across blocks ranged from 9.52 to 12.34. Both clocks end at
+buffered RowBinary. ClickHouse includes the SQL pipeline and verifies
+checksums on read. Crystal also revalidates the source at delivery and
+compares Copy and Data throughout each selected mark. See the
+[server query and clocks](#filtered-rowbinary-comparison-with-clickhouse-server)
+and the [difference in checks](#differences-from-clickhouse-2611-on-this-part).
+
+| Workers | Stock p50 / p95, ms | Candidate p50 / p95, ms | CH 26.11 p50 / p95, ms | Candidate / CH p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 15.695 / 17.380 | 11.280 / 12.578 | 7.382 / 8.316 | 1.53 / 1.51 |
+| 4 | 14.623 / 16.977 | 10.562 / 12.244 | 6.976 / 8.132 | 1.51 / 1.51 |
+
+| Workers | Crystal read p50 / p95, ms before → after | Boehm allocation p50, MiB before → after | GC collections p50 before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 14.086 / 15.702 → 9.733 / 11.060 | 19.112 → 13.218 | 5 → 2 |
+| 4 | 13.034 / 15.266 → 8.995 / 10.514 | 19.117 → 13.224 | 5 → 3 |
+
+Time through RowBinary fell by 28.1% at p50 and 27.6% at p95 with one
+worker, and by 27.8% and 27.9% with four. Both quantiles fell in each
+pass at both worker counts. Every timed pair saved allocations. The
+candidate's one-to-four worker speedup was 1.07× at p50 and 1.03× at
+p95 on this four-mark part.
+
+ClickHouse `CHECK TABLE` passed on the attached part. Both Crystal
+worker counts rejected checksum changes at offsets 0 and 30,030, and
+a valid-checksum Copy/Data mismatch, before delivering a JSON batch.
+The integrated Release suite passed 167 examples with the native JSON
+fixtures, including output ownership, workspace limits, and retry after
+a failed comparison.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock Release filter probe | `443be08a968422bce50e9ecc3998bd3dca7b972518e5dc7e6ca1be78a7b7597e` |
+| Candidate Release filter probe | `d094b4eaf46abce7b360ec6fc91512329452f0fe0a9c4512be525724c32b72af` |
+| Official ClickHouse binary | `f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514` |
+| Timed and warmup records | `d630b4e792f6c5a726e71f3ef66164d059b1ae6ed5660960c70e0c7ee08fdc6d` |
+| Timing summary | `d5850aec844fcdde0d8acd577d4462efbabc07b634de14cc9b24da463ded98be` |
+| ClickHouse query and thread log witnesses | `3bce74180932514c08b0ac229bd48b67ef3f0616384a5f08108d9ebbe60afdc4` |
+| Post-run part and source integrity | `4e3c30b240e4ea23ebf6e759385b4341aae7498577d1a1a2e966c50598f114f9` |
+| Candidate corruption controls | `0162774d79fbc9a1e0a15d39976f2531dd699ae6cc50c775dc739106cef8ce1f` |
+| Integrated Release spec output | `d445bf5682ee1c2d2b0ac4534694036333b547fde38a528d4a2827677f86bb74` |
+| Matched allocation stage samples | `471eec64696fb4eeabebbe8a3ca8317513e3a1652fc2e49be628d61ecf9b02a8` |
+
+#### Allocation by read stage
+
+An instrumented Release pair recorded twelve warmed samples per build and
+worker count. Each sample checked the same RowBinary and source offsets.
+Allocation is the process-wide Boehm allocation delta in MiB. Sparse
+capture and mark preparation are both included in the coordinator interval.
+
+| Workers | Sparse capture before → after | Mark preparation before → after | Whole coordinator before → after | After coordinator before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.52 → 1.65 | 7.81 → 5.43 | 12.96 → 7.63 | 6.15 → 5.59 |
+| 4 | 4.52 → 1.65 | 7.81 → 5.43 | 12.96 → 7.63 | 6.15 → 5.59 |
+
+Both builds still decode 16 LZ4 frames and 1,557,142 bytes at both worker
+counts. Candidate LZ4 time is about 0.18 ms in these diagnostics. The
+sequential mark preparation stage takes 2.58 ms with one worker and
+2.92 ms with four. The instrumented timings locate costs within Crystal.
+
+Mark preparation still shares an aggregate codec budget and checks that
+the layout, typed schema, and callback schedule agree across selected
+marks. To prepare marks in parallel, workers would need to reserve their
+share of the budget before decoding and jointly satisfy the workspace
+bound. The ordered preflight must still pass before publishing any batch.
+
 ### Previous shared-plan diagnostics
 
 Every selection prepared one complete plan and read the shared physical

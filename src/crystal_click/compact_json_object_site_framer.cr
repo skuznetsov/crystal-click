@@ -14,16 +14,38 @@ module CrystalClick
     @path_position : UInt64
     @coordinate_context : CompactObjectSharedInlineCoordinateContext?
     @budget : BinaryCodecBudget
+    @borrowed_authenticated_payloads : Bool
+    @borrowed_shard_owner_bytes : UInt64
 
     def initialize(
       mode : CompactMarkFormat,
       shards : Array(CompactPartPhysicalShard),
-      @budget : BinaryCodecBudget,
+      budget : BinaryCodecBudget,
       physical_context : CompactPartPhysicalContext? = nil,
       site_identity : String? = nil,
       window_capture : CompactPartPhysicalWindowCapture? = nil,
       mark_index : Int? = nil,
     )
+      initialize(mode, shards, budget, physical_context, site_identity, window_capture, mark_index, false)
+    end
+
+    private def initialize(
+      mode : CompactMarkFormat,
+      shards : Array(CompactPartPhysicalShard),
+      @budget : BinaryCodecBudget,
+      physical_context : CompactPartPhysicalContext?,
+      site_identity : String?,
+      window_capture : CompactPartPhysicalWindowCapture?,
+      mark_index : Int?,
+      @borrowed_authenticated_payloads : Bool,
+    )
+      @borrowed_shard_owner_bytes = 0_u64
+      if @borrowed_authenticated_payloads
+        unless mode.mrk4? && window_capture.try(&.sparse?) == true && !physical_context.nil? && !site_identity.nil? && !mark_index.nil?
+          raise ArgumentError.new("borrowed Compact JSON payloads require an authenticated sparse MRK4 capture")
+        end
+        shards.each { |shard| @borrowed_shard_owner_bytes = checked_add(@borrowed_shard_owner_bytes, shard.retained_workspace_bytes) }
+      end
       if physical_context.nil? != site_identity.nil?
         raise ArgumentError.new("Compact inline coordinate context requires both physical owner and site identity")
       end
@@ -60,15 +82,16 @@ module CrystalClick
             raise(CorruptPartError.new("Compact mrk4 static JSON callback roster duplicates a stream name"))
           end
           detached_name = String.new(name.to_slice)
-          detached_bytes = shard.bytes
-          @events << {detached_name, detached_bytes}
-          @tape_size = checked_add(@tape_size, detached_bytes.size.to_u64)
+          bytes = @borrowed_authenticated_payloads ? shard.bytes_for_authenticated_reader : shard.bytes
+          @events << {detached_name, bytes}
+          @tape_size = checked_add(@tape_size, bytes.size.to_u64)
         end
       else
         unless shards.size == 1 && shards[0].stream_name.nil?
           raise CorruptPartError.new("Compact mrk3 static JSON mark is not one unlabelled column tape")
         end
-        @tape_size = shards[0].bytes.size.to_u64
+        bytes = @borrowed_authenticated_payloads ? shards[0].bytes_for_authenticated_reader : shards[0].bytes
+        @tape_size = bytes.size.to_u64
       end
       @event_index = 0
       @logical_event_names = [] of String
@@ -76,8 +99,31 @@ module CrystalClick
       @grammar_parser_active = false
       @finished = false
       @path_position = 0_u64
-      @cursor = CompactBinaryBulkGranuleCursor.new(mode, shards, nil)
+      @cursor = if @borrowed_authenticated_payloads
+                  CompactBinaryBulkGranuleCursor.for_authenticated_sparse_shards(shards)
+                else
+                  CompactBinaryBulkGranuleCursor.new(mode, shards, nil)
+                end
       @cursor.charge_complete_wire_input!(@budget)
+    end
+
+    # Internal root-mark path only. The capture owns each payload and the
+    # coordinate context rechecks the exact site and selected mark before the
+    # borrowed storage is retained. Public construction keeps detached copies.
+    protected def self.for_authenticated_sparse_capture(
+      mode : CompactMarkFormat,
+      budget : BinaryCodecBudget,
+      physical_context : CompactPartPhysicalContext,
+      site_identity : String,
+      window_capture : CompactPartPhysicalWindowCapture,
+      mark_index : Int,
+    ) : CompactJsonObjectSiteFramer
+      unless mode.mrk4? && window_capture.sparse?
+        raise ArgumentError.new("borrowed Compact JSON payloads require an authenticated sparse MRK4 capture")
+      end
+      granule = window_capture.selected_granule_for_reader(mark_index)
+      shards = granule.shards_for_authenticated_reader
+      new(mode, shards, budget, physical_context, site_identity, window_capture, mark_index, true)
     end
 
     protected def borrow_self_delimited(expected_name : String) : Bytes
@@ -86,7 +132,7 @@ module CrystalClick
         raise UnsupportedFormatError.new("an unlabelled Compact mrk3 remainder is not an exact callback interval")
       end
       name, bytes = current_event(expected_name)
-      bytes
+      callback_bytes(bytes)
     end
 
     protected def commit_self_delimited(expected_name : String, consumed : Int32) : Nil
@@ -132,8 +178,9 @@ module CrystalClick
         @grammar_parser_active = true
         begin
           name, bytes = current_event(canonical_physical_name)
-          value, consumed = yield bytes
-          unless consumed == bytes.size
+          parser_bytes = callback_bytes(bytes)
+          value, consumed = yield parser_bytes
+          unless consumed == parser_bytes.size
             raise CorruptPartError.new("Compact mrk4 parser did not consume its exact canonical callback")
           end
           preflight_path_advance(consumed)
@@ -147,7 +194,7 @@ module CrystalClick
           @event_index += 1
           advance_path_position(consumed)
           @logical_event_names << String.new(raw_callback_name.to_slice)
-          return {value, bytes}
+          return {value, parser_bytes}
         ensure
           @grammar_parser_active = false
         end
@@ -654,7 +701,16 @@ module CrystalClick
       bytes = checked_add(bytes, instance_sizeof(CompactBinaryBulkGranuleCursor).to_u64)
       bytes = checked_add(bytes, event_roster_workspace_bytes)
       if context = @coordinate_context
-        bytes = checked_add(bytes, context.retained_workspace_bytes)
+        context_bytes = context.retained_workspace_bytes
+        if @borrowed_authenticated_payloads
+          if @borrowed_shard_owner_bytes > context_bytes
+            raise CorruptPartError.new("Compact static JSON framer workspace estimate underflows")
+          end
+          # The sparse capture already accounts for these immutable shard
+          # owners. The coordinate context retains only another pointer roster.
+          context_bytes -= @borrowed_shard_owner_bytes
+        end
+        bytes = checked_add(bytes, context_bytes)
       end
       bytes = checked_add(bytes, sizeof(UInt64).to_u64)
       bytes = checked_add(bytes, instance_sizeof(Array(String)).to_u64)
@@ -696,12 +752,12 @@ module CrystalClick
       event
     end
 
+    private def callback_bytes(bytes : Bytes) : Bytes
+      @borrowed_authenticated_payloads ? bytes.dup : bytes
+    end
+
     private def same_bytes?(left : Bytes, right : Bytes) : Bool
-      return false unless left.size == right.size
-      left.each_with_index do |byte, index|
-        return false unless byte == right[index]
-      end
-      true
+      left == right
     end
 
     private def ensure_no_active_grammar_parser! : Nil
@@ -777,7 +833,10 @@ module CrystalClick
       bytes = checked_add(bytes, checked_multiply(@events.size.to_u64, sizeof(Tuple(String, Bytes)).to_u64))
       @events.each do |name, payload|
         bytes = checked_add(bytes, string_owner_bytes(name))
-        bytes = checked_add(bytes, checked_add(sizeof(Bytes).to_u64, payload.size.to_u64))
+        bytes = checked_add(bytes, sizeof(Bytes).to_u64)
+        unless @borrowed_authenticated_payloads
+          bytes = checked_add(bytes, payload.size.to_u64)
+        end
       end
       bytes
     end

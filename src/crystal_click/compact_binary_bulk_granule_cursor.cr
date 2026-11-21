@@ -10,11 +10,21 @@ module CrystalClick
     @active_bytes : Bytes?
     @position : Int32
     @complete_wire_input_charged : Bool
+    @borrowed_authenticated_payloads : Bool
 
     def initialize(
+      mode : CompactMarkFormat,
+      shards : Array(CompactPartPhysicalShard),
+      expected_events : Array(String)?,
+    )
+      initialize(mode, shards, expected_events, false)
+    end
+
+    private def initialize(
       @mode : CompactMarkFormat,
       shards : Array(CompactPartPhysicalShard),
       expected_events : Array(String)?,
+      @borrowed_authenticated_payloads : Bool,
     )
       @whole = nil
       @events = [] of Tuple(String, Bytes)
@@ -35,7 +45,12 @@ module CrystalClick
           end
           detached_name = String.new(name.to_slice)
           observed_events << detached_name
-          @events << {detached_name, shard.bytes}
+          bytes = if @borrowed_authenticated_payloads
+                    shard.bytes_for_authenticated_reader
+                  else
+                    shard.bytes
+                  end
+          @events << {detached_name, bytes}
         end
         if expected = expected_events
           unless observed_events == expected
@@ -46,8 +61,20 @@ module CrystalClick
         unless shards.size == 1 && shards[0].stream_name.nil?
           raise CorruptPartError.new("Compact mrk3 mark is not one unlabelled column tape")
         end
-        @whole = shards[0].bytes
+        @whole = if @borrowed_authenticated_payloads
+                   shards[0].bytes_for_authenticated_reader
+                 else
+                   shards[0].bytes
+                 end
       end
+    end
+
+    # Internal framer path for the already-authenticated sparse MRK4 root
+    # capture. Public construction continues to own copied shard buffers.
+    protected def self.for_authenticated_sparse_shards(
+      shards : Array(CompactPartPhysicalShard),
+    ) : CompactBinaryBulkGranuleCursor
+      new(CompactMarkFormat::Mrk4, shards, nil, true)
     end
 
     def begin_event(name : String) : Nil
@@ -127,7 +154,7 @@ module CrystalClick
       end
       slice = source[@position, size]
       @position += size
-      slice
+      @borrowed_authenticated_payloads ? slice.dup : slice
     end
 
     def read_u64 : UInt64
@@ -218,7 +245,8 @@ module CrystalClick
         raise CorruptPartError.new("Compact mrk4 pending callback differs from the selected serializer traversal")
       end
       bytes = event[1]
-      Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
+      borrowed = Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
+      @borrowed_authenticated_payloads ? borrowed.dup : borrowed
     end
 
     # Borrow the unconsumed callback slice for an existing codec parser. The
@@ -230,7 +258,8 @@ module CrystalClick
         raise ArgumentError.new("Compact borrowed input requires a prior complete-granule charge")
       end
       source = current_source
-      source[@position, source.size - @position]
+      slice = source[@position, source.size - @position]
+      @borrowed_authenticated_payloads ? slice.dup : slice
     end
 
     # Parse and commit one bounded grammar extent without changing the
@@ -243,6 +272,7 @@ module CrystalClick
       source = current_source
       source_view = source[@position, source.size - @position]
       borrowed = Bytes.new(source_view.to_unsafe, source_view.size, read_only: true)
+      borrowed = borrowed.dup if @borrowed_authenticated_payloads
       value, consumed = yield borrowed
       unless consumed >= 0 && consumed <= borrowed.size
         raise CorruptPartError.new("Compact borrowed parser consumed outside its callback slice")
@@ -253,7 +283,8 @@ module CrystalClick
 
       start = @position
       @position += consumed
-      {value, source[start, consumed]}
+      observed = source[start, consumed]
+      {value, @borrowed_authenticated_payloads ? observed.dup : observed}
     end
 
     # Advance after a codec parsed a borrowed prefix. The enclosing caller must
@@ -279,7 +310,8 @@ module CrystalClick
       if start < 0 || start > @position
         raise ArgumentError.new("Compact callback capture begins outside the consumed interval")
       end
-      source[start, @position - start]
+      observed = source[start, @position - start]
+      @borrowed_authenticated_payloads ? observed.dup : observed
     end
 
     def finish_granule : Nil

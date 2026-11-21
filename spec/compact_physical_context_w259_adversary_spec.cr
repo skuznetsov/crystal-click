@@ -287,6 +287,49 @@ describe "W259 Compact physical context adversarial admission" do
     end
   end
 
+  it "decodes complete range frames into detached output and reuses scratch for overlaps" do
+    root = File.tempname("crystal-click-w259-range-workspace")
+    Dir.mkdir_p(root)
+    begin
+      raw = "0123456789".to_slice
+      encoded = CrystalClick::CompressedMarkWriter.encode(
+        raw, [0_u64, 10_u64], [1_u64], frame_bytes: raw.size)
+      data_path = File.join(root, "data.bin")
+      File.write(data_path, encoded.data)
+      workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new
+      fingerprints = [] of CrystalClick::CompressedFrameFingerprint
+      exact_budget = CrystalClick::CompressedStreamBudget.read_default
+      exact = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path, encoded.data.size.to_i64, [{0_i64, 10_i64}], exact_budget,
+        fingerprints, workspace: workspace).first
+      exact.should eq(raw)
+      workspace.buffer_capacity.should eq(0)
+      exact_budget.decoded_byte_count.should eq(10_i64)
+      exact_budget.result_byte_count.should eq(10_i64)
+      fingerprints.size.should eq(1)
+
+      partial = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path, encoded.data.size.to_i64, [{2_i64, 5_i64}, {0_i64, 2_i64}, {2_i64, 5_i64}],
+        CrystalClick::CompressedStreamBudget.read_default, workspace: workspace)
+      workspace.buffer_capacity.should eq(10)
+      workspace.buffer_for(10).fill(0xff_u8)
+      partial[0][0] = '!'.ord.to_u8
+      partial.map { |bytes| String.new(bytes) }.should eq(["!34", "01", "234"])
+      exact.should eq(raw)
+
+      corrupted = encoded.data.dup
+      corrupted[0] ^= 1_u8
+      File.write(data_path, corrupted)
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        CrystalClick::CompressedMarkReader.read_ranges(
+          data_path, encoded.data.size.to_i64, [{0_i64, 10_i64}],
+          CrystalClick::CompressedStreamBudget.read_default, workspace: workspace)
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "rejects an intra-column duplicate roster and a column-order mismatch without merging slots" do
     cpw259_with_part(CrystalClick::CompactMarkFormat::Mrk4) do |part|
       duplicate = [

@@ -170,22 +170,80 @@ def install(root: Path) -> None:
     )
     replace_once(
         "object_shared_advanced_chunk_codec.cr",
-        "      decoded_rows = copy.decode_into_columns_with_budget(\n",
-        "      diagnostic_copy_decode_started = Time.instant\n"
-        "      decoded_rows = copy.decode_into_columns_with_budget(\n",
+        "                     else\n"
+        "                       copy.decode_into_columns_with_budget(\n"
+        "                         structures,\n"
+        "                         columns_by_index,\n"
+        "                         output,\n"
+        "                         row_offset,\n"
+        "                         budget,\n"
+        "                       )\n"
+        "                     end\n",
+        "                     else\n"
+        "                       diagnostic_copy_decode_started = Time.instant\n"
+        "                       decoded_full_rows = copy.decode_into_columns_with_budget(\n"
+        "                         structures,\n"
+        "                         columns_by_index,\n"
+        "                         output,\n"
+        "                         row_offset,\n"
+        "                         budget,\n"
+        "                       )\n"
+        "                       CrystalClick::CompactJSONScanProbeCounters.record_copy_decode!(\n"
+        "                         row_count, (copy.sizes_size + copy.indexes_size + copy.values_size).to_u64,\n"
+        "                         (Time.instant - diagnostic_copy_decode_started).total_nanoseconds.to_u64,\n"
+        "                       )\n"
+        "                       decoded_full_rows\n"
+        "                     end\n",
     )
     replace_once(
         "object_shared_advanced_chunk_codec.cr",
-        "      unless decoded_rows == row_count\n"
-        "        raise CorruptPartError.new(\"Object shared Copy row count disagrees with its per-path chunks\")\n"
-        "      end\n\n      verify_path_values_in_columns(",
-        "      unless decoded_rows == row_count\n"
-        "        raise CorruptPartError.new(\"Object shared Copy row count disagrees with its per-path chunks\")\n"
-        "      end\n"
-        "      CrystalClick::CompactJSONScanProbeCounters.record_copy_decode!(\n"
-        "        row_count, (copy.sizes_size + copy.indexes_size + copy.values_size).to_u64,\n"
-        "        (Time.instant - diagnostic_copy_decode_started).total_nanoseconds.to_u64,\n"
-        "      )\n\n      verify_path_values_in_columns(",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            begin\n"
+        "              row_index = 0\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            diagnostic_data_decode_started = Time.instant\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            CrystalClick::CompactJSONScanProbeCounters.record_path_data_decode!(\n"
+        "              path.name, row_count.to_u64, path.streams.data_size.to_u64,\n"
+        "              (Time.instant - diagnostic_data_decode_started).total_nanoseconds.to_u64,\n"
+        "            )\n"
+        "            diagnostic_path_equality_started = Time.instant\n"
+        "            begin\n"
+        "              row_index = 0\n",
+    )
+    replace_once(
+        "object_shared_advanced_chunk_codec.cr",
+        "              while row_index < row_count\n"
+        "                ensure_absent_path_value!(comparison.row_at(row_index))\n"
+        "                row_index += 1\n"
+        "              end\n"
+        "            ensure\n"
+        "              comparison.release!\n",
+        "              while row_index < row_count\n"
+        "                ensure_absent_path_value!(comparison.row_at(row_index))\n"
+        "                row_index += 1\n"
+        "              end\n"
+        "              CrystalClick::CompactJSONScanProbeCounters.record_path_equality!(\n"
+        "                path.name, row_count.to_u64,\n"
+        "                (Time.instant - diagnostic_path_equality_started).total_nanoseconds.to_u64,\n"
+        "              )\n"
+        "            ensure\n"
+        "              comparison.release!\n",
     )
     replace_once(
         "object_shared_advanced_chunk_codec.cr",
@@ -215,33 +273,53 @@ def install(root: Path) -> None:
     )
     replace_once(
         "object_shared_advanced_chunk_codec.cr",
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n\n"
-        "          row_index = 0\n",
-        "          diagnostic_data_decode_started = Time.instant\n"
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n"
-        "          CrystalClick::CompactJSONScanProbeCounters.record_path_data_decode!(\n"
-        "            path.name, row_count.to_u64, path.streams.data_size.to_u64,\n"
-        "            (Time.instant - diagnostic_data_decode_started).total_nanoseconds.to_u64,\n"
-        "          )\n"
-        "          diagnostic_path_equality_started = Time.instant\n\n"
-        "          row_index = 0\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            begin\n"
+        "              reference_index = 0\n"
+        "              row_index = 0\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            diagnostic_data_decode_started = Time.instant\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            CrystalClick::CompactJSONScanProbeCounters.record_path_data_decode!(\n"
+        "              path.name, row_count.to_u64, path.streams.data_size.to_u64,\n"
+        "              (Time.instant - diagnostic_data_decode_started).total_nanoseconds.to_u64,\n"
+        "            )\n"
+        "            diagnostic_path_equality_started = Time.instant\n"
+        "            begin\n"
+        "              reference_index = 0\n"
+        "              row_index = 0\n",
     )
     replace_once(
         "object_shared_advanced_chunk_codec.cr",
-        "          while row_index < row_count\n"
-        "            ensure_absent_path_value!(decoded.row_at(row_index))\n"
-        "            row_index += 1\n"
-        "          end\n"
-        "          dictionary_index += 1\n",
-        "          while row_index < row_count\n"
-        "            ensure_absent_path_value!(decoded.row_at(row_index))\n"
-        "            row_index += 1\n"
-        "          end\n"
-        "          CrystalClick::CompactJSONScanProbeCounters.record_path_equality!(\n"
-        "            path.name, row_count.to_u64,\n"
-        "            (Time.instant - diagnostic_path_equality_started).total_nanoseconds.to_u64,\n"
-        "          )\n"
-        "          dictionary_index += 1\n",
+        "              unless reference_index == references.size\n"
+        "                raise CorruptPartError.new(\"Object shared Copy reference has no corresponding per-path Dynamic row\")\n"
+        "              end\n"
+        "            ensure\n"
+        "              comparison.release!\n",
+        "              unless reference_index == references.size\n"
+        "                raise CorruptPartError.new(\"Object shared Copy reference has no corresponding per-path Dynamic row\")\n"
+        "              end\n"
+        "              CrystalClick::CompactJSONScanProbeCounters.record_path_equality!(\n"
+        "                path.name, row_count.to_u64,\n"
+        "                (Time.instant - diagnostic_path_equality_started).total_nanoseconds.to_u64,\n"
+        "              )\n"
+        "            ensure\n"
+        "              comparison.release!\n",
     )
 
     # Expose useful typed/dynamic materialization by path separately from the
@@ -249,68 +327,89 @@ def install(root: Path) -> None:
     # the worker's decode wall.
     replace_once(
         "object_document_codec.cr",
-        "      typed_rows = Hash(String, Array(Array(BinaryValue))).new\n"
-        "      typed_schema.each do |path, type|\n",
+        "      typed_rows = Hash(String, Array(Array(BinaryValue))).new\n",
         "      diagnostic_selected_rows = 0_u64\n"
         "      selected_count.times do |window_offset|\n"
         "        diagnostic_selected_rows += rows_per_mark[selected_first + window_offset]\n"
         "      end\n"
-        "      typed_rows = Hash(String, Array(Array(BinaryValue))).new\n"
-        "      typed_schema.each do |path, type|\n"
-        "        diagnostic_typed_path_started = Time.instant\n",
+        "      typed_rows = Hash(String, Array(Array(BinaryValue))).new\n",
     )
     replace_once(
         "object_document_codec.cr",
-        "        else\n"
-        "          typed_rows[path] = BinaryBulkCodec.decode_with_budget(\n"
-        "            type,\n"
-        "            streams.typed_for(path),\n"
-        "            rows_per_mark,\n"
-        "            budget,\n"
-        "            first_mark: selected_first,\n"
-        "            mark_count: selected_count,\n"
-        "            profile: profile\n"
-        "          )\n"
+        "      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n"
+        "      typed_schema.each do |path, type|\n"
+        "        if type.contains_dynamic?\n",
+        "      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n"
+        "      typed_schema.each do |path, type|\n"
+        "        diagnostic_typed_path_started = Time.instant\n"
+        "        if type.contains_dynamic?\n",
+    )
+    replace_once(
+        "object_document_codec.cr",
+        "            budget.charge_elements(rows_per_mark[selected_first])\n"
+        "            target[:output].complete_nullable_uint32_fill!(path, rows_per_mark[selected_first].to_i)\n"
+        "            next\n",
+        "            budget.charge_elements(rows_per_mark[selected_first])\n"
+        "            target[:output].complete_nullable_uint32_fill!(path, rows_per_mark[selected_first].to_i)\n"
+        "            CrystalClick::CompactJSONScanProbeCounters.record_typed_materialization!(\n"
+        "              path, type.contains_dynamic?, diagnostic_selected_rows,\n"
+        "              (Time.instant - diagnostic_typed_path_started).total_nanoseconds.to_u64,\n"
+        "            )\n"
+        "            next\n",
+    )
+    replace_once(
+        "object_document_codec.cr",
+        "                false,\n"
+        "              )\n"
+        "              next\n"
+        "            end\n"
+        "          end\n"
+        "          typed_rows[path] = BinaryBulkCodec.decode_with_budget(",
+        "                false,\n"
+        "              )\n"
+        "              CrystalClick::CompactJSONScanProbeCounters.record_typed_materialization!(\n"
+        "                path, type.contains_dynamic?, diagnostic_selected_rows,\n"
+        "                (Time.instant - diagnostic_typed_path_started).total_nanoseconds.to_u64,\n"
+        "              )\n"
+        "              next\n"
+        "            end\n"
+        "          end\n"
+        "          typed_rows[path] = BinaryBulkCodec.decode_with_budget(",
+    )
+    replace_once(
+        "object_document_codec.cr",
         "        end\n"
-        "      end\n\n      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n",
-        "        else\n"
-        "          typed_rows[path] = BinaryBulkCodec.decode_with_budget(\n"
-        "            type,\n"
-        "            streams.typed_for(path),\n"
-        "            rows_per_mark,\n"
-        "            budget,\n"
-        "            first_mark: selected_first,\n"
-        "            mark_count: selected_count,\n"
-        "            profile: profile\n"
-        "          )\n"
+        "      end\n\n"
+        "      object.dynamic_path_count.times do |dynamic_index|\n",
         "        end\n"
         "        CrystalClick::CompactJSONScanProbeCounters.record_typed_materialization!(\n"
         "          path, type.contains_dynamic?, diagnostic_selected_rows,\n"
         "          (Time.instant - diagnostic_typed_path_started).total_nanoseconds.to_u64,\n"
         "        )\n"
-        "      end\n\n      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n",
+        "      end\n\n"
+        "      object.dynamic_path_count.times do |dynamic_index|\n",
     )
     replace_once(
         "object_document_codec.cr",
-        "      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n"
-        "      object.dynamic_path_count.times do |dynamic_index|\n"
-        "        path = object.dynamic_path_at(dynamic_index)\n",
-        "      dynamic_rows = Hash(String, Array(Array(BinaryValue))).new\n"
         "      object.dynamic_path_count.times do |dynamic_index|\n"
         "        path = object.dynamic_path_at(dynamic_index)\n"
-        "        diagnostic_dynamic_path_started = Time.instant\n",
+        "        json_leaf_plans = root_dynamic_json_object_leaf_plans[path]? ||\n",
+        "      object.dynamic_path_count.times do |dynamic_index|\n"
+        "        path = object.dynamic_path_at(dynamic_index)\n"
+        "        diagnostic_dynamic_path_started = Time.instant\n"
+        "        json_leaf_plans = root_dynamic_json_object_leaf_plans[path]? ||\n",
     )
     replace_once(
         "object_document_codec.cr",
         "        end\n      end\n\n      if target = columnar\n"
-        "        append_ordinary_columns(target[:output], typed_rows, dynamic_rows, budget)",
+        "        append_ordinary_columns(\n",
         "        end\n"
         "        CrystalClick::CompactJSONScanProbeCounters.record_dynamic_materialization!(\n"
         "          path, diagnostic_selected_rows,\n"
         "          (Time.instant - diagnostic_dynamic_path_started).total_nanoseconds.to_u64,\n"
         "        )\n"
         "      end\n\n      if target = columnar\n"
-        "        append_ordinary_columns(target[:output], typed_rows, dynamic_rows, budget)",
+        "        append_ordinary_columns(\n",
     )
 
     replace_once(

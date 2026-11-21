@@ -15,6 +15,9 @@ module CrystalClick
     @grid : StorageOccurrenceGrid
     @logical_row_count : UInt64
 
+    # All retained components are sealed at construction.
+    getter retained_workspace_bytes : UInt64
+
     def self.prepare_from_source(
       prefix : ObjectDocumentCallbackPrefix,
       physical_plan : ObjectDocumentPhysicalPlan,
@@ -126,6 +129,7 @@ module CrystalClick
       @grid : StorageOccurrenceGrid,
       @logical_row_count : UInt64,
     )
+      @retained_workspace_bytes = calculate_retained_workspace_bytes
     end
 
     def logical_row_count : UInt64
@@ -275,11 +279,9 @@ module CrystalClick
       nil
     end
 
-    # Logical retained-owner estimate for this mark. It covers this owner's
-    # schema/stream references, the ordinary detached lane owners, and the
-    # raw advanced prepared holder. It intentionally excludes allocator
-    # capacity, decoder-internal transient peaks, and RSS.
-    def retained_workspace_bytes : UInt64
+    # Count the sealed owners once. Workspace observers can revisit a prepared
+    # mark while admitting each later mark and when sealing the part plan.
+    private def calculate_retained_workspace_bytes : UInt64
       bytes = instance_sizeof(CompactStaticJsonAdvancedPreparedMark).to_u64
       bytes = checked_add(bytes, sizeof(Pointer(BinaryCodecBudget)).to_u64)
       bytes = checked_add(bytes, sizeof(Pointer(BinaryBulkProfile)).to_u64)

@@ -612,16 +612,14 @@ module CrystalClick
 
       next_substreams = checked_add(substreams_start, context.input_offset.to_i64, "next substream record")
       if capture_data
-        data = Bytes.new(path_size.to_i) do |index|
-          data_bytes[data_start.to_i + index]
-        end
         coordinate_context = ObjectSharedInlineDataCoordinateContext.new(
           data_lane,
           data_start,
           data_end,
         )
+        # The path owner validates this extent and takes its detached snapshot.
         streams = ObjectSharedPathStreams.new(
-          data,
+          data_bytes[data_start.to_i, path_size.to_i],
           events,
           coordinate_context,
           [] of ObjectSharedInlineCallbackRelocation,

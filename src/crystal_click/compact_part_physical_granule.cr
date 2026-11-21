@@ -8,13 +8,38 @@ module CrystalClick
     @shards : Array(CompactPartPhysicalShard)
 
     def initialize(
+      mark : Int32,
+      row_offset : UInt64,
+      row_count : UInt64,
+      shards : Array(CompactPartPhysicalShard),
+    )
+      @mark = mark
+      @row_offset = row_offset
+      @row_count = row_count
+      raise ArgumentError.new("granule mark must be nonnegative") if @mark < 0
+      @shards = shards.map(&.detached_copy)
+    end
+
+    private def initialize(
       @mark : Int32,
       @row_offset : UInt64,
       @row_count : UInt64,
       shards : Array(CompactPartPhysicalShard),
+      take_ownership : Bool,
     )
       raise ArgumentError.new("granule mark must be nonnegative") if @mark < 0
-      @shards = shards.map(&.detached_copy)
+      @shards = take_ownership ? shards : shards.map(&.detached_copy)
+    end
+
+    # The private sparse capture transfers its fresh shard roster here. Public
+    # construction keeps the established deep-detach behavior.
+    protected def self.from_owned_shards(
+      mark : Int32,
+      row_offset : UInt64,
+      row_count : UInt64,
+      shards : Array(CompactPartPhysicalShard),
+    ) : CompactPartPhysicalGranule
+      new(mark, row_offset, row_count, shards, true)
     end
 
     def shards : Array(CompactPartPhysicalShard)

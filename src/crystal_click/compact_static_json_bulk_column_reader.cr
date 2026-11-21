@@ -264,17 +264,26 @@ module CrystalClick
       end
 
       base_workspace = retained_workspace_bytes
+      decode_workspace = nil.as(CompressedBlock::DecodeWorkspace?)
+      decode_workspace = CompressedBlock::DecodeWorkspace.new
+      decode_workspace_workspace = decode_workspace_workspace_bytes(decode_workspace)
       filter_logical_bytes = @context.logical_bytes_for(filter_column)
       workspace_observer.call(checked_add(
-        base_workspace,
+        checked_add(base_workspace, decode_workspace_workspace),
         filter_capture_workspace_bytes(filter_column, filter_logical_bytes),
       ))
-      filter_capture = CompactPartPhysicalWindowCapture.read_complete_columns(
+      filter_capture = CompactPartPhysicalWindowCapture.read_complete_columns_for_reader(
         @context,
         filter_column,
         [] of String,
+        decode_workspace.not_nil!,
       )
       filter_capture_workspace = filter_capture.retained_workspace_bytes
+      decode_workspace_workspace = decode_workspace_workspace_bytes(decode_workspace)
+      workspace_observer.call(checked_add(
+        checked_add(base_workspace, filter_capture_workspace),
+        decode_workspace_workspace,
+      ))
 
       mark_indices = [] of Int32
       row_indices = [] of Array(Int32)
@@ -306,7 +315,10 @@ module CrystalClick
             projected_mark_count = mark_indices.size + (matching_rows.empty? ? 1 : 0)
             projected_row_count = checked_add(selected_rows, matching_rows.size.to_u64 + 1_u64)
             workspace_observer.call(checked_add(
-              checked_add(base_workspace, filter_capture_workspace),
+              checked_add(
+                checked_add(base_workspace, filter_capture_workspace),
+                decode_workspace_workspace,
+              ),
               filtered_selection_workspace_bytes(projected_mark_count.to_u64, projected_row_count, 0_u64),
             ))
             matching_rows << row.to_i32
@@ -342,11 +354,13 @@ module CrystalClick
         )
         active_workspace = checked_add(base_workspace, plan.retained_workspace_bytes)
         active_workspace = checked_add(active_workspace, filter_capture_workspace)
+        active_workspace = checked_add(active_workspace, decode_workspace_workspace)
         active_workspace = checked_add(active_workspace,
           filtered_selection_workspace_bytes(0_u64, 0_u64, 0_u64))
         active_workspace = checked_add(active_workspace,
           source_file_fingerprint_array_workspace_bytes(current_files))
         workspace_observer.call(active_workspace)
+        decode_workspace = nil
         return plan
       end
 
@@ -363,18 +377,31 @@ module CrystalClick
       )
       selection_workspace = filtered_selection_workspace_bytes(mark_indices.size.to_u64, selected_rows, 0_u64)
       workspace_observer.call(checked_add(
-        retained_workspace_bytes,
+        checked_add(retained_workspace_bytes, decode_workspace_workspace),
         checked_add(
           filter_capture.retained_workspace_bytes,
           checked_add(selection_workspace, json_capture_workspace),
         ),
       ))
 
-      json_capture = CompactPartPhysicalWindowCapture.read_selected_column(
+      json_capture = CompactPartPhysicalWindowCapture.read_selected_column_for_reader(
         @context,
         @column_name,
         mark_indices,
+        decode_workspace.not_nil!,
       )
+      decode_workspace_workspace = decode_workspace_workspace_bytes(decode_workspace)
+      workspace_observer.call(checked_add(
+        checked_add(
+          checked_add(retained_workspace_bytes, filter_capture_workspace),
+          decode_workspace_workspace,
+        ),
+        checked_add(
+          json_capture.retained_workspace_bytes,
+          selection_workspace,
+        ),
+      ))
+      decode_workspace = nil
       sparse_extra_workspace = checked_add(filter_capture_workspace, selection_workspace)
       sparse_observer = ->(workspace : UInt64) do
         workspace_observer.call(checked_add(workspace, sparse_extra_workspace))
@@ -719,6 +746,7 @@ module CrystalClick
         unless !indices.empty? && capture.selected_mark_indices_match?(indices)
           raise CorruptPartError.new("Compact static JSON capture differs from its absolute mark selection")
         end
+        validate_selected_mark_grid!(capture, indices)
       elsif capture.sparse? || capture.selected_mark_count != @mark_count
         raise CorruptPartError.new("Compact static JSON physical window has the wrong mark count")
       end
@@ -752,20 +780,27 @@ module CrystalClick
           raise CorruptPartError.new("Compact static JSON physical window differs from its validated mark grid")
         end
         site_identity = "#{@manifest.physical_prefix}:mark=#{mark_index}"
-        shards = if sparse_capture
-                   granule.shards_for_authenticated_reader
+        framer = if sparse_capture
+                   CompactJsonObjectSiteFramer.for_authenticated_sparse_capture(
+                     @context.mode,
+                     budget,
+                     @context,
+                     site_identity,
+                     capture,
+                     mark_index,
+                   )
                  else
-                   granule.shards
+                   shards = granule.shards
+                   CompactJsonObjectSiteFramer.new(
+                     @context.mode,
+                     shards,
+                     budget,
+                     @context,
+                     site_identity,
+                     capture,
+                     mark_index,
+                   )
                  end
-        framer = CompactJsonObjectSiteFramer.new(
-          @context.mode,
-          shards,
-          budget,
-          @context,
-          site_identity,
-          capture,
-          mark_index,
-        )
         nested_context = ObjectSharedNestedSerializationContext.for_read(0_u64, @ordinary_profile)
         prefix = ObjectDocumentCallbackPrefixReader.read_static_json_prefix(
           framer,
@@ -1219,6 +1254,16 @@ module CrystalClick
       checked_add(bytes, instance_sizeof(CompactPartPhysicalWindowCapture).to_u64)
     end
 
+    private def decode_workspace_workspace_bytes(
+      workspace : CompressedBlock::DecodeWorkspace?,
+    ) : UInt64
+      return 0_u64 unless current = workspace
+      checked_add(
+        instance_sizeof(CompressedBlock::DecodeWorkspace).to_u64,
+        current.buffer_capacity.to_u64,
+      )
+    end
+
     private def frame_fingerprint_workspace_bytes(frame_count : UInt64) : UInt64
       one_copy = checked_add(
         instance_sizeof(Array(CompressedFrameFingerprint)).to_u64,
@@ -1411,6 +1456,52 @@ module CrystalClick
         total += rows
       end
       total
+    end
+
+    private def validate_selected_mark_grid!(
+      capture : CompactPartPhysicalWindowCapture,
+      selected_marks : Array(Int32),
+    ) : Nil
+      selected_position = 0
+      expected_row_offset = 0_u64
+      @mark_count.times do |mark|
+        rows = @mark_row_counts[mark]?
+        unless rows
+          raise CorruptPartError.new("Compact static JSON mark grid is incomplete")
+        end
+
+        if selected_position < selected_marks.size
+          selected_mark = selected_marks[selected_position]
+          if selected_mark < 0 || selected_mark >= @mark_count
+            raise CorruptPartError.new("Compact static JSON selection is outside its absolute mark grid")
+          end
+          if selected_mark == mark
+            granule = capture.selected_granule_for_reader(mark)
+            unless granule.mark == mark && granule.row_count == rows && granule.row_offset == expected_row_offset
+              raise CorruptPartError.new("Compact static JSON physical window differs from its validated mark grid")
+            end
+            capture.validate_site_shards!(
+              @context,
+              "#{@manifest.physical_prefix}:mark=#{mark}",
+              mark,
+              granule.shards_for_authenticated_reader,
+            )
+            selected_position += 1
+          elsif selected_mark < mark
+            raise CorruptPartError.new("Compact static JSON selection is not in absolute mark order")
+          end
+        end
+
+        if rows > UInt64::MAX - expected_row_offset
+          raise CorruptPartError.new("Compact static JSON row offset overflows")
+        end
+        expected_row_offset += rows
+      end
+
+      unless selected_position == selected_marks.size && expected_row_offset == @row_count
+        raise CorruptPartError.new("Compact static JSON selection differs from its validated mark grid")
+      end
+      nil
     end
 
     private def validate_selection!(first_mark : Int, mark_count : Int) : Nil

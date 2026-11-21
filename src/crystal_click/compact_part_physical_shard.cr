@@ -9,11 +9,22 @@ module CrystalClick
     @bytes : Bytes
 
     def initialize(
+      slot_index : Int32,
+      stream_name : String?,
+      logical_start : Int64,
+      logical_end : Int64,
+      bytes : Bytes,
+    )
+      initialize(slot_index, stream_name, logical_start, logical_end, bytes, false)
+    end
+
+    private def initialize(
       @slot_index : Int32,
       stream_name : String?,
       @logical_start : Int64,
       @logical_end : Int64,
       bytes : Bytes,
+      take_ownership : Bool,
     )
       raise ArgumentError.new("physical shard slot index must be nonnegative") if @slot_index < 0
       if @logical_start < 0 || @logical_end < @logical_start
@@ -24,12 +35,30 @@ module CrystalClick
       unless expected_size == bytes.size.to_i64
         raise CorruptPartError.new("Compact shard byte count differs from its logical interval")
       end
-      @bytes = bytes.dup
+      @bytes = take_ownership ? bytes : bytes.dup
+    end
+
+    # The selected-range reader transfers a fresh read_ranges result into its
+    # private authenticated sparse capture. Public construction always copies.
+    protected def self.from_owned_bytes(
+      slot_index : Int32,
+      stream_name : String?,
+      logical_start : Int64,
+      logical_end : Int64,
+      bytes : Bytes,
+    ) : CompactPartPhysicalShard
+      new(slot_index, stream_name, logical_start, logical_end, bytes, true)
     end
 
     # Bytes are mutable in Crystal, so callers receive an owned snapshot.
     def bytes : Bytes
       @bytes.dup
+    end
+
+    # Borrowed only by the internal framer/cursor path after sparse-capture
+    # authentication. Do not return this slice from a public API.
+    protected def bytes_for_authenticated_reader : Bytes
+      @bytes
     end
 
     # Non-copying read-only byte access for authenticated provenance checks.

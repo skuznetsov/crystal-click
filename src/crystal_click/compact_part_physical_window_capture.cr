@@ -74,9 +74,29 @@ module CrystalClick
       root_column_name : String,
       companion_column_names : Array(String),
     ) : CompactPartPhysicalWindowCapture
+      read_complete_columns_internal(physical, root_column_name, companion_column_names, nil)
+    end
+
+    # Internal filtered-reader path for sharing one exclusive decode workspace
+    # across the key and root JSON captures.
+    protected def self.read_complete_columns_for_reader(
+      physical : CompactPartPhysicalContext,
+      root_column_name : String,
+      companion_column_names : Array(String),
+      workspace : CompressedBlock::DecodeWorkspace,
+    ) : CompactPartPhysicalWindowCapture
+      read_complete_columns_internal(physical, root_column_name, companion_column_names, workspace)
+    end
+
+    private def self.read_complete_columns_internal(
+      physical : CompactPartPhysicalContext,
+      root_column_name : String,
+      companion_column_names : Array(String),
+      workspace : CompressedBlock::DecodeWorkspace?,
+    ) : CompactPartPhysicalWindowCapture
       columns = [root_column_name] of String
       companion_column_names.each { |name| columns << name }
-      windows, fingerprints = physical.read_complete_windows_with_fingerprints(columns)
+      windows, fingerprints = physical.read_complete_windows_with_fingerprints_for_capture(columns, workspace)
       root = windows[root_column_name]?
       unless root
         raise CorruptPartError.new("Compact shared source capture omitted its root JSON window")
@@ -101,6 +121,22 @@ module CrystalClick
       mark_indices : Array(Int32),
     ) : CompactPartPhysicalWindowCapture
       granules, fingerprints = physical.read_selected_window_with_fingerprints(root_column_name, mark_indices)
+      new(physical, root_column_name, granules, fingerprints)
+    end
+
+    # Internal sparse root-mark path transfers fresh read_ranges output into
+    # the private capture; public construction and snapshot getters stay detached.
+    protected def self.read_selected_column_for_reader(
+      physical : CompactPartPhysicalContext,
+      root_column_name : String,
+      mark_indices : Array(Int32),
+      workspace : CompressedBlock::DecodeWorkspace,
+    ) : CompactPartPhysicalWindowCapture
+      granules, fingerprints = physical.read_selected_window_for_capture(
+        root_column_name,
+        mark_indices,
+        workspace,
+      )
       new(physical, root_column_name, granules, fingerprints)
     end
 

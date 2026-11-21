@@ -108,28 +108,36 @@ module CrystalClick
       json_object_reader : BinaryDynamicBulkJsonObjectReader? = nil,
       shared_value_depth_origin : Int = 1,
       json_leaf_key : BinaryDynamicJsonLeafKey? = nil,
+      destination : Array(BinaryValue | Bytes)? = nil,
     ) : Array(BinaryValue | Bytes)
-      unless type.tag == BinaryDataType::TAG_DYNAMIC
-        raise ArgumentError.new("path Copy comparison requires a Dynamic root")
-      end
-      unless streams.mark_count == 1 && rows_per_mark.size == 1 && first_mark == 0 && mark_count == 1
-        raise ArgumentError.new("path Copy comparison requires exactly one complete mark")
-      end
+      destination.try(&.clear)
+      begin
+        unless type.tag == BinaryDataType::TAG_DYNAMIC
+          raise ArgumentError.new("path Copy comparison requires a Dynamic root")
+        end
+        unless streams.mark_count == 1 && rows_per_mark.size == 1 && first_mark == 0 && mark_count == 1
+          raise ArgumentError.new("path Copy comparison requires exactly one complete mark")
+        end
 
-      decode_internal(
-        type,
-        streams,
-        rows_per_mark,
-        budget,
-        first_mark,
-        mark_count,
-        profile,
-        dynamic_plan,
-        json_object_reader,
-        shared_value_depth_origin,
-        json_leaf_key,
-        BinaryValue | Bytes,
-      )[0]
+        decode_internal(
+          type,
+          streams,
+          rows_per_mark,
+          budget,
+          first_mark,
+          mark_count,
+          profile,
+          dynamic_plan,
+          json_object_reader,
+          shared_value_depth_origin,
+          json_leaf_key,
+          BinaryValue | Bytes,
+          path_comparison_rows: destination,
+        )[0]
+      rescue ex
+        destination.try(&.clear)
+        raise ex
+      end
     end
 
     # Compact JSON columnar String leaves borrow the exact immutable span from
@@ -191,6 +199,7 @@ module CrystalClick
       nullable_uint32_target : Tuple(Slice(UInt32), Slice(UInt8))? = nil,
       string_slice_target : Slice(Bytes)? = nil,
       reuse_bool_values : Bool = false,
+      path_comparison_rows : Array(T)? = nil,
     ) : Array(Array(T)) forall T
       if type.geometry_storage_variant?
         raise UnsupportedFormatError.new("Geometry's fixed-order storage Variant cannot be decoded independently")
@@ -287,6 +296,14 @@ module CrystalClick
       selected_count.times do |offset|
         count = rows_per_mark[selected_first + offset]
         selected_rows = checked_add(selected_rows, count)
+      end
+      if destination = path_comparison_rows
+        unless T == (BinaryValue | Bytes) && type.tag == BinaryDataType::TAG_DYNAMIC && selected_count == 1
+          raise ArgumentError.new("path comparison destination requires one selected Dynamic mark")
+        end
+        unless destination.empty? && destination.remaining_capacity.to_u64 >= selected_rows
+          raise ArgumentError.new("path comparison destination does not have empty row capacity")
+        end
       end
 
       qbit_site_roles = if dynamic_plan
@@ -411,34 +428,42 @@ module CrystalClick
         end
         lc_cursors = Hash(String, Int32).new(0)
         json_object_reader.try(&.begin_mark(mark))
-        values = Array(T).new(root_count) do
-          {% if T == BinaryValue %}
-            decode_value(
-              type,
-              "root",
-              1,
-              contexts,
-              traversal,
-              profile,
-              lc_values_for_mark,
-              lc_cursors,
-              dynamic_plan,
-              qbit_roles,
-              qbit_role_offset,
-              qbit_site_roles,
-              json_object_reader,
-              json_leaf_key,
-              shared_value_depth_origin,
-              dynamic_read_bindings,
-              scalar_read_binding,
-              columnar_bool_values,
-            ).as(T)
-          {% else %}
+        values = {% if T == BinaryValue %}
+                   Array(T).new(root_count) do
+                     decode_value(
+                       type,
+                       "root",
+                       1,
+                       contexts,
+                       traversal,
+                       profile,
+                       lc_values_for_mark,
+                       lc_cursors,
+                       dynamic_plan,
+                       qbit_roles,
+                       qbit_role_offset,
+                       qbit_site_roles,
+                       json_object_reader,
+                       json_leaf_key,
+                       shared_value_depth_origin,
+                       dynamic_read_bindings,
+                       scalar_read_binding,
+                       columnar_bool_values,
+                     ).as(T)
+                   end
+                 {% else %}
+                   path_comparison_rows || Array(T).new(root_count)
+                 {% end %}
+        {% unless T == BinaryValue %}
+          unless values.empty?
+            corrupt!("path comparison destination retained values before decode")
+          end
+          root_count.times do
             unless type.tag == BinaryDataType::TAG_DYNAMIC
               corrupt!("path Copy comparison borrowed Strings outside a Dynamic root")
             end
             traversal.visit_node(1)
-            decode_dynamic_value(
+            values << decode_dynamic_value(
               type,
               "root",
               1,
@@ -456,8 +481,8 @@ module CrystalClick
               dynamic_read_bindings,
               true,
             ).as(T)
-          {% end %}
-        end
+          end
+        {% end %}
         contexts.each_value do |context|
           context.ensure_consumed
         end

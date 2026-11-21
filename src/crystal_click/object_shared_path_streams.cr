@@ -20,7 +20,7 @@ module CrystalClick
         end
         context.validate_path_bytes!(0_u64, data, budget)
       end
-      @data = Bytes.new(data.size) { |index| data[index] }
+      @data = data.dup
       @callback_relocations = callback_relocations.dup
       # Events are immutable and own their names; duplicating the array
       # is sufficient to detach the mutable collection boundary.
@@ -28,7 +28,7 @@ module CrystalClick
     end
 
     def data : Bytes
-      Bytes.new(@data.size) { |index| @data[index] }
+      @data.dup
     end
 
     # :nodoc:

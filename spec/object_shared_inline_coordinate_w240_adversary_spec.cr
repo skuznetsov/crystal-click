@@ -86,8 +86,9 @@ describe "W240 authenticated inline callback coordinates" do
     raw = Bytes[0x10_u8, 0x11_u8, 0x20_u8, 0x21_u8, 0x22_u8, 0x23_u8, 0x30_u8, 0x31_u8]
     w240_inline_coordinate_with_lane(raw) do |lane, budget, _encoded|
       context = CrystalClick::ObjectSharedInlineDataCoordinateContext.new(lane, 2_i64, 6_i64)
-      valid = raw[2, 4]
+      valid = lane.borrowed_bytes_for_decode[2, 4]
       events = [CrystalClick::ObjectSharedPathSubstreamEvent.new("callback", 0_u64)] of CrystalClick::ObjectSharedPathSubstreamEvent
+      before = budget.wire_byte_count
       streams = CrystalClick::ObjectSharedPathStreams.new(
         valid,
         events,
@@ -95,8 +96,10 @@ describe "W240 authenticated inline callback coordinates" do
         [] of CrystalClick::ObjectSharedInlineCallbackRelocation,
         budget,
       )
-      streams.data.should eq(valid)
-      budget.wire_byte_count.should be >= valid.size.to_i64
+      (budget.wire_byte_count - before).should eq(valid.size.to_i64)
+      streams.data.should eq(raw[2, 4])
+      streams.data_view.to_unsafe[0] = 0xff_u8
+      valid.should eq(raw[2, 4])
     end
   end
 

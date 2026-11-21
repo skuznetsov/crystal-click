@@ -353,29 +353,47 @@ def install(root: Path) -> None:
     )
     replace_once(
         "src/crystal_click/object_shared_advanced_chunk_codec.cr",
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n\n"
-        "          reference_index = 0\n",
-        "          diagnostic_data_parse_started = Time.instant\n"
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n"
-        "          diagnostic_copy_data_parse_ns += (Time.instant - diagnostic_data_parse_started).total_nanoseconds.to_u64\n"
-        "          diagnostic_copy_data_paths += 1_u64\n"
-        "          diagnostic_copy_data_bytes += path.streams.data_size.to_u64\n\n"
-        "          reference_index = 0\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            begin\n"
+        "              reference_index = 0\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            diagnostic_data_parse_started = Time.instant\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            diagnostic_copy_data_parse_ns += (Time.instant - diagnostic_data_parse_started).total_nanoseconds.to_u64\n"
+        "            diagnostic_copy_data_paths += 1_u64\n"
+        "            diagnostic_copy_data_bytes += path.streams.data_size.to_u64\n\n"
+        "            begin\n"
+        "              reference_index = 0\n",
     )
     replace_once(
         "src/crystal_click/object_shared_advanced_chunk_codec.cr",
-        "              output.append_column_cell!(column, row_offset + row_index, cell, compare_workspace_bytes)\n"
-        "              reference_index += 1\n",
-        "              diagnostic_append_seen += 1_u64\n"
-        "              if (diagnostic_append_seen + output.mark_index.to_u64) % 32_u64 == 0_u64\n"
-        "                diagnostic_append_started = Time.instant\n"
-        "                output.append_column_cell!(column, row_offset + row_index, cell, compare_workspace_bytes)\n"
-        "                diagnostic_append_sampled_ns += (Time.instant - diagnostic_append_started).total_nanoseconds.to_u64\n"
-        "                diagnostic_append_sampled += 1_u64\n"
-        "              else\n"
-        "                output.append_column_cell!(column, row_offset + row_index, cell, compare_workspace_bytes)\n"
-        "              end\n"
-        "              reference_index += 1\n",
+        "                  output.append_column_cell!(column, row_offset + row_index, cell, binding_bytes)\n"
+        "                  reference_index += 1\n",
+        "                  diagnostic_append_seen += 1_u64\n"
+        "                  if (diagnostic_append_seen + output.mark_index.to_u64) % 32_u64 == 0_u64\n"
+        "                    diagnostic_append_started = Time.instant\n"
+        "                    output.append_column_cell!(column, row_offset + row_index, cell, binding_bytes)\n"
+        "                    diagnostic_append_sampled_ns += (Time.instant - diagnostic_append_started).total_nanoseconds.to_u64\n"
+        "                    diagnostic_append_sampled += 1_u64\n"
+        "                  else\n"
+        "                    output.append_column_cell!(column, row_offset + row_index, cell, binding_bytes)\n"
+        "                  end\n"
+        "                  reference_index += 1\n",
     )
     replace_once(
         "src/crystal_click/object_shared_advanced_chunk_codec.cr",
@@ -420,8 +438,17 @@ def install(root: Path) -> None:
         "        bucket.path_count.times do |path_index|\n"
         "          path = bucket.path_at(path_index)\n"
         "          column = columns_by_index[dictionary_index]\n"
-        "          output.validate_workspace!(compare_workspace_bytes)\n"
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            begin\n"
+        "              row_index = 0\n",
         "      diagnostic_old_data_verify_started = Time.instant\n"
         "      diagnostic_old_data_parse_ns = 0_u64\n"
         "      diagnostic_old_data_paths = 0_u64\n"
@@ -431,12 +458,21 @@ def install(root: Path) -> None:
         "        bucket.path_count.times do |path_index|\n"
         "          path = bucket.path_at(path_index)\n"
         "          column = columns_by_index[dictionary_index]\n"
-        "          output.validate_workspace!(compare_workspace_bytes)\n"
-        "          diagnostic_old_data_parse_started = Time.instant\n"
-        "          decoded = decode_path_for_column_verification(path, row_count, budget, profile, nested_context)\n"
-        "          diagnostic_old_data_parse_ns += (Time.instant - diagnostic_old_data_parse_started).total_nanoseconds.to_u64\n"
-        "          diagnostic_old_data_paths += 1_u64\n"
-        "          diagnostic_old_data_bytes += path.streams.data_size.to_u64\n",
+        "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
+        "            diagnostic_old_data_parse_started = Time.instant\n"
+        "            comparison = decode_path_for_column_verification(\n"
+        "              path,\n"
+        "              row_count,\n"
+        "              budget,\n"
+        "              profile,\n"
+        "              nested_context,\n"
+        "              comparison_rows,\n"
+        "            )\n"
+        "            diagnostic_old_data_parse_ns += (Time.instant - diagnostic_old_data_parse_started).total_nanoseconds.to_u64\n"
+        "            diagnostic_old_data_paths += 1_u64\n"
+        "            diagnostic_old_data_bytes += path.streams.data_size.to_u64\n"
+        "            begin\n"
+        "              row_index = 0\n",
     )
     replace_once(
         "src/crystal_click/object_shared_advanced_chunk_codec.cr",

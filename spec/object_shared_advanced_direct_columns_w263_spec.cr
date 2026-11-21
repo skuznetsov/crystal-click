@@ -1,5 +1,18 @@
 require "./spec_helper"
 
+module CrystalClick
+  def self.w263_with_path_comparison_for_test(
+    batch : CompactJsonColumnarBatch,
+    required_rows : Int,
+    other_workspace_bytes : UInt64 = 0_u64,
+    &block : Array(ObjectSharedPathComparisonValue) -> Nil
+  ) : Nil
+    batch.with_path_comparison(required_rows, other_workspace_bytes) do |rows|
+      yield rows
+    end
+  end
+end
+
 private def w263_direct_limits : CrystalClick::BinaryCodecLimits
   CrystalClick::BinaryCodecLimits.new(64, 100_000, 1_000_000, 64 * 1024 * 1024)
 end
@@ -577,6 +590,116 @@ describe "W263 direct SharedData Copy-to-column decode" do
         0_i32,
       ) { |_path| }
     end
+  end
+
+  it "clears and reuses per-path comparison rows after a mismatch before retry" do
+    data_rows = [
+      w263_direct_row([{"direct-scratch", "data-row-zero"}] of Tuple(String, String)),
+      w263_direct_row([{"direct-scratch", "data-row-one"}] of Tuple(String, String)),
+    ] of CrystalClick::ObjectSharedMapRow
+    copy_rows = [
+      w263_direct_row([{"direct-scratch", "copy-row-zero"}] of Tuple(String, String)),
+      w263_direct_row([{"direct-scratch", "copy-row-one"}] of Tuple(String, String)),
+    ] of CrystalClick::ObjectSharedMapRow
+    data_encoded = CrystalClick::ObjectSharedAdvancedChunkCodec.encode(
+      data_rows,
+      1,
+      CrystalClick::BinaryCodecBudget.new(w263_direct_limits, true),
+    )
+    copy_encoded = CrystalClick::ObjectSharedAdvancedChunkCodec.encode(
+      copy_rows,
+      1,
+      CrystalClick::BinaryCodecBudget.new(w263_direct_limits, true),
+    )
+    batch = w263_direct_batch(data_encoded.buckets, 2)
+
+    expect_raises(CrystalClick::CorruptPartError, "Object shared Copy value disagrees with its per-path Dynamic row") do
+      CrystalClick::ObjectSharedAdvancedChunkCodec.decode_into_columns(
+        data_encoded.buckets,
+        copy_encoded.copy_streams,
+        CrystalClick::BinaryCodecBudget.new(w263_direct_limits),
+        batch,
+        0_i32,
+      ) { |_path| }
+    end
+    batch.path_comparison_size.should eq(0)
+    batch.path_comparison_active?.should be_false
+    batch.path_comparison_capacity_slots.should eq(2)
+
+    batch.begin_mark!(0, "part", "/part", 1, 2_u64, 2_u64, 2_u64, 2_u64)
+    decoded_rows = CrystalClick::ObjectSharedAdvancedChunkCodec.decode_into_columns(
+      data_encoded.buckets,
+      data_encoded.copy_streams,
+      CrystalClick::BinaryCodecBudget.new(w263_direct_limits),
+      batch,
+      0_i32,
+    ) { |_path| }
+    decoded_rows.should eq(2_u64)
+    batch.path_comparison_size.should eq(0)
+    batch.path_comparison_active?.should be_false
+    batch.path_comparison_capacity_slots.should eq(2)
+    column = batch.column_for("direct-scratch").not_nil!
+    w263_direct_text(column.value_at(0).not_nil!).should eq("data-row-zero")
+    w263_direct_text(column.value_at(1).not_nil!).should eq("data-row-one")
+  end
+
+  it "preflights retained comparison capacity against the worker workspace limit" do
+    encoded = CrystalClick::ObjectSharedAdvancedChunkCodec.encode(
+      [w263_direct_row([{"direct-workspace", "value"}] of Tuple(String, String))] of CrystalClick::ObjectSharedMapRow,
+      1,
+      CrystalClick::BinaryCodecBudget.new(w263_direct_limits, true),
+    )
+    paths = [encoded.bucket_at(0).path_at(0).name] of String
+    baseline = CrystalClick::CompactJsonColumnarBatch.from_layout(
+      paths,
+      [] of String,
+      {} of String => CrystalClick::BinaryDataType,
+      2,
+      1_000_u64,
+      1_000_000_u64,
+    )
+    baseline.begin_mark!(0, "part", "/part", 0, 0_u64, 0_u64, 0_u64, 2_u64)
+    base_bytes = baseline.retained_workspace_bytes
+    required_bytes = 2_u64 * sizeof(CrystalClick::ObjectSharedPathComparisonValue).to_u64
+    binding_bytes = 16_u64
+
+    bounded = CrystalClick::CompactJsonColumnarBatch.from_layout(
+      paths,
+      [] of String,
+      {} of String => CrystalClick::BinaryDataType,
+      2,
+      1_000_u64,
+      base_bytes + required_bytes + binding_bytes - 1_u64,
+    )
+    bounded.begin_mark!(0, "part", "/part", 0, 0_u64, 0_u64, 0_u64, 2_u64)
+    expect_raises(CrystalClick::CorruptPartError, "aggregate materialization limit") do
+      CrystalClick.w263_with_path_comparison_for_test(bounded, 2, binding_bytes) { |_rows| }
+    end
+    bounded.path_comparison_capacity_slots.should eq(0)
+    bounded.path_comparison_size.should eq(0)
+    bounded.path_comparison_active?.should be_false
+
+    roomy = CrystalClick::CompactJsonColumnarBatch.from_layout(
+      paths,
+      [] of String,
+      {} of String => CrystalClick::BinaryDataType,
+      2,
+      1_000_u64,
+      base_bytes + required_bytes + binding_bytes,
+    )
+    roomy.begin_mark!(0, "part", "/part", 0, 0_u64, 0_u64, 0_u64, 2_u64)
+    CrystalClick.w263_with_path_comparison_for_test(roomy, 2, binding_bytes) do |_rows|
+      roomy.retained_workspace_bytes.should eq(base_bytes + required_bytes)
+      roomy.validate_workspace!
+      expect_raises(CrystalClick::CorruptPartError, "already in use") do
+        CrystalClick.w263_with_path_comparison_for_test(roomy, 1) { |_nested_rows| }
+      end
+      roomy.path_comparison_active?.should be_true
+      roomy.path_comparison_size.should eq(0)
+    end
+    roomy.path_comparison_active?.should be_false
+    roomy.path_comparison_size.should eq(0)
+    roomy.path_comparison_capacity_slots.should eq(2)
   end
 
   it "rejects a non-NULL Data row where the Copy roster has no path entry" do

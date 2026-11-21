@@ -241,6 +241,7 @@ module CrystalClick
     # stream. Frame indexing is fresh for each call; one decoded frame is
     # authenticated and decoded once even when several or duplicate ranges
     # overlap it. Result order and duplicate ranges match the input exactly.
+    # A caller-owned workspace can be reused by sequential range reads.
     def self.read_ranges(
       data_path : String,
       expected_data_size : Int64,
@@ -248,6 +249,7 @@ module CrystalClick
       budget : CompressedStreamBudget,
       authenticated_frames : Array(CompressedFrameFingerprint)? = nil,
       expected_frame_index : CompressedFrameIndex? = nil,
+      workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : Array(Bytes)
       budget.ensure_direction(false)
       validate_expected_size(expected_data_size, "data")
@@ -314,11 +316,19 @@ module CrystalClick
           output << Bytes.new((range[1] - range[0]).to_i)
         end
 
-        workspace = CompressedBlock::DecodeWorkspace.new
+        frame_workspace = workspace || CompressedBlock::DecodeWorkspace.new
         each_touched_frame(index.frames, spans) do |frame, active|
-          decoded = decode_touched_frame(data, frame, workspace, limits, authenticated_frames)
-          active.each do |span|
-            copy_range_intersection(decoded, frame, span, output[span.output_index])
+          span = active.first
+          if active.size == 1 && span.start <= frame.logical_start && span.finish >= frame.logical_end &&
+             supports_frame_destination?(frame)
+            offset = (frame.logical_start - span.start).to_i
+            destination = output[span.output_index][offset, frame.decompressed_size.to_i]
+            decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames, destination)
+          else
+            decoded = decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames)
+            active.each do |overlap|
+              copy_range_intersection(decoded, frame, overlap, output[overlap.output_index])
+            end
           end
         end
         results = output
@@ -550,19 +560,10 @@ module CrystalClick
         # individual frame is authenticated before its output slice is used.
         verify_frame_checksum!(data, frame)
         whole_frame = frame.logical_start >= start && frame.logical_end <= finish
-        if whole_frame && (frame.method == CompressedBlock::METHOD_LZ4 || frame.method == CompressedBlock::METHOD_ZSTD)
+        if whole_frame && supports_frame_destination?(frame)
           destination_offset = (frame.logical_start - start).to_i
           frame_size = frame.decompressed_size.to_i
-          decoded = CompressedBlock.decode_frame_into_destination(
-            data,
-            frame.compressed_offset,
-            destination[destination_offset, frame_size],
-            budget.limits.max_frame_compressed_bytes,
-            budget.limits.max_frame_decompressed_bytes
-          )
-          unless decoded.end_offset == frame.end_offset && decoded.output.size.to_i64 == frame.decompressed_size
-            raise CorruptPartError.new("decoded compressed frame disagrees with its indexed header")
-          end
+          decode_indexed_frame(data, frame, workspace, budget.limits, destination[destination_offset, frame_size])
         else
           decoded = decode_indexed_frame(data, frame, workspace, budget.limits)
           copy_interval(decoded, frame, start, finish, destination, -start)
@@ -905,10 +906,15 @@ module CrystalClick
       workspace : CompressedBlock::DecodeWorkspace,
       limits : CompressedStreamLimits,
       authenticated_frames : Array(CompressedFrameFingerprint)? = nil,
+      destination : Bytes? = nil,
     ) : Bytes
       checksum = verify_frame_checksum!(data, frame)
       authenticated_frames.try &.push(CompressedFrameFingerprint.from_authenticated_frame(frame, checksum))
-      decode_indexed_frame(data, frame, workspace, limits)
+      decode_indexed_frame(data, frame, workspace, limits, destination)
+    end
+
+    private def self.supports_frame_destination?(frame : CompressedFrameDescriptor) : Bool
+      frame.method == CompressedBlock::METHOD_LZ4 || frame.method == CompressedBlock::METHOD_ZSTD
     end
 
     private def self.decode_indexed_frame(
@@ -916,14 +922,25 @@ module CrystalClick
       frame : CompressedFrameDescriptor,
       workspace : CompressedBlock::DecodeWorkspace,
       limits : CompressedStreamLimits,
+      destination : Bytes? = nil,
     ) : Bytes
-      decoded = CompressedBlock.decode_frame_into(
-        data,
-        frame.compressed_offset,
-        workspace,
-        limits.max_frame_compressed_bytes,
-        limits.max_frame_decompressed_bytes
-      )
+      decoded = if destination
+                  CompressedBlock.decode_frame_into_destination(
+                    data,
+                    frame.compressed_offset,
+                    destination,
+                    limits.max_frame_compressed_bytes,
+                    limits.max_frame_decompressed_bytes,
+                  )
+                else
+                  CompressedBlock.decode_frame_into(
+                    data,
+                    frame.compressed_offset,
+                    workspace,
+                    limits.max_frame_compressed_bytes,
+                    limits.max_frame_decompressed_bytes,
+                  )
+                end
       unless decoded.end_offset == frame.end_offset && decoded.output.size.to_i64 == frame.decompressed_size
         raise CorruptPartError.new("decoded compressed frame disagrees with its indexed header")
       end

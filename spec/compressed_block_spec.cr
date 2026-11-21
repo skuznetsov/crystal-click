@@ -45,6 +45,25 @@ describe "ClickHouse ZSTD compressed blocks and marks" do
     CrystalClick::WidePart.open(ZSTD_FIXTURE).read_uint64_mark_range("value", 195, 1).should eq((199_680_u64...200_000_u64).to_a)
   end
 
+  it "decodes a complete ZSTD frame directly into one checked range" do
+    data = Dir.glob(File.join(ZSTD_FIXTURE, "*.bin")).first.not_nil!
+    workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new
+    fingerprints = [] of CrystalClick::CompressedFrameFingerprint
+    budget = CrystalClick::CompressedStreamBudget.read_default
+    result = CrystalClick::CompressedMarkReader.read_ranges(
+      data, File.size(data), [{0_i64, 65_536_i64}], budget, fingerprints,
+      workspace: workspace,
+    ).first
+
+    result.size.should eq(65_536)
+    8192.times do |index|
+      IO::ByteFormat::LittleEndian.decode(UInt64, result[index * 8, 8]).should eq(index.to_u64)
+    end
+    workspace.buffer_capacity.should eq(0)
+    budget.decoded_byte_count.should eq(65_536_i64)
+    fingerprints.size.should eq(1)
+  end
+
   it "rejects an unknown method in compressed marks" do
     with_zstd_fixture_copy do |path|
       mark = zstd_mark_file(path)
