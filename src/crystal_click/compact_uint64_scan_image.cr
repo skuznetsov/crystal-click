@@ -7,7 +7,8 @@ module CrystalClick
     getter frame_index : CompressedFrameIndex
     getter transport_budget : CompressedStreamBudget
 
-    @mapping : MMapDataSource::MappedFile
+    @mapping : MMapDataSource::MappedFile?
+    @retained_mapping : CompactRetainedDataMapping?
     @context : CompactPartPhysicalContext
     @data_path : String
     @data_size : Int64
@@ -18,6 +19,7 @@ module CrystalClick
       context : CompactPartPhysicalContext,
       budget : CompressedStreamBudget,
       expected_source_info : File::Info? = nil,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     )
       @context = context
       @data_path = context.data_path
@@ -25,27 +27,41 @@ module CrystalClick
       @transport_budget = budget
       @frame_index = context.frame_index
       @closed = false
+      @retained_mapping = retained_mapping
 
-      mapping, source_info = open_mapping(budget, expected_source_info)
-      begin
-        bytes = mapping.bytes
+      if owner = retained_mapping
+        expected = expected_source_info ||
+                   raise(CorruptPartError.new("Compact retained scan image requires an expected source identity"))
+        bytes = owner.checked_data(@data_path, @data_size, expected)
+        budget.reserve_file_bytes(@data_size)
         @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
-      rescue ex
+        @mapping = nil
+        @source_info = owner.source_info
+        @data = bytes
+      else
+        mapping, source_info = open_mapping(budget, expected_source_info)
         begin
-          mapping.close
-        rescue cleanup_error : Error
-          raise MMapCleanupError.new(ex, cleanup_error)
+          bytes = mapping.bytes
+          @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
+        rescue ex
+          begin
+            mapping.close
+          rescue cleanup_error : Error
+            raise MMapCleanupError.new(ex, cleanup_error)
+          end
+          raise ex
         end
-        raise ex
+        @mapping = mapping
+        @source_info = source_info
+        @data = bytes
       end
-      @mapping = mapping
-      @source_info = source_info
-      @data = bytes
     end
 
     # Revalidates both the LC-plan identity and the current path before a
     # callback or any later indexed read can touch this mapping.
     def validate_source_info!(expected_info : File::Info) : Nil
+      raise CorruptPartError.new("Compact scan image is closed") if @closed
+      @retained_mapping.try(&.validate_expected_source_info!(expected_info))
       current_info = data_file_info
       unless same_source?(@source_info, expected_info) && same_source?(@source_info, current_info)
         raise CorruptPartError.new("Compact data source changed during scan image use")
@@ -56,16 +72,20 @@ module CrystalClick
     # Proves that a worker's physical context refers to this same immutable
     # source/index pair before it borrows the scan image.
     def validate_context!(context : CompactPartPhysicalContext) : Nil
+      raise CorruptPartError.new("Compact scan image is closed") if @closed
       unless context.same?(@context)
         raise CorruptPartError.new("Compact scan image does not match its admitted part context")
       end
+      @retained_mapping.try(&.validate_context!(context.data_path, context.data_size))
+      @retained_mapping.try(&.validate_expected_source_info!(@source_info))
       nil
     end
 
     def close : Nil
       return nil if @closed
       @closed = true
-      @mapping.close
+      @mapping.try(&.close)
+      nil
     end
 
     # Serial scans use a lexical image scope so mmap cleanup preserves both

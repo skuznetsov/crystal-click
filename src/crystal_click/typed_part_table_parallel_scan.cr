@@ -61,13 +61,22 @@ module CrystalClick
       batch_rows : Int = WidePartTable::DEFAULT_BATCH_ROWS,
       & : WidePartTableBatch -> Nil
     ) : Nil
+      scan_typed_parallel_dispatch(workers, batch_rows, nil) { |batch| yield batch }
+    end
+
+    protected def scan_typed_parallel_dispatch(
+      workers : Int,
+      batch_rows : Int,
+      retained_mapping_provider : CompactRetainedDataMappingProvider?,
+      & : WidePartTableBatch -> Nil
+    ) : Nil
       self.class.validate_parallel_workers!(workers)
       validate_batch_rows(batch_rows)
       if workers == 1
         if parallel_direct_wide_uint64_scan? && @part_mark_row_counts.any? { |marks| marks.any? { |rows| rows > 0_u64 } }
           return scan_typed_wide_uint64_serial(batch_rows) { |batch| yield batch }
         end
-        return scan_typed_with_shared_wide_mmaps(batch_rows) { |batch| yield batch }
+        return scan_typed_with_shared_wide_mmaps(batch_rows, retained_mapping_provider) { |batch| yield batch }
       end
 
       {% if flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
@@ -88,7 +97,7 @@ module CrystalClick
           if parallel_direct_wide_uint64_scan?
             return scan_typed_wide_uint64_serial(batch_rows) { |batch| yield batch }
           end
-          return scan_typed_with_shared_wide_mmaps(batch_rows) { |batch| yield batch }
+          return scan_typed_with_shared_wide_mmaps(batch_rows, retained_mapping_provider) { |batch| yield batch }
         end
 
         if @projection_selected
@@ -117,7 +126,7 @@ module CrystalClick
           raise UnsupportedFormatError.new("parallel Compact JSON scan requires an admitted Advanced plan for every part within the shared workspace limit")
         end
         low_cardinality_plans = if shared_low_cardinality
-                                  prepare_parallel_low_cardinality_scan_plans!(effective_workers)
+                                  prepare_parallel_low_cardinality_scan_plans!(effective_workers, retained_mapping_provider)
                                 else
                                   nil
                                 end
@@ -162,6 +171,7 @@ module CrystalClick
           part_sources.map { |source| source[3] },
           part_sources.map { |source| source[2] },
           expected_scan_image_users,
+          low_cardinality_plans,
         )
         wide_scan_image_registry = WideScanImageRegistry.new(
           part_sources.map { |source| source[5] },
@@ -420,6 +430,7 @@ module CrystalClick
 
     private def prepare_parallel_low_cardinality_scan_plans!(
       worker_count : Int,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
     ) : Array(CompactLowCardinalityStringParallelScanPlan?)
       limit = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       bounds_by_part = Array(ParallelLowCardinalityWorkspaceBounds).new(@entries.size)
@@ -465,6 +476,7 @@ module CrystalClick
           available_workspace,
           scan_budget,
           bounds,
+          retained_mapping_provider,
         )
         retained_plan_bytes = parallel_workspace_add(retained_plan_bytes, plan.retained_workspace_bytes)
         if parallel_workspace_add(shared_reader_bytes, retained_plan_bytes) > limit

@@ -1,6 +1,12 @@
 require "./compact_shared_plan_workspace_error"
 
 module CrystalClick
+  alias CompactRetainedDataMappingProvider = Proc(
+    CompactPartPhysicalContext,
+    CompressedStreamBudget,
+    CompactRetainedDataMapping,
+  )
+
   # Single-part typed table backend for Compact physical storage. It preserves
   # WidePartTableBatch carriers while delegating static and Dynamic lifecycle
   # decoding to Compact readers and conversion to established batch adapters.
@@ -451,6 +457,9 @@ module CrystalClick
     end
 
     # :nodoc:
+    # The exact LC root has a physical context even when the selection has no
+    # UInt64 companion and therefore needs no indexed scan image.
+    # :nodoc:
     # Per-part bounds used before any parallel LC plan is built. Worker slab
     # and decoder capacities persist across part transitions, so the
     # dispatcher takes their independent maxima before adding live mark output.
@@ -530,6 +539,7 @@ module CrystalClick
         worker_decode_bytes: UInt64,
         worker_mark_bytes: UInt64,
       ),
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
     ) : CompactLowCardinalityStringParallelScanPlan
       if bounds[:build_bytes] > available_workspace
         raise UnsupportedFormatError.new("parallel Compact LowCardinality plan exceeds the shared workspace limit")
@@ -542,7 +552,14 @@ module CrystalClick
         end
         nil
       end
-      plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer, scan_budget)
+      retained_mapping = retained_mapping_provider.try do |provider|
+        provider.call(reader.low_cardinality_string_scan_context, scan_budget)
+      end
+      plan, source_info = reader.prepare_low_cardinality_string_scan_plan(
+        workspace_observer,
+        scan_budget,
+        retained_mapping,
+      )
       if plan.retained_workspace_bytes > bounds[:plan_bytes]
         raise CorruptPartError.new("Compact LowCardinality plan exceeded its parallel workspace preflight")
       end
@@ -553,6 +570,7 @@ module CrystalClick
         bounds[:reader_index],
         direct_count,
         scan_budget,
+        retained_mapping,
       )
     end
 
@@ -662,6 +680,7 @@ module CrystalClick
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
@@ -675,6 +694,7 @@ module CrystalClick
         object_document_workspace,
         advanced_json_plan,
         low_cardinality_transport_budget: low_cardinality_transport_budget,
+        retained_mapping_provider: retained_mapping_provider,
       ) { |batch| yield batch }
       nil
     end
@@ -833,6 +853,7 @@ module CrystalClick
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       guard_delivery : Bool = true,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       if plan = advanced_json_plan
@@ -858,7 +879,8 @@ module CrystalClick
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, image,
           object_document_workspace, low_cardinality_plan: low_cardinality_plan,
           guard_delivery: guard_delivery,
-          low_cardinality_transport_budget: low_cardinality_transport_budget) { |batch| yield batch }
+          low_cardinality_transport_budget: low_cardinality_transport_budget,
+          retained_mapping_provider: retained_mapping_provider) { |batch| yield batch }
       elsif reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
         context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
         CompactUInt64ScanImage.with_context(context, @transport_budget) do |opened_image|
@@ -867,7 +889,8 @@ module CrystalClick
       else
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, nil, object_document_workspace,
           advanced_json_plan, guard_delivery, low_cardinality_plan,
-          low_cardinality_transport_budget: low_cardinality_transport_budget) { |batch| yield batch }
+          low_cardinality_transport_budget: low_cardinality_transport_budget,
+          retained_mapping_provider: retained_mapping_provider) { |batch| yield batch }
       end
       nil
     end
@@ -890,6 +913,7 @@ module CrystalClick
       guard_delivery : Bool = true,
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       low_cardinality_transport_budget ||= low_cardinality_plan.try(&.transport_budget)
@@ -945,6 +969,7 @@ module CrystalClick
           low_cardinality_scan_cache,
           low_cardinality_plan,
           low_cardinality_transport_budget,
+          retained_mapping_provider,
         )
         cursor = row_start
         while cursor < row_end
@@ -1128,6 +1153,7 @@ module CrystalClick
       low_cardinality_scan_cache : CompactLowCardinalityStringScanCache? = nil,
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1219,9 +1245,14 @@ module CrystalClick
                 end
                 nil
               end
+              operation_budget = low_cardinality_transport_budget || @transport_budget
+              retained_mapping = retained_mapping_provider.try do |provider|
+                provider.call(reader.low_cardinality_string_scan_context, operation_budget)
+              end
               plan, source_info = reader.prepare_low_cardinality_string_scan_plan(
                 workspace_observer,
                 low_cardinality_transport_budget,
+                retained_mapping,
               )
               plan_bytes = plan.retained_workspace_bytes
               if plan_bytes > plan_upper
@@ -1234,6 +1265,7 @@ module CrystalClick
               remaining_bytes -= retained_plan_bytes
               retained_workspace = checked_add(retained_workspace, retained_plan_bytes)
               cache.publish!(plan, source_info)
+              cache.bind_retained_mapping!(retained_mapping) if retained_mapping
             end
           end
         end
@@ -1249,7 +1281,7 @@ module CrystalClick
           reader.validate_low_cardinality_string_scan_source!(source_info)
           image = cache.scan_image || begin
             image_budget = low_cardinality_transport_budget || @transport_budget
-            CompactUInt64ScanImage.new(context, image_budget, source_info).tap do |opened_image|
+            CompactUInt64ScanImage.new(context, image_budget, source_info, cache.retained_mapping).tap do |opened_image|
               cache.bind_scan_image!(opened_image)
             end
           end

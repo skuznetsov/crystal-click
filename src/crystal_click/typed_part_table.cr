@@ -288,12 +288,14 @@ module CrystalClick
     # admitted Wide part's direct numeric mappings for that part's lifetime.
     private def scan_typed_with_shared_wide_mmaps(
       batch_rows : Int,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       scan_typed_parts(
         batch_rows,
         shared_wide_mmaps: true,
         low_cardinality_operation_budget: true,
+        retained_mapping_provider: retained_mapping_provider,
       ) { |batch| yield batch }
     end
 
@@ -301,6 +303,7 @@ module CrystalClick
       batch_rows : Int,
       shared_wide_mmaps : Bool,
       low_cardinality_operation_budget : Bool = false,
+      retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
@@ -333,6 +336,7 @@ module CrystalClick
               object_document_workspace,
               advanced_json_plan,
               low_cardinality_transport_budget: low_cardinality_transport_budget,
+              retained_mapping_provider: retained_mapping_provider,
             ) do |batch|
               yield rebase_batch!(batch, part_index, source_row_offset)
             end
@@ -341,6 +345,7 @@ module CrystalClick
               batch_rows,
               nil,
               low_cardinality_transport_budget: low_cardinality_transport_budget,
+              retained_mapping_provider: retained_mapping_provider,
             ) do |batch|
               yield rebase_batch!(batch, part_index, source_row_offset)
             end

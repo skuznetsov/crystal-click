@@ -609,13 +609,20 @@ module CrystalClick
       codec_budget : BinaryCodecBudget,
       workspace_observer : Proc(UInt64, Nil),
       transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       # Bound the raw window and detached shards that coexist during normalization.
       workspace_observer.call(@logical_read_bytes)
       physical_workspace = physical_window_workspace_bytes(mark_count.to_i32)
       workspace_observer.call(physical_workspace)
       window = if operation_budget = transport_budget
-                 @context.read_low_cardinality_scan_window(@column_name, first_mark, mark_count, operation_budget)
+                 @context.read_low_cardinality_scan_window(
+                   @column_name,
+                   first_mark,
+                   mark_count,
+                   operation_budget,
+                   retained_mapping,
+                 )
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
@@ -746,12 +753,22 @@ module CrystalClick
     # Prepare the complete schedule from one authenticated physical snapshot.
     # The returned plan owns the normalized index lane and borrows its key
     # slices. Later mark callbacks do not re-open or reparse the LC lanes.
+    def low_cardinality_string_scan_context : CompactPartPhysicalContext
+      require_low_cardinality_string_scan_profile!
+      @context
+    end
+
     def prepare_low_cardinality_string_scan_plan(
       workspace_observer : Proc(UInt64, Nil),
       transport_budget : CompressedStreamBudget? = nil,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : {BinaryLowCardinalityStringScanPlan, File::Info}
       require_low_cardinality_string_scan_profile!
       source_info = data_file_info
+      if mapping = retained_mapping
+        mapping.validate_context!(@context.data_path, @context.data_size)
+        mapping.validate_expected_source_info!(source_info)
+      end
       codec_budget = BinaryCodecBudget.new(@limits)
       normalized, rows, _ = read_normalized_window(
         0,
@@ -759,6 +776,7 @@ module CrystalClick
         codec_budget,
         workspace_observer,
         transport_budget,
+        retained_mapping,
       )
       unless rows == @mark_row_counts
         raise CorruptPartError.new("Compact LowCardinality scan plan has a mismatched parent mark grid")
@@ -775,6 +793,7 @@ module CrystalClick
              source_info.modification_time == current_info.modification_time
         raise CorruptPartError.new("Compact data source changed while preparing LowCardinality scan plan")
       end
+      retained_mapping.try(&.validate_expected_source_info!(source_info))
       {plan, source_info}
     end
 

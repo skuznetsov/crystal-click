@@ -9,13 +9,16 @@ module CrystalClick
     @images : Array(CompactUInt64ScanImage?)
     @errors : Array(Exception?)
     @mutex : Thread::Mutex
+    @low_cardinality_plans : Array(CompactLowCardinalityStringParallelScanPlan?)?
 
     def initialize(
       @contexts : Array(CompactPartPhysicalContext?),
       @budgets : Array(CompressedStreamBudget?),
       expected_users : Array(Int32),
+      @low_cardinality_plans : Array(CompactLowCardinalityStringParallelScanPlan?)? = nil,
     )
-      unless @contexts.size == @budgets.size && @contexts.size == expected_users.size
+      unless @contexts.size == @budgets.size && @contexts.size == expected_users.size &&
+             (!@low_cardinality_plans || @low_cardinality_plans.not_nil!.size == @contexts.size)
         raise ArgumentError.new("Compact scan image registry inputs differ in size")
       end
       @remaining_users = expected_users.dup
@@ -38,8 +41,9 @@ module CrystalClick
         else
           context = @contexts[part_index] || raise(CorruptPartError.new("Compact scan image has no admitted physical context"))
           budget = @budgets[part_index] || raise(CorruptPartError.new("Compact scan image has no shared transport budget"))
+          retained_mapping = @low_cardinality_plans.try(&.[part_index]).try(&.retained_mapping)
           begin
-            image = CompactUInt64ScanImage.new(context, budget, expected_source_info)
+            image = CompactUInt64ScanImage.new(context, budget, expected_source_info, retained_mapping)
             @images[part_index] = image
             image
           rescue ex

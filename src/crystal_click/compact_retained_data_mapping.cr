@@ -1,0 +1,119 @@
+module CrystalClick
+  # :nodoc:
+  # Block-owned read-only Compact data mapping. A scan borrows this mapping
+  # through operation-local checked views; only the session closes the owner.
+  class CompactRetainedDataMapping
+    getter source_info : File::Info
+
+    @mapping : MMapDataSource::MappedFile
+    @data : Bytes
+    @data_path : String
+    @data_size : Int64
+    @closed : Bool
+
+    def initialize(data_path : String, data_size : Int64, budget : CompressedStreamBudget)
+      @data_path = String.new(data_path.to_slice)
+      @data_size = data_size
+      @closed = false
+      budget.preflight_file_bytes(@data_size)
+
+      info_before = current_source_info
+      unless info_before.size == @data_size
+        raise CorruptPartError.new("Compact data file size changed")
+      end
+
+      descriptor_info = nil.as(File::Info?)
+      mapping = MMapDataSource.open_mapped_file(
+        @data_path,
+        @data_size,
+        budget.limits.max_file_bytes,
+        shared: true,
+      ) do |opened_info|
+        unless same_source?(info_before, opened_info)
+          raise CorruptPartError.new("Compact data source changed before retained mmap")
+        end
+        descriptor_info = opened_info
+        nil
+      end
+      @mapping = mapping
+
+      source_info, mapped_bytes = begin
+        opened_source = descriptor_info ||
+                        raise(CorruptPartError.new("Compact retained mmap lost its opened descriptor identity"))
+        current_info = current_source_info
+        unless same_source?(opened_source, current_info) && current_info.size == @data_size
+          raise CorruptPartError.new("Compact data source changed while opening retained mmap")
+        end
+        {opened_source, mapping.bytes}
+      rescue ex
+        begin
+          mapping.close
+        rescue cleanup_error : Error
+          raise MMapCleanupError.new(ex, cleanup_error)
+        end
+        raise ex
+      end
+      @source_info = source_info
+      @data = mapped_bytes
+    end
+
+    def validate_context!(data_path : String, data_size : Int64) : Nil
+      raise CorruptPartError.new("Compact retained mmap is closed") if @closed
+      unless data_path == @data_path && data_size == @data_size
+        raise CorruptPartError.new("Compact retained mmap does not match its admitted data source")
+      end
+      nil
+    end
+
+    def validate_source_info!(expected_info : File::Info? = nil) : Nil
+      raise CorruptPartError.new("Compact retained mmap is closed") if @closed
+      current_info = current_source_info
+      unless same_source?(@source_info, current_info) && current_info.size == @data_size
+        raise CorruptPartError.new("Compact data source changed during retained mmap use")
+      end
+      validate_expected_source_info!(expected_info) if expected_info
+      nil
+    end
+
+    def validate_expected_source_info!(expected_info : File::Info?) : Nil
+      raise CorruptPartError.new("Compact retained mmap is closed") if @closed
+      if expected = expected_info
+        unless same_source?(@source_info, expected)
+          raise CorruptPartError.new("Compact data source differs from the retained mmap")
+        end
+      end
+      nil
+    end
+
+    # Bind each physical transport access to the source identity and size
+    # before exposing bytes to a decoder.
+    def checked_data(data_path : String, data_size : Int64, expected_info : File::Info? = nil) : Bytes
+      validate_context!(data_path, data_size)
+      current_info = current_source_info
+      unless same_source?(@source_info, current_info) && current_info.size == @data_size
+        raise CorruptPartError.new("Compact data source changed during retained mmap use")
+      end
+      validate_expected_source_info!(expected_info) if expected_info
+      @data
+    end
+
+    def close : Nil
+      return nil if @closed
+      @closed = true
+      @mapping.close
+    end
+
+    private def current_source_info : File::Info
+      info = File.info?(@data_path, follow_symlinks: false) ||
+             raise(CorruptPartError.new("Compact data file is missing or inaccessible"))
+      raise(CorruptPartError.new("Compact data file is not a regular file")) unless info.type.file?
+      info
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot inspect Compact data file")
+    end
+
+    private def same_source?(left : File::Info, right : File::Info) : Bool
+      left.same_file?(right) && left.size == right.size && left.modification_time == right.modification_time
+    end
+  end
+end

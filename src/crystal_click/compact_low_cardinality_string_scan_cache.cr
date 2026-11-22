@@ -9,12 +9,14 @@ module CrystalClick
     getter source_info : File::Info?
     getter disabled : Bool
     getter scan_image : CompactUInt64ScanImage?
+    getter retained_mapping : CompactRetainedDataMapping?
 
     def initialize(@reader_index : Int32, @max_materialized_rows : UInt64)
       @plan = nil
       @source_info = nil
       @disabled = false
       @scan_image = nil
+      @retained_mapping = nil
     end
 
     def publish!(plan : BinaryLowCardinalityStringScanPlan, source_info : File::Info) : Nil
@@ -33,6 +35,12 @@ module CrystalClick
     def bind_scan_image!(image : CompactUInt64ScanImage) : Nil
       raise CorruptPartError.new("Compact LowCardinality scan image was bound twice") if @scan_image
       @scan_image = image
+      nil
+    end
+
+    def bind_retained_mapping!(mapping : CompactRetainedDataMapping) : Nil
+      raise CorruptPartError.new("Compact retained data mapping was bound twice") if @retained_mapping
+      @retained_mapping = mapping
       nil
     end
 

@@ -68,6 +68,13 @@
   the original admission charges in its transport budget. The dictionary
   plan and its decoded bytes live within the scan. See the
   [retained reader checks and comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-an-admitted-compact-reader).
+- A scoped Compact LowCardinality mapping session lazily shares one read-only
+  `data.bin` mapping per sealed part across sequential scans. The session
+  pins the source and rechecks geometry and selected checksums. On the same
+  16-mark MRK4 part, four-worker scan and RowBinary p50/p95 were 0.985/1.082
+  ms versus 1.270/1.379 ms on `cab56f0` and 1.049/1.197 ms for ClickHouse
+  26.11.1.2919 server SQL and RowBinary. See the
+  [mapping lifetime and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#retaining-compact-lowcardinality-data-mappings).
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

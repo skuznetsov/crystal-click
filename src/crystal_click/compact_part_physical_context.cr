@@ -672,11 +672,20 @@ module CrystalClick
       first_mark : Int,
       mark_count : Int,
       operation_budget : CompressedStreamBudget,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : CompactPartPhysicalWindow
       unless operation_budget.limits.same?(@budget.limits)
         raise CorruptPartError.new("Compact scan budget differs from its admitted transport limits")
       end
-      read_window_internal(column_name, first_mark, mark_count, operation_budget, @mark_index.frame_index)
+      retained_mapping.try(&.validate_context!(@data_input.data_path, @data_input.data_size))
+      read_window_internal(
+        column_name,
+        first_mark,
+        mark_count,
+        operation_budget,
+        @mark_index.frame_index,
+        retained_mapping,
+      )
     end
 
     private def read_window_internal(
@@ -685,6 +694,7 @@ module CrystalClick
       mark_count : Int,
       budget : CompressedStreamBudget,
       expected_frame_index : CompressedFrameIndex?,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
@@ -736,6 +746,7 @@ module CrystalClick
         budget,
         expected_frame_index: expected_frame_index,
         reuse_expected_frame_index: !expected_frame_index.nil?,
+        retained_mapping: retained_mapping,
       )
       unless shard_bytes.size == ranges.size
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")

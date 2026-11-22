@@ -2789,6 +2789,89 @@ Ten separate ClickHouse queries at each setting confirmed one reader of
 Refresh this comparison when the fixture, allocator, timer boundaries,
 checksum or header validation, or reader and worker lifetimes change.
 
+#### Retaining Compact LowCardinality data mappings
+
+The mapping session is scoped to the reader's selected sealed parts. The
+`TypedPartTable#with_retained_compact_mmaps` API admits the existing
+little-endian Compact MRK3 and MRK4 root
+`LowCardinality(String)` profile with optional ordinary `UInt64` companions.
+It opens a read-only mapping per part on first use and retains it across
+sequential calls to `session.scan_typed_parallel`. The session owns the
+mappings and closes them at block exit after the scan workers have joined.
+Typed callback slices remain valid until the callback returns. Use the
+session on the fiber that opened the block, with one active scan at a time.
+The workers borrow the mapping through the scan's checked read paths.
+
+Before a scan touches a retained mapping, the part path must still name the
+regular file pinned on first map with the admitted size and pinned
+modification time. Open binds the descriptor to the path and checks the
+path again after mapping. A shared read-only mapping lets checksum and
+frame-header validation see writes to the mapped inode between scans.
+Current geometry and selected frame checksums are verified for each scan.
+The caller keeps part files immutable for the reader's lifetime. The
+transport budget, decoded dictionary, and worker-local decode storage
+still belong to each scan. A serial scan that falls back to per-mark
+dictionary reads keeps its ordinary mapping lifetime.
+
+On `cab56f0`, the mapping probe observed two opens and two closes of
+`data.bin` per scan for a mixed `UInt64` and `LowCardinality(String)`
+selection. It counted one mapping for LowCardinality normalization and
+one for the indexed `UInt64` reader at both worker counts. The retained
+session spec observed one shared map per part across sequential one-worker,
+four-worker, and one-worker scans of MRK3 and MRK4 parts, followed by one
+close per map. It compares ordered rows and offsets and checks path
+replacement, same-inode frame corruption, callback failure, early break,
+and scope exit. The focused LC parallel, dictionary-cache, and companion
+image specs passed 17 examples with `-Dpreview_mt -Dexecution_context`
+and 13 with `-Dwithout_mt`.
+The existing `compressed_block_spec.cr` and `mmap_data_source_spec.cr`
+passed 21 examples through the ordinary transport and mapping paths.
+
+The benchmark used the same [native LZ4 MRK4 part and RowBinary oracle](#compact-lowcardinalitystring-dictionary-reuse).
+Both Crystal lanes reuse one admitted reader. The baseline is `cab56f0`
+and the candidate opens one mapping session before its first scan. Both
+time the public typed scan and RowBinary encoding into a reusable buffer.
+The ClickHouse 26.11.1.2919 comparator uses buffered server `elapsed_ns`
+for `SELECT id, lc ... ORDER BY id FORMAT RowBinary`, with the worker,
+checksum, and cache settings from the [public scan comparison](#public-compact-lowcardinalitystring-parallel-scan).
+That time includes the SQL pipeline. Crystal reader admission, HTTP
+transfer, and byte equality checks are outside the reported times.
+
+Two randomized interleaves (`2026112101` and `2026112102`) each ran 20
+warmups and 200 timed scans per lane. The table pools 400 samples per lane
+with nearest-rank percentiles. Runs used an Apple M2 Max with macOS 26.6.2
+and Crystal 1.22.3 release builds with `-Dpreview_mt -Dexecution_context`
+and Boehm 8.2.12. The one-minute host load was 5.25 on the first run and
+5.05 on the second. All 2,640 timed and warmup outputs matched the
+557,056-byte RowBinary oracle. Every Crystal output contained 16 ordered
+batches of 2,048 rows. `CHECK TABLE` passed after the run and all 11
+files in both copies of the part still matched the original manifest.
+In ten separate queries at each worker count, `system.query_thread_log`
+showed one reader of 32,768 rows or four readers of 8,192 rows each.
+
+| Configuration | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `cab56f0`, retained reader | 1.410 / 1.738 | 1.270 / 1.379 |
+| Crystal retained mapping session | 1.138 / 1.444 | 0.985 / 1.082 |
+| ClickHouse 26.11.1.2919, SQL and RowBinary | 1.308 / 1.479 | 1.049 / 1.197 |
+
+The new session lowered Crystal p50/p95 by 19.3%/16.9% with one worker
+and 22.4%/21.5% with four. Its times were 13.0%/2.4% below the ClickHouse
+query with one worker and 6.1%/9.6% below with four. The direction held in
+both interleaves. Four workers lowered the retained scan's own p50/p95 by
+13.5%/25.0%.
+
+The initial Crystal reader admissions ranged from 0.854 to 1.488 ms.
+Opening the session took 0.459–0.708 µs. Its two first scans per worker
+count included lazy mapping and took 1.373–1.485 ms with one worker and
+0.950–0.990 ms with four. The baseline's two first scans took 1.449–1.612 ms
+with one worker and 1.128–1.270 ms with four. Median Boehm allocation rose
+from 1,286,560 to 1,288,992 bytes per scan with one worker and from 1,104,080
+to 1,105,984 bytes with four. Boehm remained active throughout both runs.
+
+Refresh these timings after changing the fixture, timer boundaries,
+allocator, mapping or worker lifetime, or checksum and header validation.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

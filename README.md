@@ -233,6 +233,25 @@ parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
 index and checks the data frames on each scan. See the
 [retained reader contract](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-an-admitted-compact-reader).
 
+To also keep the read-only `data.bin` mappings between scans, open a scoped
+session on that reader.
+
+```crystal
+reader = CrystalClick::TypedPartTable.open_selected_typed([part_path], ["id", "lc"])
+reader.with_retained_compact_mmaps do |session|
+  [1, 4].each do |workers|
+    session.scan_typed_parallel(workers: workers) do |batch|
+      pp batch.values_for("id", UInt64).first
+    end
+  end
+end
+```
+
+Use the session for sequential scans of sealed parts. The mappings open on
+first use and close at block exit. Each scan still checks the frame headers
+and selected checksums. See the
+[mapping session contract](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#retaining-compact-lowcardinality-data-mappings).
+
 Workers share one plan per part for a Compact MRK4 JSON root using Advanced
 SharedData v2 or v3 with two buckets. The selection can include ordinary
 `UInt64` columns. See the

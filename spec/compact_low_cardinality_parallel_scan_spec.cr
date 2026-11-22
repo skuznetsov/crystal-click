@@ -1,17 +1,24 @@
 require "./spec_helper"
 require "atomic"
+require "set"
 
 private alias CompactLCParallelRow = {Int32, String, String, Int32, UInt64, UInt64, UInt64, UInt64, String}
 
 module CrystalClick::CompactLowCardinalityParallelScanProbe
   alias Event = {UInt64, Int32}
   alias WindowEvent = {String, Int32, Int32}
+  alias MappingEvent = {String, Bool, UInt64}
 
   class_property enabled = false
   class_property events = [] of Event
   class_property operation_windows = [] of WindowEvent
   class_property plan_preparations = 0
   class_property frame_index_builds = 0
+  class_property watched_data_paths = Set(String).new
+  class_property transient_map_opens = 0
+  class_property mapping_opens = [] of MappingEvent
+  class_property mapping_closes = [] of MappingEvent
+  class_property open_mapping_events = Hash(UInt64, MappingEvent).new
   class_property lock = Thread::Mutex.new
 
   def self.begin_observing : Nil
@@ -20,6 +27,11 @@ module CrystalClick::CompactLowCardinalityParallelScanProbe
       self.operation_windows = [] of WindowEvent
       self.plan_preparations = 0
       self.frame_index_builds = 0
+      self.watched_data_paths = Set(String).new
+      self.transient_map_opens = 0
+      self.mapping_opens = [] of MappingEvent
+      self.mapping_closes = [] of MappingEvent
+      self.open_mapping_events = Hash(UInt64, MappingEvent).new
       self.enabled = true
     end
     nil
@@ -69,6 +81,65 @@ module CrystalClick::CompactLowCardinalityParallelScanProbe
   def self.operation_window_events : Array(WindowEvent)
     lock.synchronize { operation_windows.dup }
   end
+
+  def self.begin_observing_mapped_data(paths : Array(String)) : Nil
+    begin_observing
+    lock.synchronize do
+      paths.each { |path| watched_data_paths << File.expand_path(path) }
+    end
+    nil
+  end
+
+  def self.watching_data_path?(path : String) : Bool
+    lock.synchronize do
+      enabled && watched_data_paths.includes?(File.expand_path(path))
+    end
+  end
+
+  def self.record_transient_map_open(path : String) : Nil
+    lock.synchronize do
+      if enabled && watched_data_paths.includes?(File.expand_path(path))
+        self.transient_map_opens += 1
+      end
+    end
+    nil
+  end
+
+  def self.transient_map_open_count : Int32
+    lock.synchronize { transient_map_opens }
+  end
+
+  def self.record_mapping_open(path : String, shared : Bool, pointer : UInt64) : Nil
+    lock.synchronize do
+      if enabled && watched_data_paths.includes?(File.expand_path(path))
+        event = {File.expand_path(path), shared, pointer}
+        mapping_opens << event
+        open_mapping_events[pointer] = event
+      end
+    end
+    nil
+  end
+
+  def self.mapping_is_tracked?(pointer : UInt64) : Bool
+    lock.synchronize { open_mapping_events.has_key?(pointer) }
+  end
+
+  def self.record_mapping_close(pointer : UInt64) : Nil
+    lock.synchronize do
+      if event = open_mapping_events.delete(pointer)
+        mapping_closes << event
+      end
+    end
+    nil
+  end
+
+  def self.mapping_open_events : Array(MappingEvent)
+    lock.synchronize { mapping_opens.dup }
+  end
+
+  def self.mapping_close_events : Array(MappingEvent)
+    lock.synchronize { mapping_closes.dup }
+  end
 end
 
 class CrystalClick::BinaryLowCardinalityStringScanPlan
@@ -82,9 +153,10 @@ class CrystalClick::CompactBinaryBulkColumnReader
   def prepare_low_cardinality_string_scan_plan(
     workspace_observer : Proc(UInt64, Nil),
     transport_budget : CrystalClick::CompressedStreamBudget? = nil,
+    retained_mapping : CrystalClick::CompactRetainedDataMapping? = nil,
   ) : {CrystalClick::BinaryLowCardinalityStringScanPlan, File::Info}
     CompactLowCardinalityParallelScanProbe.record_plan_preparation
-    previous_def(workspace_observer, transport_budget)
+    previous_def(workspace_observer, transport_budget, retained_mapping)
   end
 end
 
@@ -101,9 +173,45 @@ class CrystalClick::CompactPartPhysicalContext
     first_mark : Int,
     mark_count : Int,
     operation_budget : CrystalClick::CompressedStreamBudget,
+    retained_mapping : CrystalClick::CompactRetainedDataMapping? = nil,
   ) : CrystalClick::CompactPartPhysicalWindow
     CompactLowCardinalityParallelScanProbe.record_operation_window(column_name, first_mark, mark_count)
-    previous_def(column_name, first_mark, mark_count, operation_budget)
+    previous_def(column_name, first_mark, mark_count, operation_budget, retained_mapping)
+  end
+end
+
+module CrystalClick::MMapDataSource
+  def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes -> Nil) : Nil
+    if CompactLowCardinalityParallelScanProbe.watching_data_path?(path)
+      CompactLowCardinalityParallelScanProbe.record_transient_map_open(path)
+    end
+    previous_def(path, expected_size, max_size) { |bytes| yield bytes }
+  end
+
+  def self.open_mapped_file(
+    path : String,
+    expected_size : Int64,
+    max_size : Int64,
+    shared : Bool = false,
+    & : File::Info -> Nil
+  ) : MappedFile
+    mapped = previous_def(path, expected_size, max_size, shared: shared) { |info| yield info }
+    CompactLowCardinalityParallelScanProbe.record_mapping_open(
+      path,
+      shared,
+      mapped.bytes.to_unsafe.address.to_u64,
+    )
+    mapped
+  end
+end
+
+class CrystalClick::MMapDataSource::MappedFile
+  def close : Nil
+    pointer = bytes.to_unsafe.address.to_u64
+    tracked = CompactLowCardinalityParallelScanProbe.mapping_is_tracked?(pointer)
+    previous_def
+    CompactLowCardinalityParallelScanProbe.record_mapping_close(pointer) if tracked
+    nil
   end
 end
 
@@ -125,6 +233,7 @@ private def compact_lc_parallel_write_part(
   rows_per_mark : Int32 = 2,
   include_id : Bool = true,
   frame_bytes : Int = 13,
+  first_key : UInt64 = 1_u64,
 ) : {String, Array(UInt64), Array(String)}
   strings = ["alpha", "same", "same", "beta\u0000x", "gamma\u00ff", "alpha", "", "omega"]
   ids = Array(UInt64).new(strings.size) { |index| first_id + index.to_u64 }
@@ -143,7 +252,7 @@ private def compact_lc_parallel_write_part(
   end
   columns << CrystalClick::CompactPartColumn.binary_bulk("lc", lc_type, lc_granules)
 
-  keys = Slice(UInt64).new(strings.size) { |index| index.to_u64 + 1_u64 }
+  keys = Slice(UInt64).new(strings.size) { |index| index.to_u64 + first_key }
   path = CrystalClick::CompactPartWriter.write_uint64_columns(
     part_path,
     "pk",
@@ -192,6 +301,54 @@ private def compact_lc_parallel_collect(
     table.scan_typed(batch_rows: batch_rows, &callback)
   end
   rows
+end
+
+private def compact_lc_parallel_collect_session(
+  session : T,
+  table : CrystalClick::TypedPartTable,
+  workers : Int32,
+  batch_rows : Int32 = 1,
+  &on_batch : CrystalClick::WidePartTableBatch -> Nil
+) : Array(CompactLCParallelRow) forall T
+  rows = [] of CompactLCParallelRow
+  caller_thread_id = Thread.current.object_id
+  session.scan_typed_parallel(workers: workers, batch_rows: batch_rows) do |batch|
+    batch.column_names.should eq(table.columns)
+    Thread.current.object_id.should eq(caller_thread_id)
+    ids = batch.values_for("id", UInt64)
+    strings = batch.low_cardinality_strings_for("lc")
+    batch.row_count.should eq(strings.size.to_u64)
+    ids.size.should eq(strings.size)
+    strings.each_with_index do |value, index|
+      rows << {
+        batch.part_index,
+        String.new(batch.part_name.to_slice),
+        String.new(batch.part_path.to_slice),
+        batch.mark_index,
+        batch.mark_row_offset + index.to_u64,
+        batch.part_row_offset + index.to_u64,
+        batch.source_row_offset + index.to_u64,
+        ids[index],
+        String.new(value.to_slice),
+      }
+    end
+    on_batch.call(batch)
+  end
+  rows
+end
+
+private def compact_lc_parallel_collect_session_strings(
+  session : T,
+  workers : Int32,
+  batch_rows : Int32 = 1,
+) : Array(String) forall T
+  values = [] of String
+  caller_thread_id = Thread.current.object_id
+  session.scan_typed_parallel(workers: workers, batch_rows: batch_rows) do |batch|
+    Thread.current.object_id.should eq(caller_thread_id)
+    batch.low_cardinality_strings_for("lc").each { |value| values << String.new(value.to_slice) }
+  end
+  values
 end
 
 private def compact_lc_parallel_expected_rows(
@@ -263,6 +420,19 @@ private def compact_lc_parallel_write_u32(bytes : Bytes, offset : Int, value : U
   nil
 end
 
+private def compact_lc_parallel_write_at!(path : String, offset : Int, bytes : Bytes) : Nil
+  File.open(path, "r+b") do |file|
+    file.seek(offset.to_i64)
+    file.write(bytes)
+    file.flush
+  end
+  nil
+end
+
+private def compact_lc_parallel_u32_bytes(value : UInt32) : Bytes
+  Bytes.new(4) { |index| ((value >> (index * 8)) & 0xff_u32).to_u8 }
+end
+
 private def compact_lc_parallel_atomic_replace(path : String, bytes : Bytes, modification_time : Time? = nil) : Nil
   replacement_path = "#{path}.replacement"
   File.write(replacement_path, bytes)
@@ -286,6 +456,234 @@ private def compact_lc_parallel_running_workers : Int32
 end
 
 describe "Compact root LowCardinality parallel typed scan" do
+  it "retains one shared mapping per part across W1/W4/W1 scans in a lexical session" do
+    root = File.tempname("crystal-click-compact-lc-retained-session-reuse-")
+    Dir.mkdir(root)
+    begin
+      first_path = File.join(root, "first", "all_1_1_0")
+      second_path = File.join(root, "second", "all_2_2_0")
+      Dir.mkdir(File.dirname(first_path))
+      Dir.mkdir(File.dirname(second_path))
+      parts = [
+        compact_lc_parallel_write_part(first_path, 101_u64, CrystalClick::CompactMarkFormat::Mrk3),
+        compact_lc_parallel_write_part(
+          second_path,
+          1_001_u64,
+          CrystalClick::CompactMarkFormat::Mrk4,
+          first_key: 101_u64,
+        ),
+      ]
+      table = CrystalClick::TypedPartTable.open_selected_typed(parts.map(&.[0]), ["id", "lc"])
+      expected = compact_lc_parallel_expected_rows(parts)
+      data_paths = parts.map { |part| File.join(part[0], "data.bin") }
+      closed_session_scan = nil.as(Proc(Nil)?)
+
+      CrystalClick::CompactLowCardinalityParallelScanProbe.begin_observing_mapped_data(data_paths)
+      table.with_retained_compact_mmaps do |session|
+        closed_session_scan = -> do
+          session.scan_typed_parallel(workers: 1, batch_rows: 1) { |_batch| }
+          nil
+        end
+
+        foreign_result = Channel(Exception?).new
+        spawn do
+          foreign_result.send(begin
+            session.scan_typed_parallel(workers: 1, batch_rows: 1) { |_batch| }
+            nil
+          rescue ex
+            ex
+          end)
+        end
+        foreign_error = foreign_result.receive
+        foreign_failure = foreign_error || raise("retained session accepted a foreign Fiber")
+        foreign_failure.should be_a(ArgumentError)
+        foreign_failure.as(ArgumentError).message.should eq("retained Compact mmap session must be used by its owner fiber")
+
+        busy_attempted = false
+        busy_error = nil.as(Exception?)
+        first_scan_rows = compact_lc_parallel_collect_session(session, table, 1, 1) do |_batch|
+          unless busy_attempted
+            busy_attempted = true
+            begin
+              session.scan_typed_parallel(workers: 1, batch_rows: 1) { |_nested_batch| }
+            rescue ex
+              busy_error = ex
+            end
+          end
+        end
+        first_scan_rows.should eq(expected)
+        busy_attempted.should be_true
+        busy_failure = busy_error || raise("retained session accepted a re-entrant scan")
+        busy_failure.should be_a(ArgumentError)
+        busy_failure.as(ArgumentError).message.should eq("retained Compact mmap session is already scanning")
+
+        shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+        shared_opens.size.should eq(2)
+        shared_opens.map(&.[0]).sort.should eq(data_paths.map { |path| File.expand_path(path) }.sort)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.should eq(shared_opens)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+        CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(0)
+
+        # The ordinary facade keeps its established behavior while the retained
+        # session owns its independent shared mappings.
+        compact_lc_parallel_collect(table, 1, 1).should eq(expected)
+        mapping_events_after_ordinary = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events
+        shared_opens_after_ordinary = mapping_events_after_ordinary.select(&.[1])
+        shared_opens_after_ordinary.should eq(shared_opens)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+        transient_before_reuse = CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count
+
+        {% if flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+          expect_raises(CrystalClick::UnsupportedFormatError, /execution context/) do
+            session.scan_typed_parallel(workers: 4, batch_rows: 1) { |_batch| }
+          end
+        {% else %}
+          compact_lc_parallel_collect_session(session, table, 4, 1) { |_batch| }.should eq(expected)
+        {% end %}
+        compact_lc_parallel_collect_session(session, table, 1, 1) { |_batch| }.should eq(expected)
+
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.should eq(mapping_events_after_ordinary)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+        CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(transient_before_reuse)
+        {% if flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+          CrystalClick::CompactLowCardinalityParallelScanProbe.plan_preparation_count.should eq(6)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.operation_window_events.size.should eq(6)
+        {% else %}
+          CrystalClick::CompactLowCardinalityParallelScanProbe.plan_preparation_count.should eq(8)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.operation_window_events.size.should eq(8)
+        {% end %}
+        CrystalClick::CompactLowCardinalityParallelScanProbe.frame_index_build_count.should eq(0)
+      end
+
+      shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+      shared_closes = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1])
+      shared_closes.map(&.[2]).sort.should eq(shared_opens.map(&.[2]).sort)
+      shared_closes.size.should eq(2)
+      closed_error = expect_raises(ArgumentError) { closed_session_scan.not_nil!.call }
+      closed_error.message.should eq("retained Compact mmap session is closed")
+    ensure
+      CrystalClick::CompactLowCardinalityParallelScanProbe.stop_observing
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rechecks selected checksums and unselected frame geometry on the retained mapping" do
+    root = File.tempname("crystal-click-compact-lc-retained-session-frame-guards-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      part, _ids, expected_values = compact_lc_parallel_write_part(
+        part_path,
+        501_u64,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        frame_bytes: 7,
+      )
+      data_path = File.join(part, "data.bin")
+      stable_mtime = Time.unix(1_700_000_000)
+      File.utime(stable_mtime, stable_mtime, data_path)
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["lc"])
+
+      context = CrystalClick::CompactPartPhysicalContext.open(part)
+      lc_window = context.read_window("lc", 0, context.granule_count)
+      selected_intervals = [] of {Int64, Int64}
+      lc_window.granules.each do |granule|
+        granule.shards.each do |shard|
+          selected_intervals << {shard.logical_start, shard.logical_end} if shard.logical_byte_size > 0_u64
+        end
+      end
+      unselected_frame = context.frame_index.frames.find do |frame|
+        selected_intervals.none? do |start, finish|
+          frame.logical_start < finish && frame.logical_end > start
+        end
+      end || raise("Compact fixture has no frame outside the selected LC ranges")
+      checksum_window = context.read_window("lc", 3, 1)
+      checksum_shard = checksum_window.granules.last.shards.reverse.find { |shard| shard.logical_byte_size > 0_u64 } ||
+                       raise("Compact LC fixture has no final-mark stream shard")
+      checksum_frame = context.frame_index.frames.find do |frame|
+        frame.logical_start < checksum_shard.logical_end && frame.logical_end > checksum_shard.logical_start
+      end || raise("Compact LC fixture has no compressed frame for the final mark")
+
+      original_data = writable_file_bytes(data_path)
+      original_info = File.info(data_path)
+      original_checksum_byte_offset = checksum_frame.compressed_offset.to_i +
+                                      CrystalClick::CompressedBlock::CHECKSUM_SIZE +
+                                      checksum_frame.compressed_size.to_i - 1
+      original_checksum_byte = original_data[original_checksum_byte_offset]
+      original_geometry_offset = unselected_frame.compressed_offset.to_i +
+                                 CrystalClick::CompressedBlock::CHECKSUM_SIZE + 5
+      original_geometry_size = compact_lc_parallel_read_u32(original_data, original_geometry_offset)
+      expected_info = original_info
+
+      CrystalClick::CompactLowCardinalityParallelScanProbe.begin_observing_mapped_data([data_path])
+      table.with_retained_compact_mmaps do |session|
+        compact_lc_parallel_collect_session_strings(session, 1).should eq(expected_values)
+
+        compact_lc_parallel_write_at!(
+          data_path,
+          original_checksum_byte_offset,
+          Slice(UInt8).new(1) { original_checksum_byte ^ 0xff_u8 },
+        )
+        File.utime(stable_mtime, stable_mtime, data_path)
+        checksum_info = File.info(data_path)
+        checksum_info.same_file?(expected_info).should be_true
+        checksum_info.size.should eq(expected_info.size)
+        checksum_info.modification_time.should eq(expected_info.modification_time)
+        checksum_callbacks = 0_i32
+        checksum_error = expect_raises(CrystalClick::CorruptPartError) do
+          session.scan_typed_parallel(workers: 1, batch_rows: 1) do |_batch|
+            checksum_callbacks += 1
+          end
+        end
+        checksum_error.message.not_nil!.should contain("compressed frame checksum mismatch")
+        checksum_callbacks.should eq(0)
+        compact_lc_parallel_write_at!(data_path, original_checksum_byte_offset, Bytes[original_checksum_byte])
+        File.utime(stable_mtime, stable_mtime, data_path)
+        compact_lc_parallel_collect_session_strings(session, 1).should eq(expected_values)
+
+        compact_lc_parallel_write_at!(
+          data_path,
+          original_geometry_offset,
+          compact_lc_parallel_u32_bytes(original_geometry_size + 1_u32),
+        )
+        File.utime(stable_mtime, stable_mtime, data_path)
+        geometry_info = File.info(data_path)
+        geometry_info.same_file?(expected_info).should be_true
+        geometry_info.size.should eq(expected_info.size)
+        geometry_info.modification_time.should eq(expected_info.modification_time)
+        geometry_callbacks = 0_i32
+        geometry_error = expect_raises(CrystalClick::CorruptPartError) do
+          session.scan_typed_parallel(workers: 1, batch_rows: 1) do |_batch|
+            geometry_callbacks += 1
+          end
+        end
+        geometry_error.message.not_nil!.should contain("compressed data frame geometry changed")
+        geometry_callbacks.should eq(0)
+        compact_lc_parallel_write_at!(
+          data_path,
+          original_geometry_offset,
+          compact_lc_parallel_u32_bytes(original_geometry_size),
+        )
+        File.utime(stable_mtime, stable_mtime, data_path)
+        compact_lc_parallel_collect_session_strings(session, 1).should eq(expected_values)
+
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1]).size.should eq(1)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+        CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(0)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.plan_preparation_count.should eq(5)
+        CrystalClick::CompactLowCardinalityParallelScanProbe.operation_window_events.size.should eq(5)
+      end
+
+      shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+      shared_closes = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1])
+      shared_opens.size.should eq(1)
+      shared_closes.size.should eq(1)
+      shared_closes.map(&.[2]).should eq(shared_opens.map(&.[2]))
+    ensure
+      CrystalClick::CompactLowCardinalityParallelScanProbe.stop_observing
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "reuses the admitted frame index across repeated public scans for MRK3 and MRK4" do
     root = File.tempname("crystal-click-compact-lc-parallel-frame-index-reuse-")
     Dir.mkdir(root)
@@ -676,6 +1074,143 @@ describe "Compact root LowCardinality parallel typed scan" do
         nested_rows.should eq(serial)
         outer_callbacks.should eq(8)
       ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "stops retained W4 delivery when the data path is replaced by a same-size same-mtime inode" do
+      root = File.tempname("crystal-click-compact-lc-retained-replacement-")
+      Dir.mkdir(root)
+      begin
+        part_path = File.join(root, "all_1_1_0")
+        part = compact_lc_parallel_write_part(part_path, 101_u64, CrystalClick::CompactMarkFormat::Mrk4)[0]
+        data_path = File.join(part, "data.bin")
+        stable_mtime = Time.unix(1_700_000_000)
+        File.utime(stable_mtime, stable_mtime, data_path)
+        original = writable_file_bytes(data_path)
+        original_info = File.info(data_path)
+        replacement = original.dup
+        table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "lc"])
+
+        CrystalClick::CompactLowCardinalityParallelScanProbe.begin_observing_mapped_data([data_path])
+        table.with_retained_compact_mmaps do |session|
+          callbacks = 0
+          error = expect_raises(CrystalClick::CorruptPartError, /source/) do
+            session.scan_typed_parallel(workers: 4, batch_rows: 1) do |_batch|
+              callbacks += 1
+              next unless callbacks == 1
+
+              compact_lc_parallel_atomic_replace(data_path, replacement, original_info.modification_time)
+              replacement_info = File.info(data_path)
+              replacement_info.size.should eq(original_info.size)
+              replacement_info.modification_time.should eq(original_info.modification_time)
+              replacement_info.same_file?(original_info).should be_false
+            end
+          end
+          error.message.not_nil!.should contain("source")
+          callbacks.should eq(1)
+          compact_lc_parallel_running_workers.should eq(0)
+
+          shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+          shared_opens.size.should eq(1)
+          shared_opens[0][0].should eq(File.expand_path(data_path))
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+          CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(0)
+        end
+
+        shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+        shared_closes = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1])
+        shared_opens.size.should eq(1)
+        shared_closes.size.should eq(1)
+        shared_closes.map(&.[2]).should eq(shared_opens.map(&.[2]))
+      ensure
+        CrystalClick::CompactLowCardinalityParallelScanProbe.stop_observing
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "joins retained W4 workers after callback failure and allows a later scan in the session" do
+      root = File.tempname("crystal-click-compact-lc-retained-callback-error-")
+      Dir.mkdir(root)
+      begin
+        part_path = File.join(root, "all_1_1_0")
+        part = compact_lc_parallel_write_part(part_path, 1_001_u64, CrystalClick::CompactMarkFormat::Mrk4)
+        table = CrystalClick::TypedPartTable.open_selected_typed([part[0]], ["id", "lc"])
+        expected = compact_lc_parallel_expected_rows([part])
+        data_path = File.join(part[0], "data.bin")
+
+        CrystalClick::CompactLowCardinalityParallelScanProbe.begin_observing_mapped_data([data_path])
+        table.with_retained_compact_mmaps do |session|
+          callback_error = IO::Error.new("retained Compact LC callback sentinel")
+          callbacks = 0
+          raised = expect_raises(IO::Error) do
+            session.scan_typed_parallel(workers: 4, batch_rows: 1) do |_batch|
+              callbacks += 1
+              raise callback_error
+            end
+          end
+          raised.object_id.should eq(callback_error.object_id)
+          callbacks.should eq(1)
+          compact_lc_parallel_running_workers.should eq(0)
+
+          shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+          shared_opens.size.should eq(1)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+          CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(0)
+
+          compact_lc_parallel_collect_session(session, table, 1, 1) { |_batch| }.should eq(expected)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1]).should eq(shared_opens)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+          CrystalClick::CompactLowCardinalityParallelScanProbe.transient_map_open_count.should eq(0)
+
+          stopped_callbacks = 0
+          session.scan_typed_parallel(workers: 4, batch_rows: 1) do |_batch|
+            stopped_callbacks += 1
+            break
+          end
+          stopped_callbacks.should eq(1)
+          compact_lc_parallel_running_workers.should eq(0)
+          compact_lc_parallel_collect_session(session, table, 1, 1) { |_batch| }.should eq(expected)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1]).should eq(shared_opens)
+          CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1]).should be_empty
+        end
+
+        shared_opens = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_open_events.select(&.[1])
+        shared_closes = CrystalClick::CompactLowCardinalityParallelScanProbe.mapping_close_events.select(&.[1])
+        shared_opens.size.should eq(1)
+        shared_closes.size.should eq(1)
+        shared_closes.map(&.[2]).should eq(shared_opens.map(&.[2]))
+      ensure
+        CrystalClick::CompactLowCardinalityParallelScanProbe.stop_observing
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "keeps one-mark W4 fallback serial inside a retained session" do
+      root = File.tempname("crystal-click-compact-lc-retained-one-mark-fallback-")
+      Dir.mkdir(root)
+      begin
+        part_path = File.join(root, "all_1_1_0")
+        part = compact_lc_parallel_write_part(
+          part_path,
+          2_001_u64,
+          CrystalClick::CompactMarkFormat::Mrk4,
+          rows_per_mark: 8,
+          include_id: false,
+        )
+        table = CrystalClick::TypedPartTable.open_selected_typed([part[0]], ["lc"])
+        table.part_mark_row_counts[0].should eq([8_u64])
+        caller_thread_id = Thread.current.object_id.to_u64
+
+        CrystalClick::CompactLowCardinalityParallelScanProbe.begin_observing
+        table.with_retained_compact_mmaps do |session|
+          compact_lc_parallel_collect_session_strings(session, 4, 1).should eq(part[2])
+        end
+        events = CrystalClick::CompactLowCardinalityParallelScanProbe.snapshot
+        events.map(&.[0]).uniq.should eq([caller_thread_id])
+        CrystalClick::CompactLowCardinalityParallelScanProbe.plan_preparation_count.should eq(1)
+      ensure
+        CrystalClick::CompactLowCardinalityParallelScanProbe.stop_observing
         FileUtils.rm_rf(root)
       end
     end

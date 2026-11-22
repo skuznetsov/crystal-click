@@ -8,6 +8,7 @@ module CrystalClick
     getter reader_index : Int32
     getter direct_uint64_column_count : Int32
     getter transport_budget : CompressedStreamBudget
+    getter retained_mapping : CompactRetainedDataMapping?
 
     def initialize(
       @plan : BinaryLowCardinalityStringScanPlan,
@@ -15,6 +16,7 @@ module CrystalClick
       @reader_index : Int32,
       @direct_uint64_column_count : Int32,
       @transport_budget : CompressedStreamBudget,
+      @retained_mapping : CompactRetainedDataMapping? = nil,
     )
     end
 

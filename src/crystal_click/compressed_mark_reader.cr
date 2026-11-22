@@ -252,6 +252,7 @@ module CrystalClick
       expected_frame_index : CompressedFrameIndex? = nil,
       workspace : CompressedBlock::DecodeWorkspace? = nil,
       reuse_expected_frame_index : Bool = false,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : Array(Bytes)
       budget.ensure_direction(false)
       validate_expected_size(expected_data_size, "data")
@@ -284,69 +285,94 @@ module CrystalClick
       end
       spans.sort_by! { |span| {span.start, span.finish, span.output_index} }
 
-      preflight_regular_file(data_path, expected_data_size, "data file")
+      mapped_data = if mapping = retained_mapping
+                      mapping.checked_data(data_path, expected_data_size)
+                    else
+                      preflight_regular_file(data_path, expected_data_size, "data file")
+                      nil
+                    end
       budget.reserve_file_bytes(expected_data_size)
       results = nil.as(Array(Bytes)?)
-      MMapDataSource.with_file(data_path, expected_data_size, budget.limits.max_file_bytes) do |data|
-        limits = budget.limits
-        index = if reuse_expected_frame_index
-                  retained_index = expected_frame_index ||
-                                   raise(ArgumentError.new("frame-index reuse requires an admitted expected index"))
-                  # This checks every current frame header and charges the same
-                  # frame-record work as building a fresh index, while
-                  # reusing its already admitted descriptors.
-                  retained_index.validate_data_geometry!(data, limits, budget)
-                  retained_index
-                else
-                  fresh_index = CompressedFrameIndex.new(data, limits, budget)
-                  expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
-                  fresh_index
-                end
-        ranges.each do |range|
-          if range[1] > index.logical_size
-            raise ArgumentError.new("logical range is outside the decompressed stream")
-          end
+      if data = mapped_data
+        results = read_ranges_from_bytes(data, ranges, spans, budget, authenticated_frames, expected_frame_index,
+          workspace, reuse_expected_frame_index, total_result_size)
+      else
+        MMapDataSource.with_file(data_path, expected_data_size, budget.limits.max_file_bytes) do |data|
+          results = read_ranges_from_bytes(data, ranges, spans, budget, authenticated_frames, expected_frame_index,
+            workspace, reuse_expected_frame_index, total_result_size)
         end
-
-        decoded_work = 0_i64
-        touched_frame_count = 0_i64
-        each_touched_frame(index.frames, spans) do |frame, _active|
-          touched_frame_count = checked_add(touched_frame_count, 1_i64, "touched frame count")
-          decoded_work = checked_add(decoded_work, frame.decompressed_size, "decoded work")
-          if frame.method == CompressedBlock::METHOD_MULTIPLE
-            decoded_work = checked_add(decoded_work, multiple_nested_size(data, frame, limits), "nested decoded work")
-          end
-        end
-        # Reserve the complete touched decode and all output bytes before any
-        # result buffers or decoder workspace are grown.
-        if fingerprints = authenticated_frames
-          budget.reserve_records(touched_frame_count)
-        end
-        budget.reserve_decoded_bytes(decoded_work)
-        budget.reserve_result_bytes(total_result_size)
-        output = Array(Bytes).new(ranges.size)
-        ranges.each do |range|
-          output << Bytes.new((range[1] - range[0]).to_i)
-        end
-
-        frame_workspace = workspace || CompressedBlock::DecodeWorkspace.new
-        each_touched_frame(index.frames, spans) do |frame, active|
-          span = active.first
-          if active.size == 1 && span.start <= frame.logical_start && span.finish >= frame.logical_end &&
-             supports_frame_destination?(frame)
-            offset = (frame.logical_start - span.start).to_i
-            destination = output[span.output_index][offset, frame.decompressed_size.to_i]
-            decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames, destination)
-          else
-            decoded = decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames)
-            active.each do |overlap|
-              copy_range_intersection(decoded, frame, overlap, output[overlap.output_index])
-            end
-          end
-        end
-        results = output
       end
       results.not_nil!
+    end
+
+    private def self.read_ranges_from_bytes(
+      data : Bytes,
+      ranges : Array({Int64, Int64}),
+      spans : Array(RangeSpan),
+      budget : CompressedStreamBudget,
+      authenticated_frames : Array(CompressedFrameFingerprint)?,
+      expected_frame_index : CompressedFrameIndex?,
+      workspace : CompressedBlock::DecodeWorkspace?,
+      reuse_expected_frame_index : Bool,
+      total_result_size : Int64,
+    ) : Array(Bytes)
+      limits = budget.limits
+      index = if reuse_expected_frame_index
+                retained_index = expected_frame_index ||
+                                 raise(ArgumentError.new("frame-index reuse requires an admitted expected index"))
+                # This checks every current frame header and charges the same
+                # frame-record work as building a fresh index, while
+                # reusing its already admitted descriptors.
+                retained_index.validate_data_geometry!(data, limits, budget)
+                retained_index
+              else
+                fresh_index = CompressedFrameIndex.new(data, limits, budget)
+                expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
+                fresh_index
+              end
+      ranges.each do |range|
+        if range[1] > index.logical_size
+          raise ArgumentError.new("logical range is outside the decompressed stream")
+        end
+      end
+
+      decoded_work = 0_i64
+      touched_frame_count = 0_i64
+      each_touched_frame(index.frames, spans) do |frame, _active|
+        touched_frame_count = checked_add(touched_frame_count, 1_i64, "touched frame count")
+        decoded_work = checked_add(decoded_work, frame.decompressed_size, "decoded work")
+        if frame.method == CompressedBlock::METHOD_MULTIPLE
+          decoded_work = checked_add(decoded_work, multiple_nested_size(data, frame, limits), "nested decoded work")
+        end
+      end
+      # Reserve the complete touched decode and all output bytes before any
+      # result buffers or decoder workspace are grown.
+      if authenticated_frames
+        budget.reserve_records(touched_frame_count)
+      end
+      budget.reserve_decoded_bytes(decoded_work)
+      budget.reserve_result_bytes(total_result_size)
+      output = Array(Bytes).new(ranges.size)
+      ranges.each do |range|
+        output << Bytes.new((range[1] - range[0]).to_i)
+      end
+
+      frame_workspace = workspace || CompressedBlock::DecodeWorkspace.new
+      each_touched_frame(index.frames, spans) do |frame, active|
+        span = active.first
+        if active.size == 1 && span.start <= frame.logical_start && span.finish >= frame.logical_end &&
+           supports_frame_destination?(frame)
+          offset = (frame.logical_start - span.start).to_i
+          destination = output[span.output_index][offset, frame.decompressed_size.to_i]
+          decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames, destination)
+        else
+          decoded = decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames)
+          active.each do |overlap|
+            copy_range_intersection(decoded, frame, overlap, output[overlap.output_index])
+          end
+        end
+      end
+      output
     end
 
     # Reads one logical interval directly into its exact writable destination.
