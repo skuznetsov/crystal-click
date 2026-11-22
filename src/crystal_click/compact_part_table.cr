@@ -394,7 +394,7 @@ module CrystalClick
     # True only where every selected binary reader is an admitted ordinary
     # UInt64 lane, so the worker can share one typed slab across Compact parts.
     def reusable_uint64_scan? : Bool
-      reusable_direct_uint64_column_count > 0
+      reusable_direct_uint64_column_count == @readers.size && !@readers.empty?
     end
 
     # :nodoc:
@@ -411,6 +411,134 @@ module CrystalClick
       @emit_part_path == @part_path && @json_readers.size == 1 &&
         @json_readers[0].carrier_kind == :object &&
         @json_uint32_path_readers.empty? && @direct_uint64_readers.all?
+    end
+
+    # :nodoc:
+    # One root LowCardinality(String) reader with zero or more direct ordinary
+    # UInt64 companions. Projection children and recursive/path readers are
+    # deliberately outside this parallel profile.
+    def parallel_low_cardinality_string_scan_candidate? : Bool
+      {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+        @emit_part_path == @part_path && !low_cardinality_string_scan_reader_index(nil).nil?
+      {% else %}
+        false
+      {% end %}
+    end
+
+    # :nodoc:
+    # Mixed selections have one admitted physical context for their shared
+    # indexed UInt64 image. LC-only selections do not need a mapped image.
+    def parallel_low_cardinality_scan_context : CompactPartPhysicalContext?
+      return nil unless parallel_low_cardinality_string_scan_candidate?
+      return nil unless @direct_uint64_readers.any?
+      @direct_uint64_scan_context
+    end
+
+    # :nodoc:
+    # Per-part bounds used before any parallel LC plan is built. Worker slab
+    # and decoder capacities persist across part transitions, so the
+    # dispatcher takes their independent maxima before adding live mark output.
+    def parallel_low_cardinality_scan_workspace_bounds
+      unless parallel_low_cardinality_string_scan_candidate?
+        raise UnsupportedFormatError.new("Compact part is outside the parallel LowCardinality scan profile")
+      end
+      reader_index = low_cardinality_string_scan_reader_index(nil) ||
+                     raise(CorruptPartError.new("Compact LowCardinality candidate lost its scan reader"))
+      lc_reader = @readers[reader_index][3].as(CompactBinaryBulkColumnReader)
+      plan_bytes = lc_reader.low_cardinality_string_scan_plan_workspace_upper_bound
+      build_bytes = lc_reader.low_cardinality_string_scan_build_workspace_upper_bound ||
+                    raise(UnsupportedFormatError.new("parallel Compact LowCardinality plan workspace cannot be bounded"))
+
+      shared_reader_bytes = 0_u64
+      @readers.each do |entry|
+        shared_reader_bytes = checked_add(shared_reader_bytes, entry[3].retained_workspace_bytes)
+      end
+
+      direct_count = @direct_uint64_readers.count { |direct| direct }.to_u64
+      context = nil.as(CompactPartPhysicalContext?)
+      context = @direct_uint64_scan_context if direct_count > 0_u64
+      if direct_count > 0_u64 && !context
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality UInt64 companions lack their admitted scan context")
+      end
+      max_rows = @mark_row_counts.max || 0_u64
+      slab_bytes = checked_parallel_workspace_multiply(
+        checked_parallel_workspace_multiply(max_rows, direct_count),
+        sizeof(UInt64).to_u64,
+      )
+      workspace_header = if direct_count > 0_u64
+                           instance_sizeof(CompactUInt64ScanWorkspace).to_u64 +
+                             instance_sizeof(CompressedBlock::DecodeWorkspace).to_u64
+                         else
+                           0_u64
+                         end
+      decode_bytes = if direct_count > 0_u64
+                       context.not_nil!.maximum_indexed_decode_workspace_bytes
+                     else
+                       0_u64
+                     end
+      mark_bytes = lc_reader.low_cardinality_string_scan_mark_workspace_upper_bound
+      mark_bytes = checked_add(mark_bytes, instance_sizeof(Array(CompactBinaryMarkCarrier)).to_u64)
+      mark_bytes = checked_add(mark_bytes,
+        checked_parallel_workspace_multiply(@readers.size.to_u64, sizeof(CompactBinaryMarkCarrier).to_u64))
+      mark_bytes = checked_add(mark_bytes, instance_sizeof(Array(CompactJsonMarkPreflight)).to_u64)
+      mark_bytes = checked_add(mark_bytes, instance_sizeof(Array(SelectedCarrier)).to_u64)
+      mark_bytes = checked_add(mark_bytes, direct_mark_workspace_bytes)
+      mark_bytes = checked_add(mark_bytes, parallel_batch_workspace_upper_bound)
+
+      {
+        reader_index:        reader_index,
+        plan_bytes:          plan_bytes,
+        build_bytes:         build_bytes,
+        shared_reader_bytes: shared_reader_bytes,
+        worker_fixed_bytes:  workspace_header,
+        worker_slab_bytes:   slab_bytes,
+        worker_decode_bytes: decode_bytes,
+        worker_mark_bytes:   mark_bytes,
+      }
+    end
+
+    # :nodoc:
+    # Build one complete LC plan under the caller's remaining shared-workspace
+    # allowance. The parallel dispatcher prepares all parts before starting
+    # any worker or publishing a callback.
+    def prepare_parallel_low_cardinality_string_scan_plan(
+      available_workspace : UInt64,
+      bounds : NamedTuple(
+        reader_index: Int32,
+        plan_bytes: UInt64,
+        build_bytes: UInt64,
+        shared_reader_bytes: UInt64,
+        worker_fixed_bytes: UInt64,
+        worker_slab_bytes: UInt64,
+        worker_decode_bytes: UInt64,
+        worker_mark_bytes: UInt64,
+      ),
+    ) : CompactLowCardinalityStringParallelScanPlan
+      if bounds[:build_bytes] > available_workspace
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality plan exceeds the shared workspace limit")
+      end
+      reader = @readers[bounds[:reader_index]]?.try(&.[3].as?(CompactBinaryBulkColumnReader)) ||
+               raise(CorruptPartError.new("Compact LowCardinality plan reader differs from its preflight"))
+      workspace_observer = ->(current_workspace : UInt64) do
+        if current_workspace > available_workspace
+          raise UnsupportedFormatError.new("parallel Compact LowCardinality plan exceeds the shared workspace limit")
+        end
+        nil
+      end
+      plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer)
+      if plan.retained_workspace_bytes > bounds[:plan_bytes]
+        raise CorruptPartError.new("Compact LowCardinality plan exceeded its parallel workspace preflight")
+      end
+      direct_count = @direct_uint64_readers.count { |direct| direct }.to_i32
+      CompactLowCardinalityStringParallelScanPlan.new(plan, source_info, bounds[:reader_index], direct_count)
+    end
+
+    # :nodoc:
+    # Coordinator-side source check immediately before an ordered callback.
+    def validate_parallel_low_cardinality_scan_source!(binding : CompactLowCardinalityStringParallelScanPlan) : Nil
+      reader = @readers[binding.reader_index]?.try(&.[3].as?(CompactBinaryBulkColumnReader)) ||
+               raise(CorruptPartError.new("Compact LowCardinality source guard lost its reader"))
+      reader.validate_low_cardinality_string_scan_source!(binding.source_info)
     end
 
     # :nodoc:
@@ -539,6 +667,8 @@ module CrystalClick
       batch_rows : Int,
       workspace : CompactUInt64ScanWorkspace?,
       scan_image : CompactUInt64ScanImage? = nil,
+      low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
+      guard_delivery : Bool = true,
       & : WidePartTableBatch -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
@@ -551,8 +681,31 @@ module CrystalClick
         previous = mark_index
       end
       raise BoundsError.new("parallel Compact mark list is empty") if selected_marks.empty?
+      if low_cardinality_plan && !parallel_low_cardinality_string_scan_candidate?
+        raise CorruptPartError.new("Compact LowCardinality plan differs from the table selection")
+      end
+      if binding = low_cardinality_plan
+        if binding.direct_uint64_column_count > 0
+          context = parallel_low_cardinality_scan_context ||
+                    raise(CorruptPartError.new("Compact LowCardinality UInt64 companions lost their admitted context"))
+          image = scan_image ||
+                  raise(CorruptPartError.new("Compact LowCardinality UInt64 companions lost their shared scan image"))
+          image.validate_context!(context)
+        elsif scan_image
+          raise CorruptPartError.new("Compact LowCardinality-only scan received an unexpected UInt64 image")
+        end
+      end
       scan_workspace = scan_workspace_for_scan(workspace)
-      scan_selected_marks(selected_marks, batch_rows, nil, scan_workspace, scan_image) { |batch| yield batch }
+      scan_selected_marks(
+        selected_marks,
+        batch_rows,
+        nil,
+        scan_workspace,
+        scan_image,
+        advanced_json_plan: nil,
+        low_cardinality_plan: low_cardinality_plan,
+        guard_delivery: guard_delivery,
+      ) { |batch| yield batch }
       nil
     end
 
@@ -644,6 +797,8 @@ module CrystalClick
       scan_image : CompactUInt64ScanImage?,
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
+      low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
+      guard_delivery : Bool = true,
       & : WidePartTableBatch -> Nil
     ) : Nil
       if plan = advanced_json_plan
@@ -663,7 +818,12 @@ module CrystalClick
           context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
           image.validate_context!(context)
         end
-        scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, image, object_document_workspace) { |batch| yield batch }
+        if binding = low_cardinality_plan
+          image.validate_source_info!(binding.source_info)
+        end
+        scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, image,
+          object_document_workspace, low_cardinality_plan: low_cardinality_plan,
+          guard_delivery: guard_delivery) { |batch| yield batch }
       elsif reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
         context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
         CompactUInt64ScanImage.with_context(context, @transport_budget) do |opened_image|
@@ -671,7 +831,7 @@ module CrystalClick
         end
       else
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, nil, object_document_workspace,
-          advanced_json_plan) { |batch| yield batch }
+          advanced_json_plan, guard_delivery, low_cardinality_plan) { |batch| yield batch }
       end
       nil
     end
@@ -692,11 +852,16 @@ module CrystalClick
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       guard_delivery : Bool = true,
+      low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       selected_cursor = 0
       part_row_offset = 0_u64
-      low_cardinality_scan_cache = low_cardinality_string_scan_cache_candidate(advanced_json_plan)
+      low_cardinality_scan_cache = if low_cardinality_plan
+                                     nil
+                                   else
+                                     low_cardinality_string_scan_cache_candidate(advanced_json_plan)
+                                   end
       loop_error = nil.as(Exception?)
       @mark_row_counts.each_with_index do |mark_rows, mark_index|
         if mark_rows > UInt64::MAX - part_row_offset
@@ -723,6 +888,15 @@ module CrystalClick
         end
         next unless row_start < row_end
 
+        if binding = low_cardinality_plan
+          if image = scan_image
+            image.validate_source_info!(binding.source_info)
+          else
+            reader = @readers[binding.reader_index][3].as(CompactBinaryBulkColumnReader)
+            reader.validate_low_cardinality_string_scan_source!(binding.source_info)
+          end
+        end
+
         values_by_column, json_carriers, path_values, retained_charge = materialize_mark(
           mark_index,
           mark_rows,
@@ -731,6 +905,7 @@ module CrystalClick
           object_document_workspace,
           advanced_json_plan,
           low_cardinality_scan_cache,
+          low_cardinality_plan,
         )
         cursor = row_start
         while cursor < row_end
@@ -746,7 +921,10 @@ module CrystalClick
             path_values,
           ) do |batch|
             if guard_delivery
-              if cache = low_cardinality_scan_cache
+              if binding = low_cardinality_plan
+                reader = @readers[binding.reader_index][3].as(CompactBinaryBulkColumnReader)
+                reader.validate_low_cardinality_string_scan_source!(binding.source_info)
+              elsif cache = low_cardinality_scan_cache
                 if source_info = cache.source_info
                   if image = cache.scan_image
                     image.validate_source_info!(source_info)
@@ -792,6 +970,25 @@ module CrystalClick
     private def low_cardinality_string_scan_cache_candidate(
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan?,
     ) : CompactLowCardinalityStringScanCache?
+      reader_index = low_cardinality_string_scan_reader_index(advanced_json_plan) || return nil
+      max_materialized_rows = @mark_row_counts.max || 0_u64
+      return nil if max_materialized_rows == 0_u64
+      CompactLowCardinalityStringScanCache.new(reader_index, max_materialized_rows)
+    end
+
+    private def reusable_direct_uint64_column_count : Int32
+      {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+        return 0_i32 if @readers.empty? || !@json_readers.empty? || !@json_uint32_path_readers.empty? ||
+                        @direct_uint64_readers.size != @readers.size
+        @direct_uint64_readers.all? { |direct| direct } ? @readers.size.to_i32 : 0_i32
+      {% else %}
+        0_i32
+      {% end %}
+    end
+
+    private def low_cardinality_string_scan_reader_index(
+      advanced_json_plan : CompactStaticJsonAdvancedPartPlan?,
+    ) : Int32?
       return nil if advanced_json_plan
       return nil unless @json_readers.empty? && @json_uint32_path_readers.empty?
       return nil if @readers.empty? || @direct_uint64_readers.size != @readers.size
@@ -809,20 +1006,7 @@ module CrystalClick
       end
 
       reader_index = low_cardinality_index || return nil
-      max_materialized_rows = @mark_row_counts.max || 0_u64
-      return nil if max_materialized_rows == 0_u64
-      CompactLowCardinalityStringScanCache.new(reader_index, max_materialized_rows)
-    end
-
-    private def reusable_direct_uint64_column_count : Int32
-      {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
-        return 0_i32 if @readers.empty? || !@json_readers.empty? || !@json_uint32_path_readers.empty? ||
-                        @direct_uint64_readers.size != @readers.size ||
-                        !@direct_uint64_readers.all? { |direct| direct }
-        @readers.size.to_i32
-      {% else %}
-        0_i32
-      {% end %}
+      reader_index
     end
 
     # A learned Dynamic plan is part-wide state. Validate every granule
@@ -903,6 +1087,7 @@ module CrystalClick
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       low_cardinality_scan_cache : CompactLowCardinalityStringScanCache? = nil,
+      low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -921,10 +1106,13 @@ module CrystalClick
       if cache = low_cardinality_scan_cache
         retained_workspace = checked_add(retained_workspace, cache.retained_workspace_bytes)
       end
+      if binding = low_cardinality_plan
+        retained_workspace = checked_add(retained_workspace, binding.retained_workspace_bytes)
+      end
       retained_workspace = checked_add(retained_workspace, compact_json_uint32_path_mark_workspace_bytes(mark_index))
       retained_workspace = checked_add(retained_workspace, direct_mark_workspace_bytes)
 
-      reusable_direct_count = reusable_direct_uint64_column_count
+      reusable_direct_count = low_cardinality_plan.try(&.direct_uint64_column_count) || reusable_direct_uint64_column_count
       reusable_direct_workspace = false
       if reusable_direct_count > 0 && scan_workspace && retained_workspace <= remaining_bytes
         if rows > UInt64::MAX // reusable_direct_count.to_u64
@@ -1092,6 +1280,19 @@ module CrystalClick
       reusable_slot = 0
 
       @readers.each_with_index do |entry, reader_index|
+        if binding = low_cardinality_plan
+          if reader_index == binding.reader_index
+            plan = binding.plan
+            output_bytes = plan.materialized_mark_workspace_bytes(mark_index)
+            if output_bytes > remaining_bytes
+              raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+            end
+            remaining_bytes -= output_bytes
+            retained_total = checked_add(retained_total, output_bytes)
+            values_by_column << plan.gather_mark(mark_index)
+            next
+          end
+        end
         if cache = low_cardinality_scan_cache
           if reader_index == cache.reader_index
             if plan = cache.plan
@@ -1423,6 +1624,56 @@ module CrystalClick
         bytes,
         @readers.size.to_u64 * sizeof(CompactBinaryMarkCarrier).to_u64,
       )
+    end
+
+    private def parallel_batch_workspace_upper_bound : UInt64
+      bytes = sizeof(WidePartTableBatch).to_u64
+      bytes = checked_add(bytes, sizeof(WidePartTableBatchSidecar).to_u64)
+      bytes = checked_add(bytes, instance_sizeof(Array(String)).to_u64)
+      bytes = checked_add(bytes,
+        checked_parallel_workspace_multiply(@columns.size.to_u64, sizeof(Pointer(String)).to_u64))
+      bytes = checked_add(bytes, instance_sizeof(Array(WidePartNumericSlice)).to_u64)
+      bytes = checked_add(bytes, instance_sizeof(Array(BinaryValueTypedBatchOwner)).to_u64)
+      bytes = checked_add(bytes,
+        checked_parallel_workspace_multiply(8_u64, sizeof(Pointer(BinaryValueTypedBatchOwner)).to_u64))
+
+      # The batch sidecar eagerly initializes its Hash fields even when their
+      # carriers are empty. Charge one Hash object header per pointer-sized
+      # sidecar slot, then add backing capacity for the only populated maps in
+      # this profile: up to 15 UInt64 carriers and one String carrier.
+      sidecar_slots = sizeof(WidePartTableBatchSidecar).to_u64 // sizeof(Pointer(Void)).to_u64
+      bytes = checked_add(bytes,
+        checked_parallel_workspace_multiply(sidecar_slots,
+          instance_sizeof(Hash(String, Slice(String))).to_u64))
+      direct_count = @direct_uint64_readers.count { |direct| direct }.to_u64
+      bytes = checked_add(bytes, parallel_hash_backing_workspace_upper_bound(
+        direct_count,
+        sizeof(Hash::Entry(String, WidePartNumericSlice)).to_u64,
+      ))
+      bytes = checked_add(bytes, parallel_hash_backing_workspace_upper_bound(
+        1_u64,
+        sizeof(Hash::Entry(String, Slice(String))).to_u64,
+      ))
+      bytes
+    end
+
+    private def parallel_hash_backing_workspace_upper_bound(entry_count : UInt64, entry_bytes : UInt64) : UInt64
+      return 0_u64 if entry_count == 0_u64
+      capacity = 8_u64
+      while capacity < entry_count
+        capacity = checked_parallel_workspace_multiply(capacity, 2_u64)
+      end
+      entry_storage = checked_parallel_workspace_multiply(capacity, entry_bytes)
+      index_storage = checked_parallel_workspace_multiply(capacity,
+        2_u64 * sizeof(UInt32).to_u64)
+      checked_add(entry_storage, index_storage)
+    end
+
+    private def checked_parallel_workspace_multiply(left : UInt64, right : UInt64) : UInt64
+      if left > 0_u64 && right > UInt64::MAX // left
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality workspace estimate overflows")
+      end
+      left * right
     end
 
     private def borrowable_uint64_bytes?(bytes : Bytes) : Bool

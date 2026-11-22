@@ -714,6 +714,25 @@ module CrystalClick
       normalizer_peak > plan_peak ? normalizer_peak : plan_peak
     end
 
+    # Upper bound for one lazily materialized LC mark after the complete plan
+    # has been published. Dictionary entries and copied key bytes are bounded
+    # by the complete normalized input; row references and copied String
+    # headers are bounded by the largest parent mark.
+    def low_cardinality_string_scan_mark_workspace_upper_bound : UInt64
+      require_low_cardinality_string_scan_profile!
+      rows = @mark_row_counts.max || 0_u64
+      key_count = key_count_upper_bound
+      materialized_key_count = rows < key_count ? rows : key_count
+
+      bytes = instance_sizeof(Array(String)).to_u64
+      bytes = checked_add(bytes, checked_multiply(rows, sizeof(Pointer(String)).to_u64))
+      bytes = checked_add(bytes, sizeof(Slice(String?)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(key_count, sizeof(Pointer(String?)).to_u64))
+      bytes = checked_add(bytes,
+        checked_multiply(materialized_key_count, (instance_sizeof(String) + 1).to_u64))
+      checked_add(bytes, @logical_read_bytes)
+    end
+
     private def key_count_upper_bound : UInt64
       count = @limits.max_nodes.to_u64 < @limits.max_elements.to_u64 ? @limits.max_nodes.to_u64 : @limits.max_elements.to_u64
       @logical_read_bytes < count ? @logical_read_bytes : count

@@ -2,6 +2,16 @@ module CrystalClick
   class TypedPartTable
     MAX_PARALLEL_SCAN_WORKERS = 32
     private alias ParallelScanPartSource = {String, Bool, CompressedStreamBudget?, CompactPartPhysicalContext?, CompactPartTable?, WidePartTable?, Bool}
+    private alias ParallelLowCardinalityWorkspaceBounds = NamedTuple(
+      reader_index: Int32,
+      plan_bytes: UInt64,
+      build_bytes: UInt64,
+      shared_reader_bytes: UInt64,
+      worker_fixed_bytes: UInt64,
+      worker_slab_bytes: UInt64,
+      worker_decode_bytes: UInt64,
+      worker_mark_bytes: UInt64,
+    )
 
     private struct ParallelScanMark
       getter part_index : Int32
@@ -31,15 +41,15 @@ module CrystalClick
 
     # Scan round-robin physical marks on isolated worker contexts. Each worker
     # opens one independent reader per touched part except admitted ordinary
-    # Compact UInt64, Compact Advanced JSON, and Wide primitive numeric
-    # tables, whose admitted per-part bindings are shared.
+    # Compact UInt64, Compact Advanced JSON, Compact LowCardinality(String),
+    # and Wide primitive numeric tables, whose per-part bindings are shared.
     # Compact readers share the original part's synchronized cumulative
     # transport budget. For workers: 1, admitted ordinary Wide numeric parts
     # reuse one scan-scoped read-only image per part; other layouts use the
     # ordinary serial API. A request with at most one nonempty mark uses the
     # same serial path when execution contexts exist.
-    # True parallel mode admits direct primitive numeric selections and
-    # Compact Advanced root JSON with optional ordinary UInt64 columns.
+    # True parallel mode admits direct primitive numeric selections and Compact
+    # Advanced root JSON or root LowCardinality(String) with optional UInt64.
     #
     # Callbacks run serially on the caller in selected part and row order. A
     # batch's slices borrow reader-owned storage and are valid only until its
@@ -88,17 +98,29 @@ module CrystalClick
         shared_advanced_json = !direct_numeric && @entries.all? do |entry|
           entry.reader.as?(CompactPartTable).try(&.shared_advanced_json_scan_candidate?)
         end
-        unless direct_numeric || shared_advanced_json
-          raise UnsupportedFormatError.new("parallel typed scan requires direct primitive numeric columns or Compact Advanced root JSON with ordinary UInt64 columns")
+        shared_low_cardinality = !direct_numeric && !shared_advanced_json && @entries.all? do |entry|
+          entry.reader.as?(CompactPartTable).try(&.parallel_low_cardinality_string_scan_candidate?)
+        end
+        unless direct_numeric || shared_advanced_json || shared_low_cardinality
+          raise UnsupportedFormatError.new("parallel typed scan requires direct primitive numeric columns or Compact Advanced root JSON with ordinary UInt64 columns or an admitted root Compact LowCardinality(String) selection")
         end
 
         direct_wide_uint64 = parallel_direct_wide_uint64_scan?
         # Complete backend admission before dispatch. Where admitted, workers
         # share the published plan without repeating the JSON schedule checks.
-        advanced_json_plans = preflight_backends!(retain_compact_json_plans: shared_advanced_json)
+        advanced_json_plans = if shared_low_cardinality
+                                nil
+                              else
+                                preflight_backends!(retain_compact_json_plans: shared_advanced_json)
+                              end
         if shared_advanced_json && !advanced_json_plans.try { |plans| plans.all? { |plan| !plan.nil? } }
           raise UnsupportedFormatError.new("parallel Compact JSON scan requires an admitted Advanced plan for every part within the shared workspace limit")
         end
+        low_cardinality_plans = if shared_low_cardinality
+                                  prepare_parallel_low_cardinality_scan_plans!(effective_workers)
+                                else
+                                  nil
+                                end
         schedule, worker_marks = parallel_scan_plan(effective_workers, positive_mark_count)
         part_sources = Array(ParallelScanPartSource).new(@entries.size)
         part_starts = Array(UInt64).new(@entries.size)
@@ -106,8 +128,12 @@ module CrystalClick
         @entries.each do |entry|
           compact_reader = entry.reader.as?(CompactPartTable)
           transport_budget = compact_reader.try(&.parallel_scan_transport_budget!)
-          scan_context = compact_reader.try(&.parallel_uint64_scan_context)
-          admitted_reader = scan_context || shared_advanced_json ? compact_reader : nil
+          scan_context = if shared_low_cardinality
+                           compact_reader.try(&.parallel_low_cardinality_scan_context)
+                         else
+                           compact_reader.try(&.parallel_uint64_scan_context)
+                         end
+          admitted_reader = scan_context || shared_advanced_json || shared_low_cardinality ? compact_reader : nil
           admitted_wide_reader = entry.reader.as?(WidePartTable).try(&.parallel_primitive_numeric_scan_context)
           part_sources << {entry.path, !compact_reader.nil?, transport_budget, scan_context, admitted_reader, admitted_wide_reader, direct_wide_uint64}
           part_starts << source_row_offset
@@ -192,6 +218,7 @@ module CrystalClick
               scan_image_registry,
               wide_scan_image_registry,
               advanced_json_plans,
+              low_cardinality_plans,
               batch_rows,
               outputs[worker_index],
               acknowledgements[worker_index],
@@ -213,6 +240,10 @@ module CrystalClick
 
               # Batch production can run ahead of delivery. Authenticate the
               # current source after the preceding callback has returned.
+              if low_cardinality_plan = low_cardinality_plans.try(&.[mark.part_index])
+                reader = @entries[mark.part_index].reader.as(CompactPartTable)
+                reader.validate_parallel_low_cardinality_scan_source!(low_cardinality_plan)
+              end
               plan.try(&.validate_source!)
               yield rebase_batch!(batch, mark.part_index, part_starts[mark.part_index])
               acknowledgements[mark.worker_index].send(nil)
@@ -376,6 +407,78 @@ module CrystalClick
       nil
     end
 
+    private def prepare_parallel_low_cardinality_scan_plans!(
+      worker_count : Int,
+    ) : Array(CompactLowCardinalityStringParallelScanPlan?)
+      limit = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+      bounds_by_part = Array(ParallelLowCardinalityWorkspaceBounds).new(@entries.size)
+      shared_reader_bytes = 0_u64
+      max_worker_fixed_bytes = 0_u64
+      max_worker_slab_bytes = 0_u64
+      max_worker_decode_bytes = 0_u64
+      max_worker_mark_bytes = 0_u64
+
+      @entries.each do |entry|
+        reader = entry.reader.as?(CompactPartTable) ||
+                 raise(UnsupportedFormatError.new("parallel Compact LowCardinality scan requires ordinary Compact parts"))
+        bounds = reader.parallel_low_cardinality_scan_workspace_bounds
+        bounds_by_part << bounds
+        shared_reader_bytes = parallel_workspace_add(shared_reader_bytes, bounds[:shared_reader_bytes])
+        max_worker_fixed_bytes = bounds[:worker_fixed_bytes] if bounds[:worker_fixed_bytes] > max_worker_fixed_bytes
+        max_worker_slab_bytes = bounds[:worker_slab_bytes] if bounds[:worker_slab_bytes] > max_worker_slab_bytes
+        max_worker_decode_bytes = bounds[:worker_decode_bytes] if bounds[:worker_decode_bytes] > max_worker_decode_bytes
+        max_worker_mark_bytes = bounds[:worker_mark_bytes] if bounds[:worker_mark_bytes] > max_worker_mark_bytes
+      end
+
+      worker_peak = parallel_workspace_add(max_worker_fixed_bytes, max_worker_slab_bytes)
+      worker_peak = parallel_workspace_add(worker_peak, max_worker_decode_bytes)
+      worker_peak = parallel_workspace_add(worker_peak, max_worker_mark_bytes)
+      worker_total = parallel_workspace_multiply(worker_peak, worker_count.to_u64)
+
+      plans = Array(CompactLowCardinalityStringParallelScanPlan?).new(@entries.size, nil)
+      retained_plan_bytes = 0_u64
+      bounds_by_part.each_with_index do |bounds, part_index|
+        live_base = parallel_workspace_add(shared_reader_bytes, retained_plan_bytes)
+        available_workspace = if live_base < limit
+                                limit - live_base
+                              else
+                                0_u64
+                              end
+        if bounds[:build_bytes] > available_workspace
+          raise UnsupportedFormatError.new("parallel Compact LowCardinality plan build exceeds the shared workspace limit")
+        end
+
+        reader = @entries[part_index].reader.as(CompactPartTable)
+        plan = reader.prepare_parallel_low_cardinality_string_scan_plan(available_workspace, bounds)
+        retained_plan_bytes = parallel_workspace_add(retained_plan_bytes, plan.retained_workspace_bytes)
+        if parallel_workspace_add(shared_reader_bytes, retained_plan_bytes) > limit
+          raise UnsupportedFormatError.new("parallel Compact LowCardinality plans exceed the shared workspace limit")
+        end
+        plans[part_index] = plan
+      end
+
+      total_workspace = parallel_workspace_add(shared_reader_bytes, retained_plan_bytes)
+      total_workspace = parallel_workspace_add(total_workspace, worker_total)
+      if total_workspace > limit
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality workers exceed the shared workspace limit")
+      end
+      plans
+    end
+
+    private def parallel_workspace_add(left : UInt64, right : UInt64) : UInt64
+      if right > UInt64::MAX - left
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality workspace estimate overflows")
+      end
+      left + right
+    end
+
+    private def parallel_workspace_multiply(left : UInt64, right : UInt64) : UInt64
+      if left > 0_u64 && right > UInt64::MAX // left
+        raise UnsupportedFormatError.new("parallel Compact LowCardinality workspace estimate overflows")
+      end
+      left * right
+    end
+
     private def parallel_scan_plan(
       worker_count : Int,
       positive_mark_count : Int,
@@ -414,6 +517,7 @@ module CrystalClick
         scan_image_registry : CompactUInt64ScanImageRegistry,
         wide_scan_image_registry : WideScanImageRegistry,
         advanced_json_plans : Array(CompactStaticJsonAdvancedPartPlan?)?,
+        low_cardinality_plans : Array(CompactLowCardinalityStringParallelScanPlan?)?,
         batch_rows : Int,
         output : Channel(WidePartTableBatch),
         acknowledgement : Channel(Nil),
@@ -421,7 +525,7 @@ module CrystalClick
         name = "crystal-click typed scan worker #{worker_index}"
         Fiber::ExecutionContext::Isolated.new(name) do
           run_parallel_worker(worker_index, part_marks, part_sources, scan_image_registry, wide_scan_image_registry,
-            advanced_json_plans, batch_rows, output, acknowledgement)
+            advanced_json_plans, low_cardinality_plans, batch_rows, output, acknowledgement)
         end
       end
 
@@ -432,6 +536,7 @@ module CrystalClick
         scan_image_registry : CompactUInt64ScanImageRegistry,
         wide_scan_image_registry : WideScanImageRegistry,
         advanced_json_plans : Array(CompactStaticJsonAdvancedPartPlan?)?,
+        low_cardinality_plans : Array(CompactLowCardinalityStringParallelScanPlan?)?,
         batch_rows : Int,
         output : Channel(WidePartTableBatch),
         acknowledgement : Channel(Nil),
@@ -446,7 +551,38 @@ module CrystalClick
               budget = transport_budget || raise(CorruptPartError.new("parallel Compact part lost its transport budget"))
               CompactPartTable.open_selected_typed_with_transport_budget([path], @columns, budget, scan_context)
             end
-            if plan = advanced_json_plans.try(&.[part_index])
+            if low_cardinality_plan = low_cardinality_plans.try(&.[part_index])
+              if low_cardinality_plan.direct_uint64_column_count > 0
+                scan_context || raise(CorruptPartError.new("parallel Compact LowCardinality UInt64 companions lost their admitted scan context"))
+                scan_workspace ||= CompactUInt64ScanWorkspace.new
+                image = scan_image_registry.acquire(part_index, low_cardinality_plan.source_info)
+                begin
+                  reader.scan_typed_mark_indices_with_workspace(
+                    marks,
+                    batch_rows,
+                    scan_workspace,
+                    image,
+                    low_cardinality_plan: low_cardinality_plan,
+                    guard_delivery: false,
+                  ) do |batch|
+                    send_parallel_batch!(batch, output, acknowledgement)
+                  end
+                ensure
+                  scan_image_registry.release(part_index)
+                end
+              else
+                reader.scan_typed_mark_indices_with_workspace(
+                  marks,
+                  batch_rows,
+                  nil,
+                  nil,
+                  low_cardinality_plan: low_cardinality_plan,
+                  guard_delivery: false,
+                ) do |batch|
+                  send_parallel_batch!(batch, output, acknowledgement)
+                end
+              end
+            elsif plan = advanced_json_plans.try(&.[part_index])
               reader.scan_shared_advanced_json_mark_indices(marks, batch_rows, plan, guard_delivery: false) do |batch|
                 send_parallel_batch!(batch, output, acknowledgement)
               end

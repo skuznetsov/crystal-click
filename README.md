@@ -222,9 +222,14 @@ end
 The callback runs on the calling fiber in part and row order. The reader
 assigns distinct physical marks to workers, including within a single part.
 The threaded path supports primitive 8–64-bit integer and 32/64-bit float columns
-with Crystal execution contexts. Workers share one plan per part for a
-selected Compact MRK4 JSON root using Advanced SharedData v2 or v3 with two
-buckets. The selection can include ordinary `UInt64` columns. See the
+with Crystal execution contexts. On little-endian hosts it also supports one
+root `LowCardinality(String)` column with optional ordinary `UInt64` columns
+in Compact MRK3 and MRK4 parts. See the
+[Compact LowCardinality scan profile](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan).
+
+Workers share one plan per part for a Compact MRK4 JSON root using Advanced
+SharedData v2 or v3 with two buckets. The selection can include ordinary
+`UInt64` columns. See the
 [shared part plan](docs/COMPACT_TYPED_READER_FRONTIER.md#shared-advanced-json-part-plan).
 
 For path-oriented access to that Compact JSON profile, call

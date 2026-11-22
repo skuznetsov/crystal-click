@@ -24,7 +24,7 @@ module CrystalClick
       @mutex = Thread::Mutex.new
     end
 
-    def acquire(part_index : Int) : CompactUInt64ScanImage
+    def acquire(part_index : Int, expected_source_info : File::Info? = nil) : CompactUInt64ScanImage
       @mutex.synchronize do
         unless part_index >= 0 && part_index < @contexts.size && @remaining_users[part_index] > 0
           raise CorruptPartError.new("Compact scan image acquisition is outside its worker schedule")
@@ -33,12 +33,13 @@ module CrystalClick
           raise error
         end
         if image = @images[part_index]
+          image.validate_source_info!(expected_source_info) if expected_source_info
           image
         else
           context = @contexts[part_index] || raise(CorruptPartError.new("Compact scan image has no admitted physical context"))
           budget = @budgets[part_index] || raise(CorruptPartError.new("Compact scan image has no shared transport budget"))
           begin
-            image = CompactUInt64ScanImage.new(context, budget)
+            image = CompactUInt64ScanImage.new(context, budget, expected_source_info)
             @images[part_index] = image
             image
           rescue ex

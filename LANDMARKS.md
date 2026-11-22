@@ -32,8 +32,8 @@
   lowered scan and RowBinary p50/p95 by 8.5% and 5.0%. At four workers it
   took 3.089/3.467 ms versus 1.723/1.996 ms for the ClickHouse query. Plan
   preparation took 0.777/0.877 ms and accounted for 64.8% of median scan
-  allocation. The public four-worker scan rejects this selection. See the
-  [worker-scaling measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-worker-scaling)
+  allocation. At `0a315f4` the public four-worker scan rejected this
+  selection. See the [worker-scaling measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-worker-scaling)
   for the measurement boundaries, allocator scopes, and integrity checks.
 - Compact root `LowCardinality(String)` plans borrow key slices from the
   owned normalized index lane. Only keys referenced by a selected mark become
@@ -55,6 +55,13 @@
   1.945/3.316 ms, versus 1.836/2.762 ms for ClickHouse. The
   [mapping comparison and source guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-the-compact-uint64-mapping-beside-lowcardinalitystring)
   record timer boundaries and refresh conditions.
+- The public parallel scan shares one checked LowCardinality plan per
+  ordinary Compact MRK3 or MRK4 part and uses private worker decode storage.
+  On the native 16-mark MRK4 fixture, four workers reduced Crystal
+  admission, scan and RowBinary p50 by 16% and p95 by 11–15% across two
+  interleaves. Total p50/p95 were 1.41×/1.35× ClickHouse 26.11.1.2919
+  server time with the same checksummed RowBinary workload. See the
+  [public scan comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan).
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

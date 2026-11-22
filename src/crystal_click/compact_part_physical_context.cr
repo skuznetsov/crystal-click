@@ -537,6 +537,23 @@ module CrystalClick
       workspace_bytes
     end
 
+    # Conservative high-water bound for an indexed UInt64 mark reader's
+    # reusable decoder workspace. The caller-owned destination handles whole
+    # ordinary frames directly; charging every frame's decoded size (plus the
+    # checked Multiple envelope) also covers partial-frame and nested decode
+    # paths without depending on which mark a worker receives.
+    def maximum_indexed_decode_workspace_bytes : UInt64
+      workspace_bytes = 0_u64
+      @mark_index.frame_index.frames.each do |frame|
+        frame_bytes = frame.decompressed_size.to_u64
+        if frame.method == CompressedBlock::METHOD_MULTIPLE
+          frame_bytes = checked_add(frame_bytes, 11_u64)
+        end
+        workspace_bytes = frame_bytes if frame_bytes > workspace_bytes
+      end
+      workspace_bytes
+    end
+
     # :nodoc:
     # Authenticate one exact fixed-width MRK4 stream mark into caller-owned
     # storage, preserving the ordinary frame checksum and transport path.

@@ -15,9 +15,11 @@ path. The threaded path admits exact
 `UInt8`–`UInt64`, `Int8`–`Int64`, `Float32`, and `Float64` columns in ordinary
 parts with Crystal execution contexts enabled. It also admits one root JSON
 column with Advanced SharedData v2 or v3 and two buckets in Compact MRK4
-parts. That selection can include ordinary `UInt64` columns. It rejects
-projection children and flattened `Nested` bindings. See the
-[shared part plan](COMPACT_TYPED_READER_FRONTIER.md#shared-advanced-json-part-plan).
+parts, or one root `LowCardinality(String)` in Compact MRK3 and MRK4 parts
+on little-endian hosts. Either selection can include ordinary `UInt64`
+columns. It rejects projection children and flattened `Nested` bindings.
+See the [shared JSON part plan](COMPACT_TYPED_READER_FRONTIER.md#shared-advanced-json-part-plan)
+and [LowCardinality scan profile](#public-compact-lowcardinalitystring-parallel-scan).
 
 Each worker decodes on its own system thread with private decode state. The
 calling fiber consumes one physical mark at a time in source order, with the
@@ -2565,7 +2567,7 @@ workspace and waits for its batch callback before reusing it. Both builds
 check the source before each numeric mark. The reference reads each mark
 through its transient mapping and the candidate borrows one shared mapping.
 Diagnostic runs confirmed four distinct worker threads with 8,192 rows each.
-The public mixed-column Compact path supports one worker today.
+At `bfa5773` the public mixed-column Compact path used one worker.
 
 ClickHouse ran the same query with `max_threads=4` and checksum verification.
 The timed Crystal builds had diagnostic hooks disabled. The four-worker
@@ -2600,6 +2602,102 @@ both still matched the original 11-file manifest.
 Refresh these comparisons after changing context or mapping ownership,
 mark selection, source checks, batch lifetime, the worker adapter, the
 fixture, the allocator, or the timer boundaries.
+
+### Public Compact LowCardinality(String) parallel scan
+
+This profile extends `TypedPartTable#scan_typed_parallel` and its
+`OfflineTable` delegate to ordinary Compact MRK3 and MRK4 parts on
+little-endian builds with execution contexts. The selection has one exact
+root `LowCardinality(String)` column and optional ordinary `UInt64`
+columns. Every selected part must admit the same profile. The scheduler
+applies the existing worker count and nonempty-mark caps, mark partitioning,
+and ordered callbacks. The one-worker and one-nonempty-mark calls use the
+serial entrypoint.
+
+Before dispatch, the caller checks the complete LowCardinality grid once
+per part, including its source identity, frame checksums, dictionary
+payloads, and packed indices. The existing materialization allowance bounds
+the retained plans and simultaneous worker workspaces. The caller rejects
+work that exceeds that allowance before the first callback. Each worker
+owns its decode workspace and borrows an immutable part plan. It
+materializes String values on demand for its assigned marks. The scan
+opens at most one source-bound read-only mapping per part with selected
+numeric columns. Workers authenticate accessed numeric frames and
+check source identity before reading. The caller checks source identity
+again before delivery. Use a sealed part for the duration of the scan.
+
+The caller acknowledges each delivered batch before a worker can reuse
+its slices. On failure, it closes the channels, joins the contexts, and
+closes the scan mappings. Revert the feature commit to restore the
+preceding admission behavior.
+
+The regression suite passed 141 examples with `-Dpreview_mt
+-Dexecution_context`. The focused `spec/compact_low_cardinality_parallel_scan_spec.cr`
+passed four release examples with the same flags and three with
+`-Dwithout_mt`. It compares public output with serial rows and coordinates
+across multiple parts, observes four distinct decoding threads, and checks
+one plan build per part. Failure cases cover a late dictionary checksum
+error, a selected numeric checksum error, source replacement after a
+callback, and callback failure followed by a new scan. A nested scan leaves
+the outer borrowed batch intact.
+
+The comparison used the native LZ4 MRK4 fixture and sorted `id, lc`
+RowBinary oracle from [the dictionary-reuse run](#compact-lowcardinalitystring-dictionary-reuse).
+It has 32,768 rows in 16 positive marks of 2,048 rows and one terminal
+mark. The sorted file manifest covers 11 files and has SHA-256
+`691d7149766b1d2701c9d5bcdc6c2b621bf93d75e9194a0420120a6d89494d17`.
+The independent oracle has 557,056 bytes and SHA-256
+`7f9800e3de1827e6b05965b9c70222cf0cf6b81c5b84160d63cf68b2563cbd30`.
+
+Each Crystal invocation opened a new reader and encoded the public scan
+output into a reusable buffer with 2,048 rows per batch. Admission and
+scan plus RowBinary were measured separately. Total time is the sum for
+each invocation, before taking percentiles. ClickHouse server `elapsed_ns`
+from the buffered HTTP response includes SQL execution and RowBinary
+encoding. Transfer and byte equality checks were outside the timers.
+The machine was an Apple M2 Max with 12 logical CPUs and macOS 26.6.2.
+Crystal ran release builds of 1.22.3 with `-Dpreview_mt -Dexecution_context`
+and Boehm 8.2.12. Both runs interleaved the five configurations in a random
+order within each round. Each run used 20 warmup and 200 timed rounds per
+configuration and nearest-rank percentiles. The one-minute host load
+averages before and after each run were 9.48/9.48 and 6.75/6.85.
+
+The ClickHouse query is `SELECT id, lc FROM benchv2.live_compact ORDER BY id
+... FORMAT RowBinary`. Set `max_threads` to the requested worker count and
+`checksum_on_read=1`. Enable `optimize_read_in_order` and
+`query_plan_read_in_order`. Set `merge_tree_min_read_task_size=1` and both
+`merge_tree_min_rows_for_concurrent_read` and
+`merge_tree_min_bytes_for_concurrent_read` to zero. Disable the query,
+query-condition, uncompressed, filesystem, and deserialization-prefix caches.
+Separate query-thread log probes observed one reader of 32,768 rows or four
+readers of 8,192 rows each, respectively, in ten queries at each worker
+count. The public Crystal four-worker probe observed four running contexts
+and 16 marks of 2,048 rows.
+
+| Seed | Configuration | Admission p50 / p95, ms | Scan and RowBinary p50 / p95, ms | Total p50 / p95, ms |
+| --- | --- | ---: | ---: | ---: |
+| 2026112101 | Crystal `bfa5773`, 1 worker | 0.821 / 1.069 | 1.493 / 1.896 | 2.395 / 2.631 |
+| 2026112101 | Crystal public, 1 worker | 0.684 / 1.065 | 1.482 / 1.849 | 2.338 / 2.575 |
+| 2026112101 | Crystal public, 4 workers | 0.628 / 0.736 | 1.338 / 1.546 | 1.967 / 2.292 |
+| 2026112101 | ClickHouse 26.11.1.2919, 1 worker | | | 1.712 / 1.915 |
+| 2026112101 | ClickHouse 26.11.1.2919, 4 workers | | | 1.393 / 1.697 |
+| 2026112102 | Crystal `bfa5773`, 1 worker | 0.699 / 1.095 | 1.582 / 1.948 | 2.473 / 2.668 |
+| 2026112102 | Crystal public, 1 worker | 0.711 / 1.070 | 1.507 / 1.932 | 2.409 / 2.629 |
+| 2026112102 | Crystal public, 4 workers | 0.644 / 0.733 | 1.365 / 1.552 | 2.016 / 2.243 |
+| 2026112102 | ClickHouse 26.11.1.2919, 1 worker | | | 1.718 / 1.942 |
+| 2026112102 | ClickHouse 26.11.1.2919, 4 workers | | | 1.432 / 1.657 |
+
+At four workers Crystal's total p50 was 1.41× ClickHouse and p95 was
+1.35× in both runs. Within Crystal, four workers shortened total p50
+by 16% and p95 by 11–15%. Median Boehm allocation during scan and RowBinary
+fell from 1.237–1.238 MiB to 1.062–1.063 MiB. Scan collection counts
+were 1/2 at p50/p95 with one worker and 1/1 at four workers.
+All 2,200 warmup and timed outputs matched the oracle byte for byte.
+`CHECK TABLE` passed after the second run, and all 11 file hashes still
+matched between the live and detached parts.
+
+Refresh the comparison when the fixture, timer boundaries, allocator, source
+checks, dictionary ownership, or worker and mapping lifecycle change.
 
 ## Reproduce the comparison
 
