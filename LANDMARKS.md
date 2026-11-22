@@ -28,6 +28,13 @@
   26.11.1.2919 query. See the [matched comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-dictionary-reuse).
   Refresh after changing dictionary or index ownership, checksums, source
   lifetime, the fixture, or the timing boundaries.
+- On that same part, a scratch four-worker scan sharing one checked plan
+  lowered scan and RowBinary p50/p95 by 8.5% and 5.0%. At four workers it
+  took 3.089/3.467 ms versus 1.723/1.996 ms for the ClickHouse query. Plan
+  preparation took 0.777/0.877 ms and accounted for 64.8% of median scan
+  allocation. The public four-worker scan rejects this selection. See the
+  [worker-scaling measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-worker-scaling)
+  for the measurement boundaries, allocator scopes, and integrity checks.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

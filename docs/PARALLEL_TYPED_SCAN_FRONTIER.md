@@ -2305,6 +2305,96 @@ run and all 11 files still matched the original manifest. Refresh the
 comparison after changing dictionary or index ownership, frame verification,
 the fixture, the allocator, or the timer boundaries.
 
+### Compact LowCardinality(String) worker scaling
+
+The follow-up uses the same native MRK4 part and ordered `id, lc` RowBinary
+oracle on the M2 Max. Stock Crystal at `0a315f4` accepts this selection with
+one worker. A four-worker request raises `UnsupportedFormatError` before
+the first callback. The four-worker measurement uses a scratch implementation
+for this exact two-column profile. It publishes one checked plan with the
+dictionaries and packed indices before dispatch. Each of the four workers
+owns a UInt64 decode workspace and gathers strings for its marks. The caller
+checks the source and consumes the batches in mark order. Each worker waits
+for the callback to return before reusing its storage.
+
+Crystal 1.22.3 used `--release -Dpreview_mt -Dexecution_context` with Boehm
+8.2.12 enabled. The timed scratch implementation had diagnostic hooks
+disabled. The two worker counts ran the same executable in separate processes
+with separate heaps and output buffers. The ClickHouse binary is the same
+official arm64 `26.11.1.2919` build at `f18618f`.
+
+Both the Crystal and ClickHouse timers include RowBinary encoding. Crystal
+measures part admission separately. ClickHouse uses server elapsed time from
+the buffered HTTP query and includes SQL execution. ClickHouse reads in key
+order and uses four read sources for `max_threads=4`. A separate query-thread
+log probe confirmed that each read source processed 8,192 rows. The minimum
+read-task size was set to one mark in both worker configurations.
+
+The warm-cache series used a preflight sample, ten warmups and 100 measured
+samples per configuration with randomized order in every round (seed `261122`).
+All 555 outputs matched the 557,056-byte oracle. Percentiles use nearest rank.
+
+| Configuration | Admission p50 / p95, ms | Scan and RowBinary p50 / p95, ms | Admission plus scan and RowBinary p50 / p95, ms | Server query p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Stock Crystal, 1 worker | 0.929 / 1.068 | 3.386 / 3.590 | 4.290 / 4.679 | |
+| Scratch Crystal, 1 worker | 0.922 / 1.202 | 3.377 / 3.650 | 4.317 / 4.691 | |
+| Scratch Crystal, 4 workers | 0.967 / 1.331 | 3.089 / 3.467 | 4.070 / 4.466 | |
+| ClickHouse, 1 worker | | | | 2.029 / 2.354 |
+| ClickHouse, 4 workers | | | | 1.723 / 1.996 |
+
+Four Crystal workers reduced scan and RowBinary time by 8.5% at p50 and
+5.0% at p95. With admission included, the reductions were 5.7% and 4.8%.
+Four ClickHouse workers reduced server time by 15.1% and 15.2%. Crystal
+took 1.66× and 1.55× the ClickHouse time with one worker and 1.79× and
+1.74× with four workers at those percentiles, with admission measured
+separately. The initial control shared one Crystal process between the two
+worker counts (seed `261121`). It measured scan p50/p95 of 3.046/3.273 ms with
+one worker and 2.755/3.377 ms with four. The p95 ordering reversed in the
+isolated run. The one-worker scratch path had one median collection in the
+shared process and two in the isolated run.
+
+The preparation timer wraps `prepare_low_cardinality_string_scan_plan` in a
+separate instrumented build. It includes checksum verification, decompression
+and normalization of the selected LowCardinality streams across the full mark
+grid, dictionary and packed-index validation, and the final source stat.
+ClickHouse builds its dictionaries inside
+[LowCardinality bulk decoding](https://github.com/ClickHouse/ClickHouse/blob/f18618f778f11bee55b37e189a40e2f62cf29d7e/src/DataTypes/Serializations/SerializationLowCardinality.cpp#L588-L636).
+The query metrics collected here expose no corresponding preparation timer.
+
+Both instrumented Crystal modes prepared the plan exactly once per scan in
+every sample, with 10 warmups and 100 measured samples each. Each four-worker
+sample used four distinct execution threads and four nonempty assignments.
+
+| Workers | Preparation p50 / p95, ms | Preparation allocations p50 / p95, MiB | Median share of scan time | Median share of scan allocation |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.770 / 0.870 | 0.977 / 0.992 | 23.5% | 57.4% |
+| 4 | 0.777 / 0.877 | 0.982 / 0.991 | 27.9% | 64.8% |
+
+Crystal records Boehm `GC.stats.total_bytes` deltas for the scan and RowBinary
+interval. In 20 separate instrumented queries per worker count, ClickHouse
+records the sum of positive query-scoped `MemorySample` events. The native
+counter includes the SQL pipeline and output buffering. The allocation
+columns have different accounting scopes.
+
+| Configuration | Scan allocations p50 / p95, MiB | Crystal admission plus scan p50 / p95, MiB | Boehm collections p50 / p95 | ClickHouse sampled allocations p50 / p95, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Stock Crystal, 1 worker | 1.709 / 1.714 | 2.329 / 2.337 | 2 / 2 | |
+| Scratch Crystal, 1 worker | 1.708 / 1.717 | 2.326 / 2.339 | 2 / 2 | |
+| Scratch Crystal, 4 workers | 1.518 / 1.532 | 2.137 / 2.154 | 2 / 2 | |
+| ClickHouse, 1 worker | | | | 6.459 / 6.460 |
+| ClickHouse, 4 workers | | | | 9.104 / 9.105 |
+
+Every timed ClickHouse query used `checksum_on_read=1`. On a disposable
+copy, a one-bit checksum change in the late LowCardinality frame at offset
+2,171,649 raised a checksum error before the first callback. In a second
+copy, appending a byte during callback one raised a source-size error
+before callback two. After the run, `CHECK TABLE` passed and all 11 files in
+the live and detached parts still matched the fixture manifest. The scratch
+implementation SHA-256 was
+`c84af1ed3c40c4498819d562a3221807750952e4177594fc97e2d09746ccfc06`.
+Refresh the measurement after changes to the fixture, worker lifecycle,
+dictionary and index ownership, verification, runtime or timer boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
