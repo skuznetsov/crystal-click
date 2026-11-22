@@ -35,6 +35,15 @@
   allocation. The public four-worker scan rejects this selection. See the
   [worker-scaling measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-lowcardinalitystring-worker-scaling)
   for the measurement boundaries, allocator scopes, and integrity checks.
+- Compact root `LowCardinality(String)` plans borrow key slices from the
+  owned normalized index lane. Only keys referenced by a selected mark become
+  Strings. Frame checksums, byte-wise dictionary identity and ID validation
+  cover the entire mark grid before the first callback. On the same native
+  MRK4 part, one-worker full-scan p50/p95 fell 15.1%/8.2%. First-mark
+  p50/p95 fell 33.3%/40.0% and median allocation fell 34.7%. See the
+  [lazy materialization comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#lazy-compact-lowcardinality-key-materialization).
+  Refresh after changing lane ownership, selected-mark output, workspace
+  accounting, or the integrity checks.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

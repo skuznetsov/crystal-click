@@ -7,7 +7,7 @@ module CrystalClick
     @offsets : Array(UInt64)
 
     def initialize(bytes : Bytes, offsets : Array(UInt64))
-      @bytes = Bytes.new(bytes.size) { |index| bytes[index] }
+      @bytes = bytes.dup
       @offsets = offsets.dup
     end
 

@@ -208,8 +208,8 @@ module CrystalClick
           validate_key_count(additional_count, scalar_type, context, budget)
           before_keys = context.input_offset
           additional_count.times { skip_scalar(scalar_type, context) }
-          # The first pass inspects every scalar without materializing it; the
-          # replay pass then copies/hashes each key into its bounded lookup set.
+          # The first pass inspects every scalar without materializing it.
+          # Replay then checks each key for duplicates in a bounded lookup set.
           additional_work = add((context.input_offset - before_keys).to_u64, additional_count)
           key_work = add(key_work, add(additional_work, additional_work))
           total_materialized_keys = add(total_materialized_keys, additional_count)
@@ -250,10 +250,18 @@ module CrystalClick
                      else
                        additional_count
                      end
-        row_count.times do
-          id = BinaryLowCardinalityStorageStreams.read_index(context, width)
-          if id >= maximum_id
-            corrupt!("LowCardinality index is outside its dictionary key range")
+        if string_scan_plan && width == 1
+          context.read_slice(id_bytes).each do |byte|
+            if byte.to_u64 >= maximum_id
+              corrupt!("LowCardinality index is outside its dictionary key range")
+            end
+          end
+        else
+          row_count.times do
+            id = BinaryLowCardinalityStorageStreams.read_index(context, width)
+            if id >= maximum_id
+              corrupt!("LowCardinality index is outside its dictionary key range")
+            end
           end
         end
         context.ensure_consumed
@@ -281,6 +289,13 @@ module CrystalClick
       budget.charge_elements(planned_edges)
       planned_nodes.times { budget.charge_node }
 
+      seen_string_slices = if string_scan_plan
+                             max_additional_count = plans.reduce(0_u64) do |maximum, plan|
+                               plan.additional_count > maximum ? plan.additional_count : maximum
+                             end
+                             Set(Bytes).new(initial_capacity: max_additional_count.to_i)
+                           end
+
       # Decode/replay the complete state sequence after the bounded preflight.
       result = Array(Array(BinaryValue)).new(selected_count)
       active_values : Array(BinaryValue)? = nil
@@ -291,7 +306,7 @@ module CrystalClick
         is_selected = mark >= selected_first && mark < selected_end
         if plan.row_count == 0_u64
           string_scan_plan.try do |scan_plan|
-            scan_plan.add_mark([] of String, plan.row_ids_start, plan.width, 0_u64)
+            scan_plan.add_mark([] of Bytes, plan.row_ids_start, plan.width, 0_u64)
           end
           result << ([] of BinaryValue) if is_selected
           next
@@ -320,21 +335,18 @@ module CrystalClick
         additional = (flags & BinaryLowCardinalityStorageStreams::ADDITIONAL_BIT) != 0_u64
 
         additional_values = [] of BinaryValue
-        captured_strings = if string_scan_plan
-                             Array(String).new(plan.additional_count.to_i)
-                           end
+        captured_slices = nil.as(Array(Bytes)?)
         if additional
           count = BinaryLowCardinalityStorageStreams.read_u64(context)
           unless count == plan.additional_count
             corrupt!("LowCardinality additional-key count changed after preflight")
           end
-          additional_values = read_additional_keys(
-            context,
-            scalar_type,
-            count,
-            nullable && !global,
-            captured_strings,
-          )
+          if string_scan_plan
+            seen = seen_string_slices || corrupt!("Compact LowCardinality duplicate-key validator is unavailable")
+            captured_slices = read_additional_string_slices(context, count, seen)
+          else
+            additional_values = read_additional_keys(context, scalar_type, count, nullable && !global)
+          end
         end
         rows = BinaryLowCardinalityStorageStreams.read_u64(context)
         unless rows == plan.row_count
@@ -343,7 +355,7 @@ module CrystalClick
 
         string_scan_plan.try do |scan_plan|
           scan_plan.add_mark(
-            captured_strings || corrupt!("Compact LowCardinality dictionary capture is unavailable"),
+            captured_slices || corrupt!("Compact LowCardinality dictionary capture is unavailable"),
             plan.row_ids_start,
             width,
             rows,
@@ -390,6 +402,7 @@ module CrystalClick
           end
         end
         context.ensure_consumed
+        seen_string_slices.try(&.clear)
         result << selected_values.not_nil! if is_selected
       end
       result
@@ -480,9 +493,8 @@ module CrystalClick
       scalar_type : BinaryDataType,
       count : UInt64,
       nullable_implicit_null : Bool,
-      captured_strings : Array(String)? = nil,
     ) : Array(BinaryValue)
-      keys = captured_strings ? nil.as(Array(BinaryValue)?) : Array(BinaryValue).new(count.to_i32).as(Array(BinaryValue)?)
+      keys = Array(BinaryValue).new(count.to_i32)
       seen = Hash(String, Bool).new
       count.times do |index|
         key = BinaryLowCardinalityStorageStreams.read_scalar(scalar_type, context)
@@ -491,7 +503,7 @@ module CrystalClick
         # identify a non-NULL dictionary entry and are excluded from the
         # duplicate-key set. Global+additional records have no implicit NULL.
         if nullable_implicit_null && index == 0_u64
-          keys.try(&.<< key)
+          keys << key
           next
         end
         physical = BinaryLowCardinalityStorageStreams.scalar_bytes(key)
@@ -499,15 +511,30 @@ module CrystalClick
           corrupt!("LowCardinality additional-key record contains duplicate keys")
         end
         seen[physical] = true
-        captured_strings.try do |strings|
-          unless scalar_type.tag == BinaryDataType::TAG_STRING
-            corrupt!("Compact string plan encountered a non-String dictionary key")
-          end
-          strings << physical
-        end
-        keys.try(&.<< key)
+        keys << key
       end
-      keys || ([] of BinaryValue)
+      keys
+    end
+
+    # Compact's exact root String profile stores additional dictionaries in
+    # the normalized index lane. Capture borrowed key slices for the plan and
+    # compare their byte contents without constructing BinaryValue or String
+    # owners. The caller clears `seen` at each mark boundary, keeping duplicate
+    # identity mark-local while reusing its Hash capacity across the grid.
+    private def self.read_additional_string_slices(
+      context : BinaryCodecContext,
+      count : UInt64,
+      seen : Set(Bytes),
+    ) : Array(Bytes)
+      slices = Array(Bytes).new(count.to_i)
+      count.times do
+        key = context.read_slice(context.read_var_uint)
+        unless seen.add?(key)
+          corrupt!("LowCardinality additional-key record contains duplicate keys")
+        end
+        slices << key
+      end
+      slices
     end
 
     private def self.skip_scalar(type : BinaryDataType, context : BinaryCodecContext) : Nil

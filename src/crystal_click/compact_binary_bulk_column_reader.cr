@@ -665,8 +665,12 @@ module CrystalClick
     end
 
     # Static Compact's exact root LC<String> plan is limited to a scan whose
-    # other selected lanes are direct UInt64 carriers. This preflight bounds
-    # the retained index/key owners before any full-grid payload read.
+    # other selected lanes are direct UInt64 carriers. Besides retained plan
+    # state, this upper bound reserves the largest possible lazy gather: one
+    # logical payload term for the index lane, one for selected String bytes,
+    # and per-key cache slots/String headers. The table charges result row
+    # references separately before gathering. This lets workspace fallback
+    # happen before any full-grid payload read.
     def low_cardinality_string_scan_plan_workspace_upper_bound : UInt64
       require_low_cardinality_string_scan_profile!
       marks = @mark_count.to_u64
@@ -674,8 +678,10 @@ module CrystalClick
       key_cap = @logical_read_bytes if @logical_read_bytes < key_cap
       bytes = checked_multiply(@logical_read_bytes, 2_u64)
       bytes = checked_add(bytes, checked_multiply(marks, 128_u64))
-      bytes = checked_add(bytes, checked_multiply(key_cap,
-        (instance_sizeof(String) + sizeof(Pointer(String))).to_u64))
+      per_key_peak = sizeof(Bytes).to_u64
+      per_key_peak = checked_add(per_key_peak, sizeof(Pointer(String?)).to_u64)
+      per_key_peak = checked_add(per_key_peak, (instance_sizeof(String) + 1).to_u64)
+      bytes = checked_add(bytes, checked_multiply(key_cap, per_key_peak))
       checked_add(bytes, 1_024_u64)
     end
 
@@ -714,8 +720,8 @@ module CrystalClick
     end
 
     # Prepare the complete schedule from one authenticated physical snapshot.
-    # The returned plan owns its dictionary strings and validated index spans;
-    # later mark callbacks do not re-open or reparse the LC lanes.
+    # The returned plan owns the normalized index lane and borrows its key
+    # slices. Later mark callbacks do not re-open or reparse the LC lanes.
     def prepare_low_cardinality_string_scan_plan(
       workspace_observer : Proc(UInt64, Nil),
     ) : {BinaryLowCardinalityStringScanPlan, File::Info}

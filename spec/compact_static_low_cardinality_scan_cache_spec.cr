@@ -22,10 +22,19 @@ end
 class CrystalClick::BinaryLowCardinalityStringScanPlan
   class_property compact_lc_scan_probe_enabled = false
   class_property compact_lc_scan_probe_mark_captures = 0_i32
+  class_property compact_lc_scan_probe_materialize_enabled = false
+  class_property compact_lc_scan_probe_materialized_keys = 0_i32
 
-  def add_mark(dictionary : Array(String), row_ids_start : UInt64, width : Int32, row_count : UInt64) : Nil
+  def add_mark(dictionary : Array(Bytes), row_ids_start : UInt64, width : Int32, row_count : UInt64) : Nil
     if self.class.compact_lc_scan_probe_enabled
       self.class.compact_lc_scan_probe_mark_captures += 1
+    end
+    previous_def
+  end
+
+  private def materialize_key(bytes : Bytes) : String
+    if self.class.compact_lc_scan_probe_materialize_enabled
+      self.class.compact_lc_scan_probe_materialized_keys += 1
     end
     previous_def
   end
@@ -82,24 +91,44 @@ describe CrystalClick::CompactPartTable do
         CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_part_path = current_part
         CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_events = [] of Tuple(Int32, Int32)
         CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_mark_captures = 0_i32
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys = 0_i32
         CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_enabled = true
         CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_enabled = true
         2.times do
           observed = [] of String
+          CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialize_enabled = true
+          CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys = 0_i32
           table.scan_typed(batch_rows: 1) do |batch|
             batch.low_cardinality_strings_for("lc").each do |value|
               observed << value.to_slice.hexstring
             end
           end
+          CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialize_enabled = false
           observed.should eq(expected)
+          CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys.should eq(8)
         end
+
+        # A selected-mark scan still validates and owns the full grid once,
+        # but only materializes Strings referenced by the selected mark.
+        selected = [] of String
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialize_enabled = true
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys = 0_i32
+        table.scan_typed_mark_indices([0], 2) do |batch|
+          batch.low_cardinality_strings_for("lc").each do |value|
+            selected << value.to_slice.hexstring
+          end
+        end
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialize_enabled = false
+        selected.should eq(expected[0, 2])
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys.should eq(2)
+
         CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_enabled = false
         CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_enabled = false
 
         CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_events.should eq(
-          [{0, 4}, {0, 4}] of Tuple(Int32, Int32),
+          [{0, 4}, {0, 4}, {0, 4}] of Tuple(Int32, Int32),
         )
-        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_mark_captures.should eq(8)
+        CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_mark_captures.should eq(12)
       end
     ensure
       CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_enabled = false
@@ -107,6 +136,8 @@ describe CrystalClick::CompactPartTable do
       CrystalClick::CompactPartPhysicalContext.compact_lc_scan_probe_events = [] of Tuple(Int32, Int32)
       CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_enabled = false
       CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_mark_captures = 0_i32
+      CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialize_enabled = false
+      CrystalClick::BinaryLowCardinalityStringScanPlan.compact_lc_scan_probe_materialized_keys = 0_i32
       FileUtils.rm_rf(root)
     end
   end

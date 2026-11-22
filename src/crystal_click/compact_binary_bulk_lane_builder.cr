@@ -15,7 +15,7 @@ module CrystalClick
     def append(bytes : Bytes, budget : BinaryCodecBudget) : Nil
       budget.ensure_wire_bytes(bytes.size.to_u64)
       budget.charge_wire_bytes(bytes.size.to_u64)
-      bytes.each { |byte| @bytes << byte }
+      @bytes.concat(bytes)
       nil
     end
 
@@ -49,7 +49,7 @@ module CrystalClick
     end
 
     def build : BinaryBulkStream
-      bytes = Bytes.new(@bytes.size) { |index| @bytes[index] }
+      bytes = Bytes.new(@bytes.to_unsafe, @bytes.size, read_only: true)
       BinaryBulkStream.new(bytes, @offsets)
     end
   end

@@ -2395,6 +2395,98 @@ implementation SHA-256 was
 Refresh the measurement after changes to the fixture, worker lifecycle,
 dictionary and index ownership, verification, runtime or timer boundaries.
 
+### Lazy Compact LowCardinality key materialization
+
+The scan plan owns the normalized index lane and borrows key slices from it
+for read-only access. The complete mark grid still passes frame checksums,
+dictionary state, byte-wise duplicate detection, and packed ID validation
+before the first callback. Duplicate detection reuses one presized set
+across marks. A selected mark borrows its packed ID span and creates one
+owned String per referenced key in that mark. A dense mark-local cache
+shares those String references across rows. Compact lane assembly appends
+contiguous byte spans in bulk and takes one detached snapshot of each lane.
+The exact String plan checks one-byte IDs directly on a bounded span. The
+ordinary reader fallback is selected before transport when the retained
+plan and the largest possible gather exceed the workspace preflight.
+
+The focused spec counts plan preparation and String materialization on
+both MRK3 and MRK4. A one-mark scan of four two-row marks captured all four
+dictionaries and created only the two Strings it returned. An independent
+codec probe exercised all four packed ID widths with empty strings, invalid
+UTF-8, and embedded NULs. It rejected a duplicate key and out-of-range IDs
+of widths one and eight in the second mark. A separate probe mutated input
+bytes, mutated input offsets, and appended to the builder after a snapshot.
+The detached payload and offsets remained valid through collection. The
+reader rejected a one-mark scan before its first callback after a one-bit
+change at `data.bin` offset 2,171,649 in a late LowCardinality frame. On
+another disposable copy, it detected an append
+during callback one and stopped before callback two. The related suites passed
+147 examples with the normal runtime and 30 with `-Dwithout_mt`.
+
+The comparison uses the same 32,768-row native MRK4 part and 557,056-byte
+ordered RowBinary oracle as the worker-scaling experiment. The reference is
+`2b3ba55`. Both Crystal revisions use Crystal 1.22.3 in release mode with
+`-Dpreview_mt -Dexecution_context` and Boehm 8.2.12. Each Crystal
+configuration has its own process and warmed heap. The one-worker scan uses
+the production API. The four-worker builds share the scratch dispatch,
+adapted to the current flat mark grid and the plan's per-worker gather
+workspace bound.
+
+Crystal times the typed scan and RowBinary output after table admission.
+The ClickHouse 26.11.1.2919 server timer includes SQL execution and RowBinary
+output. Buffering the response keeps network transfer outside that timer.
+ClickHouse uses `checksum_on_read=1` and the same key order and minimum
+one-mark read task as above. A thread-log control observed one or four
+nonempty read sources. All output comparisons use the actual RowBinary
+bytes, and the timing samples exclude the oracle comparison.
+
+The full-scan series interleaves the six configurations in randomized order
+with 20 warmup and 200 measured rounds (seed `1511506145`). All 1,320
+outputs matched the oracle. Native `CHECK TABLE` passed after the run, and
+the live and detached parts each matched all 11 fixture file hashes.
+Percentiles use nearest rank. Stage recording was disabled in these builds.
+Allocation deltas cover the Crystal scan and RowBinary interval and come from Boehm
+`GC.stats.total_bytes`. The host's one-minute load average was 14.04 before
+the series and 13.48 after it, on 12 logical CPUs.
+
+| Configuration | Admission p50 / p95, ms | Scan and RowBinary p50 / p95, ms | Admission plus scan and RowBinary p50 / p95, ms | Scan allocations p50 / p95, MiB | Boehm collections p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crystal reference, 1 worker | 0.939 / 1.408 | 3.414 / 3.898 | 4.343 / 5.306 | 1.707 / 1.717 | 2 / 2 |
+| Crystal lazy, 1 worker | 1.093 / 1.592 | 2.899 / 3.579 | 4.051 / 5.010 | 1.387 / 1.398 | 1 / 2 |
+| Crystal reference, 4 workers | 1.290 / 1.724 | 3.196 / 4.895 | 4.499 / 6.752 | 1.517 / 1.531 | 2 / 2 |
+| Crystal lazy, 4 workers | 0.957 / 1.415 | 3.063 / 4.722 | 4.033 / 5.853 | 1.192 / 1.209 | 2 / 2 |
+
+| Workers | ClickHouse server p50 / p95, ms | Crystal lazy scan time / ClickHouse time, p50 / p95 | ClickHouse positive MemorySample p50 / p95, MiB |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.004 / 3.144 | 1.45× / 1.14× | 6.402 / 6.403 |
+| 4 | 1.715 / 3.068 | 1.79× / 1.54× | 8.964 / 8.990 |
+
+The native allocation figures come from five separately profiled queries
+per worker count and include the SQL pipeline and output buffering.
+Crystal scan p50/p95 fell 15.1%/8.2% with one worker and 4.1%/3.5% with
+four. Median scan allocation fell 18.8% and 21.4%, respectively. The
+four-worker Crystal experiment took 5.7% longer at p50 than the one-worker
+production scan on this fixture.
+
+The preparation phases were measured in separate instrumented one-worker
+builds, with 10 warmups and 100 samples per build. Both builds also verified
+the full RowBinary oracle. Whole preparation percentiles come from the
+duration and allocation totals of each scan's preparation phase.
+
+| Preparation stage | Reference p50 / p95, µs | Lazy p50 / p95, µs | Reference allocated p50 / p95, KiB | Lazy allocated p50 / p95, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Read Compact window | 139 / 360 | 156 / 479 | 206 / 210 | 206 / 213 |
+| Normalize streams | 435 / 611 | 170 / 400 | 439 / 447 | 395 / 403 |
+| Validate and capture dictionary and ID plan | 185 / 513 | 40 / 303 | 359 / 366 | 33 / 37 |
+| Whole preparation | 790 / 1,136 | 511 / 722 | 1,006 / 1,016 | 634 / 646 |
+
+A paired series ran `scan_typed_window(0, 2048)` with one worker to isolate
+the first-mark workload, using 20 warmup and 200 measured rounds (seed
+`236048551`). All 440 scans returned the 34,816-byte oracle prefix in one
+callback. Scan p50/p95 fell from 0.962/1.264 to 0.642/0.758 ms and scan
+allocations fell from 1.025/1.034 to 0.670/0.680 MiB. Including admission,
+p50/p95 fell from 2.109/2.448 to 1.793/2.001 ms.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
