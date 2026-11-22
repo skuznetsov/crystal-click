@@ -227,6 +227,12 @@ root `LowCardinality(String)` column with optional ordinary `UInt64` columns
 in Compact MRK3 and MRK4 parts. See the
 [Compact LowCardinality scan profile](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan).
 
+For repeated Compact `LowCardinality(String)` scans of the same sealed
+parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
+`scan_typed_parallel` on it again. It reuses the admitted metadata and mark
+index and checks the data frames on each scan. See the
+[retained reader contract](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-an-admitted-compact-reader).
+
 Workers share one plan per part for a Compact MRK4 JSON root using Advanced
 SharedData v2 or v3 with two buckets. The selection can include ordinary
 `UInt64` columns. See the

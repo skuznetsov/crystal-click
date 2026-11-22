@@ -2,17 +2,50 @@ module CrystalClick
   # Consumptive operation budget shared across every lane in one transport.
   # Counts remain charged after a failed operation so retries cannot reset work.
   class CompressedStreamBudget
+    # :nodoc:
+    # Immutable counters captured after reader admission. A scan operation can
+    # start from the same admission charges without inheriting earlier scan
+    # work from the reader's lifetime budget.
+    struct ChargeSnapshot
+      getter file_bytes : Int64
+      getter records : Int64
+      getter decoded_bytes : Int64
+      getter result_bytes : Int64
+
+      def initialize(@file_bytes : Int64, @records : Int64, @decoded_bytes : Int64, @result_bytes : Int64)
+      end
+    end
+
     getter limits : CompressedStreamLimits
 
     @writing : Bool
     @mutex : Thread::Mutex?
 
-    def initialize(@limits : CompressedStreamLimits = CompressedStreamLimits.new, @writing : Bool = false)
-      @file_byte_count = 0_i64
-      @record_count = 0_i64
-      @decoded_byte_count = 0_i64
-      @result_byte_count = 0_i64
+    def initialize(
+      @limits : CompressedStreamLimits = CompressedStreamLimits.new,
+      @writing : Bool = false,
+      initial_charges : ChargeSnapshot? = nil,
+    )
+      @file_byte_count = initial_charges.try(&.file_bytes) || 0_i64
+      @record_count = initial_charges.try(&.records) || 0_i64
+      @decoded_byte_count = initial_charges.try(&.decoded_bytes) || 0_i64
+      @result_byte_count = initial_charges.try(&.result_bytes) || 0_i64
+      validate_initial_charges!
       @mutex = nil
+    end
+
+    # :nodoc:
+    # Creates one fresh per-scan budget while retaining the immutable work
+    # already charged to the admitted reader. Later scan counters are excluded.
+    def self.with_initial_charges(limits : CompressedStreamLimits, charges : ChargeSnapshot) : CompressedStreamBudget
+      new(limits, false, charges)
+    end
+
+    # :nodoc:
+    def charge_snapshot : ChargeSnapshot
+      with_budget_lock do
+        ChargeSnapshot.new(@file_byte_count, @record_count, @decoded_byte_count, @result_byte_count)
+      end
     end
 
     def file_byte_count : Int64
@@ -136,6 +169,16 @@ module CrystalClick
 
     private def ensure_nonnegative(count : Int64) : Nil
       raise ArgumentError.new("negative compressed stream budget charge") if count < 0
+    end
+
+    private def validate_initial_charges! : Nil
+      unless @file_byte_count >= 0 && @file_byte_count <= @limits.max_file_bytes &&
+             @record_count >= 0 && @record_count <= @limits.max_records &&
+             @decoded_byte_count >= 0 && @decoded_byte_count <= @limits.max_decoded_bytes &&
+             @result_byte_count >= 0 && @result_byte_count <= @limits.max_result_bytes
+        raise ArgumentError.new("initial compressed stream charges exceed their limits")
+      end
+      nil
     end
 
     private def ensure_capacity(count : Int64, remaining : Int64, kind : String) : Nil

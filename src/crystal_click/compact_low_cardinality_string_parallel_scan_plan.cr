@@ -7,12 +7,14 @@ module CrystalClick
     getter source_info : File::Info
     getter reader_index : Int32
     getter direct_uint64_column_count : Int32
+    getter transport_budget : CompressedStreamBudget
 
     def initialize(
       @plan : BinaryLowCardinalityStringScanPlan,
       @source_info : File::Info,
       @reader_index : Int32,
       @direct_uint64_column_count : Int32,
+      @transport_budget : CompressedStreamBudget,
     )
     end
 

@@ -43,8 +43,8 @@ module CrystalClick
     # opens one independent reader per touched part except admitted ordinary
     # Compact UInt64, Compact Advanced JSON, Compact LowCardinality(String),
     # and Wide primitive numeric tables, whose per-part bindings are shared.
-    # Compact readers share the original part's synchronized cumulative
-    # transport budget. For workers: 1, admitted ordinary Wide numeric parts
+    # Compact workers share a synchronized budget per part, seeded with
+    # admission charges for LowCardinality. For one worker, Wide numeric parts
     # reuse one scan-scoped read-only image per part; other layouts use the
     # ordinary serial API. A request with at most one nonempty mark uses the
     # same serial path when execution contexts exist.
@@ -125,9 +125,20 @@ module CrystalClick
         part_sources = Array(ParallelScanPartSource).new(@entries.size)
         part_starts = Array(UInt64).new(@entries.size)
         source_row_offset = 0_u64
-        @entries.each do |entry|
+        @entries.each_with_index do |entry, part_index|
           compact_reader = entry.reader.as?(CompactPartTable)
-          transport_budget = compact_reader.try(&.parallel_scan_transport_budget!)
+          transport_budget = if reader = compact_reader
+                               if plans = low_cardinality_plans
+                                 budget = plans[part_index].try(&.transport_budget) ||
+                                          raise(CorruptPartError.new("parallel Compact LowCardinality plan lost its scan budget"))
+                                 budget.enable_synchronization!
+                                 budget
+                               else
+                                 reader.parallel_scan_transport_budget!
+                               end
+                             else
+                               nil
+                             end
           scan_context = if shared_low_cardinality
                            compact_reader.try(&.parallel_low_cardinality_scan_context)
                          else
@@ -449,7 +460,12 @@ module CrystalClick
         end
 
         reader = @entries[part_index].reader.as(CompactPartTable)
-        plan = reader.prepare_parallel_low_cardinality_string_scan_plan(available_workspace, bounds)
+        scan_budget = reader.parallel_low_cardinality_scan_transport_budget
+        plan = reader.prepare_parallel_low_cardinality_string_scan_plan(
+          available_workspace,
+          scan_budget,
+          bounds,
+        )
         retained_plan_bytes = parallel_workspace_add(retained_plan_bytes, plan.retained_workspace_bytes)
         if parallel_workspace_add(shared_reader_bytes, retained_plan_bytes) > limit
           raise UnsupportedFormatError.new("parallel Compact LowCardinality plans exceed the shared workspace limit")

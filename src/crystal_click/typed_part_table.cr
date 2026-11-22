@@ -290,12 +290,17 @@ module CrystalClick
       batch_rows : Int,
       & : WidePartTableBatch -> Nil
     ) : Nil
-      scan_typed_parts(batch_rows, shared_wide_mmaps: true) { |batch| yield batch }
+      scan_typed_parts(
+        batch_rows,
+        shared_wide_mmaps: true,
+        low_cardinality_operation_budget: true,
+      ) { |batch| yield batch }
     end
 
     private def scan_typed_parts(
       batch_rows : Int,
       shared_wide_mmaps : Bool,
+      low_cardinality_operation_budget : Bool = false,
       & : WidePartTableBatch -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
@@ -307,6 +312,12 @@ module CrystalClick
       @entries.each_with_index do |entry, part_index|
         if compact_reader = entry.reader.as?(CompactPartTable)
           advanced_json_plan = advanced_json_plans.try(&.[part_index])
+          low_cardinality_transport_budget = if low_cardinality_operation_budget &&
+                                                compact_reader.parallel_low_cardinality_string_scan_candidate?
+                                               compact_reader.parallel_low_cardinality_scan_transport_budget
+                                             else
+                                               nil
+                                             end
           reusable_uint64 = compact_reader.reusable_uint64_scan?
           reusable_object_documents = compact_reader.reusable_object_document_scan?
           if reusable_uint64 || reusable_object_documents
@@ -321,11 +332,16 @@ module CrystalClick
               scan_workspace,
               object_document_workspace,
               advanced_json_plan,
+              low_cardinality_transport_budget: low_cardinality_transport_budget,
             ) do |batch|
               yield rebase_batch!(batch, part_index, source_row_offset)
             end
           else
-            compact_reader.scan_typed(batch_rows: batch_rows) do |batch|
+            compact_reader.scan_typed_with_workspace(
+              batch_rows,
+              nil,
+              low_cardinality_transport_budget: low_cardinality_transport_budget,
+            ) do |batch|
               yield rebase_batch!(batch, part_index, source_row_offset)
             end
           end

@@ -608,12 +608,17 @@ module CrystalClick
       mark_count : Int,
       codec_budget : BinaryCodecBudget,
       workspace_observer : Proc(UInt64, Nil),
+      transport_budget : CompressedStreamBudget? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       # Bound the raw window and detached shards that coexist during normalization.
       workspace_observer.call(@logical_read_bytes)
       physical_workspace = physical_window_workspace_bytes(mark_count.to_i32)
       workspace_observer.call(physical_workspace)
-      window = @context.read_window(@column_name, first_mark, mark_count)
+      window = if operation_budget = transport_budget
+                 @context.read_low_cardinality_scan_window(@column_name, first_mark, mark_count, operation_budget)
+               else
+                 @context.read_window(@column_name, first_mark, mark_count)
+               end
       normalized, rows = @normalizer.normalize(window, codec_budget, workspace_observer, physical_workspace)
       unless rows == selected_rows(first_mark, mark_count)
         raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
@@ -743,11 +748,18 @@ module CrystalClick
     # slices. Later mark callbacks do not re-open or reparse the LC lanes.
     def prepare_low_cardinality_string_scan_plan(
       workspace_observer : Proc(UInt64, Nil),
+      transport_budget : CompressedStreamBudget? = nil,
     ) : {BinaryLowCardinalityStringScanPlan, File::Info}
       require_low_cardinality_string_scan_profile!
       source_info = data_file_info
       codec_budget = BinaryCodecBudget.new(@limits)
-      normalized, rows, _ = read_normalized_window(0, @mark_count, codec_budget, workspace_observer)
+      normalized, rows, _ = read_normalized_window(
+        0,
+        @mark_count,
+        codec_budget,
+        workspace_observer,
+        transport_budget,
+      )
       unless rows == @mark_row_counts
         raise CorruptPartError.new("Compact LowCardinality scan plan has a mismatched parent mark grid")
       end

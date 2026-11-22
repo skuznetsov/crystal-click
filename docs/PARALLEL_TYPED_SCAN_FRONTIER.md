@@ -26,9 +26,11 @@ calling fiber consumes one physical mark at a time in source order, with the
 same batch boundaries and offsets as `scan_typed`. Other workers can decode
 their next assigned mark during each callback. A worker has at most one
 outstanding batch and may reuse its buffers when the callback returns.
-Workers on one Compact part share its cumulative transport budget across
-reader admission and decoding. Its file, record, decoded-byte, and result-byte
-allowances apply across the complete worker group.
+Workers on one Compact part share its file, record, decoded-byte, and
+result-byte allowances across the complete worker group. For the
+[retained LowCardinality reader](#reusing-an-admitted-compact-reader), each
+scan starts with the charges incurred at admission. Other Compact profiles
+use the reader's cumulative transport budget.
 Operation exit waits for all scan work after normal completion, early exit,
 and decoder or callback failures. Keep selected part files stable for the
 lifetime of the reader and use a separate reader for each concurrent scan.
@@ -2698,6 +2700,94 @@ matched between the live and detached parts.
 
 Refresh the comparison when the fixture, timer boundaries, allocator, source
 checks, dictionary ownership, or worker and mapping lifecycle change.
+
+#### Reusing an admitted Compact reader
+
+Sequential calls to `TypedPartTable#scan_typed_parallel` can use one reader
+for the same sealed parts and selected columns. Reader admission owns the
+Compact column roster, mark grid, and compressed frame index. Each scan
+maps the current source, checks its headers against the admitted index,
+and authenticates the selected frames before decode. The decoded dictionary,
+packed row IDs, and numeric workspaces belong to that scan. A part's
+transport limits apply to the whole scan, including all its workers and
+companions, with the admission charges included. Open a new reader when
+the part or column selection changes. A serial scan whose dictionary plan
+exceeds the workspace allowance uses the existing per-mark fallback and its
+reader-scoped budget.
+
+The [regression spec](../spec/compact_low_cardinality_parallel_scan_spec.cr)
+repeats the one- and four-worker calls against the same reader, observes
+zero frame-index rebuilds after admission, and compares batch coordinates
+and values. The corruption control changes a same-size frame header or
+checksum between calls and requires an error before the affected callback.
+Revert the reuse commit to restore the preceding per-scan frame indexing
+and transport accounting.
+
+The comparison repeats the native MRK4 `id, lc` workload above with the
+same 16 positive marks and final mark. Both Crystal builds use release mode
+and Boehm GC. The baseline is `ed851bf`. For each worker count, the
+fresh-reader control opens `TypedPartTable` per request, times admission
+separately, then runs `scan_typed_parallel` and writes RowBinary. The
+retained-reader control on the baseline reopens every 16 calls outside the
+scan timer because one baseline reader exhausted its file-byte budget on
+call 60. The candidate uses a single reader for all calls in each retained
+series. Each seed starts a separate Crystal process and heap per lane.
+
+The ClickHouse 26.11.1.2919 timer is the same buffered server `elapsed_ns`
+used above, with `checksum_on_read=1`. It covers the SQL pipeline and
+RowBinary output. The Crystal scan timer covers typed batch delivery and
+RowBinary output. The test compares the returned bytes with the independent
+oracle outside both timers, with Boehm allocation deltas recorded during
+the Crystal scan interval.
+
+The two interleaves used seeds `2026112101` and `2026112102`, each with 20
+warmups and 200 timed samples per lane on the same Apple M2 Max and macOS
+26.6.2. Crystal 1.22.3 ran with `--release -Dpreview_mt -Dexecution_context
+--no-debug` and Boehm 8.2.12. The one-minute load averages were 5.28/5.02
+and 5.71/5.65 before and after the two runs. The tables pool the 400 timed
+samples per lane and use nearest-rank percentiles.
+
+| Scan and RowBinary | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `ed851bf`, fresh reader | 1.393 / 1.587 | 1.294 / 1.455 |
+| Crystal `ed851bf`, reopen every 16 scans outside the timer | 1.418 / 1.760 | 1.276 / 1.488 |
+| Crystal reuse build, fresh reader | 1.393 / 1.524 | 1.300 / 1.433 |
+| Crystal reuse build, retained reader | 1.402 / 1.675 | 1.303 / 1.478 |
+| ClickHouse 26.11.1.2919, SQL and RowBinary | 1.768 / 2.160 | 1.473 / 1.835 |
+
+| Fresh Crystal reader | 1 worker admission p50 / p95, ms | 1 worker total p50 / p95, ms | 4 workers admission p50 / p95, ms | 4 workers total p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: |
+| `ed851bf` | 0.586 / 0.782 | 1.992 / 2.297 | 0.581 / 0.792 | 1.883 / 2.135 |
+| Reuse build | 0.582 / 0.921 | 1.975 / 2.352 | 0.589 / 0.749 | 1.887 / 2.093 |
+
+The initial opens in the retained lanes took 0.79–0.97 ms. Reusing those
+readers avoids about 0.59 ms of warmed admission at the median per request.
+Relative to opening a fresh reader under the same build, the retained
+reader's total was about 29–31% lower at p50 and 29% lower at p95.
+Against the baseline with admission outside the timer, the four-worker
+p50 rose 2.1% and p95 fell 0.7%. The one-worker change varied by seed,
+including a p95 increase of 11.6% and a p95 decrease of 10.0%. Median
+Boehm allocation fell by 6.6 KiB and 8.1 KiB per scan at one and four
+workers, respectively. With the retained reader, four workers lowered p50
+by 7.1% and p95 by 11.7% relative to one worker.
+
+The retained Crystal scan took 0.79×/0.78× of ClickHouse server p50/p95 on
+one worker and 0.88×/0.81× on four workers for this fixture and these timers.
+
+The focused execution-context suite passed 40 examples and the
+`-Dwithout_mt` profile passed five. MRK3 and MRK4 tests observed zero frame
+index rebuilds after admission. Same-size header and checksum mutations
+raised before the first affected callback. The release smoke test reused
+one reader for 70 scans at each worker count and checked the oracle on
+each scan. The measured interleaves checked all 4,400 outputs, including
+warmups, byte for byte against the same RowBinary oracle. All 11 file
+hashes in the live and detached parts still matched the fixture manifest
+after timing, and ClickHouse `CHECK TABLE` passed.
+Ten separate ClickHouse queries at each setting confirmed one reader of
+32,768 rows or four readers of 8,192 rows in `system.query_thread_log`.
+
+Refresh this comparison when the fixture, allocator, timer boundaries,
+checksum or header validation, or reader and worker lifetimes change.
 
 ## Reproduce the comparison
 

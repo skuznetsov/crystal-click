@@ -84,7 +84,7 @@ module CrystalClick
     end
 
     # Revalidates the retained header index against one current mapped image.
-    # Compact direct-UInt64 scans reuse this index only after proving that the
+    # Compact indexed scans reuse these descriptors after proving that the
     # mapped file still has the exact geometry admitted with its mark grid.
     # Payload checksums remain lazy and are verified immediately before decode.
     def validate_data_geometry!(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget) : Nil
@@ -95,6 +95,7 @@ module CrystalClick
       end
 
       offset = 0_i64
+      logical_offset = 0_i64
       @frames.each do |frame|
         budget.reserve_records(1_i64)
         if offset > @data_size - CompressedBlock::FRAME_HEADER_SIZE
@@ -105,22 +106,35 @@ module CrystalClick
         method = data[header_offset]
         compressed_size = read_u32(data, header_offset + 1).to_i64
         decompressed_size = read_u32(data, header_offset + 5).to_i64
+        if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > limits.max_frame_compressed_bytes
+          raise CorruptPartError.new("compressed frame size is invalid")
+        end
+        if decompressed_size <= 0 || decompressed_size > limits.max_frame_decompressed_bytes
+          raise CorruptPartError.new("decompressed frame size is invalid")
+        end
         unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
                method == CompressedBlock::METHOD_MULTIPLE
           raise UnsupportedFormatError.new("unsupported ClickHouse compression method")
         end
 
-        unless frame.compressed_offset == offset && frame.method == method &&
+        if decompressed_size > Int64::MAX - logical_offset
+          raise CorruptPartError.new("compressed stream logical size overflows")
+        end
+        frame_end = offset + CompressedBlock::CHECKSUM_SIZE + compressed_size
+        logical_end = logical_offset + decompressed_size
+        unless frame.compressed_offset == offset && frame.logical_start == logical_offset &&
+               frame.logical_end == logical_end && frame.method == method &&
                frame.compressed_size == compressed_size && frame.decompressed_size == decompressed_size
           raise CorruptPartError.new("compressed data frame geometry changed since Compact mark-grid admission")
         end
-        if frame.end_offset > @data_size || frame.end_offset <= offset
+        if frame.end_offset != frame_end || frame.end_offset > @data_size || frame.end_offset <= offset
           raise CorruptPartError.new("compressed frame index exceeds the mapped data file")
         end
         offset = frame.end_offset
+        logical_offset = logical_end
       end
 
-      unless offset == @data_size
+      unless offset == @data_size && logical_offset == @logical_size
         raise CorruptPartError.new("compressed data frame geometry changed since Compact mark-grid admission")
       end
       nil

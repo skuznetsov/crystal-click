@@ -238,10 +238,11 @@ module CrystalClick
     end
 
     # Reads ordered logical half-open intervals from an unprefixed compressed
-    # stream. Frame indexing is fresh for each call; one decoded frame is
-    # authenticated and decoded once even when several or duplicate ranges
-    # overlap it. Result order and duplicate ranges match the input exactly.
-    # A caller-owned workspace can be reused by sequential range reads.
+    # stream. Frame indexing is fresh for each call unless an admitted index
+    # is explicitly reused; one decoded frame is authenticated and decoded
+    # once even when several or duplicate ranges overlap it. Result order and
+    # duplicate ranges match the input exactly. A caller-owned workspace can
+    # be reused by sequential range reads.
     def self.read_ranges(
       data_path : String,
       expected_data_size : Int64,
@@ -250,6 +251,7 @@ module CrystalClick
       authenticated_frames : Array(CompressedFrameFingerprint)? = nil,
       expected_frame_index : CompressedFrameIndex? = nil,
       workspace : CompressedBlock::DecodeWorkspace? = nil,
+      reuse_expected_frame_index : Bool = false,
     ) : Array(Bytes)
       budget.ensure_direction(false)
       validate_expected_size(expected_data_size, "data")
@@ -287,8 +289,19 @@ module CrystalClick
       results = nil.as(Array(Bytes)?)
       MMapDataSource.with_file(data_path, expected_data_size, budget.limits.max_file_bytes) do |data|
         limits = budget.limits
-        index = CompressedFrameIndex.new(data, limits, budget)
-        expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
+        index = if reuse_expected_frame_index
+                  retained_index = expected_frame_index ||
+                                   raise(ArgumentError.new("frame-index reuse requires an admitted expected index"))
+                  # This checks every current frame header and charges the same
+                  # frame-record work as building a fresh index, while
+                  # reusing its already admitted descriptors.
+                  retained_index.validate_data_geometry!(data, limits, budget)
+                  retained_index
+                else
+                  fresh_index = CompressedFrameIndex.new(data, limits, budget)
+                  expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
+                  fresh_index
+                end
         ranges.each do |range|
           if range[1] > index.logical_size
             raise ArgumentError.new("logical range is outside the decompressed stream")

@@ -661,6 +661,31 @@ module CrystalClick
       first_mark : Int,
       mark_count : Int,
     ) : CompactPartPhysicalWindow
+      read_window_internal(column_name, first_mark, mark_count, @budget, nil)
+    end
+
+    # :nodoc:
+    # The exact root LowCardinality scan path owns one operation budget and
+    # reuses the frame descriptors retained with this admitted mark grid.
+    def read_low_cardinality_scan_window(
+      column_name : String,
+      first_mark : Int,
+      mark_count : Int,
+      operation_budget : CompressedStreamBudget,
+    ) : CompactPartPhysicalWindow
+      unless operation_budget.limits.same?(@budget.limits)
+        raise CorruptPartError.new("Compact scan budget differs from its admitted transport limits")
+      end
+      read_window_internal(column_name, first_mark, mark_count, operation_budget, @mark_index.frame_index)
+    end
+
+    private def read_window_internal(
+      column_name : String,
+      first_mark : Int,
+      mark_count : Int,
+      budget : CompressedStreamBudget,
+      expected_frame_index : CompressedFrameIndex?,
+    ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
       if first_mark > @mark_index.mark_count || mark_count > @mark_index.mark_count - first_mark
@@ -683,8 +708,8 @@ module CrystalClick
       if shard_count > Int64::MAX - descriptor_charge
         raise CorruptPartError.new("Compact window descriptor count overflows")
       end
-      @budget.preflight_records(descriptor_charge + shard_count)
-      @budget.reserve_records(descriptor_charge)
+      budget.preflight_records(descriptor_charge + shard_count)
+      budget.reserve_records(descriptor_charge)
 
       slots = @columns_substreams.slots_for(column_name)
       ranges = Array({Int64, Int64}).new(shard_count.to_i)
@@ -708,7 +733,9 @@ module CrystalClick
         @data_input.data_path,
         @data_input.data_size,
         ranges,
-        @budget
+        budget,
+        expected_frame_index: expected_frame_index,
+        reuse_expected_frame_index: !expected_frame_index.nil?,
       )
       unless shard_bytes.size == ranges.size
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")
@@ -1105,6 +1132,7 @@ module CrystalClick
       expected_stream_name : String?,
       scan_image : CompactUInt64ScanImage? = nil,
     ) : Bytes
+      budget = scan_image.try(&.transport_budget) || @budget
       start, finish, expected_bytes = validated_uint64_mark_range(
         column_name,
         slot_index,
@@ -1114,7 +1142,7 @@ module CrystalClick
 
       # One retained input range plus the output descriptor that read_ranges
       # reserves before allocating its result array.
-      reserve_uint64_mark_range_records!
+      reserve_uint64_mark_range_records!(budget)
       if image = scan_image
         image.validate_context!(self)
         bytes = CompressedMarkReader.read_range_indexed(
@@ -1122,7 +1150,7 @@ module CrystalClick
           image.frame_index,
           start,
           finish,
-          @budget,
+          budget,
         )
         unless bytes.size.to_u64 == expected_bytes
           raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark width")
@@ -1134,7 +1162,7 @@ module CrystalClick
         @data_input.data_path,
         @data_input.data_size,
         ranges,
-        @budget,
+        budget,
       )
       unless authenticated.size == 1 && authenticated[0].size.to_u64 == expected_bytes
         raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")
@@ -1154,6 +1182,7 @@ module CrystalClick
       workspace : CompressedBlock::DecodeWorkspace,
       scan_image : CompactUInt64ScanImage? = nil,
     ) : Nil
+      budget = scan_image.try(&.transport_budget) || @budget
       start, finish, expected_bytes = validated_uint64_mark_range(
         column_name,
         slot_index,
@@ -1166,7 +1195,7 @@ module CrystalClick
 
       # Match read_ranges' operation-level accounting: one caller range and
       # one transport range descriptor, plus the same touched frame headers.
-      reserve_uint64_mark_range_records!
+      reserve_uint64_mark_range_records!(budget)
       if image = scan_image
         image.validate_context!(self)
         CompressedMarkReader.read_range_into_indexed(
@@ -1176,7 +1205,7 @@ module CrystalClick
           finish,
           destination,
           workspace,
-          @budget,
+          budget,
         )
         return nil
       end
@@ -1187,7 +1216,7 @@ module CrystalClick
         finish,
         destination,
         workspace,
-        @budget,
+        budget,
       )
       nil
     end
@@ -1302,9 +1331,9 @@ module CrystalClick
       {start, finish, expected_bytes}
     end
 
-    private def reserve_uint64_mark_range_records! : Nil
-      @budget.preflight_records(2_i64)
-      @budget.reserve_records(1_i64)
+    private def reserve_uint64_mark_range_records!(budget : CompressedStreamBudget = @budget) : Nil
+      budget.preflight_records(2_i64)
+      budget.reserve_records(1_i64)
       nil
     end
 

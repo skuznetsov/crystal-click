@@ -5,6 +5,7 @@ module CrystalClick
   class CompactUInt64ScanImage
     getter data : Bytes
     getter frame_index : CompressedFrameIndex
+    getter transport_budget : CompressedStreamBudget
 
     @mapping : MMapDataSource::MappedFile
     @context : CompactPartPhysicalContext
@@ -21,6 +22,7 @@ module CrystalClick
       @context = context
       @data_path = context.data_path
       @data_size = context.data_size
+      @transport_budget = budget
       @frame_index = context.frame_index
       @closed = false
 

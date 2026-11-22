@@ -29,6 +29,7 @@ module CrystalClick
     @emit_part_path : String
     @mark_row_counts : Array(UInt64)
     @transport_budget : CompressedStreamBudget
+    @low_cardinality_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @direct_uint64_scan_context : CompactPartPhysicalContext?
 
     def self.open_selected_typed(parts : Array(String), columns : Array(String)) : CompactPartTable
@@ -99,6 +100,7 @@ module CrystalClick
       end
       budget = shared_transport_budget || CompressedStreamBudget.read_default
       @transport_budget = budget
+      @low_cardinality_scan_admission_charges = nil
       @direct_uint64_scan_context = nil
       projection_admission_session = if projection_name
                                        CompactProjectionAggregateReaderAdmissionSession.new(@part_path, budget)
@@ -339,6 +341,9 @@ module CrystalClick
 
       @part_count = 1_i32
       @checksum_verification = ChecksumVerification::SizeChecked
+      if shared_transport_budget.nil? && parallel_low_cardinality_string_scan_candidate?
+        @low_cardinality_scan_admission_charges = @transport_budget.charge_snapshot
+      end
     end
 
     # :nodoc:
@@ -346,6 +351,17 @@ module CrystalClick
     def parallel_scan_transport_budget! : CompressedStreamBudget
       @transport_budget.enable_synchronization!
       @transport_budget
+    end
+
+    # :nodoc:
+    # A fresh exact-LC scan budget preserves only the charges already consumed
+    # by table admission, so repeated scans do not inherit prior scan work.
+    def parallel_low_cardinality_scan_transport_budget : CompressedStreamBudget
+      if charges = @low_cardinality_scan_admission_charges
+        CompressedStreamBudget.with_initial_charges(@transport_budget.limits, charges)
+      else
+        @transport_budget
+      end
     end
 
     def columns : Array(String)
@@ -503,6 +519,7 @@ module CrystalClick
     # any worker or publishing a callback.
     def prepare_parallel_low_cardinality_string_scan_plan(
       available_workspace : UInt64,
+      scan_budget : CompressedStreamBudget,
       bounds : NamedTuple(
         reader_index: Int32,
         plan_bytes: UInt64,
@@ -525,12 +542,18 @@ module CrystalClick
         end
         nil
       end
-      plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer)
+      plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer, scan_budget)
       if plan.retained_workspace_bytes > bounds[:plan_bytes]
         raise CorruptPartError.new("Compact LowCardinality plan exceeded its parallel workspace preflight")
       end
       direct_count = @direct_uint64_readers.count { |direct| direct }.to_i32
-      CompactLowCardinalityStringParallelScanPlan.new(plan, source_info, bounds[:reader_index], direct_count)
+      CompactLowCardinalityStringParallelScanPlan.new(
+        plan,
+        source_info,
+        bounds[:reader_index],
+        direct_count,
+        scan_budget,
+      )
     end
 
     # :nodoc:
@@ -638,11 +661,21 @@ module CrystalClick
       workspace : CompactUInt64ScanWorkspace?,
       object_document_workspace : ObjectDocumentDecodeWorkspace? = nil,
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
+      low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
       scan_workspace = scan_workspace_for_scan(workspace)
-      scan_selected_marks(nil, batch_rows, nil, scan_workspace, nil, object_document_workspace, advanced_json_plan) { |batch| yield batch }
+      scan_selected_marks(
+        nil,
+        batch_rows,
+        nil,
+        scan_workspace,
+        nil,
+        object_document_workspace,
+        advanced_json_plan,
+        low_cardinality_transport_budget: low_cardinality_transport_budget,
+      ) { |batch| yield batch }
       nil
     end
 
@@ -799,6 +832,7 @@ module CrystalClick
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       guard_delivery : Bool = true,
+      low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       if plan = advanced_json_plan
@@ -823,7 +857,8 @@ module CrystalClick
         end
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, image,
           object_document_workspace, low_cardinality_plan: low_cardinality_plan,
-          guard_delivery: guard_delivery) { |batch| yield batch }
+          guard_delivery: guard_delivery,
+          low_cardinality_transport_budget: low_cardinality_transport_budget) { |batch| yield batch }
       elsif reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
         context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
         CompactUInt64ScanImage.with_context(context, @transport_budget) do |opened_image|
@@ -831,7 +866,8 @@ module CrystalClick
         end
       else
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, nil, object_document_workspace,
-          advanced_json_plan, guard_delivery, low_cardinality_plan) { |batch| yield batch }
+          advanced_json_plan, guard_delivery, low_cardinality_plan,
+          low_cardinality_transport_budget: low_cardinality_transport_budget) { |batch| yield batch }
       end
       nil
     end
@@ -853,8 +889,10 @@ module CrystalClick
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       guard_delivery : Bool = true,
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
+      low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
+      low_cardinality_transport_budget ||= low_cardinality_plan.try(&.transport_budget)
       selected_cursor = 0
       part_row_offset = 0_u64
       low_cardinality_scan_cache = if low_cardinality_plan
@@ -906,6 +944,7 @@ module CrystalClick
           advanced_json_plan,
           low_cardinality_scan_cache,
           low_cardinality_plan,
+          low_cardinality_transport_budget,
         )
         cursor = row_start
         while cursor < row_end
@@ -1088,6 +1127,7 @@ module CrystalClick
       advanced_json_plan : CompactStaticJsonAdvancedPartPlan? = nil,
       low_cardinality_scan_cache : CompactLowCardinalityStringScanCache? = nil,
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
+      low_cardinality_transport_budget : CompressedStreamBudget? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1179,7 +1219,10 @@ module CrystalClick
                 end
                 nil
               end
-              plan, source_info = reader.prepare_low_cardinality_string_scan_plan(workspace_observer)
+              plan, source_info = reader.prepare_low_cardinality_string_scan_plan(
+                workspace_observer,
+                low_cardinality_transport_budget,
+              )
               plan_bytes = plan.retained_workspace_bytes
               if plan_bytes > plan_upper
                 raise CorruptPartError.new("Compact LowCardinality plan exceeded its workspace preflight")
@@ -1205,7 +1248,8 @@ module CrystalClick
           # companion read touches the retained image.
           reader.validate_low_cardinality_string_scan_source!(source_info)
           image = cache.scan_image || begin
-            CompactUInt64ScanImage.new(context, @transport_budget, source_info).tap do |opened_image|
+            image_budget = low_cardinality_transport_budget || @transport_budget
+            CompactUInt64ScanImage.new(context, image_budget, source_info).tap do |opened_image|
               cache.bind_scan_image!(opened_image)
             end
           end

@@ -5,7 +5,7 @@
 - The typed part reader and offline catalog assign ordinary Wide and Compact
   marks to isolated workers. The caller sees the serial order and coordinates.
   Each worker waits for the callback to release its borrowed batch before
-  reusing buffers. Compact workers share the original part's transport budget.
+  reusing buffers. Compact workers share one transport budget per part.
 - The native-backed comparison pins `main` at `09d3d95` and ClickHouse at
   `26.10.1.1201`. The Compact pilot exposed cumulative file-byte and single-mark
   materialization limits before timing. The admitted workload has 16 marks of
@@ -62,6 +62,12 @@
   interleaves. Total p50/p95 were 1.41×/1.35× ClickHouse 26.11.1.2919
   server time with the same checksummed RowBinary workload. See the
   [public scan comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan).
+- Repeated public Compact LowCardinality scans can keep the same
+  `TypedPartTable` and borrow its admitted mark and frame indexes. The scan
+  checks current mapped headers and selected frame checksums and starts with
+  the original admission charges in its transport budget. The dictionary
+  plan and its decoded bytes live within the scan. See the
+  [retained reader checks and comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-an-admitted-compact-reader).
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)
