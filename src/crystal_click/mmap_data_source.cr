@@ -70,12 +70,26 @@ module CrystalClick
       end
 
       def self.open_mapped_file(path : String, expected_size : Int64, max_size : Int64, shared : Bool = false) : MappedFile
-        file = open_regular_file(path, expected_size, max_size)
+        open_mapped_file(path, expected_size, max_size, shared: shared) { |_info| nil }
+      end
+
+      # Yields the identity of the opened descriptor before mmap. Callers that
+      # bind a mapping to an earlier authenticated source can reject a path
+      # replacement before any mapped bytes are exposed.
+      def self.open_mapped_file(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        shared : Bool = false,
+        & : File::Info -> Nil
+      ) : MappedFile
+        file, opened_info = open_regular_file(path, expected_size, max_size)
 
         pointer = Pointer(Void).null
         mapped_size = 0_u64
         mapped = false
         begin
+          yield opened_info
           if expected_size > Int32::MAX
             raise CorruptPartError.new("data file exceeds supported in-memory domain")
           end
@@ -120,7 +134,7 @@ module CrystalClick
 
       # Internal/test-only backend injection. Mapped bytes remain callback-scoped.
       private def self.with_file_using_backend(path : String, expected_size : Int64, max_size : Int64, backend, & : Bytes ->) : Nil
-        file = open_regular_file(path, expected_size, max_size)
+        file, _opened_info = open_regular_file(path, expected_size, max_size)
 
         begin
           size = expected_size.to_u64
@@ -156,7 +170,7 @@ module CrystalClick
         end
       end
 
-      private def self.open_regular_file(path : String, expected_size : Int64, max_size : Int64) : File
+      private def self.open_regular_file(path : String, expected_size : Int64, max_size : Int64) : {File, File::Info}
         raise CorruptPartError.new("data file size is invalid") if expected_size <= 0 || expected_size > max_size
 
         file = begin
@@ -191,7 +205,7 @@ module CrystalClick
           actual_size = info.size
           raise CorruptPartError.new("data file size changed") unless actual_size == expected_size
           raise CorruptPartError.new("data file size is invalid") if actual_size <= 0 || actual_size > max_size
-          file
+          {file, info}
         rescue ex
           file.close unless file.closed?
           raise ex
@@ -210,6 +224,16 @@ module CrystalClick
       end
 
       def self.open_mapped_file(path : String, expected_size : Int64, max_size : Int64, shared : Bool = false) : MappedFile
+        raise UnsupportedFormatError.new("mmap data source is unsupported on this platform")
+      end
+
+      def self.open_mapped_file(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        shared : Bool = false,
+        & : File::Info -> Nil
+      ) : MappedFile
         raise UnsupportedFormatError.new("mmap data source is unsupported on this platform")
       end
 

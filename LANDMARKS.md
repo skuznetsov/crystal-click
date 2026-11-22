@@ -44,6 +44,17 @@
   [lazy materialization comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#lazy-compact-lowcardinality-key-materialization).
   Refresh after changing lane ownership, selected-mark output, workspace
   accounting, or the integrity checks.
+- A Compact scan of one root `LowCardinality(String)` with ordinary `UInt64`
+  companions shares the admitted physical context and lazily opens one
+  scan-owned mapping for the numeric marks. The opened descriptor must match
+  the validated LowCardinality source. Each touched numeric frame still
+  passes its checksum. On the same native MRK4 part, public one-worker
+  admission, scan and RowBinary p50/p95 fell from 4.045/4.600 to 2.405/2.701
+  ms, versus 1.936/2.623 ms for ClickHouse. With the same scratch
+  four-worker adapter in both builds, those times fell from 4.254/7.534 to
+  1.945/3.316 ms, versus 1.836/2.762 ms for ClickHouse. The
+  [mapping comparison and source guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-the-compact-uint64-mapping-beside-lowcardinalitystring)
+  record timer boundaries and refresh conditions.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

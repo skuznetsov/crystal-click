@@ -10,33 +10,24 @@ module CrystalClick
     @context : CompactPartPhysicalContext
     @data_path : String
     @data_size : Int64
+    @source_info : File::Info
     @closed : Bool
 
-    def initialize(context : CompactPartPhysicalContext, budget : CompressedStreamBudget)
+    def initialize(
+      context : CompactPartPhysicalContext,
+      budget : CompressedStreamBudget,
+      expected_source_info : File::Info? = nil,
+    )
       @context = context
       @data_path = context.data_path
       @data_size = context.data_size
       @frame_index = context.frame_index
       @closed = false
 
-      info = begin
-        file_info = File.info?(@data_path, follow_symlinks: false) ||
-                    raise(CorruptPartError.new("Compact data file is missing or inaccessible"))
-        raise CorruptPartError.new("Compact data file must not be a symbolic link") if File.symlink?(@data_path)
-        file_info
-      rescue ex : IO::Error
-        raise CorruptPartError.new(ex.message || "cannot inspect Compact data file")
-      end
-      raise CorruptPartError.new("Compact data file is not a regular file") unless info.type.file?
-      raise CorruptPartError.new("Compact data file size changed") unless info.size == @data_size
-
-      # Charge the mapped-file work before mmap can reserve address space.
-      budget.reserve_file_bytes(@data_size)
-      mapping = MMapDataSource.open_mapped_file(@data_path, @data_size, budget.limits.max_file_bytes)
-      @mapping = mapping
-      @data = mapping.bytes
+      mapping, source_info = open_mapping(budget, expected_source_info)
       begin
-        @frame_index.validate_data_geometry!(@data, budget.limits, budget)
+        bytes = mapping.bytes
+        @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
       rescue ex
         begin
           mapping.close
@@ -45,6 +36,19 @@ module CrystalClick
         end
         raise ex
       end
+      @mapping = mapping
+      @source_info = source_info
+      @data = bytes
+    end
+
+    # Revalidates both the LC-plan identity and the current path before a
+    # callback or any later indexed read can touch this mapping.
+    def validate_source_info!(expected_info : File::Info) : Nil
+      current_info = data_file_info
+      unless same_source?(@source_info, expected_info) && same_source?(@source_info, current_info)
+        raise CorruptPartError.new("Compact data source changed during scan image use")
+      end
+      nil
     end
 
     # Proves that a worker's physical context refers to this same immutable
@@ -77,16 +81,90 @@ module CrystalClick
         callback_error = ex
         raise ex
       ensure
-        begin
-          image.close
-        rescue cleanup_error : Error
-          if original_error = callback_error
-            raise MMapCleanupError.new(original_error, cleanup_error)
-          end
-          raise cleanup_error
-        end
+        close_preserving_error!(image, callback_error)
       end
       nil
+    end
+
+    # Called by the scan loop for a cache-owned image that is created lazily
+    # during mark materialization.
+    def self.close_preserving_error!(image : CompactUInt64ScanImage, original_error : Exception?) : Nil
+      begin
+        image.close
+      rescue cleanup_error : Error
+        if original = original_error
+          raise MMapCleanupError.new(original, cleanup_error)
+        end
+        raise cleanup_error
+      end
+      nil
+    end
+
+    private def open_mapping(
+      budget : CompressedStreamBudget,
+      expected_source_info : File::Info?,
+    ) : {MMapDataSource::MappedFile, File::Info}
+      data_path = @data_path
+      data_size = @data_size
+      info_before = source_info(data_path)
+      raise CorruptPartError.new("Compact data file size changed") unless info_before.size == data_size
+      if expected = expected_source_info
+        unless same_source?(expected, info_before)
+          raise CorruptPartError.new("Compact data source changed before scan image open")
+        end
+      end
+
+      if expected = expected_source_info
+        descriptor_info = nil.as(File::Info?)
+        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes) do |opened_info|
+          unless same_source?(expected, opened_info) && same_source?(info_before, opened_info)
+            raise CorruptPartError.new("Compact data source changed before scan image mmap")
+          end
+          # Charge only after the opened descriptor has been bound to the LC
+          # plan, immediately before mmap.
+          budget.reserve_file_bytes(data_size)
+          descriptor_info = opened_info
+          nil
+        end
+        begin
+          opened_source = descriptor_info || raise(CorruptPartError.new("Compact scan image lost its opened descriptor identity"))
+          current_info = source_info(data_path)
+          unless same_source?(opened_source, current_info) && current_info.size == data_size && same_source?(expected, opened_source)
+            raise CorruptPartError.new("Compact data source changed while opening scan image")
+          end
+          {mapping, opened_source}
+        rescue ex
+          begin
+            mapping.close
+          rescue cleanup_error : Error
+            raise MMapCleanupError.new(ex, cleanup_error)
+          end
+          raise ex
+        end
+      else
+        # Preserve eager all-UInt64 accounting and mapping behavior.
+        budget.reserve_file_bytes(data_size)
+        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes)
+        {mapping, info_before}
+      end
+    end
+
+    private def source_info(data_path : String) : File::Info
+      info = File.info?(data_path, follow_symlinks: false) ||
+             raise(CorruptPartError.new("Compact data file is missing or inaccessible"))
+      raise CorruptPartError.new("Compact data file must not be a symbolic link") if File.symlink?(data_path)
+      raise CorruptPartError.new("Compact data file is not a regular file") unless info.type.file?
+      info
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot inspect Compact data file")
+    end
+
+    private def data_file_info : File::Info
+      source_info(@data_path)
+    end
+
+    private def same_source?(left : File::Info, right : File::Info) : Bool
+      left.same_file?(right) && left.size == right.size && left.modification_time == right.modification_time
     end
   end
 end

@@ -2487,6 +2487,120 @@ callback. Scan p50/p95 fell from 0.962/1.264 to 0.642/0.758 ms and scan
 allocations fell from 1.025/1.034 to 0.670/0.680 MiB. Including admission,
 p50/p95 fell from 2.109/2.448 to 1.793/2.001 ms.
 
+### Reusing the Compact UInt64 mapping beside LowCardinality(String)
+
+For one root `LowCardinality(String)` with ordinary `UInt64` companions,
+the little-endian reader shares the physical context at admission. A
+nonempty scan that publishes a checked LowCardinality plan opens one
+read-only `data.bin` mapping for its companion marks. The mapping uses
+the admitted frame index and authenticates the touched frames as each
+numeric mark is requested. The admitted LowCardinality plan still checks
+the complete mark grid before delivery.
+
+The scan binds the mapping's open file descriptor to the source of the
+LowCardinality plan. It checks source identity, size and modification time
+before reading a later mark and before yielding a batch. The scan owns
+the mapping and closes it even if a callback raises. The
+[focused spec](../spec/compact_low_cardinality_companion_scan_image_spec.cr)
+exercises MRK3 and MRK4 with four marks and two `UInt64` companions. After
+admission, the scan went from nine transient mappings and nine index
+builds to one transient mapping for the LowCardinality plan and one retained
+mapping for both companions. Only the transient mapping builds an index
+during the scan.
+
+On disposable copies of the native MRK4 fixture, a bad LowCardinality
+checksum at byte `2171649` prevents the first callback even for a one-mark
+window. A bad checksum at byte `2094652` in a frame used only by a late
+`UInt64` mark permits the first-mark window and rejects the later mark when
+selected. Replacing `data.bin` with a new inode of the same size and mtime
+or truncating it during callback one prevents callback two.
+
+The affected tests passed with `-Dpreview_mt -Dexecution_context` (154
+examples) and `-Dwithout_mt` (35 examples). The mixed selection replaces the
+formerly separate reader contexts with one context. If the preflight declines
+the LowCardinality plan, the ordinary readers can still use that context
+without opening a retained scan image. The mapping assumes a sealed part.
+
+The one-worker comparison uses the same native 32,768-row MRK4 part and
+ordered `id, lc` RowBinary oracle as above. Crystal reference `d925145` and
+the candidate run the public `scan_typed_parallel(1)` API in separate
+processes with Crystal 1.22.3 Release and Boehm 8.2.12. The Crystal total adds
+part admission and scan plus RowBinary emission. ClickHouse 26.11.1.2919
+measures server elapsed time, including SQL execution and RowBinary encoding.
+The HTTP response is buffered and the oracle equality checks run outside the
+timers. ClickHouse uses the same ordered scan and `checksum_on_read=1`.
+
+Every output matched the oracle in 20 warmup and 200 measured interleaved
+rounds (seed `1511506145`, 660 results). The host load average was 11.00
+before and 11.16 after on 12 logical CPUs. All percentiles use nearest rank.
+
+| One worker | Admission p50 / p95, ms | Scan and RowBinary p50 / p95, ms | Total p50 / p95, ms | Scan allocation p50 / p95, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal reference | 1.023 / 1.438 | 2.909 / 3.459 | 4.045 / 4.600 | 1.390 / 1.401 |
+| Crystal shared mapping | 0.671 / 0.812 | 1.735 / 1.955 | 2.405 / 2.701 | 1.237 / 1.245 |
+| ClickHouse server | | | 1.936 / 2.623 | |
+
+Crystal total p50/p95 fell 40.5%/41.3% and was lower in every measured
+round. Median scan allocation fell 11.0%, measured by Boehm allocation-byte
+deltas. Both builds had a median of two Boehm collections per invocation
+including admission. Crystal took 1.24×/1.03× the ClickHouse server time at
+p50/p95 with admission included.
+
+A separate one-worker series selected the first mark with
+`scan_typed_window(0, 2048)`. It used the same seed and 20 warmup and 200
+measured rounds per build. All 440 runs returned one batch with the
+34,816-byte oracle prefix (SHA-256
+`bbe81073aeb589ed0db4e092cc4911de7901b60fe328e5186f79e69ef2962b08`).
+Admission plus scan and RowBinary p50/p95 went from 1.565/1.821 to
+1.332/1.832 ms. The scan and RowBinary interval alone went from
+0.675/0.799 to 0.686/0.807 ms. The candidate spent about as much time in
+the first-mark scan while median total allocation fell from 1.291 to
+1.110 MiB. The first-mark series timed the two Crystal builds.
+
+A separate interleave on the same part ran both Crystal builds with an
+identical scratch four-worker adapter. It prepares one checked
+LowCardinality plan, distributes the 16 marks across four isolated worker
+contexts, and emits batches in mark order. Each worker owns a decode
+workspace and waits for its batch callback before reusing it. Both builds
+check the source before each numeric mark. The reference reads each mark
+through its transient mapping and the candidate borrows one shared mapping.
+Diagnostic runs confirmed four distinct worker threads with 8,192 rows each.
+The public mixed-column Compact path supports one worker today.
+
+ClickHouse ran the same query with `max_threads=4` and checksum verification.
+The timed Crystal builds had diagnostic hooks disabled. The four-worker
+interleave used the same timer boundaries and seed as the one-worker run,
+with 20 warmups and 200 measured rounds per engine (660 exact results). Host
+load average was 11.22 before and 11.92 after on 12 logical CPUs.
+
+| Four workers | Admission p50 / p95, ms | Scan and RowBinary p50 / p95, ms | Total p50 / p95, ms | Scan allocation p50 / p95, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal reference, scratch adapter | 1.003 / 1.456 | 3.177 / 6.142 | 4.254 / 7.534 | 1.196 / 1.210 |
+| Crystal shared mapping, scratch adapter | 0.857 / 1.425 | 1.095 / 1.891 | 1.945 / 3.316 | 1.059 / 1.074 |
+| ClickHouse server | | | 1.836 / 2.762 | |
+
+Crystal total p50/p95 fell 54.3%/56.0%, with lower latency in 199 of 200
+measured rounds. Median scan allocation fell 11.4%. Boehm collections per
+invocation p50/p95 fell from 2/3 to 1/2. Crystal took 1.06×/1.20× the
+ClickHouse server time at p50/p95 with admission included. The four-worker
+adapter SHA-256 was
+`6fa94235d0219278267ff51e9a62cfd4e6f443d140091912b46d18c17d8d7f20`.
+
+A separate instrumented series used five warmups and 30 measured rounds
+per Crystal build. All 70 runs matched the oracle and the four-worker
+assignment. LowCardinality preparation p50/p95 went from 0.547/0.659 to
+0.279/0.572 ms. Median preparation allocation stayed near 0.62 MiB.
+Summed elapsed time across the 16 companion reads went from 6.506/7.654
+to 0.179/0.210 ms, excluding the candidate's one image open at
+0.097/0.124 ms. The sum across workers can exceed scan wall time.
+
+`CHECK TABLE` passed after the comparisons. The live and detached parts
+both still matched the original 11-file manifest.
+
+Refresh these comparisons after changing context or mapping ownership,
+mark selection, source checks, batch lifetime, the worker adapter, the
+fixture, the allocator, or the timer boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

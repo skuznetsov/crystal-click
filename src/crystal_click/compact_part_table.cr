@@ -117,6 +117,15 @@ module CrystalClick
                                       {% else %}
                                         false
                                       {% end %}
+      low_cardinality_uint64_selection = {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+                                           lc_columns = @columns.count { |column| physical_types[column]? == "LowCardinality(String)" }
+                                           uint64_columns = @columns.count { |column| physical_types[column]? == "UInt64" }
+                                           projection_name.nil? && @columns.size > 1 &&
+                                             lc_columns == 1 && uint64_columns > 0 &&
+                                             lc_columns + uint64_columns == @columns.size
+                                         {% else %}
+                                           false
+                                         {% end %}
       if shared_scan_context
         unless direct_plain_uint64_selection &&
                shared_scan_context.data_path == File.join(@part_path, "data.bin") &&
@@ -124,7 +133,7 @@ module CrystalClick
           raise CorruptPartError.new("shared Compact UInt64 scan context does not match its selected part")
         end
         @direct_uint64_scan_context = shared_scan_context
-      elsif direct_plain_uint64_selection
+      elsif direct_plain_uint64_selection || low_cardinality_uint64_selection
         @direct_uint64_scan_context = CompactPartPhysicalContext.open(@part_path, budget)
       end
 
@@ -688,6 +697,7 @@ module CrystalClick
       selected_cursor = 0
       part_row_offset = 0_u64
       low_cardinality_scan_cache = low_cardinality_string_scan_cache_candidate(advanced_json_plan)
+      loop_error = nil.as(Exception?)
       @mark_row_counts.each_with_index do |mark_rows, mark_index|
         if mark_rows > UInt64::MAX - part_row_offset
           raise CorruptPartError.new("Compact part row offset overflows")
@@ -738,8 +748,12 @@ module CrystalClick
             if guard_delivery
               if cache = low_cardinality_scan_cache
                 if source_info = cache.source_info
-                  reader = @readers[cache.reader_index][3].as(CompactBinaryBulkColumnReader)
-                  reader.validate_low_cardinality_string_scan_source!(source_info)
+                  if image = cache.scan_image
+                    image.validate_source_info!(source_info)
+                  else
+                    reader = @readers[cache.reader_index][3].as(CompactBinaryBulkColumnReader)
+                    reader.validate_low_cardinality_string_scan_source!(source_info)
+                  end
                 end
               end
               advanced_json_plan.try(&.validate_source!)
@@ -756,6 +770,15 @@ module CrystalClick
         raise CorruptPartError.new("Compact part row grid differs from its total row count")
       end
       nil
+    rescue ex
+      loop_error = ex
+      raise ex
+    ensure
+      if cache = low_cardinality_scan_cache
+        if image = cache.scan_image
+          CompactUInt64ScanImage.close_preserving_error!(image, loop_error)
+        end
+      end
     end
 
     private def scan_workspace_for_scan(
@@ -985,6 +1008,23 @@ module CrystalClick
         end
       end
 
+      active_scan_image = scan_image
+      if cache = low_cardinality_scan_cache
+        if cache.plan && (context = @direct_uint64_scan_context)
+          source_info = cache.source_info || raise(CorruptPartError.new("Compact LowCardinality scan cache lost its source identity"))
+          reader = @readers[cache.reader_index][3].as(CompactBinaryBulkColumnReader)
+          # This existing guard runs once per selected mark before any
+          # companion read touches the retained image.
+          reader.validate_low_cardinality_string_scan_source!(source_info)
+          image = cache.scan_image || begin
+            CompactUInt64ScanImage.new(context, @transport_budget, source_info).tap do |opened_image|
+              cache.bind_scan_image!(opened_image)
+            end
+          end
+          active_scan_image = image
+        end
+      end
+
       # The scan-wide schedule gate above authenticates every selected JSON
       # grid before mark callbacks. Root Object wrappers reserve from that
       # published grid metadata; other recursive shapes keep their occurrence
@@ -1078,7 +1118,7 @@ module CrystalClick
           if reusable_direct_workspace
             workspace = scan_workspace || raise(CorruptPartError.new("Compact UInt64 scan lost its local workspace"))
             lane = workspace.values_for(rows, reusable_slot, reusable_direct_count)
-            reader.read_ordinary_uint64_mark_into(mark_index, lane.to_unsafe_bytes, workspace.transport_workspace, scan_image)
+            reader.read_ordinary_uint64_mark_into(mark_index, lane.to_unsafe_bytes, workspace.transport_workspace, active_scan_image)
             values_by_column << lane
             reusable_slot += 1
             next
@@ -1093,7 +1133,7 @@ module CrystalClick
           bytes = if plan = advanced_json_plan
                     plan.uint64_mark_bytes(entry[0], mark_index)
                   else
-                    reader.read_ordinary_uint64_mark(mark_index, scan_image)
+                    reader.read_ordinary_uint64_mark(mark_index, active_scan_image)
                   end
           unless bytes.size.to_u64 == direct_bytes
             raise CorruptPartError.new("Compact direct UInt64 reader returned an invalid mark width")

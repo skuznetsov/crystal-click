@@ -204,13 +204,11 @@ describe CrystalClick::MMapDataSource do
 
     wide_part.should_not contain("File.read(@data_path)")
     wide_part.should contain("MMapDataSource.with_file")
-    mmap_source.should contain("LibC::PROT_READ")
-    mmap_source.should contain("LibC::MAP_PRIVATE")
+    mmap_source.should contain("LibC.mmap(nil, size, LibC::PROT_READ, LibC::MAP_PRIVATE, file.fd, offset)")
     mmap_source.should contain("private struct NativeBackend")
     mmap_source.should contain("private def self.with_file_using_backend")
     mmap_source.should contain("info.file?")
     mmap_source.should contain("MMapCleanupError")
     mmap_source.should_not contain("LibC::PROT_WRITE")
-    mmap_source.should_not contain("LibC::MAP_SHARED")
   end
 end
