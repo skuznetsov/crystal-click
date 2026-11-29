@@ -1,5 +1,14 @@
 # Crystal Click landmarks
 
+## Compact event scan follow-ups
+
+- At `efcbe61`, the exact Compact MRK4 `id, events` scan coalesces adjacent
+  checked event lanes into one backing buffer. The repeated 8,192-row
+  comparison reached 1.340 / 1.450 ms p50/p95 at one Crystal worker and
+  allocated 15.2% fewer Boehm bytes. Focus next on measured gaps in other
+  scan shapes. The [deferred probes](docs/PERFORMANCE_BACKLOG.md#deferred-compact-event-scan-work)
+  record mapping, borrowed output, and larger-part parallel experiments.
+
 ## Ordered parallel typed part scans
 
 - The typed part reader and offline catalog assign ordinary Wide and Compact
