@@ -53,6 +53,7 @@ private def catu_decode(
   rows : Array(CrystalClick::BinaryValue),
   profile : CrystalClick::BinaryBulkProfile,
   limits : CrystalClick::BinaryCodecLimits = CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS,
+  budget : CrystalClick::BinaryCodecBudget? = nil,
   workspace_observer : Proc(UInt64, Nil) = catu_no_workspace,
   physical_workspace_bytes : UInt64 = 0_u64,
 ) : CrystalClick::CompactArrayTupleUInt64StringMark
@@ -61,7 +62,7 @@ private def catu_decode(
     streams,
     [rows.size.to_u64],
     profile,
-    CrystalClick::BinaryCodecBudget.new(limits),
+    budget || CrystalClick::BinaryCodecBudget.new(limits),
     workspace_observer,
     physical_workspace_bytes,
   )
@@ -182,6 +183,108 @@ describe "Compact exact Array(Tuple(UInt64, String)) mark reader" do
     )
     expect_raises(CrystalClick::CorruptPartError) do
       catu_decode(type, streams, rows, CrystalClick::BinaryBulkProfile.with_size_stream, too_few_nodes)
+    end
+  end
+
+  it "charges exact traversal counters at the limit and rejects one less before workspace callbacks" do
+    {
+      CrystalClick::BinaryBulkProfile.single_stream,
+      CrystalClick::BinaryBulkProfile.with_size_stream,
+    }.each do |profile|
+      type, fixture_streams, fixture_rows = catu_fixture(profile)
+      empty_rows = [CrystalClick::BinaryValue.array(type, [] of CrystalClick::BinaryValue)] of CrystalClick::BinaryValue
+      zero_rows = [] of CrystalClick::BinaryValue
+      cases = [
+        {fixture_streams, fixture_rows, 3_u64},
+        {
+          CrystalClick::BinaryBulkCodec.encode(type, [empty_rows] of Array(CrystalClick::BinaryValue), profile: profile),
+          empty_rows,
+          0_u64,
+        },
+        {
+          CrystalClick::BinaryBulkCodec.encode(type, [zero_rows] of Array(CrystalClick::BinaryValue), profile: profile),
+          zero_rows,
+          0_u64,
+        },
+      ] of Tuple(CrystalClick::BinaryBulkStreams, Array(CrystalClick::BinaryValue), UInt64)
+      metadata_records = profile.with_size_stream? ? 9_u64 : 7_u64
+      cases.each do |streams, rows, tuple_count|
+        expected_nodes = 4_u64 + metadata_records + rows.size.to_u64 + 3_u64 * tuple_count
+        expected_elements = 3_u64 + metadata_records + 3_u64 * tuple_count
+        exact_limits = CrystalClick::BinaryCodecLimits.new(
+          max_depth: 3,
+          max_nodes: expected_nodes.to_i64,
+          max_elements: expected_elements.to_i64,
+          max_bytes: streams.total_input_byte_size.to_i64,
+        )
+        exact_budget = CrystalClick::BinaryCodecBudget.new(exact_limits)
+
+        result = catu_decode(type, streams, rows, profile, exact_limits, exact_budget)
+
+        result.row_count.should eq(rows.size)
+        result.element_count.should eq(tuple_count.to_i32)
+        exact_budget.node_count.should eq(expected_nodes.to_i64)
+        exact_budget.element_count.should eq(expected_elements.to_i64)
+        exact_budget.wire_byte_count.should eq(streams.total_input_byte_size.to_i64)
+
+        [
+          CrystalClick::BinaryCodecLimits.new(
+            max_depth: 3,
+            max_nodes: (expected_nodes - 1_u64).to_i64,
+            max_elements: expected_elements.to_i64,
+            max_bytes: streams.total_input_byte_size.to_i64,
+          ),
+          CrystalClick::BinaryCodecLimits.new(
+            max_depth: 3,
+            max_nodes: expected_nodes.to_i64,
+            max_elements: (expected_elements - 1_u64).to_i64,
+            max_bytes: streams.total_input_byte_size.to_i64,
+          ),
+        ].each do |tight_limit|
+          budget = CrystalClick::BinaryCodecBudget.new(tight_limit)
+          callback_count = 0
+          observer = ->(_bytes : UInt64) { callback_count += 1 }
+
+          expect_raises(CrystalClick::CorruptPartError) do
+            catu_decode(type, streams, rows, profile, tight_limit, budget, observer)
+          end
+
+          callback_count.should eq(0)
+          if tuple_count == 3_u64
+            budget.node_count.should eq((4_u64 + metadata_records).to_i64)
+            budget.element_count.should eq((3_u64 + metadata_records).to_i64)
+            budget.wire_byte_count.should eq(streams.total_input_byte_size.to_i64)
+          end
+        end
+      end
+    end
+  end
+
+  it "preserves partial counters when a post-preflight observer leaves too few edges" do
+    {
+      CrystalClick::BinaryBulkProfile.single_stream,
+      CrystalClick::BinaryBulkProfile.with_size_stream,
+    }.each do |profile|
+      type, streams, rows = catu_fixture(profile)
+      metadata_records = profile.with_size_stream? ? 9_u64 : 7_u64
+      expected_nodes = 4_u64 + metadata_records + rows.size.to_u64 + 9_u64
+      expected_elements = 3_u64 + metadata_records + 9_u64
+      limits = CrystalClick::BinaryCodecLimits.new(
+        max_depth: 3,
+        max_nodes: expected_nodes.to_i64,
+        max_elements: expected_elements.to_i64,
+        max_bytes: streams.total_input_byte_size.to_i64,
+      )
+      budget = CrystalClick::BinaryCodecBudget.new(limits)
+      observer = ->(_bytes : UInt64) { budget.charge_elements(1_u64) }
+
+      expect_raises(CrystalClick::CorruptPartError) do
+        catu_decode(type, streams, rows, profile, limits, budget, observer)
+      end
+
+      budget.node_count.should eq((4_u64 + metadata_records + 10_u64).to_i64)
+      budget.element_count.should eq((3_u64 + metadata_records + 8_u64).to_i64)
+      budget.wire_byte_count.should eq(streams.total_input_byte_size.to_i64)
     end
   end
 end

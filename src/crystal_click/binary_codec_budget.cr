@@ -29,6 +29,24 @@ module CrystalClick
       @node_count += 1_i64
     end
 
+    # Charge one preflighted recursive traversal as a single scope. The paired
+    # check keeps externally shared counters unchanged when either bound no
+    # longer has capacity; callers can then fall back to incremental charging.
+    # :nodoc:
+    def try_charge_traversal(nodes : UInt64, elements : UInt64) : Bool
+      if @writing
+        raise ArgumentError.new("binary codec traversal charge requires a read-direction budget")
+      end
+
+      remaining_nodes = (@limits.max_nodes - @node_count).to_u64
+      remaining_elements = (@limits.max_elements - @element_count).to_u64
+      return false if nodes > remaining_nodes || elements > remaining_elements
+
+      @node_count += nodes.to_i64
+      @element_count += elements.to_i64
+      true
+    end
+
     # Replay one completed preparation operation into this independent read
     # operation. Counts are copied from the exact source budget used to build
     # prepared owners, and the provenance is recorded only after every bound

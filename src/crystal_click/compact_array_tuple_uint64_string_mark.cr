@@ -52,8 +52,9 @@ module CrystalClick
       @payload_cursor : Int32
       @string_size_cursor : Int32
       @string_context : BinaryCodecContext?
+      @traversal_precharged : Bool
 
-      def initialize(@prepared : PreparedMark)
+      def initialize(@prepared : PreparedMark, @traversal_precharged : Bool)
         @row_index = 0
         @element_index = 0
         @payload_cursor = 0
@@ -77,9 +78,11 @@ module CrystalClick
           raise CorruptPartError.new("Compact flat Array(Tuple) row cursor exceeds its preflight")
         end
         count = CompactArrayTupleUInt64StringMark.read_u64_le(@prepared.outer_sizes, @row_index * 8)
-        @prepared.traversal.visit_node(1)
-        @prepared.traversal.preflight_children(count)
-        @prepared.traversal.ensure_depth(2) if count > 0_u64
+        unless @traversal_precharged
+          @prepared.traversal.visit_node(1)
+          @prepared.traversal.preflight_children(count)
+          @prepared.traversal.ensure_depth(2) if count > 0_u64
+        end
         @row_index += 1
         count.to_i32
       end
@@ -89,11 +92,13 @@ module CrystalClick
           raise CorruptPartError.new("Compact flat Array(Tuple) element cursor exceeds its preflight")
         end
         traversal = @prepared.traversal
-        traversal.visit_node(2)
-        traversal.preflight_children(2_u64)
-        traversal.ensure_depth(3)
-        traversal.visit_node(3)
-        traversal.visit_node(3)
+        unless @traversal_precharged
+          traversal.visit_node(2)
+          traversal.preflight_children(2_u64)
+          traversal.ensure_depth(3)
+          traversal.visit_node(3)
+          traversal.visit_node(3)
+        end
 
         value = CompactArrayTupleUInt64StringMark.read_u64_le(@prepared.uint64_values, @element_index * 8)
         length = if sizes = @prepared.string_sizes
@@ -429,6 +434,19 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Try to account the already-preflighted row/tuple traversal once after all
+    # caller callbacks. If a callback consumed shared capacity, the cursor
+    # retains its incremental charging path and its established partial-failure
+    # counters. Type-tree validation already proves depths 1/2/3, including for
+    # empty marks, and the immutable limits make that proof stable here.
+    private def self.try_charge_traversal(prepared : PreparedMark) : Bool
+      tuples = prepared.element_count.to_u64
+      elements = checked_multiply(tuples, 3_u64)
+      nodes = checked_add(prepared.row_count.to_u64, elements)
+      prepared.traversal.budget.try_charge_traversal(nodes, elements)
+    end
+
+    # :nodoc:
     # Emit nested rows directly when the conservative live-workspace bound fits;
     # otherwise return a flat owner for conversion after normalized sources
     # leave this reader call. Both former workspace phases remain admission
@@ -467,11 +485,11 @@ module CrystalClick
       row_count_i32 = prepared.row_count
       element_count_i32 = prepared.element_count
       payload_size = prepared.string_byte_count
-      cursor = Cursor.new(prepared)
       row_offsets = Array(UInt64).new(row_count_i32 + 1, 0_u64)
       uint64_values = Array(UInt64).new(element_count_i32, 0_u64)
       string_offsets = Array(UInt64).new(element_count_i32 + 1, 0_u64)
       string_payload = Bytes.new(payload_size)
+      cursor = Cursor.new(prepared, try_charge_traversal(prepared))
 
       row_count_i32.times do |row_index|
         row_elements = cursor.next_row_count
@@ -506,7 +524,7 @@ module CrystalClick
     # storage; no flat payload or offset buffers are created.
     private def self.materialize_nested_rows(prepared : PreparedMark) : Array(Array(Tuple(UInt64, String)))
       row_count = prepared.row_count
-      cursor = Cursor.new(prepared)
+      cursor = Cursor.new(prepared, try_charge_traversal(prepared))
       rows = Array(Array(Tuple(UInt64, String))).new(row_count) do |row_index|
         row_elements = cursor.next_row_count
         Array(Tuple(UInt64, String)).new(row_elements) do

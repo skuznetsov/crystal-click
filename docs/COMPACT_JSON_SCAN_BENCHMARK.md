@@ -3750,3 +3750,88 @@ type, reader count, part, output ownership, or timer boundaries.
 | Baseline Crystal executable | `857338180f4ff499abb46344deae3e254d6bcc13a467930e6ac77956e8361fce` |
 | Direct nested carrier executable | `7d8646a55eb62df7c3b0b0aaab03cd22c3df3b9b03ef2bf9be9d82e28f717e16` |
 | `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+
+### Grouped traversal accounting for `id, events`
+
+After validating the type and lane sizes for `Array(Tuple(a UInt64, b String))`,
+the flat and typed emitters can charge the value traversal for the whole mark.
+A mark with `R` rows and `T` tuples charges `R + 3T` nodes and `3T` child
+edges. The charge follows all workspace callbacks. If a callback spent part
+of the shared budget, the cursor can fall back to incremental charging and
+report the same error and partial counters as the original traversal.
+
+On 2026-11-29 we regenerated the Compact MRK4 part with ClickHouse
+26.12.1.949-testing. Its four positive marks contain 8,192 rows and 19,115
+tuples with a separate String size stream. All arms used the byte-identical
+part files. The new part retained the previous 436,913-byte `id, events`
+RowBinary output. We used an Apple M2 Max, Crystal 1.22.3 with LLVM 23.1.5,
+and Boehm 8.2.12. Crystal was built with `--release --no-debug -Dpreview_mt
+-Dexecution_context`.
+
+We timed the serial Crystal scan plus buffered RowBinary, with admission and
+an explicit collection before the timer. The ClickHouse `elapsed_ns` interval
+includes SQL and buffered RowBinary for the same selection. Both measured
+paths validate compressed checksums. The timed queries disabled the query,
+condition, and uncompressed caches, read-in-order optimizations, and query
+logging. Logged diagnostic queries counted four selected marks and 8,192
+read rows, with one or four positive reader threads as requested. All 12,880
+timed and warmup outputs matched the oracle byte for byte. `CHECK TABLE`
+passed before and after timing. The 13 active part files matched the hashes
+of the Crystal fixture copy.
+
+The first run used seeds `1701` and `3817`. Each seed had a one-reader and
+a four-reader ClickHouse block with 20 warmups and 200 timed samples per
+arm in randomized order. Each Crystal arm ran serially in both blocks.
+The summary writer failed after collection when it encountered an empty
+native-reader group. We recomputed the percentiles from all 6,160 raw rows.
+Both Crystal arms in the rightmost column also use a checked eight-byte
+load in place of the byte loop. The committed version uses grouped charging.
+
+| Scan plus RowBinary | Readers | Baseline p50 / p95, ms | Grouped p50 / p95, ms | Grouped and word load p50 / p95, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal typed | 1 | 2.721 / 2.950 | 2.303 / 2.596 | 2.279 / 2.718 |
+| Crystal flat | 1 | 2.100 / 2.281 | 2.074 / 2.253 | 1.971 / 2.153 |
+| ClickHouse | 1 | 1.519 / 1.627 | | |
+| ClickHouse | 4 | 1.201 / 1.373 | | |
+
+The typed-only confirmation used seeds `2519` and `4603`, 20 warmups,
+and 400 timed samples for each arm per seed and block. The M2 Max
+one-minute load was 1.92 at the start and 2.71 at the end. Compare each
+build with the baseline in the same run. The pooled Crystal rows below
+each contain 1,600 timed samples. Each native row has 800.
+
+| Scan plus RowBinary | Readers | p50 / p95, ms | Median Boehm bytes |
+| --- | ---: | ---: | ---: |
+| Crystal `201c15c`, typed | 1 | 2.410 / 2.872 | 3,644,840 |
+| Crystal typed, grouped charges | 1 | 2.262 / 2.443 | 3,644,912 |
+| Crystal typed, grouped charges and word load | 1 | 2.455 / 2.729 | 3,644,568 |
+| ClickHouse 26.12.1.949-testing | 1 | 1.460 / 1.563 | |
+| ClickHouse 26.12.1.949-testing | 4 | 1.133 / 1.271 | |
+
+Grouped charging reduced typed p50/p95 by 15.4%/12.0% in the first run
+and 6.1%/15.0% in the confirmation. The word load lowered flat p50 by
+5.0% relative to grouped charging in the first run. For typed scans it
+raised p95 in all eight seed and reader blocks across both runs. The
+confirmation p95 rose 11.7% relative to grouped charging.
+
+The focused Release suite passed 39 examples with `-Dpreview_mt
+-Dexecution_context`. A separate 2,400-case differential probe matched
+the baseline's output, errors, and budget counters for both String
+profiles, including empty marks and callbacks that spend traversal capacity.
+
+In the confirmation block paired with one ClickHouse reader, Crystal
+with grouped charging took 1.55x/1.56x the native p50/p95. In the block
+paired with four ClickHouse readers it took 2.00x/1.93x. The comparison
+covers the same columns, marks, and output with the public Crystal
+typed scan and the native SQL pipeline. Refresh it after a change to
+part contents, output carrier, collector, or timing boundaries.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse 26.12.1.949-testing executable | `5ebbf7f4170891fe3af97f1e9ab3f82ddefb58bba8a3faf158dd5f9ebb163b56` |
+| Compact `data.bin` | `542ce512d5502980106790f1ac071429a352c9a7a0ed1e0c2053b7ca0fe6818b` |
+| Compact `data.mrk4` | `8c7f99179767ff653262c9fadb81865304d56b1778a6cdb70211327ce67ff046` |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Baseline Crystal executable | `4bb6856b39be8d0136e2aaeb0985a5aaef6f7b7cd700f4e901de090a4abeaa56` |
+| Grouped Crystal executable | `45d693fa9dfaccb8fb6eb4079f81b6d475aa83f6abcf57594e8a6cb67cc580de` |
+| Crystal executable with grouped charges and word load | `4461b45dcfdbf938103656ac15b607fd03b5f5b4b0487bc18e9e1149f7a4ec0e` |
