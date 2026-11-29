@@ -10,11 +10,13 @@ module CrystalClick
   # This reusable writer is caller-owned and must not be shared concurrently.
   class CompactJsonColumnarRowBinaryWriter
     @json_io : IO::Memory
-    @json : JSON::Builder
+    @string_json : JSON::Builder
+    @encoded_keys : Array(Tuple(String, String)?)
 
     def initialize
       @json_io = IO::Memory.new
-      @json = JSON::Builder.new(@json_io)
+      @string_json = JSON::Builder.new(@json_io)
+      @encoded_keys = [] of Tuple(String, String)?
     end
 
     # Build the complete JSON row before writing any RowBinary bytes. An
@@ -25,36 +27,38 @@ module CrystalClick
         raise CorruptPartError.new("Compact JSON row is outside its active batch window")
       end
 
-      @json_io.clear
       begin
-        @json.document do
-          @json.object do
-            batch.column_count.times do |index|
-              column = batch.column_at(index)
-              if column.nullable_uint32_lane_active?
-                values = column.nullable_uint32_values
-                nulls = column.nullable_uint32_nulls
-                unless values.size == batch.row_count && nulls.size == batch.row_count
-                  raise CorruptPartError.new("Compact JSON Nullable(UInt32) lane row count differs")
-                end
-                @json.field(column.path) do
-                  case nulls[row]
-                  when 0_u8 then @json.number(values[row])
-                  when 1_u8 then @json.null
-                  else           raise CorruptPartError.new("Compact JSON Nullable(UInt32) null map is malformed")
-                  end
-                end
-              else
-                column.with_cell_at(row) do |cell|
-                  @json.field(column.path) { write_cell(cell) }
-                end
-              end
+        @json_io.clear
+        fit_key_cache!(batch.column_count)
+        @json_io << '{'
+        wrote_field = false
+        batch.column_count.times do |index|
+          column = batch.column_at(index)
+          if column.nullable_uint32_lane_active?
+            values = column.nullable_uint32_values
+            nulls = column.nullable_uint32_nulls
+            unless values.size == batch.row_count && nulls.size == batch.row_count
+              raise CorruptPartError.new("Compact JSON Nullable(UInt32) lane row count differs")
+            end
+            append_field_name(index, column.path, wrote_field)
+            wrote_field = true
+            case nulls[row]
+            when 0_u8 then @json_io << values[row]
+            when 1_u8 then @json_io << "null"
+            else           raise CorruptPartError.new("Compact JSON Nullable(UInt32) null map is malformed")
+            end
+          else
+            column.with_cell_at(row) do |cell|
+              append_field_name(index, column.path, wrote_field)
+              wrote_field = true
+              write_cell(cell)
             end
           end
         end
+        @json_io << '}'
       rescue ex : Exception
         @json_io.clear
-        @json = JSON::Builder.new(@json_io)
+        @string_json = JSON::Builder.new(@json_io)
         raise ex
       end
 
@@ -64,18 +68,50 @@ module CrystalClick
       nil
     end
 
+    private def fit_key_cache!(column_count : Int) : Nil
+      while @encoded_keys.size > column_count
+        @encoded_keys.pop
+      end
+      while @encoded_keys.size < column_count
+        @encoded_keys << nil
+      end
+      nil
+    end
+
+    private def encode_key(path : String) : Tuple(String, String)
+      retained_path = String.new(path.to_slice)
+      io = IO::Memory.new
+      json = JSON::Builder.new(io)
+      json.document { json.string(retained_path) }
+      {retained_path, String.new(io.to_slice)}
+    end
+
+    private def append_field_name(index : Int, path : String, wrote_field : Bool) : Nil
+      @json_io << ',' if wrote_field
+      cached = @encoded_keys[index]
+      if cached.nil? || cached[0] != path
+        # Build the paired entry before assigning it so a failed encoding
+        # cannot leave a key without its matching path identity.
+        cached = encode_key(path)
+        @encoded_keys[index] = cached
+      end
+      @json_io.write(cached[1].to_slice)
+      @json_io << ':'
+      nil
+    end
+
     private def write_cell(cell : CompactJsonColumnarCell) : Nil
       if bytes = cell.borrowed_string_bytes?
-        @json.string { |escaped| escaped.write(bytes) }
+        write_json_string(bytes)
       else
         if value = cell.uint32_value?
-          @json.number(value)
+          @json_io << value
         elsif value = cell.int64_value?
-          @json.number(value)
+          @json_io << value
         else
           case bool_value = cell.bool_value?
           when Bool
-            @json.bool(bool_value)
+            @json_io << bool_value
           else
             write_binary_value(cell.materialize)
           end
@@ -85,25 +121,48 @@ module CrystalClick
     end
 
     private def write_binary_value(value : BinaryValue) : Nil
-      return @json.null if value.is_null?
+      if value.is_null?
+        @json_io << "null"
+        return nil
+      end
 
       case value.type.tag
       when BinaryDataType::TAG_UINT32
-        @json.number(uint32_value(value))
+        @json_io << uint32_value(value)
       when BinaryDataType::TAG_UINT64
-        @json.number(value.as_uint64)
+        @json_io << value.as_uint64
       when BinaryDataType::TAG_INT64
-        @json.number(value.as_int64)
+        @json_io << value.as_int64
       when BinaryDataType::TAG_STRING
-        @json.string(value.as_string)
+        write_json_string(value.as_string.to_slice)
       when BinaryDataType::TAG_BOOL
-        @json.bool(value.as_bool)
+        @json_io << value.as_bool
       when BinaryDataType::TAG_NULLABLE, BinaryDataType::TAG_DYNAMIC
         write_binary_value(value.child_at(0))
       else
         raise UnsupportedFormatError.new("Compact JSON row writer cannot serialize leaf #{value.type.name}")
       end
       nil
+    end
+
+    private def write_json_string(bytes : Bytes) : Nil
+      if string_needs_escape?(bytes)
+        @string_json.document do
+          @string_json.string { |escaped| escaped.write(bytes) }
+        end
+      else
+        @json_io << '"'
+        @json_io.write(bytes)
+        @json_io << '"'
+      end
+      nil
+    end
+
+    private def string_needs_escape?(bytes : Bytes) : Bool
+      bytes.each do |byte|
+        return true if byte < 0x20_u8 || byte > 0x7e_u8 || byte == 0x22_u8 || byte == 0x5c_u8
+      end
+      false
     end
 
     private def uint32_value(value : BinaryValue) : UInt32

@@ -3512,8 +3512,9 @@ The release probe SHA-256 is
 On November 29, 2026, the public channel available in `clickhousectl` was
 26.11.5.8-stable (`fad9c4f`). The 26.12 reference was the public master
 build 26.12.1.932-testing (`617bfef`). Both ran as native macOS ARM64
-servers. Run the fixture generator's `--shared-overflow` recipe using
-26.11.5.8 as the producer. This reproduced all 13 files of the original
+servers. In a scratch copy of the fixture generator, admit 26.11.5.8 in
+the version check. Run its `--shared-overflow` recipe with 26.11.5.8 as
+the producer. This reproduced all 13 files of the original
 8,192-row part byte for byte. Attach a copy of that part to 26.12 under the
 same table DDL. The 26.12 server added attach metadata and kept the original
 files byte-identical. A fresh INSERT on 26.12 produced different data bytes.
@@ -3624,3 +3625,67 @@ exclude the explicit interposed collection.
 | `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
 | Baseline Crystal executable | `79d7c06cb8abeac37ca174629849eeaa39f334c7e8dea64d6b73ca1b37c6a69b` |
 | Direct Crystal executable | `658079abe12d3a70f85adabb7a4a2076ad11525e044d171f98e4648ae0aede6c` |
+
+### Cached field names in the RowBinary writer
+
+The reusable writer caches an escaped name for each column it emits. It
+checks the current path at that position before reusing the name. It
+writes printable ASCII String payloads directly from slices and uses
+Crystal's JSON escaping for other bytes. RowBinary output starts after
+the full JSON row has been encoded and validated.
+
+Build `benchmarks/compact_json_filter_scan_probe.cr` at `d6dc561` and
+with the writer change using Crystal 1.22.3, Boehm 8.2.12, and
+`--release -Dpreview_mt -Dexecution_context -Dcompact_json_scan_copy_workspace`.
+Use the same overflow part, `spread` predicate, checksummed lazy masked
+Copy route, and buffered server export described above. The comparison
+ran two blocks at each worker count with two warmups and all 24 orders of
+the four arms per block. Reverse worker-count order in the second block.
+The one-minute load was 0.78 at the four block boundaries.
+
+All 416 outputs, including warmups, matched the 482,839-byte RowBinary
+oracle. Every Crystal result matched the source offsets. The two ClickHouse
+builds each read four positive marks over 12 LZ4 blocks and accounted for
+all 8,192 source rows. Source file hashes matched before and after, and
+both servers passed `CHECK TABLE`. Both Crystal builds also matched the
+1,922,070-byte full oracle with `all` in a one-worker smoke run.
+
+The writer, columnar reader, part plan, and direct SharedData specs
+passed 58 examples in release mode with execution contexts and the
+Copy workspace enabled. The writer spec exercises key changes at the
+same column count, all byte values, sparse cells, and fail-before-output
+recovery after an invalid null map.
+
+| Scan and RowBinary | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `d6dc561` | 7.178 / 8.081 | 5.692 / 6.537 |
+| Crystal with cached names | 6.616 / 7.565 | 5.415 / 6.127 |
+| ClickHouse 26.11.5.8, SQL and RowBinary | 6.536 / 6.980 | 6.221 / 6.606 |
+| ClickHouse 26.12.1.932, SQL and RowBinary | 6.330 / 6.702 | 6.019 / 6.402 |
+
+| Crystal interval | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Baseline read | 5.489 / 6.628 | 4.079 / 4.781 |
+| Cached-name build read | 5.559 / 6.464 | 4.339 / 5.105 |
+| Baseline serialization | 1.693 / 1.876 | 1.728 / 1.879 |
+| Cached-name serialization | 1.101 / 1.237 | 1.068 / 1.190 |
+
+Serialization p50 fell 35.0% at one worker and 38.2% at four. Combined
+p50/p95 fell 7.8%/6.4% and 4.9%/6.3%, respectively. Read allocations were
+about 6.29 MiB per scan for both builds. The read-only median increased
+by 0.070 ms at one worker and 0.260 ms at four in this campaign.
+Serialization was faster in every matched trial. The per-trial combined
+time differences reached +0.793 and +0.657 ms at p95, respectively.
+
+Crystal's combined time was 1.2%/8.4% above 26.11 and 4.5%/12.9% above
+26.12 at one worker. At four workers it was 13.0%/7.3% below 26.11 and
+10.0%/4.3% below 26.12. The p50 direction held in both blocks. The
+measurements cover the lazy JSON scan with buffered RowBinary and the
+server SQL pipeline. Refresh them after changes to the fixture, escaping,
+checks, worker scheduling, collector, or timer boundaries.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Full JSON RowBinary | `3495978197741a4e241a2201bd92030afbb7590588bccb2ab3da107b1059d62b` |
+| Baseline Crystal executable | `b1bb39387dcc3eaa08c43738a95741291605926984d05e85b9d511506281600f` |
+| Cached-name Crystal executable | `370c01591bd52dc99a2e70c4f8c6c1e2a9c0517a7722e65e224e155bd97a6825` |

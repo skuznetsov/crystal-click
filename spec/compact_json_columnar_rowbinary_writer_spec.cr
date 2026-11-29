@@ -66,6 +66,64 @@ private def cjrwb_reference_frame(id : UInt64, json : Bytes) : Bytes
   io.to_slice
 end
 
+private def cjrwb_rekeyed_batch(path : String, payload : Bytes) : CrystalClick::CompactJsonColumnarBatch
+  string_type = CrystalClick::BinaryDataType.primitive("String")
+  int64_type = CrystalClick::BinaryDataType.primitive("Int64")
+  nullable_string = CrystalClick::BinaryDataType.nullable(string_type)
+  dynamic_type = CrystalClick::BinaryDataType.dynamic(max_types: 1)
+  fallback_types = {
+    path       => string_type,
+    "count"    => int64_type,
+    "dynamic"  => dynamic_type,
+    "nullable" => nullable_string,
+    "owned"    => string_type,
+  } of String => CrystalClick::BinaryDataType
+  batch = CrystalClick::CompactJsonColumnarBatch.from_layout(
+    [path, "count", "dynamic", "nullable", "owned"],
+    [] of String,
+    fallback_types,
+    1,
+    5_u64,
+  )
+  batch.begin_mark!(0, "rekeyed", "/rekeyed", 0, 0_u64, 0_u64, 0_u64, 1_u64)
+  batch.append_value!(path, 0, CrystalClick::BinaryValue.string(string_type, payload))
+  batch.append_value!("count", 0, CrystalClick::BinaryValue.int64(-42_i64))
+  batch.append_value!(
+    "dynamic",
+    0,
+    CrystalClick::BinaryValue.dynamic(dynamic_type, CrystalClick::BinaryValue.string("dynamic\"child\n")),
+  )
+  batch.append_value!("nullable", 0, CrystalClick::BinaryValue.null(nullable_string))
+  batch.append_value!("owned", 0, CrystalClick::BinaryValue.string("owned \"value\"\n"))
+  batch
+end
+
+private def cjrwb_rekeyed_json(batch : CrystalClick::CompactJsonColumnarBatch, payload : Bytes) : Bytes
+  io = IO::Memory.new
+  JSON.build(io) do |json|
+    json.object do
+      batch.column_count.times do |index|
+        path = batch.column_at(index).path
+        json.field(path) do
+          case path
+          when "count"
+            json.number(-42_i64)
+          when "dynamic"
+            json.string("dynamic\"child\n")
+          when "nullable"
+            json.null
+          when "owned"
+            json.string("owned \"value\"\n")
+          else
+            json.string { |escaped| escaped.write(payload) }
+          end
+        end
+      end
+    end
+  end
+  io.to_slice
+end
+
 describe CrystalClick::CompactJsonColumnarRowBinaryWriter do
   it "keeps typed UInt32 cells inline and snapshots them independently" do
     uint32 = CrystalClick::BinaryDataType.primitive("UInt32")
@@ -168,5 +226,23 @@ describe CrystalClick::CompactJsonColumnarRowBinaryWriter do
     writer.write_row(failed_output, 10_u64, batch, 0)
     expected_after_recovery = cjrwb_reference_frame(10_u64, cjrwb_reference_json(payload, true))
     failed_output.to_slice.should eq(expected_after_recovery)
+  end
+
+  it "refreshes paired escaped keys across same-width layouts and preserves owned scalar fallbacks" do
+    first_payload = Bytes[0x70_u8, 0x6c_u8, 0x61_u8, 0x69_u8, 0x6e_u8]
+    second_payload = Bytes[0x80_u8, 0xff_u8, 0x22_u8]
+    first = cjrwb_rekeyed_batch("alpha", first_payload)
+    second = cjrwb_rekeyed_batch("zeta\"key", second_payload)
+    first.column_count.should eq(second.column_count)
+
+    writer = CrystalClick::CompactJsonColumnarRowBinaryWriter.new
+    actual = IO::Memory.new
+    writer.write_row(actual, 31_u64, first, 0)
+    writer.write_row(actual, 32_u64, second, 0)
+
+    expected = IO::Memory.new
+    expected.write(cjrwb_reference_frame(31_u64, cjrwb_rekeyed_json(first, first_payload)))
+    expected.write(cjrwb_reference_frame(32_u64, cjrwb_rekeyed_json(second, second_payload)))
+    actual.to_slice.should eq(expected.to_slice)
   end
 end
