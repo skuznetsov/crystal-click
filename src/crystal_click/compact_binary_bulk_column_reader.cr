@@ -638,10 +638,9 @@ module CrystalClick
       slots = @physical_stream_names.size.to_u64
       shards = checked_multiply(marks, slots)
 
-      # read_ranges, Compact shard construction, granule/window detachment,
-      # and the normalizer's detached cursor all have owned byte snapshots.
-      # Four full payload copies bounds the peak construction/consumption chain
-      # without claiming allocator RSS.
+      # Keep this conservative across retained-window and detached-normalizer
+      # paths. Four full payload copies bound the peak construction/consumption
+      # chain, including transient allocator overlap, without claiming RSS.
       bytes = checked_multiply(@logical_read_bytes, 4_u64)
 
       shard_owner = checked_add(

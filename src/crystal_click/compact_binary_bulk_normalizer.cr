@@ -117,7 +117,7 @@ module CrystalClick
         0_u64,
         0_u64,
       )
-      granules = window.granules
+      granules = window.granules_for_authenticated_reader
       offsets_per_role = mark_count.to_u64 + 1_u64
       grid_records = multiply_checked(roles.size.to_u64, offsets_per_role)
       budget.preflight_children(grid_records)
@@ -165,7 +165,8 @@ module CrystalClick
           raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
         end
         rows_per_mark << granule.row_count
-        cursor = CompactBinaryBulkGranuleCursor.new(window.mode, granule.shards, expected_events)
+        shards = granule.shards_for_authenticated_reader
+        cursor = CompactBinaryBulkGranuleCursor.new(window.mode, shards, expected_events)
         observe_workspace(
           operation_observer,
           physical_workspace_bytes,

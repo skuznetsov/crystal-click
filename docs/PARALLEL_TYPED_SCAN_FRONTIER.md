@@ -2872,6 +2872,112 @@ to 1,105,984 bytes with four. Boehm remained active throughout both runs.
 Refresh these timings after changing the fixture, timer boundaries,
 allocator, mapping or worker lifetime, or checksum and header validation.
 
+#### Transferring Compact physical window buffers
+
+The checked contiguous-window reader can transfer its fresh range buffers,
+shard roster, and granule roster into one window owner. These allocations
+have no caller aliases. Public constructors and snapshot accessors detach
+mutable inputs and outputs. The reader accounts for transport work and checks
+the current frame geometry and selected frame checksums before returning the
+window. LowCardinality normalization validates the complete grid. The
+ordinary normalizer reads shallow copies of the protected granule and
+shard rosters. The cursor still takes its own payload snapshot and the
+normalized lanes own their output bytes. The materialization allowance
+continues to apply the conservative four-copy estimate.
+
+On the native `id, lc` fixture, the prediction is lower Boehm allocation
+during the retained scan at both worker counts. An MRK3 and MRK4 check must
+detect construction-time shard clones and verify that changing a public
+snapshot cannot change the retained window. The checksum and ordered
+RowBinary probes from the retained mapping comparison also apply. Reverting
+the change restores eager detachment during assembly and normalization.
+
+The [window regression](../spec/compact_physical_context_w259_spec.cr)
+counted two shard clones for the single-slot MRK3 test and four for the
+two-slot MRK4 test on `2a230ca`. Both counts reached zero after the transfer.
+The test changes a returned byte snapshot, clears a returned granule roster,
+and clears a public constructor's input roster. The corresponding windows
+still return the original bytes. The focused physical context, capture,
+typed reader, LowCardinality scan, compressed block, and mmap suites passed
+89 examples with execution contexts. With the final normalizer change, the
+typed adversary, Dynamic, and recursive-capture suites passed another 23
+examples. The physical-window and LowCardinality suites passed 17 examples
+with `-Dwithout_mt`.
+
+Both comparisons used the reconstructed pinned Compact MRK4 part for
+the Crystal releases and ClickHouse 26.11.1.2919. All 11 file hashes
+matched the original manifest. Each Crystal process opened one retained reader
+and mapping session. The timer covered dictionary preparation, the typed
+scan, and RowBinary encoding into a reusable buffer. The ClickHouse buffered
+HTTP `elapsed_ns` covered server SQL execution and RowBinary encoding with
+`checksum_on_read=1`.
+Reader admission, transfer, and byte equality checks were outside the timers.
+
+The first comparison isolated the transfer during window assembly. The two
+interleaves used seeds `2026112901` and `2026112902`, 20 warmups,
+and 200 timed scans per lane per seed. The table pools 400 timed samples
+per lane with nearest-rank percentiles. Both Crystal release builds used
+Crystal 1.22.3 with `-Dpreview_mt -Dexecution_context --no-debug` and Boehm
+8.2.12. The Apple M2 Max ran macOS 26.7.3. The one-minute host load was
+2.62 before the run and 2.57 after timing and the thread probes. All 2,648
+timed, warmup, and Crystal first-scan outputs matched the 557,056-byte
+RowBinary oracle. Each Crystal result delivered 16 ordered batches of
+2,048 rows. Ten separate ClickHouse queries at each worker count observed
+one or four threads with positive row counts and a sum of 32,768 rows.
+
+| Configuration | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `2a230ca`, retained mapping session | 1.091 / 1.191 | 0.896 / 1.022 |
+| Crystal window transfer only, retained mapping session | 1.134 / 1.429 | 0.813 / 0.994 |
+| ClickHouse 26.11.1.2919, SQL and RowBinary | 2.209 / 2.494 | 1.837 / 2.057 |
+
+Median Boehm allocation fell from 1,291,072 to 1,150,432 bytes per scan
+with one worker and from 1,107,280 to 967,280 bytes with four. Four workers
+lowered the candidate's p50/p95 by 28.3%/30.5% relative to one worker.
+Relative to the baseline, one-worker p50/p95 rose 3.9%/19.9% and
+four-worker p50/p95 fell 9.2%/2.7%. Both seeds showed these directions.
+The candidate took 0.51×/0.57× of ClickHouse server p50/p95 with one
+worker and 0.44×/0.48× with four under the stated timer boundaries.
+
+In a separate one-worker diagnostic, both releases also read
+`GC.prof_stats.gc_no` outside the timer. Two randomized interleaves used
+fresh processes, opposite startup orders, 20 warmups, and 250 timed scans
+per lane per seed. Each of the 1,080 outputs passed the ordered batch and
+RowBinary checks. The candidate collected twice on 206 of 500 timed scans.
+All 25 samples in its slowest 5% collected twice. The baseline collected
+once on 493 scans and zero times on seven. With exactly one collection,
+baseline and candidate p95 were 1.162 and 1.157 ms. The candidate's
+two-collection group had a p95 of 1.437 ms. The probe associates the tail
+with the changed collection cadence in this process layout.
+
+The final build also used the shallow rosters in the normalizer. Each
+lane reran both seeds with the same warmup, timing, and byte-check
+procedure. The one-minute load was 2.31 before the run and 2.52 after.
+All 2,648 outputs matched the oracle, and the 20 separate ClickHouse
+thread probes again observed the requested reader counts and 32,768
+total rows. `CHECK TABLE` passed and all 11 part hashes still matched.
+
+| Configuration | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `2a230ca`, retained mapping session | 1.114 / 1.243 | 0.934 / 1.069 |
+| Crystal window transfer and shallow rosters | 1.089 / 1.232 | 0.759 / 1.014 |
+| ClickHouse 26.11.1.2919, SQL and RowBinary | 2.232 / 3.177 | 1.858 / 2.622 |
+
+Median Boehm allocation fell from 1,290,848 to 1,053,952 bytes per scan
+with one worker and from 1,108,128 to 870,544 bytes with four. Relative
+to the concurrent baseline, one-worker p50 fell 2.3% and p95 stayed
+within 1% when pooled. The two seeds changed one-worker p95 by -2.5%
+and +0.1%. Four-worker p50 fell 18.7% pooled and 17.0% and 25.6% by seed.
+Four-worker p95 fell 5.2% pooled and 4.4% and 4.5% by seed. The final
+build's one-to-four-worker speedup was 1.43× at p50 and 1.22× at p95.
+
+The Crystal p50 took 0.49× and 0.41× of the ClickHouse server p50 with
+one and four workers, respectively. Server p95 varied across seeds from
+2.521 to 3.914 ms with one worker and from 2.226 to 4.625 ms with four.
+These comparisons cover the scan and the server SQL path under the
+timer scopes above. Refresh after changing the fixture, timer
+boundaries, collector, roster or cursor ownership, or source verification.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

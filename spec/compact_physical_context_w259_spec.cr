@@ -1,6 +1,20 @@
 require "./spec_helper"
 require "../scripts/support/compact_physical_context_w259_fixture"
 
+module CrystalClick
+  class CompactPartPhysicalShard
+    class_property window_clone_probe_enabled = false
+    class_property window_clone_probe_calls = 0
+
+    def detached_copy : CompactPartPhysicalShard
+      if CompactPartPhysicalShard.window_clone_probe_enabled
+        CompactPartPhysicalShard.window_clone_probe_calls += 1
+      end
+      previous_def
+    end
+  end
+end
+
 private def cpw259_with_valid_part(mode : CrystalClick::CompactMarkFormat, &)
   root = File.tempname("crystal-click-w259-physical")
   part = File.join(root, "part")
@@ -103,6 +117,40 @@ describe "Compact physical mark-grid windows (W259)" do
       roster_snapshot.clear
       context.physical_roster.size.should eq(4)
     end
+  end
+
+  it "transfers fresh read ranges into MRK3 and MRK4 windows without shard clones" do
+    observed_clone_counts = [] of Int32
+    [CrystalClick::CompactMarkFormat::Mrk3, CrystalClick::CompactMarkFormat::Mrk4].each do |mode|
+      cpw259_with_valid_part(mode) do |part|
+        context = CrystalClick::CompactPartPhysicalContext.open(part)
+        CrystalClick::CompactPartPhysicalShard.window_clone_probe_calls = 0
+        CrystalClick::CompactPartPhysicalShard.window_clone_probe_enabled = true
+        begin
+          window = context.read_window("alpha", 0, 1)
+        ensure
+          CrystalClick::CompactPartPhysicalShard.window_clone_probe_enabled = false
+        end
+
+        observed_clone_counts << CrystalClick::CompactPartPhysicalShard.window_clone_probe_calls
+        window.mark_count.should eq(1)
+        expected = CompactPhysicalContextW259Fixture.shards(mode)[0][0]
+        snapshot = window.shard_bytes_at(0, 0)
+        snapshot[0] = snapshot[0] ^ 0xff_u8
+        window.shard_bytes_at(0, 0).should eq(expected)
+
+        public_granules = window.granules
+        public_granules.clear
+        window.mark_count.should eq(1)
+        window.shard_bytes_at(0, 0).should eq(expected)
+
+        constructor_input = window.granules
+        public_window = CrystalClick::CompactPartPhysicalWindow.new(mode, "alpha", 0, 0_u64, constructor_input)
+        constructor_input.clear
+        public_window.shard_bytes_at(0, 0).should eq(expected)
+      end
+    end
+    observed_clone_counts.should eq([0, 0])
   end
 end
 

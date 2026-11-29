@@ -75,6 +75,15 @@
   ms versus 1.270/1.379 ms on `cab56f0` and 1.049/1.197 ms for ClickHouse
   26.11.1.2919 server SQL and RowBinary. See the
   [mapping lifetime and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#retaining-compact-lowcardinality-data-mappings).
+- Compact physical windows take ownership of fresh checked range buffers.
+  Ordinary normalization reads the protected rosters and copies payloads into
+  its own cursor. Public snapshots still detach. On the same native
+  LowCardinality part, the combined change removed about 232 KiB of median
+  Boehm allocation per scan and lowered four-worker p50/p95 by 18.7%/5.2%.
+  Window transfer alone raised one-worker p95 by 19.9% and shifted the
+  observed collection cadence. Refresh the
+  [copy and tail comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#transferring-compact-physical-window-buffers)
+  when window ownership, the cursor, or the collector changes.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

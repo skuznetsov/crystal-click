@@ -10,19 +10,49 @@ module CrystalClick
     @granules : Array(CompactPartPhysicalGranule)
 
     def initialize(
+      mode : CompactMarkFormat,
+      column : String,
+      first_mark : Int32,
+      row_offset : UInt64,
+      granules : Array(CompactPartPhysicalGranule),
+    )
+      initialize(mode, column, first_mark, row_offset, granules, false)
+    end
+
+    private def initialize(
       @mode : CompactMarkFormat,
       column : String,
       @first_mark : Int32,
       @row_offset : UInt64,
       granules : Array(CompactPartPhysicalGranule),
+      take_ownership : Bool,
     )
       raise ArgumentError.new("first mark must be nonnegative") if @first_mark < 0
       @column = String.new(column.to_slice)
-      @granules = granules.map(&.detached_copy)
+      @granules = take_ownership ? granules : granules.map(&.detached_copy)
+    end
+
+    # Takes ownership of the private roster assembled by a checked
+    # contiguous-window read.
+    protected def self.from_owned_granules(
+      mode : CompactMarkFormat,
+      column : String,
+      first_mark : Int32,
+      row_offset : UInt64,
+      granules : Array(CompactPartPhysicalGranule),
+    ) : CompactPartPhysicalWindow
+      new(mode, column, first_mark, row_offset, granules, true)
     end
 
     def granules : Array(CompactPartPhysicalGranule)
       @granules.map(&.detached_copy)
+    end
+
+    # Internal readers may borrow the retained granule owners while they keep
+    # this window alive. The roster itself is detached; public snapshots above
+    # continue to copy every shard payload.
+    protected def granules_for_authenticated_reader : Array(CompactPartPhysicalGranule)
+      @granules.dup
     end
 
     # Nonallocating descriptor count for workspace preflight before asking for

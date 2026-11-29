@@ -761,7 +761,7 @@ module CrystalClick
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
           start, finish = ranges[shard_index]
-          shards << CompactPartPhysicalShard.new(
+          shards << CompactPartPhysicalShard.from_owned_bytes(
             slot.index,
             slot.stream_name,
             start,
@@ -770,14 +770,19 @@ module CrystalClick
           )
           shard_index += 1
         end
-        granules << CompactPartPhysicalGranule.new(mark.to_i32, row_offset, row_count, shards)
+        granules << CompactPartPhysicalGranule.from_owned_shards(
+          mark.to_i32,
+          row_offset,
+          row_count,
+          shards,
+        )
         if row_count > UInt64::MAX - row_offset
           raise CorruptPartError.new("Compact window row offset overflows")
         end
         row_offset += row_count
       end
 
-      CompactPartPhysicalWindow.new(
+      CompactPartPhysicalWindow.from_owned_granules(
         @mode,
         column_name,
         first_mark.to_i32,
