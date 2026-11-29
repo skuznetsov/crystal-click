@@ -3898,3 +3898,79 @@ the exact typed carrier, part, and timing boundaries above.
 | Crystal borrowed-lane executable | `c41b8cc903facc15f5907543a281a2ab7da4d623b77a6534568bfd71c0c7f04f` |
 | `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
 | First and confirmation raw samples | `b416d44192570735f2afb6a9566cc44f19596716e5ab626acfc04a35f63bc6b1`, `facdd0f649ae5771fc1dc0c14b41cbc40ee6357b6298bf38caee3e0bbde7d65a` |
+
+### Coalesced MRK4 event windows
+
+The exact single-mark `Array(Tuple(a UInt64, b String))` reader with separate
+String sizes reuses the frame descriptors from the admitted mark grid. It
+validates the current frame headers and checks the checksum of each touched
+frame before decoding. The four adjacent logical ranges share one detached
+buffer with read-only slices for the original slot intervals. A full LZ4 or
+ZSTD frame can decode into that buffer. Partial frames still use the existing
+decoder workspace. The range record count and the file, decoded, and result
+byte charges follow the original per-slot read.
+
+On 2026-11-29, the Apple M2 Max ran the [public typed `id, events` recipe](#public-typed-scan-of-id-events)
+with ClickHouse 26.12.1.1020-testing (`450ffd28b5fce949f32b216bcecef6dfa63f4bd8`),
+Crystal 1.22.3, LLVM 23.1.5, and Boehm 8.2.12. The same live Compact part
+supplied all arms. It contains 8,192 rows, 19,115 tuples, four positive
+2,048-row marks, and 40 LZ4 frames. The first three `events` slots in each
+mark jointly fill one frame. Their combined 371,376 decoded bytes across
+the four marks can go directly to the result buffer.
+
+Crystal timed serial `scan_typed(batch_rows: 2048)` plus buffered RowBinary
+in a Release build with `--no-debug -Dpreview_mt -Dexecution_context`.
+Admission, output-buffer allocation, explicit GC, and byte comparison ran
+outside the timer. ClickHouse timed `elapsed_ns` for the ordered SQL query
+plus buffered RowBinary. Both paths verified compressed checksums. Separate
+logged queries confirmed the four selected marks and reader row counts of
+`[8192]` and `[2048, 2048, 2048, 2048]`.
+
+The index-only ablation used seeds `6121` and `9811`, with 20 warmups and
+200 timed samples per arm and seed. Its median Boehm allocation fell
+10,128 bytes per scan. Pooled p50 increased 0.17% and p95 decreased
+0.15%. Both timing changes had opposite signs across the two seeds.
+
+The two five-arm campaigns used seeds `7331` and `9653`, then fresh
+processes with `3149` and `8527`. Each randomized interleave used 20
+warmups and 200 timed samples per arm and seed. All 6,160 outputs across
+the three campaigns matched the 436,913-byte oracle. `CHECK TABLE` passed
+before and after, and the 13 active part file hashes stayed identical.
+
+| Scan plus RowBinary | Readers | First p50 / p95, ms | Repeat p50 / p95, ms | Repeat median Boehm bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal `6a6ebc6` | 1 | 1.681 / 1.834 | 1.358 / 1.466 | 2,478,752 |
+| Crystal with reused index | 1 | 1.684 / 1.881 | 1.387 / 1.803 | 2,471,352 |
+| Crystal with coalesced windows | 1 | 1.325 / 1.456 | 1.340 / 1.450 | 2,101,088 |
+| ClickHouse 26.12.1.1020-testing | 1 | 1.579 / 1.902 | 1.642 / 1.929 | |
+| ClickHouse 26.12.1.1020-testing | 4 | 1.203 / 1.569 | 1.295 / 1.615 | |
+
+Coalescing reduced median allocation by 377,664 bytes (15.2%) in the
+repeat. In the first campaign each timed baseline and index-only scan
+observed one collection and each coalesced scan observed zero. The
+coalesced baseline-relative p50/p95 fell 21.2%/20.6% in that campaign.
+In the repeat, the baseline and coalesced builds observed zero collections
+in all timed scans and the index-only build observed 126 across 400 scans.
+The baseline-relative p50/p95 fell 1.3%/1.1% in the repeat, with the same
+direction in both seeds. The allocation reduction reproduced across both
+campaigns and the latency improvement varied with the observed GC state.
+
+In the repeat, coalesced Crystal took 0.82x/0.75x the one-reader ClickHouse
+p50/p95 and 1.03x/0.90x the four-reader p50/p95. These are buffered output
+times for the exact selection and timer boundaries above.
+
+The Release verification passed 32 focused typed specs and 28 separate
+decoder, physical-window, and adversary specs. The checks cover shared
+backing, empty read-only payloads, equal transport charges on success and
+budget exhaustion, changed frame geometry, and late checksum rejection.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable | `14c1e4b10131f320c5e6b7412172b204d884a65f871ef52baec587dbbae5dffd` |
+| Crystal baseline executable | `acd6cbc294dafc0a2b6e4324f6ead8cc469d23a07656706926803b52058cbf26` |
+| Crystal index-only executable | `ad5e268a20a2e2a9259c9a3332f619676d9268332b12a303f8ae5a40d546e1c6` |
+| Crystal coalesced executable | `6128af7d16cd1a8f6d8543070c44ba15a90056bf27589f82eb64293b137d475d` |
+| Compact `data.bin` | `542ce512d5502980106790f1ac071429a352c9a7a0ed1e0c2053b7ca0fe6818b` |
+| Compact `data.mrk4` | `8c7f99179767ff653262c9fadb81865304d56b1778a6cdb70211327ce67ff046` |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Index-only, first, and repeat raw samples | `df73cded599a6504561fdd93eaf700930eb821fe229a9cf83a33392e2c82c07a`, `1346a60c02f2494b525dda2ba9351b732b8e2663d90aea52673d0c0e92f5007c`, `15063e5faaf29cea507a7e54561cd00ab81797cf59c96438a7007bdda843d356` |

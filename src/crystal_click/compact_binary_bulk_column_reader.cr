@@ -667,6 +667,8 @@ module CrystalClick
                    operation_budget,
                    retained_mapping,
                  )
+               elsif borrow_authenticated_single_mark_events
+                 @context.read_authenticated_single_mark_event_window(@column_name, first_mark)
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end

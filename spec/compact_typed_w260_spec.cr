@@ -96,6 +96,14 @@ module CrystalClick
       end
       addresses
     end
+
+    def self.event_lanes(window : CompactPartPhysicalWindow) : Array(Tuple(CompactPartPhysicalShard, Bytes))
+      granules = window.granules_for_authenticated_reader
+      raise CorruptPartError.new("test window must contain one granule") unless granules.size == 1
+      granules[0].shards_for_authenticated_reader.map do |shard|
+        {shard, shard.bytes_for_authenticated_reader}
+      end
+    end
   end
 end
 
@@ -219,6 +227,7 @@ private def w260_write_array_tuple_part(
   rows : Array(Array(Tuple(UInt64, Bytes))),
   rows_per_mark : Int32 = 2,
   profile : CrystalClick::BinaryBulkProfile = CrystalClick::BinaryBulkProfile.single_stream,
+  frame_bytes : Int = 17,
 ) : String
   type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
   tuple_type = type.child_at(0)
@@ -244,10 +253,47 @@ private def w260_write_array_tuple_part(
     keys.to_unsafe.to_slice(keys.size),
     [column] of CrystalClick::CompactPartColumn,
     rows_per_mark: rows_per_mark,
-    frame_bytes: 17,
+    frame_bytes: frame_bytes,
     mark_format: mark_format,
     profile: profile,
   )
+end
+
+private def w260_frame_geometry(
+  part_path : String,
+) : Array(Tuple(Int64, Int64, Int64, Int64, UInt8))
+  CrystalClick::CompactPartPhysicalContext.open(part_path).frame_index.frames.map do |frame|
+    {
+      frame.compressed_offset,
+      frame.end_offset,
+      frame.logical_start,
+      frame.logical_end,
+      frame.method,
+    }
+  end
+end
+
+private def w260_transport_budget_counters(
+  budget : CrystalClick::CompressedStreamBudget,
+) : Tuple(Int64, Int64, Int64, Int64)
+  {
+    budget.file_byte_count,
+    budget.record_count,
+    budget.decoded_byte_count,
+    budget.result_byte_count,
+  }
+end
+
+private def w260_transport_budget_delta(
+  before : Tuple(Int64, Int64, Int64, Int64),
+  after : Tuple(Int64, Int64, Int64, Int64),
+) : Tuple(Int64, Int64, Int64, Int64)
+  {
+    after[0] - before[0],
+    after[1] - before[1],
+    after[2] - before[2],
+    after[3] - before[3],
+  }
 end
 
 private def w260_normalize_authenticated_array_tuple_mark(
@@ -1563,6 +1609,174 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
       mutable_offsets[1] = 1_u64
       detached.bytes.to_a.should eq([0x11_u8, 0x22_u8])
       detached.offsets.should eq([0_u64, 2_u64])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "coalesces adjacent MRK4 event lanes into one read-only owner" do
+    root = File.tempname("crystal-click-w260-array-tuple-coalesced-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      rows = [[{42_u64, Bytes[0x00_u8, 0xff_u8]}]] of Array(Tuple(UInt64, Bytes))
+      w260_write_array_tuple_part(
+        part_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+
+      generic_streams, _rows_per_mark, _generic_addresses = w260_normalize_authenticated_array_tuple_mark(part_path)
+      generic_streams.roles.size.should eq(4)
+
+      generic_budget = CrystalClick::CompressedStreamBudget.read_default
+      generic_context = CrystalClick::CompactPartPhysicalContext.open(part_path, generic_budget)
+      generic_before = w260_transport_budget_counters(generic_budget)
+      generic_context.read_window("payload", 0, 1)
+      generic_after = w260_transport_budget_counters(generic_budget)
+      generic_delta = w260_transport_budget_delta(generic_before, generic_after)
+
+      event_budget = CrystalClick::CompressedStreamBudget.read_default
+      context = CrystalClick::CompactPartPhysicalContext.open(part_path, event_budget)
+      event_before = w260_transport_budget_counters(event_budget)
+      window = context.read_authenticated_single_mark_event_window("payload", 0)
+      event_after = w260_transport_budget_counters(event_budget)
+      event_delta = w260_transport_budget_delta(event_before, event_after)
+      event_delta.should eq(generic_delta)
+
+      lanes = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.event_lanes(window)
+      lanes.size.should eq(4)
+      ordered = lanes.sort_by { |shard, _bytes| shard.logical_start }
+      3.times do |index|
+        previous = ordered[index]
+        current = ordered[index + 1]
+        previous[0].logical_end.should eq(current[0].logical_start)
+        (previous[1].to_unsafe.address.to_u64 + previous[1].size.to_u64).should eq(current[1].to_unsafe.address.to_u64)
+      end
+
+      GC.collect
+      lanes = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.event_lanes(window)
+      lanes.sum { |_shard, bytes| bytes.size.to_u64 }.should eq(26_u64)
+      lanes.map { |_shard, bytes| bytes.read_only? }.should eq([true, true, true, true])
+      type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
+      profile = CrystalClick::BinaryBulkProfile.with_size_stream
+      physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+      generic_streams.roles.each do |role|
+        stream_name = physical.stream_name_for(role)
+        shard = lanes.find { |entry| entry[0].stream_name == stream_name } || raise "missing event lane #{stream_name}"
+        shard[1].to_a.should eq(generic_streams.stream(role).bytes.to_a)
+      end
+
+      frames = context.frame_index.frames.size.to_i64
+      frame_record_room = generic_delta[1] - frames
+      frame_record_room.should be > 0
+      tight_limit = event_before[1] + frame_record_room
+      tight_limits = CrystalClick::CompressedStreamLimits.new(max_records: tight_limit)
+      failed_generic_budget = CrystalClick::CompressedStreamBudget.new(tight_limits)
+      failed_generic_context = CrystalClick::CompactPartPhysicalContext.open(part_path, failed_generic_budget)
+      failed_generic_before = w260_transport_budget_counters(failed_generic_budget)
+      expect_raises(CrystalClick::CorruptPartError, /header-record limit exceeded/) do
+        failed_generic_context.read_window("payload", 0, 1)
+      end
+      failed_generic_after = w260_transport_budget_counters(failed_generic_budget)
+      failed_generic_delta = w260_transport_budget_delta(failed_generic_before, failed_generic_after)
+
+      failed_event_budget = CrystalClick::CompressedStreamBudget.new(tight_limits)
+      failed_event_context = CrystalClick::CompactPartPhysicalContext.open(part_path, failed_event_budget)
+      failed_event_before = w260_transport_budget_counters(failed_event_budget)
+      expect_raises(CrystalClick::CorruptPartError, /header-record limit exceeded/) do
+        failed_event_context.read_authenticated_single_mark_event_window("payload", 0)
+      end
+      failed_event_after = w260_transport_budget_counters(failed_event_budget)
+      failed_event_delta = w260_transport_budget_delta(failed_event_before, failed_event_after)
+      failed_event_delta.should eq(failed_generic_delta)
+      failed_event_delta[0].should eq(failed_generic_delta[0])
+      failed_event_delta[1].should eq(failed_generic_delta[1])
+      failed_event_delta[2].should eq(failed_generic_delta[2])
+      failed_event_delta[3].should eq(failed_generic_delta[3])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "preserves an empty adjacent MRK4 String payload slice" do
+    root = File.tempname("crystal-click-w260-array-tuple-coalesced-empty-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      rows = [[{42_u64, Bytes.empty}]] of Array(Tuple(UInt64, Bytes))
+      w260_write_array_tuple_part(
+        part_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+
+      context = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      window = context.read_authenticated_single_mark_event_window("payload", 0)
+      lanes = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.event_lanes(window)
+      lanes.size.should eq(4)
+      type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
+      profile = CrystalClick::BinaryBulkProfile.with_size_stream
+      physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+      payload_name = physical.stream_name_for("root.elements.field.1.data")
+      payload_lane = lanes.find { |entry| entry[0].stream_name == payload_name } || raise "missing String payload lane"
+      payload_lane[1].should be_empty
+      payload_lane[0].logical_start.should eq(payload_lane[0].logical_end)
+      GC.collect
+      payload = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.event_lanes(window)
+        .find { |entry| entry[0].stream_name == payload_name }.not_nil![1]
+      payload.should be_empty
+      payload.read_only?.should be_true
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "keeps the exact MRK4 size-stream reader bound to admitted frame geometry" do
+    root = File.tempname("crystal-click-w260-array-tuple-frame-index-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "original", "all_1_1_0")
+      alternate_path = File.join(root, "alternate", "all_1_1_0")
+      rows = [[{42_u64, Bytes[0x00_u8, 0xff_u8]}]] of Array(Tuple(UInt64, Bytes))
+      profile = CrystalClick::BinaryBulkProfile.with_size_stream
+      FileUtils.mkdir_p(File.dirname(part_path))
+      FileUtils.mkdir_p(File.dirname(alternate_path))
+      w260_write_array_tuple_part(
+        part_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: profile,
+      )
+      w260_write_array_tuple_part(
+        alternate_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: profile,
+        frame_bytes: 18,
+      )
+
+      original_data_path = File.join(part_path, "data.bin")
+      alternate_data = File.read(File.join(alternate_path, "data.bin")).to_slice.dup
+      original_data = File.read(original_data_path).to_slice.dup
+      alternate_data.size.should eq(original_data.size)
+      w260_frame_geometry(part_path).should_not eq(w260_frame_geometry(alternate_path))
+
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload"])
+      File.write(original_data_path, alternate_data)
+      CompactPhysicalContextW259Fixture.refresh_checksums(part_path)
+
+      callbacks = 0
+      expect_raises(CrystalClick::CorruptPartError, /frame geometry changed since Compact mark-grid admission/) do
+        table.scan_typed(batch_rows: 1) { |_batch| callbacks += 1 }
+      end
+      callbacks.should eq(0)
     ensure
       FileUtils.rm_rf(root)
     end

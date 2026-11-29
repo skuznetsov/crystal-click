@@ -665,6 +665,27 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Exact MRK4 Array(Tuple(UInt64, String)) reads bind their selected window
+    # to the frame geometry admitted with this mark grid. Payload checksums
+    # remain lazy and are still verified for every touched frame.
+    def read_authenticated_single_mark_event_window(
+      column_name : String,
+      mark_index : Int,
+    ) : CompactPartPhysicalWindow
+      unless @mode.mrk4?
+        raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
+      end
+      read_window_internal(
+        column_name,
+        mark_index,
+        1,
+        @budget,
+        @mark_index.frame_index,
+        coalesce_adjacent_event_ranges: true,
+      )
+    end
+
+    # :nodoc:
     # The exact root LowCardinality scan path owns one operation budget and
     # reuses the frame descriptors retained with this admitted mark grid.
     def read_low_cardinality_scan_window(
@@ -695,6 +716,7 @@ module CrystalClick
       budget : CompressedStreamBudget,
       expected_frame_index : CompressedFrameIndex?,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      coalesce_adjacent_event_ranges : Bool = false,
     ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
@@ -739,15 +761,35 @@ module CrystalClick
         end
       end
 
-      shard_bytes = CompressedMarkReader.read_ranges(
+      ranges_to_read = ranges
+      coalesced_range = nil.as({Int64, Int64}?)
+      if coalesce_adjacent_event_ranges
+        if range = coalesced_adjacent_event_range(ranges)
+          # read_ranges consumes one range record for the combined interval.
+          # Precharge the difference so the original four-lane budget remains.
+          budget.reserve_records(ranges.size.to_i64 - 1_i64)
+          ranges_to_read = [{range[0], range[1]}]
+          coalesced_range = range
+        end
+      end
+
+      read_payloads = CompressedMarkReader.read_ranges(
         @data_input.data_path,
         @data_input.data_size,
-        ranges,
+        ranges_to_read,
         budget,
         expected_frame_index: expected_frame_index,
         reuse_expected_frame_index: !expected_frame_index.nil?,
         retained_mapping: retained_mapping,
       )
+      shard_bytes = if range = coalesced_range
+                      unless read_payloads.size == 1
+                        raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
+                      end
+                      split_coalesced_event_payload(read_payloads[0], ranges, range[0])
+                    else
+                      read_payloads
+                    end
       unless shard_bytes.size == ranges.size
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")
       end
@@ -789,6 +831,50 @@ module CrystalClick
         row_offset_at(first_mark),
         granules
       )
+    end
+
+    private def coalesced_adjacent_event_range(
+      ranges : Array({Int64, Int64}),
+    ) : {Int64, Int64}?
+      return nil unless ranges.size == 4
+      ordered = ranges.sort_by { |range| {range[0], range[1]} }
+      combined_start = ordered[0][0]
+      combined_end = combined_start
+      ordered.each do |range|
+        unless range[0] == combined_end && range[1] >= range[0]
+          return nil
+        end
+        combined_end = range[1]
+      end
+      return nil if combined_end - combined_start > Int32::MAX.to_i64
+      {combined_start, combined_end}
+    end
+
+    private def split_coalesced_event_payload(
+      combined_payload : Bytes,
+      ranges : Array({Int64, Int64}),
+      combined_start : Int64,
+    ) : Array(Bytes)
+      shards = Array(Bytes).new(ranges.size)
+      ranges.each do |range|
+        start, finish = range
+        offset = start - combined_start
+        size = finish - start
+        if offset < 0 || size < 0 || offset > combined_payload.size.to_i64 ||
+           size > combined_payload.size.to_i64 - offset
+          raise CorruptPartError.new("Compact event lane exceeds its coalesced extent")
+        end
+        if combined_payload.empty?
+          shards << Bytes.new(0, read_only: true)
+        else
+          shards << Bytes.new(
+            combined_payload.to_unsafe + offset.to_i,
+            size.to_i,
+            read_only: true,
+          )
+        end
+      end
+      shards
     end
 
     # Reads complete mark windows for several selected columns through one
