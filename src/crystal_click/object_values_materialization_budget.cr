@@ -146,6 +146,51 @@ module CrystalClick
       admit_usage(usage, workspace_bytes)
     end
 
+    # Keep the recursive reader's admission limits when the Compact fast path
+    # builds typed rows directly. Charge descriptors per occurrence. Only
+    # present Nullable values retain a UInt64 child.
+    # :nodoc:
+    def charge_binary_array_nullable_uint64_mark(
+      type : BinaryDataType,
+      rows : UInt64,
+      elements : UInt64,
+      present : UInt64,
+      workspace_bytes : UInt64 = 0_u64,
+    ) : Nil
+      ensure_base_reserved!
+      unless type.tag == BinaryDataType::TAG_ARRAY && type.child_count == 1
+        raise BoundsError.new("BinaryValue array accounting requires Array(Nullable(UInt64))")
+      end
+      nullable = type.child_at(0)
+      unless nullable.tag == BinaryDataType::TAG_NULLABLE && nullable.child_count == 1 &&
+             nullable.child_at(0).tag == BinaryDataType::TAG_UINT64
+        raise BoundsError.new("BinaryValue array accounting requires Array(Nullable(UInt64))")
+      end
+      if present > elements || (rows == 0_u64 && elements > 0_u64)
+        raise BoundsError.new("BinaryValue array accounting has inconsistent counts")
+      end
+
+      child_slots = checked_add(elements, present)
+      usage = Usage.new(
+        bytes: checked_multiply(child_slots, sizeof(Pointer(BinaryValue)).to_u64),
+        cells: child_slots,
+        elements: child_slots,
+      )
+      if rows > 0_u64
+        owner = measure_value_node(type, 1, 0_u64, 0_u64, Usage.new)
+        usage = add_repeated_usage(usage, owner, rows)
+      end
+      if elements > 0_u64
+        owner = measure_value_node(nullable, 2, 0_u64, 0_u64, Usage.new)
+        usage = add_repeated_usage(usage, owner, elements)
+      end
+      if present > 0_u64
+        owner = measure_value_node(nullable.child_at(0), 3, 0_u64, sizeof(UInt64).to_u64, Usage.new)
+        usage = add_repeated_usage(usage, owner, present)
+      end
+      admit_usage(usage, workspace_bytes)
+    end
+
     # Charge the nominal BinaryValue descriptor with the same bounded visitor
     # used for descriptors retained under decoded values.
     def charge_binary_type(type : BinaryDataType, workspace_bytes : UInt64 = 0_u64) : Nil
@@ -284,19 +329,7 @@ module CrystalClick
 
     private def measure_value(value : BinaryValue, depth : Int32, usage : Usage) : Usage
       ensure_depth!(depth)
-      children = value.element_count.to_u64
-      payload_bytes = value.byte_size.to_u64
-      usage = usage.add(
-        bytes: checked_add(
-          instance_sizeof(BinaryValue).to_u64 + instance_sizeof(Array(BinaryValue)).to_u64,
-          checked_add(checked_multiply(children, sizeof(Pointer(BinaryValue)).to_u64), payload_bytes),
-        ),
-        string_bytes: value.type.tag == BinaryDataType::TAG_STRING ? payload_bytes : 0_u64,
-        cells: children,
-        nodes: 1_u64,
-        elements: children,
-      )
-      usage = measure_type(value.type, depth, usage)
+      usage = measure_value_node(value.type, depth, value.element_count.to_u64, value.byte_size.to_u64, usage)
 
       if value.type.tag == BinaryDataType::TAG_JSON
         row = value.json_row
@@ -312,6 +345,36 @@ module CrystalClick
         end
       end
       usage
+    end
+
+    private def measure_value_node(
+      type : BinaryDataType,
+      depth : Int32,
+      children : UInt64,
+      payload_bytes : UInt64,
+      usage : Usage,
+    ) : Usage
+      usage = usage.add(
+        bytes: checked_add(
+          instance_sizeof(BinaryValue).to_u64 + instance_sizeof(Array(BinaryValue)).to_u64,
+          checked_add(checked_multiply(children, sizeof(Pointer(BinaryValue)).to_u64), payload_bytes),
+        ),
+        string_bytes: type.tag == BinaryDataType::TAG_STRING ? payload_bytes : 0_u64,
+        cells: children,
+        nodes: 1_u64,
+        elements: children,
+      )
+      measure_type(type, depth, usage)
+    end
+
+    private def add_repeated_usage(usage : Usage, owner : Usage, count : UInt64) : Usage
+      usage.add(
+        bytes: checked_multiply(owner.bytes, count),
+        string_bytes: checked_multiply(owner.string_bytes, count),
+        cells: checked_multiply(owner.cells, count),
+        nodes: checked_multiply(owner.nodes, count),
+        elements: checked_multiply(owner.elements, count),
+      )
     end
 
     private def measure_type(type : BinaryDataType, depth : Int32, usage : Usage) : Usage

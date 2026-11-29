@@ -570,6 +570,51 @@ module CrystalClick
       decoded
     end
 
+    # This fast path is deliberately limited to a single ordinary MRK4 mark
+    # with the repository's default codec limits and internally owned codec
+    # budget. MRK3 and caller-supplied budgets keep the recursive decoder's
+    # established semantics.
+    def array_nullable_uint64_mark_direct? : Bool
+      @context.mode.mrk4? && @schema_declaration == "Array(Nullable(UInt64))" &&
+        @projection_aggregate_descriptor.nil? && @codec_budget.nil? &&
+        @limits.same?(BinaryBulkCodec::DEFAULT_LIMITS)
+    end
+
+    # Read one exact Array(Nullable(UInt64)) mark into its existing nested
+    # typed carrier, while retaining the legacy BinaryValue logical owner
+    # charge and separate adapter estimate for the table's later aggregate
+    # preflight.
+    def read_array_nullable_uint64_typed_mark(
+      mark_index : Int,
+      workspace_observer : Proc(UInt64, Nil),
+      legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+      typed_output_preflight : Proc(UInt64, Nil),
+    ) : CompactArrayNullableUInt64Mark
+      unless array_nullable_uint64_mark_direct?
+        raise UnsupportedFormatError.new("Compact direct reader requires an ordinary MRK4 Array(Nullable(UInt64)) mark")
+      end
+      validate_selection!(mark_index, 1)
+
+      codec_budget = BinaryCodecBudget.new(@limits)
+      normalized, rows, _ = read_normalized_window(
+        mark_index,
+        1,
+        codec_budget,
+        workspace_observer,
+      )
+      unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) normalized row count differs from its mark")
+      end
+      CompactArrayNullableUInt64Mark.materialize_typed(
+        @type,
+        normalized,
+        rows,
+        codec_budget,
+        legacy_owner_charge,
+        typed_output_preflight,
+      )
+    end
+
     # Read one exact Array(Tuple(a UInt64, b String)) mark into owned flat
     # offset, value, and payload buffers. The observer sees the physical
     # window, normalized lanes, and flat result before output allocation.

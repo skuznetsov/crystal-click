@@ -18,7 +18,7 @@ module CrystalClick
     private alias CompactColumnReader = CompactBinaryBulkColumnReader | CompactDynamicBulkColumnReader
     private alias SelectedReader = {String, String, BinaryDataType, CompactColumnReader}
     private alias SelectedCarrier = CompactJsonColumnMark
-    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64) | Array(Array(Tuple(UInt64, String)))
+    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64) | Array(Array(Tuple(UInt64, String))) | CompactArrayNullableUInt64Mark
     private alias MaterializedMark = {Array(CompactBinaryMarkCarrier), Array(SelectedCarrier), Array(Slice(UInt32)), UInt64}
     private EMPTY_JSON_UINT32_PATH_VALUES = [] of Slice(UInt32)
 
@@ -1463,15 +1463,49 @@ module CrystalClick
           nil
         end
 
-        decoded_marks = reader.read_marks(mark_index, 1, workspace_observer)
-        unless decoded_marks.size == 1 && decoded_marks[0].size.to_u64 == rows
-          raise CorruptPartError.new("Compact selected mark returned an invalid BinaryValue grid")
-        end
-        values = decoded_marks[0]
-        begin
-          charge.charge_binary_values(values, peak_extra_workspace)
-        rescue ex : BoundsError
-          raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+        carrier : CompactBinaryMarkCarrier
+        if entry[1] == "Array(Nullable(UInt64))" && @emit_part_path == @part_path &&
+           (binary_reader = reader.as?(CompactBinaryBulkColumnReader)) && binary_reader.array_nullable_uint64_mark_direct?
+          legacy_owner_charge = ->(elements : UInt64, present : UInt64) do
+            begin
+              charge.charge_binary_array_nullable_uint64_mark(
+                entry[2],
+                rows,
+                elements,
+                present,
+                peak_extra_workspace,
+              )
+            rescue ex : BoundsError
+              raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+            end
+            nil
+          end
+          typed_output_preflight = ->(output_bytes : UInt64) do
+            begin
+              charge.ensure_workspace(checked_add(peak_extra_workspace, output_bytes))
+            rescue ex : BoundsError
+              raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+            end
+            nil
+          end
+          carrier = binary_reader.read_array_nullable_uint64_typed_mark(
+            mark_index,
+            workspace_observer,
+            legacy_owner_charge,
+            typed_output_preflight,
+          )
+        else
+          decoded_marks = reader.read_marks(mark_index, 1, workspace_observer)
+          unless decoded_marks.size == 1 && decoded_marks[0].size.to_u64 == rows
+            raise CorruptPartError.new("Compact selected mark returned an invalid BinaryValue grid")
+          end
+          values = decoded_marks[0]
+          begin
+            charge.charge_binary_values(values, peak_extra_workspace)
+          rescue ex : BoundsError
+            raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+          end
+          carrier = values
         end
         owner_bytes = checked_add(charge.retained_logical_bytes, peak_extra_workspace)
         if owner_bytes > remaining_bytes
@@ -1479,7 +1513,7 @@ module CrystalClick
         end
         remaining_bytes -= owner_bytes
         retained_total = checked_add(retained_total, owner_bytes)
-        values_by_column << values
+        values_by_column << carrier
       end
 
       # Convert-estimates are preflighted for every callback slice and selected
@@ -1492,6 +1526,16 @@ module CrystalClick
           next if values_by_column[column_index].is_a?(Slice(UInt64))
           next if values_by_column[column_index].is_a?(Array(String))
           next if values_by_column[column_index].is_a?(Array(Array(Tuple(UInt64, String))))
+          if direct = values_by_column[column_index].as?(CompactArrayNullableUInt64Mark)
+            if cursor == 0_u64
+              estimated = direct.carrier_estimate_bytes
+              if estimated > remaining_bytes - carrier_bytes
+                raise CorruptPartError.new("Compact typed carriers exceed aggregate materialization limit")
+              end
+              carrier_bytes += estimated
+            end
+            next
+          end
           # Dynamic already has its exact BinaryValue carrier; installing the
           # borrowed slice does not allocate a second typed owner.
           next if entry[2].contains_dynamic?
@@ -1627,6 +1671,10 @@ module CrystalClick
             batch.retain_binary_value_typed_owner(values)
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_array_tuple_uint64_string_values(entry[0], slice, rows.to_i32)
+          elsif values = carrier.as?(CompactArrayNullableUInt64Mark)
+            batch.retain_binary_value_typed_owner(values.rows)
+            slice = Slice.new(values.rows.to_unsafe + row_offset.to_i, rows.to_i)
+            batch.install_compact_array_nullable_uint64_values(entry[0], slice, rows.to_i32)
           else
             values = carrier.as(Array(BinaryValue))
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)

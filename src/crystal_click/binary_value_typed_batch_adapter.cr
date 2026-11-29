@@ -61,16 +61,25 @@ module CrystalClick
         string_bytes += payload_bytes
       end
 
-      node_charge = checked_multiply(nodes, CARRIER_NODE_ACCOUNTING_BYTES) || return nil
-      string_charge = checked_multiply(string_bytes, CARRIER_STRING_COPY_MULTIPLIER) || return nil
-      total = CARRIER_BASE_ACCOUNTING_BYTES
-      return nil if node_charge > UInt64::MAX - total
-      total += node_charge
-      return nil if string_charge > UInt64::MAX - total
-      total += string_charge
-      total
+      estimated_carrier_bytes(nodes, string_bytes)
     rescue ex : ArgumentError | BoundsError | UnsupportedFormatError
       nil
+    end
+
+    # Same conservative adapter estimate for an exact Array(Nullable(UInt64))
+    # mark, computed during the typed lane census without constructing the
+    # BinaryValue tree or rescanning the final carrier after all readers run.
+    def self.estimated_array_nullable_uint64_materialization_bytes(
+      rows : UInt64,
+      elements : UInt64,
+      present : UInt64,
+      adapter_slices : UInt64 = 1_u64,
+    ) : UInt64?
+      return nil if adapter_slices == 0_u64
+      return nil if elements > UInt64::MAX - rows
+      nodes = rows + elements
+      return nil if present > UInt64::MAX - nodes
+      estimated_carrier_bytes(nodes + present, 0_u64, adapter_slices)
     end
 
     def self.install(
@@ -198,6 +207,17 @@ module CrystalClick
     private def self.checked_multiply(left : UInt64, right : UInt64) : UInt64?
       return nil if right != 0_u64 && left > UInt64::MAX // right
       left * right
+    end
+
+    private def self.estimated_carrier_bytes(nodes : UInt64, string_bytes : UInt64, base_count : UInt64 = 1_u64) : UInt64?
+      node_charge = checked_multiply(nodes, CARRIER_NODE_ACCOUNTING_BYTES) || return nil
+      string_charge = checked_multiply(string_bytes, CARRIER_STRING_COPY_MULTIPLIER) || return nil
+      total = checked_multiply(CARRIER_BASE_ACCOUNTING_BYTES, base_count) || return nil
+      return nil if node_charge > UInt64::MAX - total
+      total += node_charge
+      return nil if string_charge > UInt64::MAX - total
+      total += string_charge
+      total
     end
 
     private def self.nullable_uint64(value : BinaryValue) : UInt64?

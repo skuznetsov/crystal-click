@@ -3040,6 +3040,82 @@ latency and allocation results cover this MRK4 selection. Refresh them
 after changing the cursor or lane ownership, the collector, the checks,
 the fixture, or the timer boundaries.
 
+### Direct Compact Array(Nullable(UInt64)) marks
+
+The ordinary MRK4 typed scanner builds `Array(Nullable(UInt64))` rows
+directly from their normalized size, null, and UInt64 lanes. It borrows the
+lanes for decoding and hands the existing typed batch accessor an owned
+result. A retained batch keeps its mark's owned rows alive across later
+marks. The decoder validates the full physical UInt64 lane, including
+slots under NULLs.
+The frame checks, recursive codec counters, and aggregate mark allowance
+also apply to the direct path. MRK3, projection children, and custom
+codec limits continue through the existing recursive reader.
+
+The mixed-column audit compares the charge for each mark against the
+recursive path with five selected columns in two column orders. It admits
+the exact limit and rejects the affected mark with one byte less, before
+delivering any of its rows. The focused spec checks retained rows, MRK3
+fallback, the legacy owner and carrier charges, a late invalid null flag,
+and a shortened physical UInt64 lane under NULL. The focused Release run
+passed five examples with `-Dwithout_mt`. The neighboring reader and
+writer suites and the independent budget audits passed 50 examples with
+`-Dpreview_mt -Dexecution_context`.
+
+The comparison selects `id, payload` on a single ClickHouse-generated
+Compact LZ4 part with plain MRK4 substream marks. The fixture has four
+2,048-row granules, 1,024 empty arrays, 14,336 NULL elements, and 25,088
+present elements, including `0` and `UInt64::MAX`. Crystal reads a
+byte-identical copy of the 11 part files. Both systems emit the same
+313,856 ordered RowBinary bytes, also checked against an independent
+generator.
+
+Crystal times the public serial typed scan with `batch_rows: 2048` and
+buffered RowBinary emission. It measures table admission separately.
+ClickHouse 26.12.1.1020 at `450ffd28b5fce949f32b216bcecef6dfa63f4bd8`
+reports `elapsed_ns` in `X-ClickHouse-Summary` with HTTP output buffering.
+This covers its SQL pipeline and RowBinary emission. Network transfer
+and output verification are outside both reported timers. The native
+query uses `ORDER BY id`, read-in-order, and `checksum_on_read=1`, with
+query, query condition, uncompressed, and deserialization prefix caches
+disabled. Both Crystal executables link Boehm 8.2.12 and were built with
+Crystal 1.22.3 and `--release --no-debug -Dpreview_mt -Dexecution_context`
+on the Apple M2 Max.
+
+Two randomized interleaves (seeds 2711 and 9217) each used 20 warmups
+and 200 timed samples per arm. All 1,760 scans matched the oracle byte
+for byte. The native logs show 8,192 rows read, four selected marks, and
+one thread reading 8,192 rows or four threads reading 2,048 rows each.
+`CHECK TABLE` passed before and after each seed and all 11 part file
+hashes stayed fixed. The table pools 400 timed samples per arm and uses
+nearest-rank latency quantiles.
+
+| Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (MiB) |
+| --- | ---: | ---: | ---: |
+| Crystal `9a4db7f`, one worker | 17.238 | 19.068 | 35.424 |
+| Crystal direct, one worker | 2.295 | 2.676 | 3.087 |
+| ClickHouse 26.12.1.1020, one reader | 0.987 | 1.313 | |
+| ClickHouse 26.12.1.1020, four readers | 0.879 | 1.235 | |
+
+The direct Crystal scan was 7.51× as fast at p50 and 7.12× at p95,
+with 91.3% fewer allocated bytes at the median. Collection counters
+inside the timer increased from 1,333 to 1,759 across 400 scans per arm.
+Median table admission was 0.573 ms on the base and 0.889 ms on the
+candidate. With admission included per trial, pooled Crystal p50/p95
+were 17.824/19.811 ms on the base and 3.167/3.591 ms on the candidate.
+The direct scan's p50/p95 were 2.32×/2.04× ClickHouse with one reader
+and 2.61×/2.17× with four readers. These measurements use the serial
+public Crystal path for this array type and one MRK4 fixture.
+Refresh them after changes to mark geometry, lane ownership, or the
+measurement boundaries.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| ClickHouse executable | `14c1e4b10131f320c5e6b7412172b204d884a65f871ef52baec587dbbae5dffd` |
+| Fixture `data.bin` | `3548e5b8a71ac5d1ccf4ae8a60ea62f98139321d1946a2258a161c9a7229de29` |
+| Fixture `data.mrk4` | `0776f031a761d2b140e26a1d5811d021662ebd29d396e8ae0f4e71da9ba96fa0` |
+| Ordered RowBinary | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
