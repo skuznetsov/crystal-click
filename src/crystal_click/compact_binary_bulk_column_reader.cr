@@ -577,14 +577,10 @@ module CrystalClick
       mark_index : Int,
       workspace_observer : Proc(UInt64, Nil),
     ) : CompactArrayTupleUInt64StringMark
-      unless @projection_aggregate_descriptor.nil? &&
-             @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
-        raise UnsupportedFormatError.new("Compact flat reader requires exact Array(Tuple(a UInt64, b String))")
-      end
-      validate_selection!(mark_index, 1)
-
-      codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
-      normalized, rows, physical_workspace = read_normalized_window(mark_index, 1, codec_budget, workspace_observer)
+      normalized, rows, codec_budget, physical_workspace = read_array_tuple_uint64_string_normalized_mark(
+        mark_index,
+        workspace_observer,
+      )
       CompactArrayTupleUInt64StringMark.decode(
         @type,
         normalized,
@@ -594,6 +590,46 @@ module CrystalClick
         workspace_observer,
         physical_workspace,
       )
+    end
+
+    # :nodoc:
+    # Return either the direct nested carrier or a flat fallback. On fallback,
+    # the normalized streams leave this method's scope before the table converts
+    # the returned flat owner into nested rows.
+    def read_array_tuple_uint64_string_typed_mark(
+      mark_index : Int,
+      workspace_fits : Proc(UInt64, Bool),
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {Array(Array(Tuple(UInt64, String))) | CompactArrayTupleUInt64StringMark, UInt64}
+      normalized, rows, codec_budget, physical_workspace = read_array_tuple_uint64_string_normalized_mark(
+        mark_index,
+        workspace_observer,
+      )
+      CompactArrayTupleUInt64StringMark.materialize_typed_or_flat(
+        @type,
+        normalized,
+        rows,
+        @ordinary_profile,
+        codec_budget,
+        physical_workspace,
+        workspace_fits,
+        workspace_observer,
+      )
+    end
+
+    private def read_array_tuple_uint64_string_normalized_mark(
+      mark_index : Int,
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {BinaryBulkStreams, Array(UInt64), BinaryCodecBudget, UInt64}
+      unless @projection_aggregate_descriptor.nil? &&
+             @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+        raise UnsupportedFormatError.new("Compact flat reader requires exact Array(Tuple(a UInt64, b String))")
+      end
+      validate_selection!(mark_index, 1)
+
+      codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
+      normalized, rows, physical_workspace = read_normalized_window(mark_index, 1, codec_budget, workspace_observer)
+      {normalized, rows, codec_budget, physical_workspace}
     end
 
     # Convenience overload for callers that do not impose an aggregate

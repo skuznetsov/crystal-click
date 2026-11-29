@@ -54,6 +54,35 @@ class CrystalClick::CompactBinaryBulkColumnReader
   end
 end
 
+class CrystalClick::CompactArrayTupleUInt64StringMark
+  class_property w260_flat_decode_probe_enabled = false
+  class_property w260_flat_decode_probe_calls = 0
+  class_property w260_nested_conversion_probe_enabled = false
+  class_property w260_nested_conversion_probe_calls = 0
+
+  def self.decode(
+    type : CrystalClick::BinaryDataType,
+    streams : CrystalClick::BinaryBulkStreams,
+    rows_per_mark : Array(UInt64),
+    profile : CrystalClick::BinaryBulkProfile,
+    budget : CrystalClick::BinaryCodecBudget,
+    workspace_observer : Proc(UInt64, Nil),
+    physical_workspace_bytes : UInt64,
+  ) : CrystalClick::CompactArrayTupleUInt64StringMark
+    if CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_enabled
+      CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_calls += 1
+    end
+    previous_def
+  end
+
+  def to_nested_rows : Array(Array(Tuple(UInt64, String)))
+    if CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled
+      CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls += 1
+    end
+    previous_def
+  end
+end
+
 private class W260WorkspaceLimitReached < Exception
 end
 
@@ -1300,7 +1329,7 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
     CrystalClick::CompactMarkFormat::Mrk4,
   ]
 
-  it "uses the checked flat mark path while preserving sliced rows, raw bytes, and checksum rejection" do
+  it "emits typed rows directly while preserving String ownership, raw bytes, and checksum rejection" do
     rows = [
       [] of Tuple(UInt64, Bytes),
       [] of Tuple(UInt64, Bytes),
@@ -1314,6 +1343,8 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
       ],
     ] of Array(Tuple(UInt64, Bytes))
     read_calls_by_format = [] of Int32
+    flat_decode_calls_by_format = [] of Int32
+    nested_conversion_calls_by_format = [] of Int32
 
     mark_formats.each do |mark_format|
       root = File.tempname("crystal-click-w260-array-tuple-direct-")
@@ -1325,18 +1356,28 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
         table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload", "pk"])
         actual_rows = [] of Array(Tuple(UInt64, Array(UInt8)))
         actual_offsets = [] of Tuple(Int32, UInt64)
+        retained_string = nil.as(String?)
         CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls = 0
         CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = true
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_calls = 0
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_enabled = true
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls = 0
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled = true
         begin
           table.scan_typed(batch_rows: 1) do |batch|
             batch.row_count.not_nil!.should eq(1_u64)
             batch.values_for("pk", UInt64).to_a.should eq([batch.source_row_offset + 1_u64])
             row = batch.array_tuple_uint64_string_for("payload")[0]
             actual_rows << row.map { |number, value| {number, value.to_slice.to_a} }
+            if batch.source_row_offset == 2_u64 && row.size == 2
+              retained_string = row[1][1]
+            end
             actual_offsets << {batch.mark_index, batch.source_row_offset}
           end
         ensure
           CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = false
+          CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_enabled = false
+          CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled = false
         end
 
         expected_rows = rows.map { |row| row.map { |number, bytes| {number, bytes.to_a} } }
@@ -1347,7 +1388,14 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
           {1_i32, 2_u64},
           {1_i32, 3_u64},
         ])
+        retained = retained_string || raise "W260 callback String was not retained"
+        retained.to_slice.to_a.should eq([0x00_u8, 0xff_u8, 0x61_u8])
+        table.scan_typed(batch_rows: 1) { |_batch| }
+        GC.collect
+        retained.to_slice.to_a.should eq([0x00_u8, 0xff_u8, 0x61_u8])
         read_calls_by_format << CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls
+        flat_decode_calls_by_format << CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_calls
+        nested_conversion_calls_by_format << CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls
 
         corrupt_part = File.join(root, "corrupt", "all_1_1_0")
         FileUtils.mkdir_p(File.dirname(corrupt_part))
@@ -1361,11 +1409,88 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
         callbacks.should eq(2)
       ensure
         CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = false
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_enabled = false
+        CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled = false
         FileUtils.rm_rf(root)
       end
     end
 
     read_calls_by_format.should eq([0, 0])
+    flat_decode_calls_by_format.should eq([0, 0])
+    nested_conversion_calls_by_format.should eq([0, 0])
+  end
+
+  it "falls back to the flat owner only when direct workspace misses the legacy bounds" do
+    type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
+    profile = CrystalClick::BinaryBulkProfile.with_size_stream
+    tuple_type = type.child_at(0)
+    values = Array(CrystalClick::BinaryValue).new(32) do
+      CrystalClick::BinaryValue.array(type, [] of CrystalClick::BinaryValue)
+    end
+    values[31] = CrystalClick::BinaryValue.array(type, [
+      CrystalClick::BinaryValue.tuple(
+        tuple_type,
+        [
+          CrystalClick::BinaryValue.uint64(UInt64::MAX),
+          CrystalClick::BinaryValue.string(tuple_type.child_at(1), Bytes[0x00_u8, 0xff_u8]),
+        ] of CrystalClick::BinaryValue,
+      ),
+    ] of CrystalClick::BinaryValue)
+    streams = CrystalClick::BinaryBulkCodec.encode(type, [values] of Array(CrystalClick::BinaryValue), profile: profile)
+    charges = [] of UInt64
+    direct_observer = ->(bytes : UInt64) { charges << bytes }
+    direct_fits = ->(_bytes : UInt64) { true }
+    direct_carrier, nested_bytes = CrystalClick::CompactArrayTupleUInt64StringMark.materialize_typed_or_flat(
+      type,
+      streams,
+      [32_u64],
+      profile,
+      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+      0_u64,
+      direct_fits,
+      direct_observer,
+    )
+    direct_rows = direct_carrier.as(Array(Array(Tuple(UInt64, String))))
+    expected_rows = Array(Array(Tuple(UInt64, Array(UInt8)))).new(32) do
+      [] of Tuple(UInt64, Array(UInt8))
+    end
+    expected_rows[31] = [{UInt64::MAX, [0x00_u8, 0xff_u8]}] of Tuple(UInt64, Array(UInt8))
+    direct_rows.map { |row| row.map { |number, string| {number, string.to_slice.to_a} } }.should eq(expected_rows)
+    charges.size.should eq(3)
+    legacy_limit = Math.max(charges[0], charges[1])
+    charges[2].should be > legacy_limit
+
+    fallback_charges = [] of UInt64
+    fallback_observer = ->(bytes : UInt64) do
+      fallback_charges << bytes
+      raise W260WorkspaceLimitReached.new if bytes > legacy_limit
+      nil
+    end
+    fallback_fits = ->(bytes : UInt64) { bytes <= legacy_limit }
+    CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls = 0
+    CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled = true
+    begin
+      fallback_carrier, fallback_nested_bytes = CrystalClick::CompactArrayTupleUInt64StringMark.materialize_typed_or_flat(
+        type,
+        streams,
+        [32_u64],
+        profile,
+        CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+        0_u64,
+        fallback_fits,
+        fallback_observer,
+      )
+      flat_mark = fallback_carrier.as(CrystalClick::CompactArrayTupleUInt64StringMark)
+      fallback_observer.call(flat_mark.retained_workspace_bytes + fallback_nested_bytes)
+      fallback_rows = flat_mark.to_nested_rows
+      fallback_rows.map { |row| row.map { |number, string| {number, string.to_slice.to_a} } }.should eq(
+        direct_rows.map { |row| row.map { |number, string| {number, string.to_slice.to_a} } },
+      )
+      fallback_charges.should eq([charges[0], charges[1]])
+      CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls.should eq(1)
+    ensure
+      CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_enabled = false
+    end
   end
 end
 

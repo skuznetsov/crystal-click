@@ -3562,9 +3562,10 @@ separately and need not sum to the combined median.
 
 ### Public typed scan of `id, events`
 
-The direct path uses the checked flat decoder for `Array(Tuple(a UInt64,
-b String))` and builds the public nested row carrier once per mark. The
-baseline runs the recursive `BinaryValue` decoder and typed adapter.
+The flat-owner implementation uses the checked flat decoder for
+`Array(Tuple(a UInt64, b String))` and builds the public nested row carrier
+once per mark. The baseline runs the recursive `BinaryValue` decoder and
+typed adapter.
 The flat control reads the same two columns with the existing direct
 mark readers and writes RowBinary from their slices.
 
@@ -3689,3 +3690,63 @@ checks, worker scheduling, collector, or timer boundaries.
 | Full JSON RowBinary | `3495978197741a4e241a2201bd92030afbb7590588bccb2ab3da107b1059d62b` |
 | Baseline Crystal executable | `b1bb39387dcc3eaa08c43738a95741291605926984d05e85b9d511506281600f` |
 | Cached-name Crystal executable | `370c01591bd52dc99a2e70c4f8c6c1e2a9c0517a7722e65e224e155bd97a6825` |
+
+### Direct nested carrier for `id, events`
+
+The serial `scan_typed` path builds its owned arrays and Strings from the
+checked normalized lanes. It skips the intermediate flat offsets, values,
+and String payload. The original flat conversion serves as a fallback
+when the workspace bound for simultaneous normalized lanes and owned rows
+does not fit. Both forms use the same String, codec, and lane checks.
+
+On 2026-11-29 the M2 Max ran the [same `id, events` output and timer
+boundaries](#public-typed-scan-of-id-events) with the byte-identical Compact
+MRK4 part, the same two ClickHouse executables, Crystal 1.22.3, LLVM 23.1.5,
+and Boehm 8.2.12. Native HTTP used `wait_end_of_query=1` with a 2 MiB
+buffer. The server interval includes SQL and RowBinary. The Crystal
+interval includes the scan and buffered RowBinary, with opening and the
+explicit pre-sample collection outside that clock.
+
+The two randomized interleaves used seeds `1701` and `3817`, with 20
+warmups and 200 timed samples per lane per seed. Each sample ran one
+lane at a time. All 3,520 outputs matched the 436,913-byte oracle. Both
+native builds selected four marks and logged 8,192 read rows in total,
+distributed across the requested one or four positive readers. Both passed
+`CHECK TABLE` before and after timing and kept the original 13 part files
+byte-identical. The one-minute load was 5.82 before and 5.78 after timing.
+
+| Scan and RowBinary | Readers | p50 / p95, ms | Median Boehm bytes |
+| --- | ---: | ---: | ---: |
+| Crystal `608c278`, flat owner and conversion | 1 | 3.255 / 3.582 | 4,389,160 |
+| Crystal, direct nested carrier | 1 | 2.967 / 3.295 | 3,827,960 |
+| Crystal `608c278`, flat control | 1 | 2.194 / 2.504 | 2,993,328 |
+| Crystal, flat control with shared cursor | 1 | 2.225 / 2.497 | 2,995,144 |
+| ClickHouse 26.11.5.8 | 1 | 1.783 / 2.308 | |
+| ClickHouse 26.11.5.8 | 4 | 1.526 / 2.140 | |
+| ClickHouse 26.12.1.932 | 1 | 1.739 / 2.171 | |
+| ClickHouse 26.12.1.932 | 4 | 1.429 / 2.026 | |
+
+The typed p50 and p95 fell 8.8% and 8.0%, and allocated bytes fell 12.8%.
+The p50 fell 13.0% with seed `1701` and 5.9% with seed `3817`. The
+read-only p50/p95 fell from 2.960/3.274 to 2.664/2.985 ms. Admission p50
+was 1.006 ms before and 0.998 ms after. Adding admission and
+scan-plus-output per sample gives
+4.265/4.764 ms before and 3.972/4.360 ms after at p50/p95.
+The flat control's p50 rose 1.4% and p95 fell 0.3%.
+
+The targeted Release suite passed 75 examples with `-Dpreview_mt
+-Dexecution_context` and 37 with `-Dwithout_mt`. The direct and fallback
+specs cover both String encodings, stored row order, output ownership
+across collection, workspace fallback, and late checksum rejection.
+
+Against ClickHouse 26.12 with one reader, the direct nested carrier takes
+1.71x/1.52x the p50/p95 and the flat control takes 1.28x/1.15x. The typed
+carrier owns the per-row arrays and Strings. These timings apply to this
+selection and its buffered RowBinary output. Refresh after changing the
+type, reader count, part, output ownership, or timer boundaries.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Baseline Crystal executable | `857338180f4ff499abb46344deae3e254d6bcc13a467930e6ac77956e8361fce` |
+| Direct nested carrier executable | `7d8646a55eb62df7c3b0b0aaab03cd22c3df3b9b03ef2bf9be9d82e28f717e16` |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |

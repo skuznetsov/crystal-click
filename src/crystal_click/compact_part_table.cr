@@ -1715,45 +1715,36 @@ module CrystalClick
         raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
       end
       direct_workspace_limit = remaining_bytes - outer_bytes
+      workspace_fits = ->(current_workspace : UInt64) { current_workspace <= direct_workspace_limit }
       workspace_observer = ->(current_workspace : UInt64) do
-        if current_workspace > direct_workspace_limit
+        unless workspace_fits.call(current_workspace)
           raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
         end
         nil
       end
 
-      flat_mark = reader.read_array_tuple_uint64_string_mark(mark_index, workspace_observer)
-      unless flat_mark.row_count.to_u64 == rows
-        raise CorruptPartError.new("Compact flat Array(Tuple) reader returned an invalid parent row count")
-      end
-      ensure_array_tuple_object_limits!(flat_mark)
-
-      nested_bytes = flat_mark.nested_rows_contents_workspace_bytes
+      carrier, nested_bytes = reader.read_array_tuple_uint64_string_typed_mark(
+        mark_index,
+        workspace_fits,
+        workspace_observer,
+      )
+      nested_rows = if flat_mark = carrier.as?(CompactArrayTupleUInt64StringMark)
+                      unless flat_mark.row_count.to_u64 == rows
+                        raise CorruptPartError.new("Compact flat Array(Tuple) reader returned an invalid parent row count")
+                      end
+                      # The reader returned and dropped normalized sources, so
+                      # only the flat and final nested owners overlap here.
+                      workspace_observer.call(checked_add(flat_mark.retained_workspace_bytes, nested_bytes))
+                      flat_mark.to_nested_rows
+                    else
+                      values = carrier.as(Array(Array(Tuple(UInt64, String))))
+                      unless values.size.to_u64 == rows
+                        raise CorruptPartError.new("Compact direct Array(Tuple) reader returned an invalid parent row count")
+                      end
+                      values
+                    end
       owner_bytes = checked_add(outer_bytes, nested_bytes)
-      # The flat result and the final typed owner overlap only while this one
-      # mark is converted. Check the peak before allocating nested rows.
-      workspace_observer.call(checked_add(flat_mark.retained_workspace_bytes, nested_bytes))
-      {flat_mark.to_nested_rows, owner_bytes}
-    end
-
-    private def ensure_array_tuple_object_limits!(mark : CompactArrayTupleUInt64StringMark) : Nil
-      # Preserve the recursive ObjectValuesMaterializationBudget shape limits
-      # without charging BinaryValue/type descriptors that this path no longer
-      # constructs. The exact old visitor totals for this declaration are:
-      # nodes = 1 + 9*rows + 14*tuples, elements = 4*rows + 5*tuples,
-      # and tuple cells = 3*tuples.
-      rows = mark.row_count.to_u64
-      tuples = mark.element_count.to_u64
-      nodes = 1_u64 + 9_u64 * rows + 14_u64 * tuples
-      elements = 4_u64 * rows + 5_u64 * tuples
-      tuple_cells = 3_u64 * tuples
-      unless nodes <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
-             elements <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
-             tuple_cells <= OfflineTable::MAX_MATERIALIZED_VALUES_TUPLE_CELLS &&
-             mark.string_byte_count.to_u64 <= OfflineTable::MAX_MATERIALIZED_VALUES_STRING_BYTES
-        raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
-      end
-      nil
+      {nested_rows, owner_bytes}
     end
 
     private def direct_mark_workspace_bytes : UInt64

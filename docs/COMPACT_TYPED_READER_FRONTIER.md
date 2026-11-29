@@ -63,19 +63,23 @@ precedence over the path interpretation.
 
 ## Direct typed rows for the exact Compact events array
 
-The serial typed scan uses the checked flat mark decoder for the exact
-`Array(Tuple(a UInt64, b String))` declaration in plain Compact MRK3 and
-MRK4 parts. It builds the existing nested row carrier once per mark. Each
-row and String is owned by that carrier. Callbacks borrow row slices in mark
-order and have the same source offsets and slice lifetime.
+The serial typed scan for `Array(Tuple(a UInt64, b String))` in plain Compact
+MRK3 and MRK4 parts builds owned rows and Strings from checked normalized
+lanes. Callbacks borrow slices of the nested carrier in mark order at their
+original source offsets. The standalone flat reader returns its own offset,
+value, and payload buffers.
 
-The decoder authenticates source frames and enforces the recursive codec
-budget. The shared mark ceiling covers other selected columns, the transport
-and normalized lanes while decoding, and the overlap between the flat mark
-and the nested carrier while converting it. The typed scan regression covers
-arbitrary String bytes, empty arrays, sliced batches, mixed selections, and a
-checksum failure on a later mark. This path runs with one reader. The
-[public typed benchmark](COMPACT_JSON_SCAN_BENCHMARK.md#public-typed-scan-of-id-events)
+Both paths authenticate source frames and apply the same codec and lane
+checks before yielding output. The typed scan applies its shape limits and
+reserves space for other selected columns and both original workspace
+phases. Direct construction checks the combined size of the physical-window
+estimate, normalized lanes, and nested carrier. A flat conversion can use
+the original two phases if direct construction exceeds that bound.
+
+The typed regression exercises arbitrary String bytes, empty arrays, sliced
+batches, mixed selections, and checksum rejection before the affected mark's
+first callback. This path uses one reader. The
+[public typed benchmark](COMPACT_JSON_SCAN_BENCHMARK.md#direct-nested-carrier-for-id-events)
 compares the same output and marks with ClickHouse 26.11 and 26.12.
 
 ## Shared Advanced JSON part plan

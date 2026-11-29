@@ -6,6 +6,135 @@ module CrystalClick
   class CompactArrayTupleUInt64StringMark
     MAX_ITEMS = (Int32::MAX - 1).to_u64
 
+    # Validated borrowed lanes and measured owner bounds shared by both output
+    # forms. Kept private so callers cannot retain borrowed normalized bytes.
+    private struct PreparedMark
+      getter row_count : Int32
+      getter element_count : Int32
+      getter string_byte_count : Int32
+      getter physical_workspace_bytes : UInt64
+      getter normalized_workspace_bytes : UInt64
+      getter flat_output_workspace_bytes : UInt64
+      getter nested_contents_workspace_bytes : UInt64
+      getter with_size_stream : Bool
+      getter outer_sizes : Bytes
+      getter uint64_values : Bytes
+      getter string_data : Bytes
+      getter string_sizes : Bytes?
+      getter traversal : BinaryCodecContext
+
+      def initialize(
+        @row_count : Int32,
+        @element_count : Int32,
+        @string_byte_count : Int32,
+        @physical_workspace_bytes : UInt64,
+        @normalized_workspace_bytes : UInt64,
+        @flat_output_workspace_bytes : UInt64,
+        @nested_contents_workspace_bytes : UInt64,
+        @with_size_stream : Bool,
+        @streams : BinaryBulkStreams,
+        @outer_sizes : Bytes,
+        @uint64_values : Bytes,
+        @string_data : Bytes,
+        @string_sizes : Bytes?,
+        @traversal : BinaryCodecContext,
+      )
+      end
+    end
+
+    # The shared output cursor is used by flat and nested emitters, so row
+    # widths, tuple traversal charges, String extents, and terminal checks have
+    # one implementation.
+    private struct Cursor
+      @prepared : PreparedMark
+      @row_index : Int32
+      @element_index : Int32
+      @payload_cursor : Int32
+      @string_size_cursor : Int32
+      @string_context : BinaryCodecContext?
+
+      def initialize(@prepared : PreparedMark)
+        @row_index = 0
+        @element_index = 0
+        @payload_cursor = 0
+        @string_size_cursor = 0
+        @string_context = if @prepared.with_size_stream
+                            nil
+                          else
+                            BinaryCodecContext.new(
+                              @prepared.traversal.limits,
+                              @prepared.string_data,
+                              false,
+                              @prepared.traversal.budget,
+                              false,
+                              false,
+                            )
+                          end
+      end
+
+      def next_row_count : Int32
+        if @row_index >= @prepared.row_count
+          raise CorruptPartError.new("Compact flat Array(Tuple) row cursor exceeds its preflight")
+        end
+        count = CompactArrayTupleUInt64StringMark.read_u64_le(@prepared.outer_sizes, @row_index * 8)
+        @prepared.traversal.visit_node(1)
+        @prepared.traversal.preflight_children(count)
+        @prepared.traversal.ensure_depth(2) if count > 0_u64
+        @row_index += 1
+        count.to_i32
+      end
+
+      def next_tuple : Tuple(UInt64, Bytes)
+        if @element_index >= @prepared.element_count
+          raise CorruptPartError.new("Compact flat Array(Tuple) element cursor exceeds its preflight")
+        end
+        traversal = @prepared.traversal
+        traversal.visit_node(2)
+        traversal.preflight_children(2_u64)
+        traversal.ensure_depth(3)
+        traversal.visit_node(3)
+        traversal.visit_node(3)
+
+        value = CompactArrayTupleUInt64StringMark.read_u64_le(@prepared.uint64_values, @element_index * 8)
+        length = if sizes = @prepared.string_sizes
+                   CompactArrayTupleUInt64StringMark.read_u64_le(sizes, @element_index * 8)
+                 else
+                   (@string_context || raise(CorruptPartError.new("Compact flat String cursor is missing"))).read_var_uint
+                 end
+        data = @prepared.string_data
+        part = if @prepared.string_sizes
+                 if @payload_cursor > data.size || length > (data.size - @payload_cursor).to_u64
+                   raise CorruptPartError.new("Compact flat String extent is outside its payload lane")
+                 end
+                 data[@payload_cursor, length.to_i32]
+               else
+                 (@string_context || raise(CorruptPartError.new("Compact flat String cursor is missing"))).read_slice(length)
+               end
+        @payload_cursor += part.size
+        @string_size_cursor += 8 if @prepared.string_sizes
+        @element_index += 1
+        {value, part}
+      end
+
+      def element_cursor : Int32
+        @element_index
+      end
+
+      def payload_cursor : Int32
+        @payload_cursor
+      end
+
+      def ensure_consumed! : Nil
+        @string_context.try(&.ensure_consumed)
+        unless @row_index == @prepared.row_count && @element_index == @prepared.element_count &&
+               @payload_cursor == @prepared.string_byte_count &&
+               (!@prepared.string_sizes || @string_size_cursor == @prepared.string_sizes.not_nil!.size)
+          raise CorruptPartError.new("Compact flat Array(Tuple) traversal differs from its preflight")
+        end
+        nil
+      end
+    end
+
     @row_offsets : Array(UInt64)
     @uint64_values : Array(UInt64)
     @string_offsets : Array(UInt64)
@@ -69,18 +198,6 @@ module CrystalClick
     end
 
     # :nodoc:
-    # The row-array base is reserved by CompactPartTable before reading. This
-    # reports only nested row arrays, tuple slots, and owned String storage.
-    def nested_rows_contents_workspace_bytes : UInt64
-      # Counts are checked nonnegative Int32 values and all multiplied sizes
-      # are fixed small object sizes, so this bounded sum cannot overflow UInt64.
-      bytes = @row_count.to_u64 * instance_sizeof(Array(Tuple(UInt64, String))).to_u64
-      bytes += @element_count.to_u64 * sizeof(Tuple(UInt64, String)).to_u64
-      string_owner_bytes = instance_sizeof(String).to_u64 + 1_u64
-      bytes += @element_count.to_u64 * string_owner_bytes
-      bytes + @string_byte_count.to_u64
-    end
-
     # :nodoc:
     # Build the established nested typed carrier once per mark. Each String
     # owns a byte-exact copy, including empty strings and invalid UTF-8.
@@ -96,18 +213,16 @@ module CrystalClick
     end
 
     # :nodoc:
-    # Decode one already-normalized exact-type mark without BinaryValue
-    # construction. The caller owns Compact grammar/authentication; this
-    # method proves exact normalized roles, extents, budgets, and output bounds.
-    def self.decode(
+    # Validate one normalized exact-type mark without BinaryValue construction.
+    # Both the standalone flat owner and typed carrier use this same census.
+    private def self.prepare(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
       rows_per_mark : Array(UInt64),
       profile : BinaryBulkProfile,
       budget : BinaryCodecBudget,
-      workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
-    ) : CompactArrayTupleUInt64StringMark
+    ) : PreparedMark
       if budget.writing?
         raise ArgumentError.new("Compact exact Array(Tuple) reader requires a read-direction budget")
       end
@@ -232,7 +347,7 @@ module CrystalClick
       end
 
       retained_normalized = retained_stream_workspace_bytes(streams, roles)
-      output_workspace = checked_add(
+      flat_output_workspace = checked_add(
         instance_sizeof(CompactArrayTupleUInt64StringMark).to_u64,
         checked_add(
           result_bytes,
@@ -242,66 +357,136 @@ module CrystalClick
           ),
         ),
       )
-      workspace = checked_add(physical_workspace_bytes, checked_add(retained_normalized, output_workspace))
-      workspace_observer.call(workspace)
-
       row_count_i32 = row_count.to_i32
       element_count_i32 = element_count.to_i32
       payload_size = string_byte_count.to_i32
+      nested_contents_workspace = nested_rows_contents_workspace_bytes(
+        row_count_i32,
+        element_count_i32,
+        payload_size,
+      )
+
+      PreparedMark.new(
+        row_count_i32,
+        element_count_i32,
+        payload_size,
+        physical_workspace_bytes,
+        retained_normalized,
+        flat_output_workspace,
+        nested_contents_workspace,
+        profile.with_size_stream?,
+        streams,
+        outer_sizes,
+        value_bytes,
+        data_bytes,
+        size_lane_bytes,
+        traversal,
+      )
+    end
+
+    # :nodoc:
+    # Decode one already-normalized exact-type mark into the standalone flat
+    # owner. The caller owns Compact grammar/authentication; prepare proves
+    # exact normalized roles, extents, budgets, and output bounds.
+    def self.decode(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      profile : BinaryBulkProfile,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+    ) : CompactArrayTupleUInt64StringMark
+      prepared = prepare(type, streams, rows_per_mark, profile, budget, physical_workspace_bytes)
+      workspace_observer.call(flat_decode_workspace_bytes(prepared))
+      materialize_flat(prepared)
+    end
+
+    # :nodoc:
+    # The old flat decode phase is kept as a named bound for typed readers that
+    # may use its conversion fallback to preserve the former admission limit.
+    private def self.flat_decode_workspace_bytes(prepared : PreparedMark) : UInt64
+      checked_add(
+        prepared.physical_workspace_bytes,
+        checked_add(prepared.normalized_workspace_bytes, prepared.flat_output_workspace_bytes),
+      )
+    end
+
+    # :nodoc:
+    # The old post-decode conversion phase bounds flat and final typed owners.
+    private def self.flat_conversion_workspace_bytes(prepared : PreparedMark) : UInt64
+      checked_add(prepared.flat_output_workspace_bytes, prepared.nested_contents_workspace_bytes)
+    end
+
+    # :nodoc:
+    # Conservatively include the read-window estimate while final rows and
+    # Strings are constructed from detached normalized lanes.
+    private def self.direct_typed_workspace_bytes(prepared : PreparedMark) : UInt64
+      checked_add(
+        prepared.physical_workspace_bytes,
+        checked_add(prepared.normalized_workspace_bytes, prepared.nested_contents_workspace_bytes),
+      )
+    end
+
+    # :nodoc:
+    # Emit nested rows directly when the conservative live-workspace bound fits;
+    # otherwise return a flat owner for conversion after normalized sources
+    # leave this reader call. Both former workspace phases remain admission
+    # guards on either route.
+    def self.materialize_typed_or_flat(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      profile : BinaryBulkProfile,
+      budget : BinaryCodecBudget,
+      physical_workspace_bytes : UInt64,
+      workspace_fits : Proc(UInt64, Bool),
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {Array(Array(Tuple(UInt64, String))) | CompactArrayTupleUInt64StringMark, UInt64}
+      prepared = prepare(type, streams, rows_per_mark, profile, budget, physical_workspace_bytes)
+      workspace_observer.call(flat_decode_workspace_bytes(prepared))
+      ensure_typed_shape_limits!(prepared.row_count.to_u64, prepared.element_count.to_u64, prepared.string_byte_count.to_u64)
+      flat_conversion_workspace = flat_conversion_workspace_bytes(prepared)
+      direct_workspace = direct_typed_workspace_bytes(prepared)
+      if workspace_fits.call(direct_workspace)
+        # Keep the old flat+typed conversion bound as an admission guard, but
+        # charge direct output once with the physical, normalized, and final
+        # owner estimates.
+        workspace_observer.call(flat_conversion_workspace)
+        workspace_observer.call(direct_workspace)
+        rows = materialize_nested_rows(prepared)
+        {rows, prepared.nested_contents_workspace_bytes}
+      else
+        flat = materialize_flat(prepared)
+        {flat, prepared.nested_contents_workspace_bytes}
+      end
+    end
+
+    # Build the established standalone flat owner after the shared census.
+    private def self.materialize_flat(prepared : PreparedMark) : CompactArrayTupleUInt64StringMark
+      row_count_i32 = prepared.row_count
+      element_count_i32 = prepared.element_count
+      payload_size = prepared.string_byte_count
+      cursor = Cursor.new(prepared)
       row_offsets = Array(UInt64).new(row_count_i32 + 1, 0_u64)
       uint64_values = Array(UInt64).new(element_count_i32, 0_u64)
       string_offsets = Array(UInt64).new(element_count_i32 + 1, 0_u64)
       string_payload = Bytes.new(payload_size)
 
-      value_cursor = 0
-      string_cursor = 0
-      payload_cursor = 0
-      string_context = if profile.with_size_stream?
-                         nil
-                       else
-                         BinaryCodecContext.new(budget.limits, data_bytes, false, budget, false, false)
-                       end
       row_count_i32.times do |row_index|
-        element_count_for_row = read_u64_le(outer_sizes, row_index * 8)
-        traversal.visit_node(1)
-        traversal.preflight_children(element_count_for_row)
-        traversal.ensure_depth(2) if element_count_for_row > 0_u64
-        element_count_for_row.to_i.times do
-          traversal.visit_node(2)
-          traversal.preflight_children(2_u64)
-          traversal.ensure_depth(3)
-          traversal.visit_node(3)
-          traversal.visit_node(3)
-
-          uint64_values[value_cursor] = read_u64_le(value_bytes, value_cursor * 8)
-          string_offsets[value_cursor] = payload_cursor.to_u64
-          length = if size_bytes = size_lane_bytes
-                     read_u64_le(size_bytes, value_cursor * 8)
-                   else
-                     context = string_context || raise(CorruptPartError.new("Compact flat String cursor is missing"))
-                     context.read_var_uint
-                   end
-          part = if size_lane_bytes
-                   if length > (data_bytes.size - payload_cursor).to_u64
-                     raise CorruptPartError.new("Compact flat String extent is outside its payload lane")
-                   end
-                   data_bytes[payload_cursor, length.to_i32]
-                 else
-                   (string_context || raise(CorruptPartError.new("Compact flat String cursor is missing"))).read_slice(length)
-                 end
-          part.copy_to(string_payload.to_unsafe + payload_cursor, part.size)
-          payload_cursor += part.size
-          string_cursor += 8 if size_lane_bytes
-          value_cursor += 1
+        row_elements = cursor.next_row_count
+        row_elements.times do
+          value, part = cursor.next_tuple
+          element_index = cursor.element_cursor - 1
+          payload_start = cursor.payload_cursor - part.size
+          uint64_values[element_index] = value
+          string_offsets[element_index] = payload_start.to_u64
+          part.copy_to(string_payload.to_unsafe + payload_start, part.size)
         end
-        row_offsets[row_index + 1] = value_cursor.to_u64
+        row_offsets[row_index + 1] = cursor.element_cursor.to_u64
       end
-      string_context.try(&.ensure_consumed)
-      string_offsets[element_count_i32] = payload_cursor.to_u64
-      unless value_cursor == element_count_i32 && payload_cursor == payload_size &&
-             (!size_lane_bytes || string_cursor == size_lane_bytes.not_nil!.size)
-        raise CorruptPartError.new("Compact flat Array(Tuple) traversal differs from its preflight")
-      end
+      cursor.ensure_consumed!
+      string_offsets[element_count_i32] = cursor.payload_cursor.to_u64
 
       new(
         row_count_i32,
@@ -311,8 +496,53 @@ module CrystalClick
         uint64_values,
         string_offsets,
         string_payload,
-        output_workspace,
+        prepared.flat_output_workspace_bytes,
       )
+    end
+
+    # :nodoc:
+    # Construct the existing owned nested row carrier directly from borrowed
+    # normalized lanes. String.new copies each exact byte slice into its own
+    # storage; no flat payload or offset buffers are created.
+    private def self.materialize_nested_rows(prepared : PreparedMark) : Array(Array(Tuple(UInt64, String)))
+      row_count = prepared.row_count
+      cursor = Cursor.new(prepared)
+      rows = Array(Array(Tuple(UInt64, String))).new(row_count) do |row_index|
+        row_elements = cursor.next_row_count
+        Array(Tuple(UInt64, String)).new(row_elements) do
+          value, part = cursor.next_tuple
+          {value, String.new(part)}
+        end
+      end
+      cursor.ensure_consumed!
+      rows
+    end
+
+    # :nodoc:
+    private def self.nested_rows_contents_workspace_bytes(
+      row_count : Int32,
+      element_count : Int32,
+      string_byte_count : Int32,
+    ) : UInt64
+      bytes = row_count.to_u64 * instance_sizeof(Array(Tuple(UInt64, String))).to_u64
+      bytes += element_count.to_u64 * sizeof(Tuple(UInt64, String)).to_u64
+      string_owner_bytes = instance_sizeof(String).to_u64 + 1_u64
+      bytes += element_count.to_u64 * string_owner_bytes
+      bytes + string_byte_count.to_u64
+    end
+
+    private def self.ensure_typed_shape_limits!(rows : UInt64, tuples : UInt64, string_bytes : UInt64) : Nil
+      # These are the recursive object visitor totals for this exact type.
+      nodes = 1_u64 + 9_u64 * rows + 14_u64 * tuples
+      elements = 4_u64 * rows + 5_u64 * tuples
+      tuple_cells = 3_u64 * tuples
+      unless nodes <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
+             elements <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
+             tuple_cells <= OfflineTable::MAX_MATERIALIZED_VALUES_TUPLE_CELLS &&
+             string_bytes <= OfflineTable::MAX_MATERIALIZED_VALUES_STRING_BYTES
+        raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+      end
+      nil
     end
 
     private def self.validate_grids!(streams : BinaryBulkStreams, roles : Array(String)) : Nil
@@ -353,7 +583,8 @@ module CrystalClick
       bytes
     end
 
-    private def self.read_u64_le(bytes : Bytes, offset : Int) : UInt64
+    # :nodoc:
+    def self.read_u64_le(bytes : Bytes, offset : Int) : UInt64
       if offset < 0 || offset > bytes.size - 8
         raise CorruptPartError.new("Compact flat Array(Tuple) UInt64 lane is truncated")
       end
