@@ -3506,3 +3506,121 @@ layout on the same host and compiler as the JSON comparison. The export
 SHA-256 is `d1046c03718ac04c0b2f5ea8bbdc1489041079aeb7c65068d37699fda41baca1`.
 The release probe SHA-256 is
 `5f985ea9fbfcdd2d0766935a1c5e6db455368cf48d8de3f7caeaaf31bf957f3f`.
+
+## Refreshed comparison with ClickHouse 26.11 and 26.12
+
+On November 29, 2026, the public channel available in `clickhousectl` was
+26.11.5.8-stable (`fad9c4f`). The 26.12 reference was the public master
+build 26.12.1.932-testing (`617bfef`). Both ran as native macOS ARM64
+servers. Run the fixture generator's `--shared-overflow` recipe using
+26.11.5.8 as the producer. This reproduced all 13 files of the original
+8,192-row part byte for byte. Attach a copy of that part to 26.12 under the
+same table DDL. The 26.12 server added attach metadata and kept the original
+files byte-identical. A fresh INSERT on 26.12 produced different data bytes.
+
+The JSON run used the retained-worker probe at `0cb9c59` with
+`-Dpreview_mt -Dexecution_context -Dcompact_json_scan_copy_workspace` and
+Boehm 8.2.12. Use the `spread` predicate and `scan masked` on the same
+four positive marks as the earlier lazy comparison. Crystal measures
+filter preparation, decoding, delivery authentication, and buffered
+RowBinary. ClickHouse measures buffered `X-ClickHouse-Summary.elapsed_ns`
+with `checksum_on_read=1`, `PREWHERE id % 4 = 0 ORDER BY id`, and the
+[same filter and cache settings](#filtered-rowbinary-comparison-with-clickhouse-server).
+Its timer includes SQL execution and output formatting. In both cases
+the byte equality check follows the clock. The JSON path measures the
+lazy selected Copy read. Strict Copy/Data verification is a separate mode.
+
+Each worker count used eight blocks of two warmup triples and six timed
+triples. The six timed orders cover all permutations of the three arms.
+All 48 timed triples at each count matched the 482,839-byte RowBinary
+oracle and the Crystal source-offset check. Each server read 8,192
+source rows over four marks, 12 LZ4 blocks, and 1,262,054 decompressed
+bytes. The positive readers processed 8,192 rows at one worker and
+2,048 rows each at four. The one-minute load ranged from 2.32 to 5.18.
+
+| Configuration | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `0cb9c59`, lazy masked JSON | 6.890 / 7.748 | 5.534 / 6.412 |
+| ClickHouse 26.11.5.8, SQL and RowBinary | 5.913 / 6.247 | 5.695 / 5.926 |
+| ClickHouse 26.12.1.932, SQL and RowBinary | 5.759 / 6.178 | 5.511 / 5.836 |
+
+Crystal's p50 and p95 are 19.6% and 25.4% above 26.12 at one worker.
+At four workers the gaps are 0.4% and 9.9%. Crystal allocated a median
+6.29 MiB in the read interval at either worker count. Its serialization
+medians were 1.595 and 1.576 ms. These medians describe each interval
+separately and need not sum to the combined median.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| 26.11.5.8 executable | `817596971d2828dbbc16b48b9a117dfcc4ac2861d5ea3b122f1190a6b58c134a` |
+| 26.12.1.932 executable | `1166025da3a7b8e1e456f58fd9d1c633abfae770bd2e057f9e72fc167066e77f` |
+| Compact `data.bin` | `d99ddd6d2144615388982b267b20f14e4f56e4689f26faea922c2ab3fb5c82d5` |
+| Compact `data.mrk4` | `b5c2c2f6072c7c8c727cc1e73f191a55c16e5cdf0b2a6e4acaf4f1edf07ca27b` |
+| Filtered RowBinary | `527ac21142b66b1a4c51095218c19eab1061fdc365e978f79f9354386aa74dbb` |
+| Crystal source offsets | `715918fd624de5ccc3a207007126aacd2ea05a1153ed6f815eaff6aebf75b617` |
+
+### Public typed scan of `id, events`
+
+The direct path uses the checked flat decoder for `Array(Tuple(a UInt64,
+b String))` and builds the public nested row carrier once per mark. The
+baseline runs the recursive `BinaryValue` decoder and typed adapter.
+The flat control reads the same two columns with the existing direct
+mark readers and writes RowBinary from their slices.
+
+Use the same physical part and export an oracle with `SELECT id, events
+FROM default.compact_json_scan_bench WHERE id >= 0 AND id < 8192 ORDER BY
+id FORMAT RowBinary`. Run `TypedPartTable.open_selected_typed` with
+`["id", "events"]` before each Crystal sample, then time `scan_typed`
+with `batch_rows: 2048` and buffered RowBinary. Each row encodes the
+UInt64 id, the array length as VarUInt, and each tuple as UInt64 followed
+by the VarUInt byte length and String payload. Clear the buffer and
+collect garbage before timing. Crystal 1.22.3 built both executables
+with `--release --no-debug -Dpreview_mt -Dexecution_context` and Boehm
+8.2.12. The buffered ClickHouse timer uses `elapsed_ns` for the export
+query with `checksum_on_read=1`. The measured queries disable the query,
+condition, and uncompressed caches, reading in order, and query logging.
+The concurrent read thresholds are zero and the minimum read task is
+one mark. Separate logged queries verify actual reader counts.
+
+Two randomized interleaves (seeds `1701` and `3817`) used 20 warmups and
+200 timed samples per lane per seed. The one-minute load was 3.09 before
+and 4.65 after timing. All 3,520 warmup and timed outputs matched the
+436,913-byte oracle for 8,192 rows and 19,115 tuples. Both servers passed
+`CHECK TABLE` and retained the same 13 file hashes. The query log showed
+four selected marks. Positive readers processed 8,192 rows with one worker
+and 2,048 rows each with four. The public Crystal path uses one reader.
+
+| Configuration | Workers | Read and RowBinary p50 / p95, ms | Median Boehm bytes |
+| --- | ---: | ---: | ---: |
+| Crystal `0cb9c59`, public typed | 1 | 19.844 / 21.776 | 42,454,960 |
+| Crystal direct public typed | 1 | 3.124 / 3.414 | 4,392,008 |
+| Crystal flat control, direct build | 1 | 2.065 / 2.335 | 2,991,672 |
+| ClickHouse 26.11.5.8, SQL and RowBinary | 1 | 1.661 / 1.977 | |
+| ClickHouse 26.11.5.8, SQL and RowBinary | 4 | 1.428 / 1.776 | |
+| ClickHouse 26.12.1.932, SQL and RowBinary | 1 | 1.615 / 1.940 | |
+| ClickHouse 26.12.1.932, SQL and RowBinary | 4 | 1.341 / 1.671 | |
+
+The public path improved 6.35× at p50 and 6.38× at p95 across these
+samples. Median allocation fell 89.7%. The one-worker Crystal p50/p95
+are 1.88×/1.73× those of 26.11 and 1.93×/1.76× those of 26.12. The flat
+control took 1.28×/1.20× the 26.12 times. Its direct mark access and
+borrowed String slices avoid converting the flat output to the nested
+carrier. The baseline-build flat control was 2.085 / 2.278 ms. Both
+interleaves showed the public path's improvement.
+
+ClickHouse keeps array offsets alongside a nested column and serializes
+the selected ranges directly from that column. This is the layout to
+compare with the flat control. The typed path also builds an array for
+each result row and a String for each tuple.
+[ClickHouse 26.12 array serialization](https://github.com/ClickHouse/ClickHouse/blob/617bfef0160a16f36d197f9e7b7d225aa7d6f802/src/DataTypes/Serializations/SerializationArray.cpp#L80-L93)
+
+Median Crystal admission was 0.694 ms before and 1.038 ms after the
+change. Summing admission and scan-plus-output for each sample gives
+20.517 / 23.185 ms before and 4.152 / 4.531 ms after. These intervals
+exclude the explicit interposed collection.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Baseline Crystal executable | `79d7c06cb8abeac37ca174629849eeaa39f334c7e8dea64d6b73ca1b37c6a69b` |
+| Direct Crystal executable | `658079abe12d3a70f85adabb7a4a2076ad11525e044d171f98e4648ae0aede6c` |

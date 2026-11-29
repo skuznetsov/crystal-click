@@ -10,6 +10,7 @@ module CrystalClick
     @uint64_values : Array(UInt64)
     @string_offsets : Array(UInt64)
     @string_payload : Bytes
+    @retained_workspace_bytes : UInt64
 
     getter row_count : Int32
     getter element_count : Int32
@@ -23,6 +24,7 @@ module CrystalClick
       @uint64_values : Array(UInt64),
       @string_offsets : Array(UInt64),
       @string_payload : Bytes,
+      @retained_workspace_bytes : UInt64,
     )
     end
 
@@ -51,6 +53,46 @@ module CrystalClick
       first = @string_offsets[element_index]
       limit = @string_offsets[element_index + 1]
       Bytes.new(@string_payload.to_unsafe + first.to_i32, (limit - first).to_i32, read_only: true)
+    end
+
+    # :nodoc:
+    # Logical owner size while this flat mark is retained during conversion.
+    def retained_workspace_bytes : UInt64
+      @retained_workspace_bytes
+    end
+
+    # :nodoc:
+    # The table reserves this exact outer Array before reading its mark.
+    def self.nested_rows_outer_workspace_bytes(row_count : UInt64) : UInt64
+      bytes = instance_sizeof(Array(Array(Tuple(UInt64, String)))).to_u64
+      self.checked_add(bytes, self.checked_multiply(row_count, sizeof(Pointer(Array(Tuple(UInt64, String)))).to_u64))
+    end
+
+    # :nodoc:
+    # The row-array base is reserved by CompactPartTable before reading. This
+    # reports only nested row arrays, tuple slots, and owned String storage.
+    def nested_rows_contents_workspace_bytes : UInt64
+      # Counts are checked nonnegative Int32 values and all multiplied sizes
+      # are fixed small object sizes, so this bounded sum cannot overflow UInt64.
+      bytes = @row_count.to_u64 * instance_sizeof(Array(Tuple(UInt64, String))).to_u64
+      bytes += @element_count.to_u64 * sizeof(Tuple(UInt64, String)).to_u64
+      string_owner_bytes = instance_sizeof(String).to_u64 + 1_u64
+      bytes += @element_count.to_u64 * string_owner_bytes
+      bytes + @string_byte_count.to_u64
+    end
+
+    # :nodoc:
+    # Build the established nested typed carrier once per mark. Each String
+    # owns a byte-exact copy, including empty strings and invalid UTF-8.
+    def to_nested_rows : Array(Array(Tuple(UInt64, String)))
+      Array(Array(Tuple(UInt64, String))).new(@row_count) do |row_index|
+        first = @row_offsets[row_index].to_i
+        limit = @row_offsets[row_index + 1].to_i
+        Array(Tuple(UInt64, String)).new(limit - first) do |relative_index|
+          element_index = first + relative_index
+          {@uint64_values[element_index], String.new(string_bytes_at(element_index))}
+        end
+      end
     end
 
     # :nodoc:
@@ -269,6 +311,7 @@ module CrystalClick
         uint64_values,
         string_offsets,
         string_payload,
+        output_workspace,
       )
     end
 

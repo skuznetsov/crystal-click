@@ -18,7 +18,7 @@ module CrystalClick
     private alias CompactColumnReader = CompactBinaryBulkColumnReader | CompactDynamicBulkColumnReader
     private alias SelectedReader = {String, String, BinaryDataType, CompactColumnReader}
     private alias SelectedCarrier = CompactJsonColumnMark
-    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64)
+    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64) | Array(Array(Tuple(UInt64, String)))
     private alias MaterializedMark = {Array(CompactBinaryMarkCarrier), Array(SelectedCarrier), Array(Slice(UInt32)), UInt64}
     private EMPTY_JSON_UINT32_PATH_VALUES = [] of Slice(UInt32)
 
@@ -1432,6 +1432,16 @@ module CrystalClick
           next
         end
 
+        if entry[1] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+          reader = entry[3].as?(CompactBinaryBulkColumnReader) ||
+                   raise(CorruptPartError.new("Compact direct Array(Tuple) selection has a non-BinaryBulk reader"))
+          values, owner_bytes = materialize_array_tuple_mark(reader, mark_index, rows, remaining_bytes)
+          remaining_bytes -= owner_bytes
+          retained_total = checked_add(retained_total, owner_bytes)
+          values_by_column << values
+          next
+        end
+
         reader = entry[3]
         charge = ObjectValuesMaterializationBudget.new(logical_limit: remaining_bytes)
         begin
@@ -1481,6 +1491,7 @@ module CrystalClick
         @readers.each_with_index do |entry, column_index|
           next if values_by_column[column_index].is_a?(Slice(UInt64))
           next if values_by_column[column_index].is_a?(Array(String))
+          next if values_by_column[column_index].is_a?(Array(Array(Tuple(UInt64, String))))
           # Dynamic already has its exact BinaryValue carrier; installing the
           # borrowed slice does not allocate a second typed owner.
           next if entry[2].contains_dynamic?
@@ -1612,6 +1623,10 @@ module CrystalClick
             batch.retain_binary_value_typed_owner(values)
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_string_values(entry[0], entry[2].name, slice, rows.to_i32)
+          elsif values = carrier.as?(Array(Array(Tuple(UInt64, String))))
+            batch.retain_binary_value_typed_owner(values)
+            slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
+            batch.install_compact_array_tuple_uint64_string_values(entry[0], slice, rows.to_i32)
           else
             values = carrier.as(Array(BinaryValue))
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
@@ -1687,6 +1702,58 @@ module CrystalClick
     private def projection_aggregate_state?(column_name : String, type_name : String) : Bool
       descriptor = WidePartProjectionAggregateDescriptor.for_column(column_name, type_name)
       descriptor ? !descriptor.count? : false
+    end
+
+    private def materialize_array_tuple_mark(
+      reader : CompactBinaryBulkColumnReader,
+      mark_index : Int32,
+      rows : UInt64,
+      remaining_bytes : UInt64,
+    ) : {Array(Array(Tuple(UInt64, String))), UInt64}
+      outer_bytes = CompactArrayTupleUInt64StringMark.nested_rows_outer_workspace_bytes(rows)
+      if outer_bytes > remaining_bytes
+        raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+      end
+      direct_workspace_limit = remaining_bytes - outer_bytes
+      workspace_observer = ->(current_workspace : UInt64) do
+        if current_workspace > direct_workspace_limit
+          raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+        end
+        nil
+      end
+
+      flat_mark = reader.read_array_tuple_uint64_string_mark(mark_index, workspace_observer)
+      unless flat_mark.row_count.to_u64 == rows
+        raise CorruptPartError.new("Compact flat Array(Tuple) reader returned an invalid parent row count")
+      end
+      ensure_array_tuple_object_limits!(flat_mark)
+
+      nested_bytes = flat_mark.nested_rows_contents_workspace_bytes
+      owner_bytes = checked_add(outer_bytes, nested_bytes)
+      # The flat result and the final typed owner overlap only while this one
+      # mark is converted. Check the peak before allocating nested rows.
+      workspace_observer.call(checked_add(flat_mark.retained_workspace_bytes, nested_bytes))
+      {flat_mark.to_nested_rows, owner_bytes}
+    end
+
+    private def ensure_array_tuple_object_limits!(mark : CompactArrayTupleUInt64StringMark) : Nil
+      # Preserve the recursive ObjectValuesMaterializationBudget shape limits
+      # without charging BinaryValue/type descriptors that this path no longer
+      # constructs. The exact old visitor totals for this declaration are:
+      # nodes = 1 + 9*rows + 14*tuples, elements = 4*rows + 5*tuples,
+      # and tuple cells = 3*tuples.
+      rows = mark.row_count.to_u64
+      tuples = mark.element_count.to_u64
+      nodes = 1_u64 + 9_u64 * rows + 14_u64 * tuples
+      elements = 4_u64 * rows + 5_u64 * tuples
+      tuple_cells = 3_u64 * tuples
+      unless nodes <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
+             elements <= OfflineTable::MAX_MATERIALIZED_VALUES_ARRAY_ELEMENTS &&
+             tuple_cells <= OfflineTable::MAX_MATERIALIZED_VALUES_TUPLE_CELLS &&
+             mark.string_byte_count.to_u64 <= OfflineTable::MAX_MATERIALIZED_VALUES_STRING_BYTES
+        raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+      end
+      nil
     end
 
     private def direct_mark_workspace_bytes : UInt64

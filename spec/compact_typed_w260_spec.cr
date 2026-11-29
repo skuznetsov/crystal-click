@@ -38,6 +38,22 @@ class CrystalClick::CompactBinaryBulkGranuleCursor
   end
 end
 
+class CrystalClick::CompactBinaryBulkColumnReader
+  class_property w260_binary_value_read_probe_enabled = false
+  class_property w260_binary_value_read_probe_calls = 0
+
+  def read_marks(
+    first_mark : Int,
+    mark_count : Int,
+    workspace_observer : Proc(UInt64, Nil),
+  ) : Array(Array(CrystalClick::BinaryValue))
+    if CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled
+      CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls += 1
+    end
+    previous_def
+  end
+end
+
 private class W260WorkspaceLimitReached < Exception
 end
 
@@ -119,6 +135,41 @@ private def w260_write_u64_part(
     [column],
     rows_per_mark: rows_per_mark,
     frame_bytes: frame_bytes,
+    mark_format: mark_format,
+  )
+end
+
+private def w260_write_array_tuple_part(
+  part_path : String,
+  mark_format : CrystalClick::CompactMarkFormat,
+  rows : Array(Array(Tuple(UInt64, Bytes))),
+  rows_per_mark : Int32 = 2,
+) : String
+  type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
+  tuple_type = type.child_at(0)
+  row_values = rows.map do |items|
+    elements = items.map do |number, payload|
+      CrystalClick::BinaryValue.tuple(
+        tuple_type,
+        [
+          CrystalClick::BinaryValue.uint64(number),
+          CrystalClick::BinaryValue.string(tuple_type.child_at(1), payload),
+        ] of CrystalClick::BinaryValue,
+      )
+    end
+    CrystalClick::BinaryValue.array(type, elements)
+  end
+  granules = [] of Array(CrystalClick::BinaryValue)
+  row_values.each_slice(rows_per_mark) { |slice| granules << slice.to_a }
+  column = CrystalClick::CompactPartColumn.binary_bulk("payload", type, granules)
+  keys = Array(UInt64).new(rows.size) { |index| index.to_u64 + 1_u64 }
+  CrystalClick::CompactPartWriter.write_uint64_columns(
+    part_path,
+    "pk",
+    keys.to_unsafe.to_slice(keys.size),
+    [column] of CrystalClick::CompactPartColumn,
+    rows_per_mark: rows_per_mark,
+    frame_bytes: 17,
     mark_format: mark_format,
   )
 end
@@ -1241,6 +1292,81 @@ describe CrystalClick::CompactPartTable do
       end
     end
   {% end %}
+end
+
+describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
+  mark_formats = [
+    CrystalClick::CompactMarkFormat::Mrk3,
+    CrystalClick::CompactMarkFormat::Mrk4,
+  ]
+
+  it "uses the checked flat mark path while preserving sliced rows, raw bytes, and checksum rejection" do
+    rows = [
+      [] of Tuple(UInt64, Bytes),
+      [] of Tuple(UInt64, Bytes),
+      [
+        {0_u64, Bytes.empty},
+        {UInt64::MAX, Bytes[0x00_u8, 0xff_u8, 0x61_u8]},
+      ],
+      [
+        {17_u64, Bytes[0x00_u8, 0x80_u8]},
+        {18_u64, Bytes[0x62_u8]},
+      ],
+    ] of Array(Tuple(UInt64, Bytes))
+    read_calls_by_format = [] of Int32
+
+    mark_formats.each do |mark_format|
+      root = File.tempname("crystal-click-w260-array-tuple-direct-")
+      Dir.mkdir(root)
+      begin
+        part_path = File.join(root, "valid", "all_1_1_0")
+        FileUtils.mkdir_p(File.dirname(part_path))
+        w260_write_array_tuple_part(part_path, mark_format, rows)
+        table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload", "pk"])
+        actual_rows = [] of Array(Tuple(UInt64, Array(UInt8)))
+        actual_offsets = [] of Tuple(Int32, UInt64)
+        CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls = 0
+        CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = true
+        begin
+          table.scan_typed(batch_rows: 1) do |batch|
+            batch.row_count.not_nil!.should eq(1_u64)
+            batch.values_for("pk", UInt64).to_a.should eq([batch.source_row_offset + 1_u64])
+            row = batch.array_tuple_uint64_string_for("payload")[0]
+            actual_rows << row.map { |number, value| {number, value.to_slice.to_a} }
+            actual_offsets << {batch.mark_index, batch.source_row_offset}
+          end
+        ensure
+          CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = false
+        end
+
+        expected_rows = rows.map { |row| row.map { |number, bytes| {number, bytes.to_a} } }
+        actual_rows.should eq(expected_rows)
+        actual_offsets.should eq([
+          {0_i32, 0_u64},
+          {0_i32, 1_u64},
+          {1_i32, 2_u64},
+          {1_i32, 3_u64},
+        ])
+        read_calls_by_format << CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls
+
+        corrupt_part = File.join(root, "corrupt", "all_1_1_0")
+        FileUtils.mkdir_p(File.dirname(corrupt_part))
+        w260_write_array_tuple_part(corrupt_part, mark_format, rows)
+        w260_flip_marked_frame_checksum!(corrupt_part, mark_format, "payload", 1)
+        corrupt_table = CrystalClick::CompactPartTable.open_selected_typed([corrupt_part], ["payload"])
+        callbacks = 0
+        expect_raises(CrystalClick::CorruptPartError, /checksum/) do
+          corrupt_table.scan_typed(batch_rows: 1) { |_batch| callbacks += 1 }
+        end
+        callbacks.should eq(2)
+      ensure
+        CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_enabled = false
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    read_calls_by_format.should eq([0, 0])
+  end
 end
 
 describe "Compact borrowed UInt64 typed scans" do
