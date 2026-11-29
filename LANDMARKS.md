@@ -76,14 +76,22 @@
   26.11.1.2919 server SQL and RowBinary. See the
   [mapping lifetime and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#retaining-compact-lowcardinality-data-mappings).
 - Compact physical windows take ownership of fresh checked range buffers.
-  Ordinary normalization reads the protected rosters and copies payloads into
-  its own cursor. Public snapshots still detach. On the same native
-  LowCardinality part, the combined change removed about 232 KiB of median
-  Boehm allocation per scan and lowered four-worker p50/p95 by 18.7%/5.2%.
+  Ordinary normalization reads the protected rosters. Public snapshots
+  still detach. On the same native LowCardinality part, the `9ce30ff`
+  transfer and roster change removed about 232 KiB of median Boehm allocation
+  per scan and lowered four-worker p50/p95 by 18.7%/5.2%.
   Window transfer alone raised one-worker p95 by 19.9% and shifted the
   observed collection cadence. Refresh the
   [copy and tail comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#transferring-compact-physical-window-buffers)
   when window ownership, the cursor, or the collector changes.
+- Ordinary Compact BinaryBulk cursors borrow complete MRK3 and MRK4
+  payloads through read-only slices and normalize into owned lanes.
+  Public cursor reads and sparse captures keep their isolation. On the
+  pinned native LowCardinality MRK4 part, cursor borrowing saved about
+  42 KiB of median Boehm allocation per scan with one and four workers.
+  Four-worker p50 fell 2.1% and pooled p95 stayed within 0.1%. Refresh the
+  [cursor comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#borrowing-compact-window-payloads-during-normalization)
+  after changes to the ownership, checks, fixture, allocator, or timers.
 - Ordinary Wide scans of direct primitive numeric columns share the admitted
   part metadata and selected `.mrk2` indexes across workers. Worker decode
   state is local. Refresh the [direct reader comparison](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#wide-shared-admission-comparison)

@@ -3,6 +3,41 @@ require "../scripts/support/compact_typed_w260_fixture"
 require "../scripts/support/compact_physical_context_w259_fixture"
 require "../src/crystal_click/compact_binary_bulk_normalizer"
 
+class CrystalClick::CompactPartPhysicalShard
+  class_property w260_normalizer_bytes_probe_enabled = false
+  class_property w260_normalizer_bytes_probe_calls = 0
+
+  def bytes : Bytes
+    if CompactPartPhysicalShard.w260_normalizer_bytes_probe_enabled
+      CompactPartPhysicalShard.w260_normalizer_bytes_probe_calls += 1
+    end
+    previous_def
+  end
+
+  def w260_test_payload_pointer : Pointer(UInt8)
+    (@bytes || raise(CrystalClick::CorruptPartError.new("test shard payload is missing"))).to_unsafe
+  end
+
+  def self.w260_test_without_payload(
+    slot_index : Int32,
+    stream_name : String?,
+    logical_start : Int64,
+    logical_end : Int64,
+  ) : CompactPartPhysicalShard
+    without_payload(slot_index, stream_name, logical_start, logical_end)
+  end
+end
+
+class CrystalClick::CompactBinaryBulkGranuleCursor
+  def self.w260_test_for_complete_window(
+    mode : CompactMarkFormat,
+    shards : Array(CompactPartPhysicalShard),
+    expected_events : Array(String)?,
+  ) : CompactBinaryBulkGranuleCursor
+    for_complete_window(mode, shards, expected_events)
+  end
+end
+
 private class W260WorkspaceLimitReached < Exception
 end
 
@@ -45,7 +80,7 @@ private def w260_batch_for(
   )
 end
 
-private alias W260NormalizerEvent = Tuple(String, Bytes)
+private alias W260NormalizerEvent = Tuple(String?, Bytes)
 
 private def w260_u64_bytes(value : UInt64) : Bytes
   Bytes.new(8) { |index| ((value >> (index * 8)) & 0xff_u64).to_u8 }
@@ -303,7 +338,7 @@ private def w260_body_event(
   role : String,
   bytes : Bytes,
 ) : W260NormalizerEvent
-  {plan.stream_name_for(role), bytes}
+  {plan.stream_name_for(role).as(String?), bytes}
 end
 
 private def w260_prefix_event(
@@ -311,7 +346,7 @@ private def w260_prefix_event(
   role : String,
   bytes : Bytes,
 ) : W260NormalizerEvent
-  {CrystalClick::PhysicalStreamName.append_literal(plan.stream_name_for(role), "_prefix"), bytes}
+  {CrystalClick::PhysicalStreamName.append_literal(plan.stream_name_for(role), "_prefix").as(String?), bytes}
 end
 
 private def w260_normalize_window(
@@ -450,6 +485,102 @@ describe CrystalClick::CompactSerializationProfile do
 end
 
 describe CrystalClick::CompactBinaryBulkNormalizer do
+  it "borrows complete mrk3 and mrk4 shard payloads during ordinary normalization" do
+    type = w260_parse_type("LowCardinality(UInt64)")
+    profile = CrystalClick::BinaryBulkProfile.single_stream
+    physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+    version = w260_u64_bytes(CrystalClick::BinaryLowCardinalityStorageStreams::VERSION)
+    indexes = w260_lc_index_frame
+    mrk3_events = [{nil, w260_join_bytes([version, indexes])}] of W260NormalizerEvent
+    mrk4_events = [
+      w260_prefix_event(physical, "root.dictionary", version),
+      w260_body_event(physical, "root.dictionary", Bytes.new(0)),
+      w260_body_event(physical, "root.indexes", indexes),
+    ] of W260NormalizerEvent
+    cases = [
+      {CrystalClick::CompactMarkFormat::Mrk3, [mrk3_events] of Array(W260NormalizerEvent)},
+      {CrystalClick::CompactMarkFormat::Mrk4, [mrk4_events] of Array(W260NormalizerEvent)},
+    ] of Tuple(CrystalClick::CompactMarkFormat, Array(Array(W260NormalizerEvent)))
+    copy_counts = [] of Int32
+
+    cases.each do |mode, events_by_mark|
+      CrystalClick::CompactPartPhysicalShard.w260_normalizer_bytes_probe_calls = 0
+      CrystalClick::CompactPartPhysicalShard.w260_normalizer_bytes_probe_enabled = true
+      begin
+        streams, rows = w260_normalize_window(type, profile, mode, events_by_mark, [2_u64])
+        decoded = CrystalClick::BinaryBulkCodec.decode(type, streams, rows, profile: profile)
+        decoded.map { |mark| mark.map { |value| value.child_at(0).as_uint64 } }.should eq([
+          [42_u64, 43_u64],
+        ])
+      ensure
+        CrystalClick::CompactPartPhysicalShard.w260_normalizer_bytes_probe_enabled = false
+      end
+      copy_counts << CrystalClick::CompactPartPhysicalShard.w260_normalizer_bytes_probe_calls
+    end
+    copy_counts.should eq([0, 0])
+  end
+
+  it "keeps borrowed cursor slices read-only and public cursor reads detached" do
+    source = Bytes[1_u8, 2_u8, 3_u8]
+    shard = CrystalClick::CompactPartPhysicalShard.new(0_i32, nil, 0_i64, 3_i64, source)
+    retained_pointer = shard.w260_test_payload_pointer
+    complete = CrystalClick::CompactBinaryBulkGranuleCursor.w260_test_for_complete_window(
+      CrystalClick::CompactMarkFormat::Mrk3,
+      [shard],
+      nil,
+    )
+    borrowed = complete.read_exact(3)
+    borrowed.read_only?.should be_true
+    borrowed.to_unsafe.should eq(retained_pointer)
+    sub_slice = borrowed[1, 2]
+    sub_slice.read_only?.should be_true
+    sub_slice.to_unsafe.should eq(retained_pointer + 1)
+
+    detached = CrystalClick::CompactBinaryBulkGranuleCursor.new(
+      CrystalClick::CompactMarkFormat::Mrk3,
+      [shard],
+      nil,
+    )
+    public_read = detached.read_exact(3)
+    public_read.read_only?.should be_false
+    public_read.to_unsafe.should_not eq(retained_pointer)
+    public_read[0] = 9_u8
+    shard.bytes.should eq(source)
+  end
+
+  it "rejects an unread hole in a complete MRK4 roster even when its extent is empty" do
+    type = w260_parse_type("LowCardinality(UInt64)")
+    profile = CrystalClick::BinaryBulkProfile.single_stream
+    physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+    version = w260_u64_bytes(CrystalClick::BinaryLowCardinalityStorageStreams::VERSION)
+    index_bytes = w260_lc_index_frame
+    prefix_name = CrystalClick::PhysicalStreamName.append_literal(
+      physical.stream_name_for("root.dictionary"),
+      "_prefix",
+    )
+    dictionary_name = physical.stream_name_for("root.dictionary")
+    indexes_name = physical.stream_name_for("root.indexes")
+    shards = [
+      CrystalClick::CompactPartPhysicalShard.new(0_i32, prefix_name, 0_i64, version.size.to_i64, version),
+      CrystalClick::CompactPartPhysicalShard.w260_test_without_payload(1_i32, dictionary_name, 0_i64, 0_i64),
+      CrystalClick::CompactPartPhysicalShard.new(2_i32, indexes_name, 0_i64, index_bytes.size.to_i64, index_bytes),
+    ]
+    granule = CrystalClick::CompactPartPhysicalGranule.new(0_i32, 0_u64, 2_u64, shards)
+    window = CrystalClick::CompactPartPhysicalWindow.new(
+      CrystalClick::CompactMarkFormat::Mrk4,
+      "payload",
+      0_i32,
+      0_u64,
+      [granule],
+    )
+    normalizer = CrystalClick::CompactBinaryBulkNormalizer.new(type, "payload", profile)
+    budget = CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS)
+
+    expect_raises(CrystalClick::CorruptPartError) do
+      normalizer.normalize(window, budget)
+    end
+  end
+
   it "does not reset a borrowed recursive wire-byte budget between normalizations" do
     type = w260_parse_type("UInt64")
     profile = CrystalClick::BinaryBulkProfile.single_stream

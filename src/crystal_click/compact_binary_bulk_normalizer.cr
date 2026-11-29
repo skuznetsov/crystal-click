@@ -166,7 +166,7 @@ module CrystalClick
         end
         rows_per_mark << granule.row_count
         shards = granule.shards_for_authenticated_reader
-        cursor = CompactBinaryBulkGranuleCursor.new(window.mode, shards, expected_events)
+        cursor = CompactBinaryBulkGranuleCursor.for_complete_window(window.mode, shards, expected_events)
         observe_workspace(
           operation_observer,
           physical_workspace_bytes,

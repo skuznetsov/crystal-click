@@ -2881,9 +2881,9 @@ mutable inputs and outputs. The reader accounts for transport work and checks
 the current frame geometry and selected frame checksums before returning the
 window. LowCardinality normalization validates the complete grid. The
 ordinary normalizer reads shallow copies of the protected granule and
-shard rosters. The cursor still takes its own payload snapshot and the
-normalized lanes own their output bytes. The materialization allowance
-continues to apply the conservative four-copy estimate.
+shard rosters. In this comparison the cursor took its own payload snapshot
+and the normalized lanes owned their output bytes. The materialization
+allowance continues to apply the conservative four-copy estimate.
 
 On the native `id, lc` fixture, the prediction is lower Boehm allocation
 during the retained scan at both worker counts. An MRK3 and MRK4 check must
@@ -2977,6 +2977,68 @@ one and four workers, respectively. Server p95 varied across seeds from
 These comparisons cover the scan and the server SQL path under the
 timer scopes above. Refresh after changing the fixture, timer
 boundaries, collector, roster or cursor ownership, or source verification.
+
+#### Borrowing Compact window payloads during normalization
+
+The ordinary BinaryBulk normalizer can borrow complete decompressed MRK3
+and MRK4 window payloads through read-only slices. The physical window owns
+those bytes throughout normalization. Lane construction still copies into
+owned output, and public cursors and sparse Dynamic capture keep their
+existing isolation. Complete cursors require every payload and enforce the
+same callback roster, grammar extents, and consumption checks. Budget
+allowances and frame checksum verification stay in force.
+
+The [copy regression](../spec/compact_typed_w260_spec.cr) counts one payload
+snapshot for the MRK3 tape and three for the MRK4 callbacks on `9ce30ff`.
+Both counts reach zero with the same normalized LowCardinality values. The
+tests check read-only shared subslices, writable detached public reads, and
+rejection of an unread MRK4 payload with zero extent. The physical window,
+typed, LowCardinality, writer, sparse Dynamic, and transport suites passed
+116 examples with `-Dpreview_mt -Dexecution_context`. The typed and
+LowCardinality suites passed 39 examples with `-Dwithout_mt`. Reverting
+restores cursor-owned snapshots in the ordinary normalizer.
+
+The comparison used the same native Compact LZ4 MRK4 `id, lc` part, ordered
+RowBinary oracle, and timer boundaries as the window-transfer run. Both
+Crystal releases reuse an admitted reader and mapping session, then time
+the typed scan with dictionary preparation and RowBinary encoding. The
+ClickHouse 26.11.1.2919 time is buffered HTTP `elapsed_ns` for the server
+SQL pipeline and RowBinary. Each query uses `checksum_on_read=1` and the
+worker and cache settings from the public scan comparison. The 4 MiB HTTP
+buffer holds the complete response. Response transfer and byte checks are
+outside the reported timers.
+
+Two interleaves with seeds `2026112901` and `2026112902` used 20 warmups and
+200 timed samples per lane per seed, with fresh Crystal processes at each
+seed. The 400 timed samples per lane are pooled with nearest-rank
+percentiles. Both release builds used Crystal 1.22.3 with
+`--no-debug -Dpreview_mt -Dexecution_context` and Boehm 8.2.12 on the M2 Max.
+The one-minute load was 1.79 before the run and 2.05 after the thread
+probes. All 2,648 timing, warmup, and first-scan outputs matched the
+557,056-byte oracle. Each Crystal result delivered 16 ordered batches
+of 2,048 rows. The 20 ClickHouse thread probes confirmed the requested
+one or four threads with positive reads and 32,768 total rows. After
+the run, `CHECK TABLE` passed and all 11 part hashes matched.
+
+| Configuration | 1 worker p50 / p95, ms | 4 workers p50 / p95, ms |
+| --- | ---: | ---: |
+| Crystal `9ce30ff`, retained mapping session | 1.213 / 1.320 | 0.929 / 1.150 |
+| Crystal with borrowed cursor payloads | 1.210 / 1.306 | 0.910 / 1.150 |
+| ClickHouse 26.11.1.2919, SQL and RowBinary | 1.583 / 1.830 | 1.234 / 1.466 |
+
+Median Boehm allocation dropped from 1,053,488 to 1,010,512 bytes per
+scan with one worker and from 871,120 to 828,432 with four. This saved
+42.0 KiB (4.1%) and 41.7 KiB (4.9%), respectively. Relative to `9ce30ff`,
+pooled one-worker p50/p95 fell 0.2%/1.1%. Four-worker p50 fell 2.1% pooled
+and 1.0% and 4.5% by seed. Four-worker p95 changed by +2.4% and -0.5% by
+seed and stayed within 0.1% pooled. The new one-to-four-worker speedup was
+1.33× at p50 and 1.14× at p95.
+
+Under the stated timer boundaries, Crystal p50/p95 were 23.5%/28.6%
+below ClickHouse with one worker and 26.3%/21.6% below with four. These
+latency and allocation results cover this MRK4 selection. Refresh them
+after changing the cursor or lane ownership, the collector, the checks,
+the fixture, or the timer boundaries.
 
 ## Reproduce the comparison
 

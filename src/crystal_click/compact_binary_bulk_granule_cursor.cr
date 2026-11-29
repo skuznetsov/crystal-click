@@ -2,6 +2,12 @@ module CrystalClick
   # Reads one Compact granule in declared callback order. mrk3 supplies one
   # grammar-delimited tape; mrk4 supplies separately named callback shards.
   class CompactBinaryBulkGranuleCursor
+    private enum PayloadAccess
+      Detached
+      BorrowedCompleteWindow
+      BorrowedSparse
+    end
+
     @mode : CompactMarkFormat
     @whole : Bytes?
     @events : Array(Tuple(String, Bytes?, UInt64))
@@ -10,22 +16,23 @@ module CrystalClick
     @active_bytes : Bytes?
     @position : Int32
     @complete_wire_input_charged : Bool
-    @borrowed_authenticated_payloads : Bool
+    @detach_sparse_reads : Bool
 
     def initialize(
       mode : CompactMarkFormat,
       shards : Array(CompactPartPhysicalShard),
       expected_events : Array(String)?,
     )
-      initialize(mode, shards, expected_events, false)
+      initialize(mode, shards, expected_events, PayloadAccess::Detached)
     end
 
     private def initialize(
       @mode : CompactMarkFormat,
       shards : Array(CompactPartPhysicalShard),
       expected_events : Array(String)?,
-      @borrowed_authenticated_payloads : Bool,
+      payload_access : PayloadAccess,
     )
+      @detach_sparse_reads = payload_access == PayloadAccess::BorrowedSparse
       @whole = nil
       @events = [] of Tuple(String, Bytes?, UInt64)
       @event_index = 0
@@ -45,12 +52,16 @@ module CrystalClick
           end
           detached_name = String.new(name.to_slice)
           observed_events << detached_name
-          if @borrowed_authenticated_payloads
-            bytes = shard.payload_available? ? shard.bytes_for_authenticated_reader : nil
-            @events << {detached_name, bytes, shard.logical_byte_size}
-          else
+          case payload_access
+          when PayloadAccess::Detached
             bytes = shard.bytes
             @events << {detached_name, bytes, bytes.size.to_u64}
+          when PayloadAccess::BorrowedCompleteWindow
+            bytes = readonly_view(shard.bytes_for_authenticated_reader)
+            @events << {detached_name, bytes, bytes.size.to_u64}
+          when PayloadAccess::BorrowedSparse
+            bytes = shard.payload_available? ? shard.bytes_for_authenticated_reader : nil
+            @events << {detached_name, bytes, shard.logical_byte_size}
           end
         end
         if expected = expected_events
@@ -62,10 +73,14 @@ module CrystalClick
         unless shards.size == 1 && shards[0].stream_name.nil?
           raise CorruptPartError.new("Compact mrk3 mark is not one unlabelled column tape")
         end
-        @whole = if @borrowed_authenticated_payloads
-                   shards[0].bytes_for_authenticated_reader
-                 else
-                   shards[0].bytes
+        shard = shards[0]
+        @whole = case payload_access
+                 when PayloadAccess::Detached
+                   shard.bytes
+                 when PayloadAccess::BorrowedCompleteWindow
+                   readonly_view(shard.bytes_for_authenticated_reader)
+                 when PayloadAccess::BorrowedSparse
+                   shard.bytes_for_authenticated_reader
                  end
       end
     end
@@ -75,7 +90,18 @@ module CrystalClick
     protected def self.for_authenticated_sparse_shards(
       shards : Array(CompactPartPhysicalShard),
     ) : CompactBinaryBulkGranuleCursor
-      new(CompactMarkFormat::Mrk4, shards, nil, true)
+      new(CompactMarkFormat::Mrk4, shards, nil, PayloadAccess::BorrowedSparse)
+    end
+
+    # Internal normalizer path for a complete, already-authenticated window.
+    # Every shard must carry its payload, including empty callbacks; sparse
+    # captures continue through the separate factory above.
+    protected def self.for_complete_window(
+      mode : CompactMarkFormat,
+      shards : Array(CompactPartPhysicalShard),
+      expected_events : Array(String)?,
+    ) : CompactBinaryBulkGranuleCursor
+      new(mode, shards, expected_events, PayloadAccess::BorrowedCompleteWindow)
     end
 
     def begin_event(name : String) : Nil
@@ -171,7 +197,11 @@ module CrystalClick
       end
       slice = source[@position, size]
       @position += size
-      @borrowed_authenticated_payloads ? slice.dup : slice
+      if @detach_sparse_reads
+        slice.dup
+      else
+        slice
+      end
     end
 
     def read_u64 : UInt64
@@ -262,8 +292,8 @@ module CrystalClick
         raise CorruptPartError.new("Compact mrk4 pending callback differs from the selected serializer traversal")
       end
       bytes = event[1] || raise(CorruptPartError.new("Compact mrk4 pending callback payload was deliberately not read"))
-      borrowed = Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
-      @borrowed_authenticated_payloads ? borrowed.dup : borrowed
+      borrowed = readonly_view(bytes)
+      @detach_sparse_reads ? borrowed.dup : borrowed
     end
 
     # Borrow the unconsumed callback slice for an existing codec parser. The
@@ -276,7 +306,11 @@ module CrystalClick
       end
       source = current_source
       slice = source[@position, source.size - @position]
-      @borrowed_authenticated_payloads ? slice.dup : slice
+      if @detach_sparse_reads
+        slice.dup
+      else
+        slice
+      end
     end
 
     # Parse and commit one bounded grammar extent without changing the
@@ -288,8 +322,8 @@ module CrystalClick
     def with_transactional_borrowed_prefix(&block : Bytes -> Tuple(T, Int32)) : Tuple(T, Bytes) forall T
       source = current_source
       source_view = source[@position, source.size - @position]
-      borrowed = Bytes.new(source_view.to_unsafe, source_view.size, read_only: true)
-      borrowed = borrowed.dup if @borrowed_authenticated_payloads
+      borrowed = readonly_view(source_view)
+      borrowed = borrowed.dup if @detach_sparse_reads
       value, consumed = yield borrowed
       unless consumed >= 0 && consumed <= borrowed.size
         raise CorruptPartError.new("Compact borrowed parser consumed outside its callback slice")
@@ -301,7 +335,7 @@ module CrystalClick
       start = @position
       @position += consumed
       observed = source[start, consumed]
-      {value, @borrowed_authenticated_payloads ? observed.dup : observed}
+      {value, @detach_sparse_reads ? observed.dup : observed}
     end
 
     # Advance after a codec parsed a borrowed prefix. The enclosing caller must
@@ -328,7 +362,11 @@ module CrystalClick
         raise ArgumentError.new("Compact callback capture begins outside the consumed interval")
       end
       observed = source[start, @position - start]
-      @borrowed_authenticated_payloads ? observed.dup : observed
+      if @detach_sparse_reads
+        observed.dup
+      else
+        observed
+      end
     end
 
     def finish_granule : Nil
@@ -352,6 +390,10 @@ module CrystalClick
       else
         @whole || raise(CorruptPartError.new("Compact mrk3 tape is missing"))
       end
+    end
+
+    private def readonly_view(bytes : Bytes) : Bytes
+      Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
     end
   end
 end
