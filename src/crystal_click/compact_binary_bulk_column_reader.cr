@@ -628,7 +628,14 @@ module CrystalClick
       validate_selection!(mark_index, 1)
 
       codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
-      normalized, rows, physical_workspace = read_normalized_window(mark_index, 1, codec_budget, workspace_observer)
+      borrow_authenticated_single_mark_events = @context.mode.mrk4? && @ordinary_profile.with_size_stream?
+      normalized, rows, physical_workspace = read_normalized_window(
+        mark_index,
+        1,
+        codec_budget,
+        workspace_observer,
+        borrow_authenticated_single_mark_events: borrow_authenticated_single_mark_events,
+      )
       {normalized, rows, codec_budget, physical_workspace}
     end
 
@@ -646,6 +653,7 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       transport_budget : CompressedStreamBudget? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      borrow_authenticated_single_mark_events : Bool = false,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       # Bound the raw window and detached shards that coexist during normalization.
       workspace_observer.call(@logical_read_bytes)
@@ -662,7 +670,21 @@ module CrystalClick
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
-      normalized, rows = @normalizer.normalize(window, codec_budget, workspace_observer, physical_workspace)
+      normalized, rows = if borrow_authenticated_single_mark_events
+                           unless mark_count == 1 && @context.mode.mrk4? && @ordinary_profile.with_size_stream? &&
+                                  @projection_aggregate_descriptor.nil? &&
+                                  @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+                             raise ArgumentError.new("authenticated event borrowing is limited to one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+                           end
+                           @normalizer.normalize_authenticated_single_mark_events(
+                             window,
+                             codec_budget,
+                             workspace_observer,
+                             physical_workspace,
+                           )
+                         else
+                           @normalizer.normalize(window, codec_budget, workspace_observer, physical_workspace)
+                         end
       unless rows == selected_rows(first_mark, mark_count)
         raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
       end

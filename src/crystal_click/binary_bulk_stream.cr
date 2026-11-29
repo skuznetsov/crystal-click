@@ -5,10 +5,34 @@ module CrystalClick
   class BinaryBulkStream
     @bytes : Bytes
     @offsets : Array(UInt64)
+    @authenticated_window_owner : CompactPartPhysicalWindow?
 
     def initialize(bytes : Bytes, offsets : Array(UInt64))
       @bytes = bytes.dup
       @offsets = offsets.dup
+      @authenticated_window_owner = nil
+    end
+
+    # :nodoc:
+    # The caller must supply one read-only event slice from `owner`'s
+    # authenticated physical window. This narrow path keeps the window alive
+    # for the lifetime of the borrowed lane; the public constructor above
+    # continues to detach caller-owned bytes and offsets.
+    protected def self.borrow_authenticated_window_event(
+      bytes : Bytes,
+      offsets : Array(UInt64),
+      owner : CompactPartPhysicalWindow,
+    ) : BinaryBulkStream
+      new(bytes, offsets, owner)
+    end
+
+    private def initialize(bytes : Bytes, offsets : Array(UInt64), owner : CompactPartPhysicalWindow)
+      unless bytes.read_only?
+        raise ArgumentError.new("authenticated Compact event bytes must be read-only")
+      end
+      @bytes = bytes
+      @offsets = offsets.dup
+      @authenticated_window_owner = owner
     end
 
     def bytes : Bytes

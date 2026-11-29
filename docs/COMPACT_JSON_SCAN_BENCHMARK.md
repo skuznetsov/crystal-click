@@ -3835,3 +3835,66 @@ part contents, output carrier, collector, or timing boundaries.
 | Baseline Crystal executable | `4bb6856b39be8d0136e2aaeb0985a5aaef6f7b7cd700f4e901de090a4abeaa56` |
 | Grouped Crystal executable | `45d693fa9dfaccb8fb6eb4079f81b6d475aa83f6abcf57594e8a6cb67cc580de` |
 | Crystal executable with grouped charges and word load | `4461b45dcfdbf938103656ac15b607fd03b5f5b4b0487bc18e9e1149f7a4ec0e` |
+
+### Borrowed MRK4 lanes for `id, events`
+
+The exact `Array(Tuple(a UInt64, b String))` reader can borrow the four
+complete callback payloads for one MRK4 mark with separate String sizes.
+Each append follows its exact callback extent check. The lane reads
+directly from the checked decompressed bytes and retains the detached
+physical window through materialization. This removes the copies into
+the lane builder and the normalized stream. The workspace bound accounts
+for the full window and the retained lane wrappers. Typed output owns its
+arrays and Strings.
+
+The focused Release suite passed 52 examples. It checks address identity
+for the four read-only lanes, byte ownership across garbage collection,
+and rejection of a later mark with a corrupt checksum before its batch is
+emitted. The public typed scan exercises MRK3, MRK4 with the single String
+stream, and MRK4 with separate String sizes.
+
+On November 29, 2026, we regenerated the 8,192-row, 19,115-tuple fixture
+using the official macOS ARM64 ClickHouse 26.12.1.979-testing build
+(`142ab32fb94fd111d983001c7a5514580d58291c`). The compressed data and marks
+matched the preceding fixture byte for byte. Both Crystal builds scanned
+the same live Compact part used by ClickHouse. The host was an Apple M2
+Max with Crystal 1.22.3, LLVM 23.1.5, and Boehm 8.2.12. Both builds used
+`--release --no-debug -Dpreview_mt -Dexecution_context`.
+
+The Crystal interval covers the serial public `scan_typed(batch_rows: 2048)`
+and buffered RowBinary output. Admission, explicit GC, and the byte
+comparison run outside the timer. The ClickHouse `elapsed_ns` interval
+covers SQL and buffered RowBinary for the same ordered selection. Both
+paths check compressed checksums. Native measurements use
+`max_block_size=2048`, disable query, condition, and uncompressed caches
+and read-in-order optimizations, and allow one mark per parallel read task.
+Logged queries with the same settings confirmed four selected marks and
+positive reader row counts of `[8192]` and `[2048, 2048, 2048, 2048]`.
+
+Each seed interleaved all four arms in randomized order for 20 warmup and
+200 timed samples per arm. The first campaign used seeds `1701` and
+`3817`. The confirmation used `5219` and `7603`. Every one of the 3,520
+outputs matched the 436,913-byte oracle. `CHECK TABLE` passed before and
+after each campaign, and all 13 active part file hashes matched the
+detached fixture copy.
+
+| Scan plus RowBinary | Readers | First p50 / p95, ms | Confirmation p50 / p95, ms | Confirmation median Boehm bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal `8a6dc4b` | 1 | 3.122 / 3.429 | 2.707 / 2.976 | 3,646,312 |
+| Crystal borrowed lanes | 1 | 2.025 / 2.300 | 2.001 / 2.185 | 2,480,568 |
+| ClickHouse 26.12.1.979-testing | 1 | 1.587 / 2.040 | 1.516 / 1.859 | |
+| ClickHouse 26.12.1.979-testing | 4 | 1.222 / 1.636 | 1.180 / 1.434 | |
+
+The confirmation p50/p95 fell 26.1%/26.6%, and the Boehm byte delta fell
+32.0%. All four seeds improved both percentiles. The confirmation
+takes 1.32x/1.18x the native p50/p95 with one reader and 1.70x/1.52x with
+four. The native interval includes its SQL pipeline. These results cover
+the exact typed carrier, part, and timing boundaries above.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable | `eeff552b25e794b305af95aac774cdc473ee3e6dd134cc64e71c104e47c456b0` |
+| Crystal baseline executable | `34726f071bc4b7e5b5c548a1115467c1d46859e4d8544083a765c61289d507df` |
+| Crystal borrowed-lane executable | `c41b8cc903facc15f5907543a281a2ab7da4d623b77a6534568bfd71c0c7f04f` |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| First and confirmation raw samples | `b416d44192570735f2afb6a9566cc44f19596716e5ab626acfc04a35f63bc6b1`, `facdd0f649ae5771fc1dc0c14b41cbc40ee6357b6298bf38caee3e0bbde7d65a` |

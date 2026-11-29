@@ -54,6 +54,51 @@ class CrystalClick::CompactBinaryBulkColumnReader
   end
 end
 
+class CrystalClick::CompactBinaryBulkNormalizer
+  class_property w260_authenticated_borrow_calls = 0
+
+  protected def normalize_authenticated_single_mark_events(
+    window : CrystalClick::CompactPartPhysicalWindow,
+    budget : CrystalClick::BinaryCodecBudget,
+    workspace_observer : Proc(UInt64, Nil),
+    physical_workspace_bytes : UInt64,
+  ) : Tuple(CrystalClick::BinaryBulkStreams, Array(UInt64))
+    CompactBinaryBulkNormalizer.w260_authenticated_borrow_calls += 1
+    previous_def
+  end
+end
+
+module CrystalClick
+  class CompactTypedW260AuthenticatedBorrowProbe
+    def self.normalize(
+      normalizer : CompactBinaryBulkNormalizer,
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+    ) : Tuple(BinaryBulkStreams, Array(UInt64))
+      normalizer.normalize_authenticated_single_mark_events(
+        window,
+        budget,
+        workspace_observer,
+        physical_workspace_bytes,
+      )
+    end
+
+    def self.event_addresses(window : CompactPartPhysicalWindow) : Hash(String, UInt64)
+      granules = window.granules_for_authenticated_reader
+      raise CorruptPartError.new("test window must contain one granule") unless granules.size == 1
+      addresses = Hash(String, UInt64).new
+      granules[0].shards_for_authenticated_reader.each do |shard|
+        name = shard.stream_name || raise(CorruptPartError.new("test MRK4 shard has no stream name"))
+        bytes = shard.bytes_for_authenticated_reader
+        addresses[name] = bytes.to_unsafe.address
+      end
+      addresses
+    end
+  end
+end
+
 class CrystalClick::CompactArrayTupleUInt64StringMark
   class_property w260_flat_decode_probe_enabled = false
   class_property w260_flat_decode_probe_calls = 0
@@ -173,6 +218,7 @@ private def w260_write_array_tuple_part(
   mark_format : CrystalClick::CompactMarkFormat,
   rows : Array(Array(Tuple(UInt64, Bytes))),
   rows_per_mark : Int32 = 2,
+  profile : CrystalClick::BinaryBulkProfile = CrystalClick::BinaryBulkProfile.single_stream,
 ) : String
   type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
   tuple_type = type.child_at(0)
@@ -200,7 +246,55 @@ private def w260_write_array_tuple_part(
     rows_per_mark: rows_per_mark,
     frame_bytes: 17,
     mark_format: mark_format,
+    profile: profile,
   )
+end
+
+private def w260_normalize_authenticated_array_tuple_mark(
+  part_path : String,
+) : Tuple(CrystalClick::BinaryBulkStreams, Array(UInt64), Hash(String, UInt64))
+  context = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  window = context.read_window("payload", 0, 1)
+  type = w260_parse_type(CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING)
+  serialization = CrystalClick::CompactSerializationProfile.open(
+    part_path,
+    context.columns,
+    "payload",
+    type,
+    context.row_count,
+    CrystalClick::CompressedStreamBudget.read_default,
+  )
+  profile = serialization.ordinary_profile
+  source_addresses = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.event_addresses(window)
+  normalizer = CrystalClick::CompactBinaryBulkNormalizer.new(type, "payload", profile)
+  workspace_observer = ->(_workspace_bytes : UInt64) { nil }
+  streams, rows = CrystalClick::CompactTypedW260AuthenticatedBorrowProbe.normalize(
+    normalizer,
+    window,
+    CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+    workspace_observer,
+    window.retained_workspace_bytes,
+  )
+  physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+  lane_addresses = Hash(String, UInt64).new
+  streams.roles.each do |role|
+    stream_name = physical.stream_name_for(role)
+    lane_addresses[role] = source_addresses[stream_name]
+  end
+  {streams, rows, lane_addresses}
+end
+
+private def w260_assert_authenticated_lane_addresses(
+  streams : CrystalClick::BinaryBulkStreams,
+  source_addresses : Hash(String, UInt64),
+) : Nil
+  streams.roles.each do |role|
+    stream = streams.stream(role)
+    lane = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
+    lane.read_only?.should be_true
+    lane.to_unsafe.address.should eq(source_addresses[role])
+    lane = Bytes.empty
+  end
 end
 
 private def w260_mark_file_name(mark_format : CrystalClick::CompactMarkFormat) : String
@@ -1324,9 +1418,10 @@ describe CrystalClick::CompactPartTable do
 end
 
 describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
-  mark_formats = [
-    CrystalClick::CompactMarkFormat::Mrk3,
-    CrystalClick::CompactMarkFormat::Mrk4,
+  mark_cases = [
+    {CrystalClick::CompactMarkFormat::Mrk3, CrystalClick::BinaryBulkProfile.single_stream},
+    {CrystalClick::CompactMarkFormat::Mrk4, CrystalClick::BinaryBulkProfile.single_stream},
+    {CrystalClick::CompactMarkFormat::Mrk4, CrystalClick::BinaryBulkProfile.with_size_stream},
   ]
 
   it "emits typed rows directly while preserving String ownership, raw bytes, and checksum rejection" do
@@ -1345,14 +1440,16 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
     read_calls_by_format = [] of Int32
     flat_decode_calls_by_format = [] of Int32
     nested_conversion_calls_by_format = [] of Int32
+    authenticated_borrow_calls_by_format = [] of Int32
 
-    mark_formats.each do |mark_format|
+    mark_cases.each do |mark_format, profile|
+      authenticated_borrow_calls_before = CrystalClick::CompactBinaryBulkNormalizer.w260_authenticated_borrow_calls
       root = File.tempname("crystal-click-w260-array-tuple-direct-")
       Dir.mkdir(root)
       begin
         part_path = File.join(root, "valid", "all_1_1_0")
         FileUtils.mkdir_p(File.dirname(part_path))
-        w260_write_array_tuple_part(part_path, mark_format, rows)
+        w260_write_array_tuple_part(part_path, mark_format, rows, profile: profile)
         table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload", "pk"])
         actual_rows = [] of Array(Tuple(UInt64, Array(UInt8)))
         actual_offsets = [] of Tuple(Int32, UInt64)
@@ -1396,10 +1493,12 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
         read_calls_by_format << CrystalClick::CompactBinaryBulkColumnReader.w260_binary_value_read_probe_calls
         flat_decode_calls_by_format << CrystalClick::CompactArrayTupleUInt64StringMark.w260_flat_decode_probe_calls
         nested_conversion_calls_by_format << CrystalClick::CompactArrayTupleUInt64StringMark.w260_nested_conversion_probe_calls
+        authenticated_borrow_calls_by_format <<
+          CrystalClick::CompactBinaryBulkNormalizer.w260_authenticated_borrow_calls - authenticated_borrow_calls_before
 
         corrupt_part = File.join(root, "corrupt", "all_1_1_0")
         FileUtils.mkdir_p(File.dirname(corrupt_part))
-        w260_write_array_tuple_part(corrupt_part, mark_format, rows)
+        w260_write_array_tuple_part(corrupt_part, mark_format, rows, profile: profile)
         w260_flip_marked_frame_checksum!(corrupt_part, mark_format, "payload", 1)
         corrupt_table = CrystalClick::CompactPartTable.open_selected_typed([corrupt_part], ["payload"])
         callbacks = 0
@@ -1415,9 +1514,58 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
       end
     end
 
-    read_calls_by_format.should eq([0, 0])
-    flat_decode_calls_by_format.should eq([0, 0])
-    nested_conversion_calls_by_format.should eq([0, 0])
+    read_calls_by_format.should eq([0, 0, 0])
+    flat_decode_calls_by_format.should eq([0, 0, 0])
+    nested_conversion_calls_by_format.should eq([0, 0, 0])
+    authenticated_borrow_calls_by_format.should eq([0, 0, 4])
+  end
+
+  it "borrows exact authenticated event bytes while retaining their window owner" do
+    root = File.tempname("crystal-click-w260-array-tuple-borrow-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      rows = [[{42_u64, Bytes[0x00_u8, 0xff_u8]}]] of Array(Tuple(UInt64, Bytes))
+      w260_write_array_tuple_part(
+        part_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload"])
+      public_rows = [] of Array(Tuple(UInt64, Array(UInt8)))
+      borrow_calls_before = CrystalClick::CompactBinaryBulkNormalizer.w260_authenticated_borrow_calls
+      table.scan_typed(batch_rows: 1) do |batch|
+        public_rows << batch.array_tuple_uint64_string_for("payload")[0].map do |number, value|
+          {number, value.to_slice.to_a}
+        end
+      end
+      public_rows.should eq([[{42_u64, [0x00_u8, 0xff_u8]}]])
+      (CrystalClick::CompactBinaryBulkNormalizer.w260_authenticated_borrow_calls - borrow_calls_before).should eq(1)
+
+      streams, rows_per_mark, source_addresses = w260_normalize_authenticated_array_tuple_mark(part_path)
+      rows_per_mark.should eq([1_u64])
+      streams.roles.size.should eq(4)
+      w260_assert_authenticated_lane_addresses(streams, source_addresses)
+
+      GC.collect
+      streams.stream("root.sizes").bytes.to_a.should eq(w260_u64_bytes(1_u64).to_a)
+      streams.stream("root.elements.field.0.data").bytes.to_a.should eq(w260_u64_bytes(42_u64).to_a)
+      streams.stream("root.elements.field.1.string_sizes").bytes.to_a.should eq(w260_u64_bytes(2_u64).to_a)
+      streams.stream("root.elements.field.1.data").bytes.to_a.should eq([0x00_u8, 0xff_u8])
+
+      mutable_bytes = Bytes[0x11_u8, 0x22_u8]
+      mutable_offsets = [0_u64, 2_u64]
+      detached = CrystalClick::BinaryBulkStream.new(mutable_bytes, mutable_offsets)
+      mutable_bytes[0] = 0x99_u8
+      mutable_offsets[1] = 1_u64
+      detached.bytes.to_a.should eq([0x11_u8, 0x22_u8])
+      detached.offsets.should eq([0_u64, 2_u64])
+    ensure
+      FileUtils.rm_rf(root)
+    end
   end
 
   it "falls back to the flat owner only when direct workspace misses the legacy bounds" do

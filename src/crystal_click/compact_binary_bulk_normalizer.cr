@@ -78,6 +78,25 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
+      normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, nil)
+    end
+
+    protected def normalize_authenticated_single_mark_events(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+    ) : Tuple(BinaryBulkStreams, Array(UInt64))
+      normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, window)
+    end
+
+    private def normalize_internal(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+      borrowed_window : CompactPartPhysicalWindow?,
+    ) : Tuple(BinaryBulkStreams, Array(UInt64))
       unless !budget.writing?
         raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
       end
@@ -86,6 +105,12 @@ module CrystalClick
       end
 
       mark_count = window.mark_count
+      if borrowed_window
+        unless mark_count == 1 && window.mode.mrk4? && @profile.with_size_stream? &&
+               exact_array_tuple_uint64_string_type?
+          raise ArgumentError.new("authenticated event borrowing requires one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+        end
+      end
       setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
       # Account the retained serializer plans, callback roster, and the active
       # granule cursor before constructing any of them. The same allowance is
@@ -99,6 +124,9 @@ module CrystalClick
       type_context.validate_type_tree(@type)
       physical_plan = validated_physical_plan
       roles = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false).roles
+      if borrowed_window && roles.size != 4
+        raise CorruptPartError.new("authenticated Array(Tuple(UInt64, String)) lane roster is incomplete")
+      end
 
       observe_workspace(
         operation_observer,
@@ -137,6 +165,7 @@ module CrystalClick
       roles.each do |role|
         dictionary_header = role.ends_with?(".dictionary")
         lane = CompactBinaryBulkLaneBuilder.new(String.new(role.to_slice), dictionary_header ? 8_u64 : 0_u64)
+        lane.enable_authenticated_window_borrow(borrowed_window) if borrowed_window
         if dictionary_header
           observe_workspace(
             operation_observer,
@@ -212,6 +241,14 @@ module CrystalClick
         streams[String.new(role.to_slice)] = lane.build
       end
       {BinaryBulkStreams.new(mark_count, streams), rows_per_mark}
+    end
+
+    private def exact_array_tuple_uint64_string_type? : Bool
+      return false unless @type.tag == BinaryDataType::TAG_ARRAY && @type.child_count == 1
+      tuple = @type.child_at(0)
+      tuple.tag == BinaryDataType::TAG_NAMED_TUPLE && tuple.child_count == 2 &&
+        tuple.child_at(0).tag == BinaryDataType::TAG_UINT64 &&
+        tuple.child_at(1).tag == BinaryDataType::TAG_STRING
     end
 
     # Dynamic requires one complete first-granule prefix to learn the actual
