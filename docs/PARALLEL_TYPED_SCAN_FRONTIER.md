@@ -3367,6 +3367,72 @@ in total scan time and a substantial remaining gap on the larger part.
 Refresh these timings when frame geometry, validation, worker counts,
 or the measurement boundaries change.
 
+#### Wordwise null-map validation for Compact nullable arrays
+
+The typed `Array(Nullable(UInt64))` reader first sums the little-endian
+row sizes. When the sum fits the supported domain and matches the null
+lane length, it validates eight null flags per word and counts the set
+bits. A scalar tail validates the remaining bytes. The original
+interleaved checks handle overflowing counts and null lane length
+mismatches to preserve malformed-input error precedence. The data lane
+extent, budgets, frame checksums, and borrowed lane ownership are
+preserved.
+
+An independent Release differential check matched the baseline on 1,571
+cases, including malformed flags, short and long lanes, count overflow,
+budget charges, and owner callbacks. The focused Release regression
+suite passed 96 examples.
+
+The comparison with `f16938b` uses the same two native Compact MRK4
+fixtures described above. Both `data.bin` and `data.mrk4` reproduce the
+previous digests. ClickHouse reports 26.12.1.1072 testing at
+`172bf355fe16099e7ed124ba87660bbdeab05b64`, arm64 executable SHA-256
+`1f76783dd1e0d5fbd718fabfd2019bc424f9a9293571477dda45d5bff831f13a`.
+The reader diagnostics confirmed one selected part, the full mark range,
+one or four threads reading rows, and `checksum_on_read=1`.
+
+Both Crystal builds use serial `CompactPartTable#scan_typed` with the
+flat nullable-array accessor and a reusable RowBinary buffer. They use
+Crystal 1.22.3 with `--release --no-debug -Dpreview_mt -Dexecution_context`
+and Boehm 8.2.12 on an M2 Max. Crystal times the public scan and RowBinary
+writes, with fresh table admission measured separately. ClickHouse
+`elapsed_ns` covers its SQL pipeline and buffered RowBinary for
+`SELECT id, payload ORDER BY id`. Transfer and byte verification happen
+outside both timers.
+
+Each randomized seed (2711 and 9217) ran 20 warmups and 200 timed trials
+per fixture and reader. The four-mark run was repeated after a host
+sample detected unrelated compiler activity. The retained sessions
+passed the load gate and matched the independent RowBinary bytes on all
+3,520 outputs. Both `CHECK TABLE` results and all 11 live and detached
+part file hashes agreed before and after the campaign. The table pools
+400 timed samples per row using nearest-rank quantiles.
+
+| Marks | Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `f16938b`, one worker | 0.863 | 0.975 | 582,408 |
+| 4 | Crystal wordwise validation, one worker | 0.815 | 0.933 | 580,848 |
+| 4 | ClickHouse 26.12.1.1072, one reader | 0.855 | 1.040 | |
+| 4 | ClickHouse 26.12.1.1072, four readers | 0.752 | 0.991 | |
+| 32 | Crystal `f16938b`, one worker | 5.871 | 6.406 | 4,642,080 |
+| 32 | Crystal wordwise validation, one worker | 5.542 | 5.980 | 4,642,176 |
+| 32 | ClickHouse 26.12.1.1072, one reader | 3.148 | 3.638 | |
+| 32 | ClickHouse 26.12.1.1072, four readers | 1.944 | 2.390 | |
+
+Crystal p50/p95 fell by 5.6%/4.3% on four marks and 5.6%/6.6% on 32
+marks. Both quantiles improved in each seed on both fixtures. Median
+admission was 0.611/0.581 ms on four marks and 0.567/0.513 ms on 32 marks
+for baseline and candidate, respectively. Across 400 timed scans,
+Boehm's collection count inside the measured scan window went from
+307 to 301 and from 1,756 to 1,780, respectively.
+
+On four marks, Crystal p50/p95 are 0.95×/0.90× the one-reader ClickHouse
+times and 1.08×/0.94× the four-reader times. On 32 marks the ratios are
+1.76×/1.64× and 2.85×/2.50×. A separate baseline profile of five timed
+32-mark samples had median times of 1.73 ms in the batch callbacks with
+RowBinary writes and 3.94 ms in the rest of the scan. These measurements
+cover the two Compact MRK4 fixtures and the stated timing boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -3,7 +3,8 @@ module CrystalClick
   # Array(Nullable(UInt64)) mark. The physical lanes stay borrowed and the
   # legacy nested arrays are built only if an old accessor is requested.
   class CompactArrayNullableUInt64Mark
-    MAX_ITEMS = (Int32::MAX - 1).to_u64
+    MAX_ITEMS             = (Int32::MAX - 1).to_u64
+    NULL_MAP_LOW_BIT_MASK = 0x0101_0101_0101_0101_u64
 
     getter row_count : Int32
     getter element_count : UInt64
@@ -202,31 +203,51 @@ module CrystalClick
       budget.ensure_wire_bytes(wire_bytes)
       budget.charge_wire_bytes(wire_bytes)
 
+      # First count rows without walking the null map for every element. If
+      # counts overflow or the null lane has a different length, rerun the
+      # original interleaved checks so malformed-input precedence stays exact.
       element_count = 0_u64
-      present_count = 0_u64
-      null_cursor = 0
+      counts_are_bounded = true
       row_count.to_i.times do |row_index|
-        count = read_u64_le(outer_sizes, row_index * 8)
+        count = read_u64_le(outer_sizes, row_index * sizeof(UInt64))
         if count > MAX_ITEMS || element_count > MAX_ITEMS - count
-          raise CorruptPartError.new("Compact Array(Nullable(UInt64)) element count exceeds its supported domain")
+          counts_are_bounded = false
+          break
         end
         element_count += count
+      end
 
-        count.to_i.times do
-          flag = null_bytes[null_cursor]?
-          unless flag == 0_u8 || flag == 1_u8
-            raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
+      present_count = 0_u64
+      if counts_are_bounded && element_count == null_bytes.size.to_u64
+        null_count = count_null_flags_fast(null_bytes)
+        present_count = element_count - null_count
+      else
+        element_count = 0_u64
+        null_cursor = 0
+        row_count.to_i.times do |row_index|
+          count = read_u64_le(outer_sizes, row_index * sizeof(UInt64))
+          if count > MAX_ITEMS || element_count > MAX_ITEMS - count
+            raise CorruptPartError.new("Compact Array(Nullable(UInt64)) element count exceeds its supported domain")
           end
-          if flag == 0_u8
-            present_count += 1_u64
+          element_count += count
+
+          count.to_i.times do
+            flag = null_bytes[null_cursor]?
+            unless flag == 0_u8 || flag == 1_u8
+              raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
+            end
+            if flag == 0_u8
+              present_count += 1_u64
+            end
+            null_cursor += 1
           end
-          null_cursor += 1
+        end
+
+        unless null_cursor == null_bytes.size
+          raise CorruptPartError.new("Compact Array(Nullable(UInt64)) null lane differs from its size census")
         end
       end
 
-      unless null_cursor == null_bytes.size
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) null lane differs from its size census")
-      end
       expected_data_bytes = checked_multiply(element_count, sizeof(UInt64).to_u64)
       unless data_bytes.size.to_u64 == expected_data_bytes
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) UInt64 lane differs from its element count")
@@ -314,9 +335,30 @@ module CrystalClick
       if offset < 0 || offset > bytes.size - 8
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) UInt64 lane is truncated")
       end
-      value = 0_u64
-      8.times { |index| value |= bytes[offset + index].to_u64 << (index * 8) }
-      value
+      IO::ByteFormat::LittleEndian.decode(UInt64, bytes[offset, sizeof(UInt64)])
+    end
+
+    private def self.count_null_flags_fast(bytes : Bytes) : UInt64
+      null_count = 0_u64
+      cursor = 0
+      while cursor <= bytes.size - sizeof(UInt64)
+        flags = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[cursor, sizeof(UInt64)])
+        unless (flags & ~NULL_MAP_LOW_BIT_MASK) == 0_u64
+          raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
+        end
+        null_count += flags.popcount.to_u64
+        cursor += sizeof(UInt64)
+      end
+
+      while cursor < bytes.size
+        flag = bytes[cursor]
+        unless flag == 0_u8 || flag == 1_u8
+          raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
+        end
+        null_count += flag.to_u64
+        cursor += 1
+      end
+      null_count
     end
 
     private def self.checked_add(left : UInt64, right : UInt64) : UInt64

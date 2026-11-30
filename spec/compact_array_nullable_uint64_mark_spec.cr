@@ -723,6 +723,68 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     owner_delivered.should be_false
   end
 
+  it "uses bounded null-map words and preserves malformed-input precedence" do
+    type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse("Array(Nullable(UInt64))").not_nil!
+    cases = [
+      {
+        sizes:     [8_u64],
+        nulls:     Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 2_u8, 0_u8, 0_u8],
+        data_size: 64,
+        error:     "null-map flag",
+      },
+      {
+        sizes:     [9_u64],
+        nulls:     Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 2_u8],
+        data_size: 72,
+        error:     "null-map flag",
+      },
+      {
+        sizes:     [2_u64],
+        nulls:     Bytes[2_u8],
+        data_size: 16,
+        error:     "null-map flag",
+      },
+      {
+        sizes:     [1_u64, Int32::MAX.to_u64 - 1_u64],
+        nulls:     Bytes[2_u8],
+        data_size: 8,
+        error:     "null-map flag",
+      },
+      {
+        sizes:     [1_u64],
+        nulls:     Bytes[0_u8, 2_u8],
+        data_size: 8,
+        error:     "null lane differs",
+      },
+    ]
+
+    cases.each do |test_case|
+      size_bytes = Bytes.new(test_case[:sizes].size * 8, 0_u8)
+      test_case[:sizes].each_with_index do |count, index|
+        IO::ByteFormat::LittleEndian.encode(count, size_bytes[index * 8, 8])
+      end
+      data = Bytes.new(test_case[:data_size], 0_u8)
+      streams = CrystalClick::BinaryBulkStreams.new(1, {
+        "root.elements.nested.data" => CrystalClick::BinaryBulkStream.new(data, [0_u64, data.size.to_u64]),
+        "root.elements.nulls"       => CrystalClick::BinaryBulkStream.new(test_case[:nulls], [0_u64, test_case[:nulls].size.to_u64]),
+        "root.sizes"                => CrystalClick::BinaryBulkStream.new(size_bytes, [0_u64, size_bytes.size.to_u64]),
+      })
+      owner_delivered = false
+
+      expect_raises(CrystalClick::CorruptPartError, test_case[:error]) do
+        CrystalClick::CompactArrayNullableUInt64Mark.materialize_typed(
+          type,
+          streams,
+          [test_case[:sizes].size.to_u64],
+          CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+          ->(_elements : UInt64, _present : UInt64) { owner_delivered = true; nil },
+          ->(_bytes : UInt64) { nil },
+        )
+      end
+      owner_delivered.should be_false
+    end
+  end
+
   it "rejects a shortened UInt64 lane before owner delivery" do
     type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse("Array(Nullable(UInt64))").not_nil!
     size_bytes = Bytes.new(8, 0_u8)
