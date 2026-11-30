@@ -3720,6 +3720,54 @@ size load with an unaligned word load on top of the census change
 gave 5.208/5.494 ms, with the winning variant switching between
 seeds. These probes use the same fixture and scope as the table.
 
+#### Compact cumulative row boundaries
+
+The Compact mark index builds a cumulative row boundary for every mark,
+including the terminal boundary, while validating the adaptive row counts.
+It replaces the separate count array and retains one additional UInt64 per
+part. The writer's readback preflight includes that word. Physical windows,
+parent-granule checks, and sparse capture can look up their starting row
+directly. A scan of `M` separate one-mark windows previously visited
+`M * (M - 1)` earlier mark counts to compute the two starting offsets per
+window. The focused physical-context spec checks a short final mark, an empty
+terminal window, and late parent validation and sparse capture.
+
+The fixed-row comparison kept the nullable RowBinary generator above and
+used four native Compact MRK4 LZ4 parts, each with 8,192 identical rows.
+`index_granularity` was 2,048, 256, 64, or 32 rows, with
+`index_granularity_bytes=10485760`, `min_compress_block_size=0`, and
+`max_compress_block_size=4096`. The baseline was `7cea6cb`. Crystal
+1.22.3 Release used one worker with Boehm enabled.
+The timer includes the typed scan and ordered RowBinary output. Reader
+admission is measured separately. ClickHouse 26.11.1.2919 server time
+includes ordered SQL execution and RowBinary serialization with
+`checksum_on_read=1`. Diagnostics found one and four threads with
+positive `read_rows` on the four parts.
+
+| Marks | Crystal before scan p50/p95 (ms) | Crystal row boundaries scan p50/p95 (ms) | Crystal row boundaries with admission p50/p95 (ms) | ClickHouse 1 reader p50/p95 (ms) | ClickHouse 4 readers p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.912/1.030 | 0.925/1.042 | 1.723/2.051 | 2.307/3.218 | 2.108/2.702 |
+| 32 | 1.486/1.678 | 1.476/1.646 | 2.293/2.648 | 2.447/3.024 | 2.126/2.878 |
+| 128 | 3.706/4.083 | 3.735/4.138 | 4.677/5.128 | 2.771/3.390 | 2.248/2.868 |
+| 256 | 8.138/8.734 | 8.003/8.698 | 9.030/9.709 | 3.180/3.720 | 2.431/3.297 |
+
+Each pair of quantiles uses 96 timed samples across two randomized seeds.
+Frame checksums and the complete 313,856-byte RowBinary output
+(`bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`)
+were checked on every scan. `CHECK TABLE` and the live and copied part file
+hashes passed before and after. On 256 marks, paired median changes were
+−69 and −43 µs per seed. Smaller grids had mixed paired directions.
+
+The exact MRK4 UInt64 and nullable-array pair shares a mapping and still
+checks every frame header for each selected column at each mark. The
+256-mark fixture has 512 frames, yielding 262,144 such validations across
+the scan. A separate 3-second stack sample found header validation in 344
+of 1,056 samples on the main execution stack, including admission and
+serialization. A 4,096-mark fixture with the same rows and 8,192 frames
+hit the default header-record budget during the baseline scan. The
+sparse retained-mapping regression covers mutations to an unselected
+frame with the original modification time restored.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

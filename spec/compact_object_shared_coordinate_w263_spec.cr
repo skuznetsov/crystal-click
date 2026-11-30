@@ -45,16 +45,18 @@ describe "Compact Object inline coordinate provenance (W263)" do
       physical.logical_position(w263_pair_at(positioned, 21_u64)).should eq(21_i64)
 
       # The fixture's 21 logical bytes are emitted as three seven-byte frames.
-      # Keep the pre-W263 grid census explicit so omitting the retained frame
-      # descriptors cannot pass by merely retaining the resolver object.
+      # Keep the grid census explicit so omitting either the terminal row
+      # boundary or retained frame descriptors cannot pass by merely retaining
+      # the resolver object.
       slots = physical.physical_roster.size.to_u64
       marks = physical.granule_count.to_u64
       coordinate_count = (marks + 1_u64) * slots
+      row_boundary_count = marks + 1_u64
       prior_grid_bytes = instance_sizeof(CrystalClick::CompactMarkIndex).to_u64 +
                          instance_sizeof(Array(Int64)).to_u64 +
                          coordinate_count * sizeof(Int64).to_u64 +
                          instance_sizeof(Array(UInt64)).to_u64 +
-                         marks * sizeof(UInt64).to_u64
+                         row_boundary_count * sizeof(UInt64).to_u64
       retained = physical.retained_grid_workspace_bytes
       retained.should be >= prior_grid_bytes
       expected_frame_owner = instance_sizeof(CrystalClick::CompressedFrameIndex).to_u64 +

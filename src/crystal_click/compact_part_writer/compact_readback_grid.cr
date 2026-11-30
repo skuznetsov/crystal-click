@@ -25,14 +25,15 @@ module CrystalClick
 
       marks = mark_count.to_u64
       slots = slot_count.to_u64
-      coordinate_count = checked_multiply(checked_add(marks, 1_u64), slots)
+      row_boundary_count = checked_add(marks, 1_u64)
+      coordinate_count = checked_multiply(row_boundary_count, slots)
       frame_count = data_size // CompressedBlock::FRAME_HEADER_SIZE.to_u64
 
       bytes = instance_sizeof(CompactMarkIndex).to_u64
       bytes = checked_add(bytes, instance_sizeof(Array(Int64)).to_u64)
       bytes = checked_add(bytes, checked_multiply(coordinate_count, sizeof(Int64).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(UInt64)).to_u64)
-      bytes = checked_add(bytes, checked_multiply(marks, sizeof(UInt64).to_u64))
+      bytes = checked_add(bytes, checked_multiply(row_boundary_count, sizeof(UInt64).to_u64))
       bytes = checked_add(bytes, instance_sizeof(CompressedFrameIndex).to_u64)
       bytes = checked_add(bytes, instance_sizeof(Array(CompressedFrameDescriptor)).to_u64)
       checked_add(bytes, checked_multiply(frame_count, sizeof(CompressedFrameDescriptor).to_u64))

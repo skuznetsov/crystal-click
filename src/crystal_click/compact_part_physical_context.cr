@@ -224,14 +224,7 @@ module CrystalClick
         raise CorruptPartError.new("Compact parent granule shard roster differs from its selected column")
       end
 
-      expected_row_offset = 0_u64
-      granule.mark.times do |mark|
-        rows = @mark_index.row_count_at(mark)
-        if rows > UInt64::MAX - expected_row_offset
-          raise CorruptPartError.new("Compact parent row offset overflows UInt64")
-        end
-        expected_row_offset += rows
-      end
+      expected_row_offset = @mark_index.row_offset_at(granule.mark)
       expected_rows = @mark_index.row_count_at(granule.mark)
       unless granule.row_offset == expected_row_offset && granule.row_count == expected_rows
         raise CorruptPartError.new("Compact parent granule row metadata differs from its saved mark")
@@ -800,7 +793,8 @@ module CrystalClick
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")
       end
 
-      row_offset = row_offset_at(first_mark)
+      window_row_offset = @mark_index.row_offset_at(first_mark)
+      row_offset = window_row_offset
       granules = Array(CompactPartPhysicalGranule).new(mark_count)
       shard_index = 0
       mark_count.times do |window_index|
@@ -834,7 +828,7 @@ module CrystalClick
         @mode,
         column_name,
         first_mark.to_i32,
-        row_offset_at(first_mark),
+        window_row_offset,
         granules
       )
     end
@@ -1172,13 +1166,8 @@ module CrystalClick
 
       selected = Hash(Int32, CompactPartPhysicalGranule).new(initial_capacity: mark_indices.size)
       range_index = 0
-      next_row_mark = 0
-      row_offset = 0_u64
       mark_indices.each do |mark|
-        while next_row_mark < mark
-          row_offset = checked_add(row_offset, @mark_index.row_count_at(next_row_mark))
-          next_row_mark += 1
-        end
+        row_offset = @mark_index.row_offset_at(mark)
         rows = @mark_index.row_count_at(mark)
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
@@ -1451,18 +1440,6 @@ module CrystalClick
       budget.preflight_records(2_i64)
       budget.reserve_records(1_i64)
       nil
-    end
-
-    private def row_offset_at(mark : Int) : UInt64
-      offset = 0_u64
-      mark.times do |index|
-        rows = @mark_index.row_count_at(index)
-        if rows > UInt64::MAX - offset
-          raise CorruptPartError.new("Compact row offset overflows")
-        end
-        offset += rows
-      end
-      offset
     end
 
     private def raise_invalid_mrk3_site! : Nil

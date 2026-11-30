@@ -138,14 +138,15 @@ end
 private def w265_grid_workspace_upper_bound(mark_count : Int32, slot_count : Int32, data_size : UInt64) : Int64
   marks = mark_count.to_u64
   slots = slot_count.to_u64
-  coordinate_count = (marks + 1_u64) * slots
+  row_boundary_count = marks + 1_u64
+  coordinate_count = row_boundary_count * slots
   frame_count = data_size // CrystalClick::CompressedBlock::FRAME_HEADER_SIZE.to_u64
 
   bytes = instance_sizeof(CrystalClick::CompactMarkIndex).to_u64
   bytes += instance_sizeof(Array(Int64)).to_u64
   bytes += coordinate_count * sizeof(Int64).to_u64
   bytes += instance_sizeof(Array(UInt64)).to_u64
-  bytes += marks * sizeof(UInt64).to_u64
+  bytes += row_boundary_count * sizeof(UInt64).to_u64
   bytes += instance_sizeof(CrystalClick::CompressedFrameIndex).to_u64
   bytes += instance_sizeof(Array(CrystalClick::CompressedFrameDescriptor)).to_u64
   bytes += frame_count * sizeof(CrystalClick::CompressedFrameDescriptor).to_u64

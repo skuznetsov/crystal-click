@@ -6,14 +6,14 @@ module CrystalClick
     getter slot_count : Int32
 
     @positions : Array(Int64)
-    @rows : Array(UInt64)
+    @row_offsets : Array(UInt64)
     @frame_index : CompressedFrameIndex
 
     private def initialize(
       @mark_count : Int32,
       @slot_count : Int32,
       @positions : Array(Int64),
-      @rows : Array(UInt64),
+      @row_offsets : Array(UInt64),
       @frame_index : CompressedFrameIndex,
     )
     end
@@ -100,7 +100,14 @@ module CrystalClick
 
     def row_count_at(mark_index : Int) : UInt64
       validate_mark_index(mark_index, false)
-      @rows[mark_index]
+      @row_offsets[mark_index + 1] - @row_offsets[mark_index]
+    end
+
+    # Cumulative row boundary before `mark_index`. The explicit terminal
+    # boundary is available at `mark_count` for empty EOF windows.
+    def row_offset_at(mark_index : Int) : UInt64
+      validate_mark_index(mark_index, true)
+      @row_offsets[mark_index]
     end
 
     # :nodoc:
@@ -115,14 +122,15 @@ module CrystalClick
       @frame_index.logical_position(pair[0], pair[1], terminal)
     end
 
-    # Logical retained-owner census for the validated coordinate and row-grid
-    # arrays. It uses their stored lengths and excludes allocator capacity.
+    # Logical retained-owner census for the validated coordinate and row
+    # boundary arrays. It uses their stored lengths and excludes allocator
+    # capacity.
     def retained_grid_workspace_bytes : UInt64
       bytes = instance_sizeof(CompactMarkIndex).to_u64
       bytes = checked_add(bytes, instance_sizeof(Array(Int64)).to_u64)
       bytes = checked_add(bytes, checked_multiply(@positions.size.to_u64, sizeof(Int64).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(UInt64)).to_u64)
-      bytes = checked_add(bytes, checked_multiply(@rows.size.to_u64, sizeof(UInt64).to_u64))
+      bytes = checked_add(bytes, checked_multiply(@row_offsets.size.to_u64, sizeof(UInt64).to_u64))
       bytes = checked_add(bytes, instance_sizeof(CompressedFrameIndex).to_u64)
       bytes = checked_add(bytes, instance_sizeof(Array(CompressedFrameDescriptor)).to_u64)
       bytes = checked_add(
@@ -169,7 +177,8 @@ module CrystalClick
         raise CorruptPartError.new("Compact coordinate grid exceeds supported in-memory domain")
       end
       positions = Array(Int64).new(coordinate_count.to_i)
-      rows = Array(UInt64).new((actual_count - 1).to_i)
+      row_offsets = Array(UInt64).new(actual_count.to_i)
+      row_offsets << 0_u64
       terminal_mark = actual_count - 1
       row_sum = 0_u64
       data_size = input.data_size
@@ -202,7 +211,7 @@ module CrystalClick
               raise CorruptPartError.new("Compact mark row total overflows")
             end
             row_sum += row_count
-            rows << row_count
+            row_offsets << row_sum
           end
         end
 
@@ -222,7 +231,7 @@ module CrystalClick
         unless row_sum == expected_row_count
           raise CorruptPartError.new("Compact mark rows do not sum to count.txt")
         end
-        result = new((actual_count - 1).to_i32, slot_count, positions, rows, frame_index)
+        result = new((actual_count - 1).to_i32, slot_count, positions, row_offsets, frame_index)
       end
       result.not_nil!
     end

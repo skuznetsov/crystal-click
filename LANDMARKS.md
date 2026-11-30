@@ -9,6 +9,12 @@
   scan shapes. The [deferred probes](docs/PERFORMANCE_BACKLOG.md#deferred-compact-event-scan-work)
   record mapping, borrowed output, and larger-part parallel experiments.
 
+- The Compact mark index stores cumulative row boundaries. A fixed-row
+  replay of the ordinary MRK4 UInt64 and nullable-array pair found that
+  repeated full frame-header validation still limits dense mark grids.
+  Refresh the [mark-grid comparison and mutation guard](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-cumulative-row-boundaries)
+  after changing frame validation, transport budgets, or the fixture.
+
 ## Ordered parallel typed part scans
 
 - The typed part reader and offline catalog assign ordinary Wide and Compact

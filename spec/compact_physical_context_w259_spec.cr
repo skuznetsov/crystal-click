@@ -2,6 +2,28 @@ require "./spec_helper"
 require "../scripts/support/compact_physical_context_w259_fixture"
 
 module CrystalClick
+  class CompactMarkIndex
+    class_property w259_row_count_probe_enabled = false
+    class_property w259_row_count_probe_calls = 0
+
+    def row_count_at(mark_index : Int) : UInt64
+      if self.class.w259_row_count_probe_enabled
+        self.class.w259_row_count_probe_calls += 1
+      end
+      previous_def(mark_index)
+    end
+  end
+
+  class CompactPartPhysicalContext
+    def w259_test_row_offset_at(mark_index : Int) : UInt64
+      @mark_index.row_offset_at(mark_index)
+    end
+
+    def w259_test_row_count_at(mark_index : Int) : UInt64
+      @mark_index.row_count_at(mark_index)
+    end
+  end
+
   class CompactPartPhysicalShard
     class_property window_clone_probe_enabled = false
     class_property window_clone_probe_calls = 0
@@ -116,6 +138,86 @@ describe "Compact physical mark-grid windows (W259)" do
       roster_snapshot = context.physical_roster
       roster_snapshot.clear
       context.physical_roster.size.should eq(4)
+    end
+  end
+
+  it "uses cumulative row boundaries for late windows, parent checks, and sparse capture" do
+    root = File.tempname("crystal-click-w259-row-offsets-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir_p(root)
+      keys = Slice(UInt64).new(9) { |index| index.to_u64 + 1_u64 }
+      type = CrystalClick::BinaryDataType.primitive("UInt64")
+      values = (1_u64..9_u64).map { |value| CrystalClick::BinaryValue.uint64(value) }
+      value_granules = [] of Array(CrystalClick::BinaryValue)
+      values.each_slice(4) { |slice| value_granules << slice.to_a }
+      column = CrystalClick::CompactPartColumn.binary_bulk("value", type, value_granules)
+
+      CrystalClick::CompactPartWriter.write_uint64_columns(
+        part_path,
+        "pk",
+        keys,
+        [column],
+        rows_per_mark: 4,
+        frame_bytes: 64,
+        mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+      )
+
+      physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      physical.mark_row_counts.should eq([4_u64, 4_u64, 1_u64])
+      physical.row_count.should eq(9_u64)
+      physical.w259_test_row_offset_at(0).should eq(0_u64)
+      physical.w259_test_row_offset_at(2).should eq(8_u64)
+      physical.w259_test_row_offset_at(physical.granule_count).should eq(9_u64)
+      physical.w259_test_row_count_at(0).should eq(4_u64)
+      physical.w259_test_row_count_at(2).should eq(1_u64)
+      expect_raises(ArgumentError) { physical.w259_test_row_offset_at(-1) }
+      expect_raises(ArgumentError) { physical.w259_test_row_offset_at(physical.granule_count + 1) }
+      expect_raises(ArgumentError) { physical.w259_test_row_count_at(physical.granule_count) }
+
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls = 0
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = true
+      begin
+        eof = physical.read_window("value", physical.granule_count, 0)
+      ensure
+        CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = false
+      end
+      eof.row_offset.should eq(9_u64)
+      eof.granules.should be_empty
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls.should eq(0)
+
+      last_granule = physical.read_window("value", 2, 1).granules.first
+      last_granule.row_offset.should eq(8_u64)
+      last_granule.row_count.should eq(1_u64)
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls = 0
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = true
+      begin
+        physical.validate_parent_granule!("value", last_granule, last_granule.shards)
+      ensure
+        CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = false
+      end
+      # The current mark count is checked once; preceding marks are read from
+      # the cumulative boundary array instead of rescanned.
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls.should eq(1)
+
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls = 0
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = true
+      begin
+        capture = CrystalClick::CompactPartPhysicalWindowCapture.read_selected_column(
+          physical,
+          "value",
+          [2_i32],
+        )
+      ensure
+        CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = false
+      end
+      capture.sparse?.should be_true
+      capture.selected_mark_indices.should eq([2_i32])
+      capture.root_mark_row_offset(2).should eq(8_u64)
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_calls.should eq(1)
+    ensure
+      CrystalClick::CompactMarkIndex.w259_row_count_probe_enabled = false
+      FileUtils.rm_rf(root)
     end
   end
 
