@@ -29,8 +29,33 @@ module CrystalClick
       end
 
       def each(&block : UInt64? ->) : self
-        @element_count.to_i32.times do |index|
-          yield @owner.value_at(@first_element_index + index.to_u32)
+        # Keep the original checked count conversion before owner access. Public
+        # Row.new accepts every UInt32 count, including values that do not fit
+        # the Int32 iteration domain.
+        count = @element_count.to_i32
+        return self if count == 0
+
+        owner = @owner
+        if lanes = owner.row_lanes_if_valid(@first_element_index, @element_count)
+          nulls_pointer = lanes[0].to_unsafe + @first_element_index.to_i
+          values_pointer = lanes[1].to_unsafe + (@first_element_index.to_u64 * sizeof(UInt64).to_u64).to_i
+          count.times do
+            value = if nulls_pointer.value == 1_u8
+                      nil
+                    else
+                      bytes = Slice.new(values_pointer, sizeof(UInt64), read_only: true)
+                      IO::ByteFormat::LittleEndian.decode(UInt64, bytes)
+                    end
+            yield value
+            nulls_pointer += 1
+            values_pointer += sizeof(UInt64)
+          end
+        else
+          # Preserve value_at's original per-item bounds check for manually
+          # constructed invalid rows, including valid-prefix yields.
+          count.times do |index|
+            yield owner.value_at(@first_element_index + index.to_u32)
+          end
         end
         self
       end

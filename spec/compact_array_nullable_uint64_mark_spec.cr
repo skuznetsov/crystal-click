@@ -81,6 +81,10 @@ class CrystalClick::BinaryBulkStream
   def array_nullable_uint64_w285_authenticated_window_owner? : Bool
     !@authenticated_window_owner.nil?
   end
+
+  def self.row_each_borrow(bytes : Bytes, owner : CrystalClick::CompactPartPhysicalWindow) : CrystalClick::BinaryBulkStream
+    borrow_authenticated_window_event(bytes, [0_u64, bytes.size.to_u64], owner)
+  end
 end
 
 class CrystalClick::CompactBinaryBulkLaneBuilder
@@ -568,8 +572,18 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     [0_u64, 0_u64, UInt64::MAX, UInt64::MAX].each_with_index do |value, index|
       IO::ByteFormat::LittleEndian.encode(value, data[index * 8, 8])
     end
+    data_storage = Bytes.new(data.size + 9, 0x6d_u8)
+    data_storage[1, data.size].copy_from(data)
+    shifted_data = Bytes.new(data_storage.to_unsafe + 1, data.size, read_only: true)
+    window = CrystalClick::CompactPartPhysicalWindow.new(
+      CrystalClick::CompactMarkFormat::Mrk4,
+      "payload",
+      0,
+      0_u64,
+      [] of CrystalClick::CompactPartPhysicalGranule,
+    )
     streams = CrystalClick::BinaryBulkStreams.new(1, {
-      "root.elements.nested.data" => CrystalClick::BinaryBulkStream.new(data, [0_u64, data.size.to_u64]),
+      "root.elements.nested.data" => CrystalClick::BinaryBulkStream.row_each_borrow(shifted_data, window),
       "root.elements.nulls"       => CrystalClick::BinaryBulkStream.new(nulls, [0_u64, nulls.size.to_u64]),
       "root.sizes"                => CrystalClick::BinaryBulkStream.new(sizes, [0_u64, sizes.size.to_u64]),
     })
@@ -592,6 +606,25 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       [nil, 0_u64, UInt64::MAX],
       [UInt64::MAX],
     ])
+    row = view[1]
+    row[1].should eq(0_u64)
+    expect_raises(IndexError) { row[-1] }
+    expect_raises(IndexError) { row[3] }
+
+    partial = [] of UInt64?
+    malformed = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, 3_u32, 2_u32)
+    expect_raises(IndexError, /outside its mark/) do
+      malformed.each { |value| partial << value }
+    end
+    partial.should eq([UInt64::MAX])
+
+    empty_invalid = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, UInt32::MAX, 0_u32)
+    yielded = false
+    empty_invalid.each { |_value| yielded = true }
+    yielded.should be_false
+
+    oversized = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, 0_u32, UInt32::MAX)
+    expect_raises(OverflowError) { oversized.each { |_value| } }
     view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
   end
 

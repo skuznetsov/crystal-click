@@ -140,6 +140,22 @@ module CrystalClick
       IO::ByteFormat::LittleEndian.decode(UInt64, @uint64_values[byte_offset, sizeof(UInt64)])
     end
 
+    # :nodoc:
+    # Validate a complete Row range before exposing its borrowed lanes.
+    # Invalid public Row.new handles must retain the scalar fallback because it
+    # can yield a valid prefix before the first out-of-range value.
+    protected def row_lanes_if_valid(
+      first_element_index : UInt32,
+      element_count : UInt32,
+    ) : Tuple(Bytes, Bytes)?
+      first = first_element_index.to_u64
+      count_u64 = element_count.to_u64
+      if first > @element_count || count_u64 > @element_count - first
+        return nil
+      end
+      {@nulls, @uint64_values}
+    end
+
     private def materialize_legacy_rows : Array(Array(UInt64?))
       Array(Array(UInt64?)).new(@row_count) do |row_index|
         first = @row_offsets[row_index]

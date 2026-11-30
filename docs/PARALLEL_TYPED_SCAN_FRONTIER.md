@@ -3552,6 +3552,105 @@ four-mark part. The fresh-admission comparison measures the scan
 after opening and preserves that limit. Refresh these results when the
 part shape, worker counts, or timing boundaries change.
 
+#### Compact nullable row iteration
+
+`Row#each` validates the element range once and walks the existing
+null and value lanes. UInt64 decoding remains unaligned-safe and the
+row retains its mark. Indexed access and manually constructed invalid
+rows preserve the original bounds checks and valid-prefix yields.
+A 1,472-case Release differential against `bec675d` covered unaligned
+borrowed bytes, GC inside the callback, empty rows, invalid offsets,
+count overflow, callback errors, and reentrant iteration.
+The focused nullable mark and Compact typed Release specs passed all
+46 examples.
+
+The same Compact MRK4 parts reproduced the `data.bin`, `data.mrk4`, and
+RowBinary digests above on ClickHouse 26.12.1.1113 (official build),
+revision 54517, at `69cabc4ad4e7cab38369602eb68e97e370a17e76`. The
+executed arm64 binary SHA-256 is
+`407382f79e5a2557eaf5c6fc3c07b956b0c259ece0ffe7a45fef0a9d7e56b581`.
+Diagnostics confirmed the full mark ranges and one or four actual
+readers with `checksum_on_read=1`. `CHECK TABLE` passed, and all 11
+file hashes for each live part and its detached copy agreed before
+and after the campaign.
+
+Crystal uses the same 1.22.3 Release flags and Boehm 8.2.12 on the M2
+Max. Its scan timer covers serial `CompactPartTable#scan_typed` and
+ordered RowBinary writes to a reused buffer. Fresh reader admission
+and forced GC precede the scan timer. ClickHouse reports server
+`elapsed_ns` for the ordered SQL query and buffered RowBinary with
+query, condition, uncompressed, and deserialization prefix caches
+disabled. Transfer and byte verification are outside both timers.
+Host samples before the run showed 57–68% idle CPU.
+
+Seeds 2711 and 9217 each used 20 warmups and 200 timed trials per
+fixture and arm, randomly ordered within each round. All 4,400
+outputs matched their independent RowBinary bytes, including the
+separate reused-role-list arm. The table pools 400 timed samples per
+row with nearest-rank quantiles.
+
+| Marks | Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `bec675d`, one worker | 0.636 | 0.701 | 581,360 |
+| 4 | Crystal row iteration, one worker | 0.605 | 0.672 | 580,776 |
+| 4 | ClickHouse 26.12.1.1113, one reader | 1.225 | 1.650 | |
+| 4 | ClickHouse 26.12.1.1113, four readers | 1.025 | 1.581 | |
+| 32 | Crystal `bec675d`, one worker | 5.519 | 5.841 | 4,627,104 |
+| 32 | Crystal row iteration, one worker | 5.283 | 5.600 | 4,629,336 |
+| 32 | ClickHouse 26.12.1.1113, one reader | 4.479 | 4.946 | |
+| 32 | ClickHouse 26.12.1.1113, four readers | 2.346 | 4.316 | |
+
+Crystal p50/p95 fell by 4.9%/4.2% on four marks and 4.3%/4.1% on 32.
+Both quantiles improved in both seeds. On 32 marks, the Crystal
+times are 1.18×/1.13× the one-reader ClickHouse times and 2.25×/1.30×
+the four-reader times. The median collection count was four for both
+Crystal builds on 32 marks and zero on four. Median admission moved
+from 0.435 to 0.439 ms on four marks and from 0.518 to 0.525 ms on 32.
+
+A separate instrumented run of 140 timed scans per arm put 32-mark
+callback p50 at 1.716 ms before and 1.502 ms after. Work outside the
+callback had a p50 of 3.655 ms after the change. Reusing the role list
+saved a median 17,744 allocated bytes on 32 marks, with p50/p95 at
+5.527/5.860 ms in the matched campaign. Retest when the part shape,
+worker counts, host load, or timer boundaries change.
+
+For fixture replay, create a fresh table per row count and perform
+one ordered `INSERT INTO fixture FORMAT RowBinary`.
+
+```sql
+CREATE TABLE fixture (id UInt64, payload Array(Nullable(UInt64)))
+ENGINE = MergeTree ORDER BY id
+SETTINGS index_granularity = 2048,
+         min_rows_for_wide_part = 4294967295,
+         min_bytes_for_wide_part = 4294967295,
+         default_compression_codec = 'LZ4',
+         write_marks_for_substreams_in_compact_parts = 1,
+         compress_marks = 0
+```
+
+The following generator takes 8192 or 65536 as its only argument and
+writes the insert bytes and independent ordered output oracle.
+
+```python
+import struct
+import sys
+
+out = sys.stdout.buffer
+for i in range(int(sys.argv[1])):
+    patterns = [
+        [], [None], [i], [None, i * 7], [i * 3, None, (i + 1) * 11],
+        [None, None, None], [0, (1 << 64) - 1, i],
+        [None if j % 3 == 1 else i * 17 + j for j in range(33)],
+        [i * 13], [None, (1 << 63) + i], [], [i * 19, i * 23, None, i * 29],
+        [None], [i, None, None, i * 31],
+        [None if j % 4 == 0 else j for j in range(17)], [i * 37, None],
+    ]
+    values = patterns[i % 16]
+    out.write(struct.pack("<QB", i, len(values)))
+    for value in values:
+        out.write(b"\x01" if value is None else struct.pack("<BQ", 0, value))
+```
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
