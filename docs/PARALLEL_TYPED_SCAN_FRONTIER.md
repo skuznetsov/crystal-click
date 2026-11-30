@@ -3651,6 +3651,75 @@ for i in range(int(sys.argv[1])):
         out.write(b"\x01" if value is None else struct.pack("<BQ", 0, value))
 ```
 
+#### Compact nullable mark census
+
+The exact ordinary MRK4 reader uses the normalized null lane length as
+the element count when the three lanes retain the same authenticated
+physical window and the reader uses default codec limits. Normalization
+already checks the sum of `root.sizes` against the exact byte lengths of
+the null and UInt64 events. The mark reads sizes once to build the row
+offsets after the budget and workspace checks. The public materializer
+and copied lanes still count sizes before building offsets.
+
+The MRK4 spec counted 16 size decodes before and eight after in mark
+materialization on an eight-row fixture. It also covers mixed ownership
+and all-empty authenticated lanes. A 1,368-case Release differential
+against `a77c112` matched the public materializer's values, charges,
+and errors, including malformed input and preflight failure order.
+The focused nullable mark and Compact typed Release specs passed all
+47 examples.
+
+Both Compact parts reproduced the pinned `data.bin`, `data.mrk4`, and
+RowBinary digests on ClickHouse 26.12.1.1123, revision 54517, at
+`1265e0944fefbd028113c8e56a41309ec203c02a`. The executed arm64 binary
+SHA-256 is `28bf6533d8d2b9394c79ad5eb1d694a67f2e0827d31e3f9a387d04e9bc03c614`.
+Separate diagnostics confirmed one and four actual readers and all rows
+on both parts. Timed queries use `checksum_on_read=1`. `CHECK TABLE` and
+all 11 file hashes for each live part and detached copy passed before
+and after both campaigns.
+
+The same serial Crystal scan and ordered ClickHouse SQL/RowBinary
+boundaries above apply. Each campaign used two independent seeds, each
+with 20 warmups and 200 timed trials per fixture and arm, with random
+arm order within every round. All 9,680 outputs matched the independent
+RowBinary bytes, including the alternative decoder arms in the first
+campaign. Crystal used Boehm 8.2.12 throughout. Each p50/p95 pair pools
+400 timed samples.
+
+| Marks | Reader | First p50/p95 (ms) | Repeat p50/p95 (ms) | Repeat median Boehm allocation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `a77c112`, one worker | 0.618/0.896 | 0.615/1.306 | 580,208 |
+| 4 | Crystal census, one worker | 0.604/1.037 | 0.604/1.295 | 581,224 |
+| 4 | ClickHouse, one reader | 1.135/3.117 | 1.100/4.332 | |
+| 4 | ClickHouse, four readers | 0.932/2.869 | 0.882/3.923 | |
+| 32 | Crystal `a77c112`, one worker | 5.340/5.608 | 5.356/7.447 | 4,629,032 |
+| 32 | Crystal census, one worker | 5.201/5.525 | 5.255/9.129 | 4,625,088 |
+| 32 | ClickHouse, one reader | 4.208/4.666 | 4.141/7.807 | |
+| 32 | ClickHouse, four readers | 2.126/3.001 | 2.094/6.735 | |
+
+On 32 marks, Crystal p50 fell by 2.6% and 1.9%. The candidate was faster
+in 542 of 800 paired rounds across both campaigns. The median Boehm
+allocation fell by 2,744 and 3,944 bytes, with four median collections
+for both Crystal builds. Median reader admission was 0.539/0.541 ms
+before/after in the first campaign and 0.566/0.569 ms in the repeat.
+On four marks p50 fell by 2.4% and 1.7%, with zero median collections.
+P95 was variable. In one repeat seed, all four 32-mark arms had at
+least 19 samples above 7 ms, while the other seed had at most one
+per arm. The 32-mark Crystal/ClickHouse p50 ratios were 1.24–1.27×
+against one reader and 2.45–2.51× against four.
+
+A separate 140-sample-per-arm profile on 32 marks showed preparation
+p50 falling from 0.174 to 0.055 ms. The row-offset build measured
+0.140/0.139 ms before/after. The candidate spent 3.555 ms outside the
+callback, including 1.554 ms decoding 64 frames and 0.184 ms verifying
+their checksums. All 640 outputs across both fixture sizes matched.
+
+In the first campaign, removing the decoded allocation's zero fill
+gave 5.350/5.643 ms on 32 marks. Replacing the normalizer's bytewise
+size load with an unaligned word load on top of the census change
+gave 5.208/5.494 ms, with the winning variant switching between
+seeds. These probes use the same fixture and scope as the table.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

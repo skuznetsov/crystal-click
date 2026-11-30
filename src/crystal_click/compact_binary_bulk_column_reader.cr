@@ -610,7 +610,7 @@ module CrystalClick
       unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) normalized row count differs from its mark")
       end
-      CompactArrayNullableUInt64Mark.materialize_typed(
+      CompactArrayNullableUInt64Mark.materialize_normalized_typed(
         @type,
         normalized,
         rows,

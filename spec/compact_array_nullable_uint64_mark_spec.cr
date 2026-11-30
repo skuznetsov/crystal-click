@@ -120,6 +120,16 @@ class CrystalClick::CompactBinaryBulkColumnReader
 end
 
 class CrystalClick::CompactArrayNullableUInt64Mark
+  class_property array_nullable_uint64_w286_size_decode_probe_enabled = false
+  class_property array_nullable_uint64_w286_size_decode_probe_calls = 0
+
+  private def self.read_u64_le(bytes : Bytes, offset : Int) : UInt64
+    if CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled
+      CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls += 1
+    end
+    previous_def(bytes, offset)
+  end
+
   def array_nullable_uint64_w286_legacy_rows_materialized? : Bool
     @legacy_rows_mutex.synchronize { !@legacy_rows.nil? }
   end
@@ -128,6 +138,26 @@ end
 struct CrystalClick::CompactArrayNullableUInt64View
   def array_nullable_uint64_w286_legacy_rows_materialized? : Bool
     @owner.array_nullable_uint64_w286_legacy_rows_materialized?
+  end
+end
+
+class CrystalClick::CompactArrayNullableUInt64CensusProbe
+  def self.materialize(
+    type : BinaryDataType,
+    streams : BinaryBulkStreams,
+    rows_per_mark : Array(UInt64),
+    budget : BinaryCodecBudget,
+    legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+    typed_output_preflight : Proc(UInt64, Nil),
+  ) : CompactArrayNullableUInt64Mark
+    CompactArrayNullableUInt64Mark.materialize_normalized_typed(
+      type,
+      streams,
+      rows_per_mark,
+      budget,
+      legacy_owner_charge,
+      typed_output_preflight,
+    )
   end
 end
 
@@ -144,6 +174,8 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       CrystalClick::CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_enabled = true
       CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.clear
       CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrow_probe_enabled = true
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls = 0
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = true
       actual = [] of Array(UInt64?)
       begin
         table.scan_typed(batch_rows: 1) do |batch|
@@ -152,6 +184,7 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       ensure
         CrystalClick::CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_enabled = false
         CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrow_probe_enabled = false
+        CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = false
       end
 
       actual.should eq([
@@ -165,6 +198,7 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
         [1_u64],
       ])
       CrystalClick::CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_calls.should eq(0)
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls.should eq(8)
       CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.size.should eq(12)
       CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.uniq.sort.should eq([
         "root.elements.nested.data",
@@ -588,15 +622,22 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       "root.sizes"                => CrystalClick::BinaryBulkStream.new(sizes, [0_u64, sizes.size.to_u64]),
     })
     owner_charge = {0_u64, 0_u64}
-    mark = CrystalClick::CompactArrayNullableUInt64Mark.materialize_typed(
-      type,
-      streams,
-      [3_u64],
-      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
-      ->(elements : UInt64, present : UInt64) { owner_charge = {elements, present}; nil },
-      ->(_bytes : UInt64) { nil },
-    )
+    CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls = 0
+    mark = begin
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = true
+      CrystalClick::CompactArrayNullableUInt64CensusProbe.materialize(
+        type,
+        streams,
+        [3_u64],
+        CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+        ->(elements : UInt64, present : UInt64) { owner_charge = {elements, present}; nil },
+        ->(_bytes : UInt64) { nil },
+      )
+    ensure
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = false
+    end
 
+    CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls.should eq(6)
     owner_charge.should eq({4_u64, 3_u64})
     view = mark.view(0, 3)
     actual = [] of Array(UInt64?)
@@ -626,6 +667,48 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     oversized = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, 0_u32, UInt32::MAX)
     expect_raises(OverflowError) { oversized.each { |_value| } }
     view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
+  end
+
+  it "uses the authenticated normalized census for an all-empty size map" do
+    type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse("Array(Nullable(UInt64))").not_nil!
+    owner = CrystalClick::CompactPartPhysicalWindow.new(
+      CrystalClick::CompactMarkFormat::Mrk4,
+      "payload",
+      0,
+      0_u64,
+      [] of CrystalClick::CompactPartPhysicalGranule,
+    )
+    sizes = Bytes.new(16, 0_u8)
+    size_lane = Bytes.new(sizes.to_unsafe, sizes.size, read_only: true)
+    empty_storage = Bytes.new(0)
+    empty = Bytes.new(empty_storage.to_unsafe, empty_storage.size, read_only: true)
+    streams = CrystalClick::BinaryBulkStreams.new(1, {
+      "root.elements.nested.data" => CrystalClick::BinaryBulkStream.row_each_borrow(empty, owner),
+      "root.elements.nulls"       => CrystalClick::BinaryBulkStream.row_each_borrow(empty, owner),
+      "root.sizes"                => CrystalClick::BinaryBulkStream.row_each_borrow(size_lane, owner),
+    })
+    CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls = 0
+    CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = true
+    mark = begin
+      CrystalClick::CompactArrayNullableUInt64CensusProbe.materialize(
+        type,
+        streams,
+        [2_u64],
+        CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+        ->(_elements : UInt64, _present : UInt64) { nil },
+        ->(_bytes : UInt64) { nil },
+      )
+    ensure
+      CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_enabled = false
+    end
+
+    mark.element_count.should eq(0_u64)
+    mark.present_count.should eq(0_u64)
+    mark.row_offsets.to_a.should eq([0_u32, 0_u32, 0_u32])
+    CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls.should eq(2)
+    rows = [] of Array(UInt64?)
+    mark.view(0, 2).each { |row| rows << row.to_a }
+    rows.should eq([[] of UInt64?, [] of UInt64?])
   end
 
   it "keeps MRK3 Array(Nullable(UInt64)) scans on the recursive reader" do

@@ -69,7 +69,43 @@ module CrystalClick
       legacy_owner_charge : Proc(UInt64, UInt64, Nil),
       typed_output_preflight : Proc(UInt64, Nil),
     ) : CompactArrayNullableUInt64Mark
-      prepared = prepare(type, streams, rows_per_mark, budget)
+      materialize_prepared(type, streams, rows_per_mark, budget, legacy_owner_charge, typed_output_preflight, false)
+    end
+
+    # :nodoc:
+    # The Compact direct reader calls this immediately after exact MRK4
+    # normalization. Only all-authenticated lanes from one callback window
+    # permit deriving the already-validated count from the nullable event
+    # length; copied normalizer output retains the public census path.
+    protected def self.materialize_normalized_typed(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      budget : BinaryCodecBudget,
+      legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+      typed_output_preflight : Proc(UInt64, Nil),
+    ) : CompactArrayNullableUInt64Mark
+      materialize_prepared(
+        type,
+        streams,
+        rows_per_mark,
+        budget,
+        legacy_owner_charge,
+        typed_output_preflight,
+        true,
+      )
+    end
+
+    private def self.materialize_prepared(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      budget : BinaryCodecBudget,
+      legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+      typed_output_preflight : Proc(UInt64, Nil),
+      use_normalized_census : Bool,
+    ) : CompactArrayNullableUInt64Mark
+      prepared = prepare(type, streams, rows_per_mark, budget, use_normalized_census)
 
       legacy_owner_charge.call(prepared.element_count, prepared.present_count)
       output_bytes = nested_output_workspace_bytes(
@@ -171,6 +207,7 @@ module CrystalClick
       streams : BinaryBulkStreams,
       rows_per_mark : Array(UInt64),
       budget : BinaryCodecBudget,
+      use_normalized_census : Bool,
     ) : PreparedMark
       if budget.writing?
         raise ArgumentError.new("Compact Array(Nullable(UInt64)) reader requires a read-direction budget")
@@ -214,6 +251,9 @@ module CrystalClick
       data_stream = streams.stream("root.elements.nested.data")
       null_bytes = null_stream.borrowed_slice(null_stream.offset_at(0), null_stream.offset_at(1) - null_stream.offset_at(0))
       data_bytes = data_stream.borrowed_slice(data_stream.offset_at(0), data_stream.offset_at(1) - data_stream.offset_at(0))
+      use_normalized_census = use_normalized_census && budget.limits.same?(BinaryBulkCodec::DEFAULT_LIMITS) &&
+                              sizes_stream.shares_authenticated_window_with?(null_stream) &&
+                              sizes_stream.shares_authenticated_window_with?(data_stream)
 
       wire_bytes = streams.total_input_byte_size
       budget.ensure_wire_bytes(wire_bytes)
@@ -224,13 +264,20 @@ module CrystalClick
       # original interleaved checks so malformed-input precedence stays exact.
       element_count = 0_u64
       counts_are_bounded = true
-      row_count.to_i.times do |row_index|
-        count = read_u64_le(outer_sizes, row_index * sizeof(UInt64))
-        if count > MAX_ITEMS || element_count > MAX_ITEMS - count
-          counts_are_bounded = false
-          break
+      if use_normalized_census
+        element_count = null_bytes.size.to_u64
+        if element_count > MAX_ITEMS
+          raise CorruptPartError.new("Compact Array(Nullable(UInt64)) element count exceeds its supported domain")
         end
-        element_count += count
+      else
+        row_count.to_i.times do |row_index|
+          count = read_u64_le(outer_sizes, row_index * sizeof(UInt64))
+          if count > MAX_ITEMS || element_count > MAX_ITEMS - count
+            counts_are_bounded = false
+            break
+          end
+          element_count += count
+        end
       end
 
       present_count = 0_u64

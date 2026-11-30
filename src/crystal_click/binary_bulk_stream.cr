@@ -81,5 +81,14 @@ module CrystalClick
       end
       borrowed_slice(offset.to_u64, size.to_u64)
     end
+
+    # :nodoc:
+    # Exact normalized fast paths may rely on adjacent lanes having been
+    # borrowed from the same authenticated physical callback window.
+    protected def shares_authenticated_window_with?(other : BinaryBulkStream) : Bool
+      owner = @authenticated_window_owner
+      other_owner = other.@authenticated_window_owner
+      !owner.nil? && !other_owner.nil? && owner.same?(other_owner)
+    end
   end
 end
