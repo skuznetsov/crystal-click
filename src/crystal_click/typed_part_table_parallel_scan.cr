@@ -41,15 +41,17 @@ module CrystalClick
 
     # Scan round-robin physical marks on isolated worker contexts. Each worker
     # opens one independent reader per touched part except admitted ordinary
-    # Compact UInt64, Compact Advanced JSON, Compact LowCardinality(String),
-    # and Wide primitive numeric tables, whose per-part bindings are shared.
+    # Compact UInt64, Compact UInt64 plus Array(Nullable(UInt64)), Compact
+    # Advanced JSON, Compact LowCardinality(String), and Wide primitive numeric
+    # tables, whose per-part bindings are shared.
     # Compact workers share a synchronized budget per part, seeded with
     # admission charges for LowCardinality. For one worker, Wide numeric parts
     # reuse one scan-scoped read-only image per part; other layouts use the
     # ordinary serial API. A request with at most one nonempty mark uses the
     # same serial path when execution contexts exist.
-    # True parallel mode admits direct primitive numeric selections and Compact
-    # Advanced root JSON or root LowCardinality(String) with optional UInt64.
+    # True parallel mode admits direct primitive numeric selections, Compact
+    # Advanced root JSON, root LowCardinality(String) with optional UInt64, or
+    # the exact ordinary Compact UInt64/Array(Nullable(UInt64)) MRK4 pair.
     #
     # Callbacks run serially on the caller in selected part and row order. A
     # batch's slices borrow reader-owned storage and are valid only until its
@@ -104,14 +106,19 @@ module CrystalClick
           raise UnsupportedFormatError.new("parallel typed scan does not admit projection selections")
         end
         direct_numeric = direct_primitive_numeric_sources?
-        shared_advanced_json = !direct_numeric && @entries.all? do |entry|
+        shared_nullable_pair = !direct_numeric && parallel_nullable_pair_scan_candidate?
+        shared_advanced_json = !direct_numeric && !shared_nullable_pair && @entries.all? do |entry|
           entry.reader.as?(CompactPartTable).try(&.shared_advanced_json_scan_candidate?)
         end
-        shared_low_cardinality = !direct_numeric && !shared_advanced_json && @entries.all? do |entry|
+        shared_low_cardinality = !direct_numeric && !shared_nullable_pair && !shared_advanced_json && @entries.all? do |entry|
           entry.reader.as?(CompactPartTable).try(&.parallel_low_cardinality_string_scan_candidate?)
         end
-        unless direct_numeric || shared_advanced_json || shared_low_cardinality
-          raise UnsupportedFormatError.new("parallel typed scan requires direct primitive numeric columns or Compact Advanced root JSON with ordinary UInt64 columns or an admitted root Compact LowCardinality(String) selection")
+        unless direct_numeric || shared_nullable_pair || shared_advanced_json || shared_low_cardinality
+          raise UnsupportedFormatError.new("parallel typed scan requires direct primitive numeric columns, Compact Advanced root JSON with ordinary UInt64 columns, an admitted root Compact LowCardinality(String) selection, or an exact ordinary Compact UInt64 and Array(Nullable(UInt64)) MRK4 selection")
+        end
+
+        if shared_nullable_pair
+          return scan_typed_parallel_nullable_pair(effective_workers, positive_mark_count, batch_rows) { |batch| yield batch }
         end
 
         direct_wide_uint64 = parallel_direct_wide_uint64_scan?
@@ -246,41 +253,16 @@ module CrystalClick
             )
           end
 
-          schedule.each do |mark|
-            rows_seen = 0_u64
-            output = outputs[mark.worker_index]
-            plan = advanced_json_plans.try(&.[mark.part_index])
-            while rows_seen < mark.row_count
-              batch = output.receive?
-              unless batch
-                contexts[mark.worker_index].wait
-                raise CorruptPartError.new("parallel worker closed before completing a selected mark")
-              end
-
-              emitted_rows = validate_parallel_scan_batch!(batch, mark, rows_seen, batch_rows)
-
-              # Batch production can run ahead of delivery. Authenticate the
-              # current source after the preceding callback has returned.
-              if low_cardinality_plan = low_cardinality_plans.try(&.[mark.part_index])
-                reader = @entries[mark.part_index].reader.as(CompactPartTable)
-                reader.validate_parallel_low_cardinality_scan_source!(low_cardinality_plan)
-              end
-              plan.try(&.validate_source!)
-              yield rebase_batch!(batch, mark.part_index, part_starts[mark.part_index])
-              acknowledgements[mark.worker_index].send(nil)
-              rows_seen = checked_add_rows(rows_seen, emitted_rows)
+          consume_parallel_worker_batches!(schedule, contexts, outputs, acknowledgements, batch_rows) do |batch, part_index|
+            # Batch production can run ahead of delivery. Authenticate the
+            # current source after the preceding callback has returned.
+            if low_cardinality_plan = low_cardinality_plans.try(&.[part_index])
+              reader = @entries[part_index].reader.as(CompactPartTable)
+              reader.validate_parallel_low_cardinality_scan_source!(low_cardinality_plan)
             end
+            advanced_json_plans.try(&.[part_index]).try(&.validate_source!)
+            yield rebase_batch!(batch, part_index, part_starts[part_index])
           end
-
-          # No further acknowledgements are needed: every expected row batch
-          # has been consumed. Closing this handshake lets us detect a backend
-          # over-emission without waiting on a worker parked for an
-          # acknowledgement to an unexpected batch.
-          acknowledgements.each(&.close)
-          outputs.each do |output|
-            raise CorruptPartError.new("parallel worker left an unconsumed batch") unless output.receive?.nil?
-          end
-          contexts.each(&.wait)
         rescue ex : Exception
           primary_error = ex
         ensure
@@ -343,6 +325,13 @@ module CrystalClick
         source = @column_sources[index]
         WidePart.supports_numeric_type?(type) &&
           source[0] == column && source[1] == column && source[2] == type
+      end
+    end
+
+    private def parallel_nullable_pair_scan_candidate? : Bool
+      return false if @projection_selected || @entries.empty?
+      @entries.all? do |entry|
+        entry.reader.as?(CompactPartTable).try(&.parallel_nullable_pair_scan_context) != nil
       end
     end
 
@@ -538,6 +527,41 @@ module CrystalClick
     end
 
     {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+      private def consume_parallel_worker_batches!(
+        schedule : Array(ParallelScanMark),
+        contexts : Array(Fiber::ExecutionContext::Isolated),
+        outputs : Array(Channel(WidePartTableBatch)),
+        acknowledgements : Array(Channel(Nil)),
+        batch_rows : Int,
+        & : WidePartTableBatch, Int32 -> Nil
+      ) : Nil
+        schedule.each do |mark|
+          rows_seen = 0_u64
+          output = outputs[mark.worker_index]
+          while rows_seen < mark.row_count
+            batch = output.receive?
+            unless batch
+              contexts[mark.worker_index].wait
+              raise CorruptPartError.new("parallel worker closed before completing a selected mark")
+            end
+
+            emitted_rows = validate_parallel_scan_batch!(batch, mark, rows_seen, batch_rows)
+            yield batch, mark.part_index
+            acknowledgements[mark.worker_index].send(nil)
+            rows_seen = checked_add_rows(rows_seen, emitted_rows)
+          end
+        end
+
+        # No further acknowledgements are needed: every expected row batch has
+        # been consumed. Draining once more detects backend over-emission.
+        acknowledgements.each(&.close)
+        outputs.each do |output|
+          raise CorruptPartError.new("parallel worker left an unconsumed batch") unless output.receive?.nil?
+        end
+        contexts.each(&.wait)
+        nil
+      end
+
       private def start_parallel_worker(
         worker_index : Int,
         part_marks : Array(Array(Int32)),
@@ -692,3 +716,5 @@ module CrystalClick
     {% end %}
   end
 end
+
+require "./typed_part_table_parallel_nullable_pair_scan"

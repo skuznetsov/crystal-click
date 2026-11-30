@@ -25,6 +25,7 @@ module CrystalClick
     @physical_stream_names : Array(String)
     @selected_checksum_names : Array(String)
     @ordinary_uint64_slot_index : Int32?
+    @nullable_uint64_array_mark_slot_indexes : {Int32, Int32, Int32}?
 
     def self.open(
       part_path : String,
@@ -212,6 +213,7 @@ module CrystalClick
       )
       @projection_aggregate_key_names = nil
       @ordinary_uint64_slot_index = nil
+      @nullable_uint64_array_mark_slot_indexes = nil
       @codec_budget = codec_budget
       @transport_budget = transport_budget
 
@@ -310,6 +312,21 @@ module CrystalClick
           raise CorruptPartError.new("Compact selected callback roster differs from its recursive physical plan")
         end
         @physical_stream_names = copy_strings(observed_callbacks)
+        if array_nullable_uint64_mark_direct?
+          unless selected_slots.size == 3
+            raise CorruptPartError.new("Compact nullable UInt64 array has an invalid callback roster")
+          end
+          # For this exact recursive type, the normalizer's validated callback
+          # order is root.sizes, root.elements.nulls, then
+          # root.elements.nested.data. Keep only the observed slot indexes;
+          # the callback-roster equality above binds those positions to the
+          # physical aliases retained in @physical_stream_names.
+          @nullable_uint64_array_mark_slot_indexes = {
+            selected_slots[0].index,
+            selected_slots[1].index,
+            selected_slots[2].index,
+          }
+        end
       else
         raise UnsupportedFormatError.new("unsupported Compact mark format for typed BinaryBulk reading")
       end
@@ -369,6 +386,14 @@ module CrystalClick
 
     def physical_stream_names : Array(String)
       copy_strings(@physical_stream_names)
+    end
+
+    # :nodoc:
+    # Cached observed callback positions for the exact direct MRK4
+    # Array(Nullable(UInt64)) reader, in sizes/null/data order.
+    def nullable_uint64_array_mark_slot_indexes : {Int32, Int32, Int32}?
+      return nil unless array_nullable_uint64_mark_direct?
+      @nullable_uint64_array_mark_slot_indexes
     end
 
     def selected_checksum_names : Array(String)
@@ -582,6 +607,21 @@ module CrystalClick
         @limits.same?(BinaryBulkCodec::DEFAULT_LIMITS)
     end
 
+    # :nodoc:
+    # One-mark physical and normalizer workspace for the parallel scan.
+    def parallel_nullable_uint64_mark_workspace_bytes(logical_bytes : UInt64) : UInt64?
+      return nil unless array_nullable_uint64_mark_direct?
+      physical_bytes = parallel_nullable_uint64_physical_workspace_bytes(logical_bytes)
+      bytes = @normalizer.nullable_uint64_workspace_upper_bound(physical_bytes, logical_bytes) || return nil
+      bytes = checked_add(bytes, instance_sizeof(CompactPartPhysicalWindow).to_u64)
+      checked_add(bytes, instance_sizeof(BinaryCodecBudget).to_u64)
+    end
+
+    private def parallel_nullable_uint64_physical_workspace_bytes(logical_bytes : UInt64) : UInt64
+      bytes = physical_window_workspace_bytes(1_i32, 0_u64)
+      checked_add(bytes, logical_bytes)
+    end
+
     # Read one exact Array(Nullable(UInt64)) mark into an immutable flat view
     # over the authenticated normalized lanes. Keep the legacy BinaryValue
     # logical owner charge and aggregate typed-carrier preflight unchanged;
@@ -592,13 +632,28 @@ module CrystalClick
       legacy_owner_charge : Proc(UInt64, UInt64, Nil),
       typed_output_preflight : Proc(UInt64, Nil),
       retained_mapping : CompactRetainedDataMapping? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : CompactArrayNullableUInt64Mark
       unless array_nullable_uint64_mark_direct?
         raise UnsupportedFormatError.new("Compact direct reader requires an ordinary MRK4 Array(Nullable(UInt64)) mark")
       end
       validate_selection!(mark_index, 1)
+      if scan_image
+        unless retained_mapping.nil? && decode_workspace
+          raise ArgumentError.new("indexed nullable-array reads require a private decoder workspace")
+        end
+      elsif decode_workspace
+        raise ArgumentError.new("nullable-array decoder workspace requires a scan image")
+      end
 
       codec_budget = BinaryCodecBudget.new(@limits)
+      mark_logical_bytes = scan_image ? @context.logical_bytes_for_mark(
+        @column_name,
+        mark_index,
+        @nullable_uint64_array_mark_slot_indexes ||
+        raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots")),
+      ) : nil
       normalized, rows, _ = read_normalized_window(
         mark_index,
         1,
@@ -606,6 +661,9 @@ module CrystalClick
         workspace_observer,
         retained_mapping: retained_mapping,
         authenticated_event_selection: CompactAuthenticatedSingleMarkEventSelection::ArrayNullableUInt64,
+        scan_image: scan_image,
+        decode_workspace: decode_workspace,
+        workspace_logical_read_bytes: mark_logical_bytes,
       )
       unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) normalized row count differs from its mark")
@@ -708,6 +766,9 @@ module CrystalClick
       transport_budget : CompressedStreamBudget? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
       authenticated_event_selection : CompactAuthenticatedSingleMarkEventSelection? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      workspace_logical_read_bytes : UInt64? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       selection = authenticated_event_selection
       if selection
@@ -728,8 +789,17 @@ module CrystalClick
         end
       end
       # Bound the raw window and detached shards that coexist during normalization.
-      workspace_observer.call(@logical_read_bytes)
-      physical_workspace = physical_window_workspace_bytes(mark_count.to_i32)
+      workspace_observer.call(workspace_logical_read_bytes || @logical_read_bytes)
+      physical_workspace = if scan_image && selection.try(&.array_nullable_u_int64?)
+                             parallel_nullable_uint64_physical_workspace_bytes(
+                               workspace_logical_read_bytes || @logical_read_bytes,
+                             )
+                           else
+                             physical_window_workspace_bytes(
+                               mark_count.to_i32,
+                               workspace_logical_read_bytes || @logical_read_bytes,
+                             )
+                           end
       workspace_observer.call(physical_workspace)
       window = if operation_budget = transport_budget
                  @context.read_low_cardinality_scan_window(
@@ -746,6 +816,8 @@ module CrystalClick
                    first_mark,
                    lane_count,
                    retained_mapping: retained_mapping,
+                   scan_image: scan_image,
+                   decode_workspace: decode_workspace,
                  )
                else
                  @context.read_window(@column_name, first_mark, mark_count)
@@ -779,7 +851,10 @@ module CrystalClick
       {normalized, rows, physical_workspace}
     end
 
-    private def physical_window_workspace_bytes(mark_count : Int32) : UInt64
+    private def physical_window_workspace_bytes(
+      mark_count : Int32,
+      logical_read_bytes : UInt64 = @logical_read_bytes,
+    ) : UInt64
       marks = mark_count.to_u64
       slots = @physical_stream_names.size.to_u64
       shards = checked_multiply(marks, slots)
@@ -787,7 +862,7 @@ module CrystalClick
       # Keep this conservative across retained-window and detached-normalizer
       # paths. Four full payload copies bound the peak construction/consumption
       # chain, including transient allocator overlap, without claiming RSS.
-      bytes = checked_multiply(@logical_read_bytes, 4_u64)
+      bytes = checked_multiply(logical_read_bytes, 4_u64)
 
       shard_owner = checked_add(
         instance_sizeof(CompactPartPhysicalShard).to_u64,

@@ -1,3 +1,5 @@
+require "./compact_scan_source_stamp"
+
 module CrystalClick
   # One scan-local view of the currently mapped Compact data.bin. It borrows
   # the frame descriptors validated with the admitted mark grid, then checks
@@ -13,6 +15,7 @@ module CrystalClick
     @data_path : String
     @data_size : Int64
     @source_info : File::Info
+    @source_stamp : CompactScanSourceStamp?
     @closed : Bool
 
     def initialize(
@@ -20,6 +23,7 @@ module CrystalClick
       budget : CompressedStreamBudget,
       expected_source_info : File::Info? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      guard_source_changes : Bool = false,
     )
       @context = context
       @data_path = context.data_path
@@ -28,21 +32,28 @@ module CrystalClick
       @frame_index = context.frame_index
       @closed = false
       @retained_mapping = retained_mapping
+      stamp = CompactScanSourceStamp.read(@data_path) if guard_source_changes
+      @source_stamp = stamp
+      expected_source_info ||= stamp.try(&.info)
 
       if owner = retained_mapping
         expected = expected_source_info ||
                    raise(CorruptPartError.new("Compact retained scan image requires an expected source identity"))
         bytes = owner.checked_data(@data_path, @data_size, expected)
         budget.reserve_file_bytes(@data_size)
+        validate_source_stamp! if stamp
         @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
+        validate_source_stamp! if stamp
         @mapping = nil
         @source_info = owner.source_info
         @data = bytes
       else
-        mapping, source_info = open_mapping(budget, expected_source_info)
+        mapping, source_info = open_mapping(budget, expected_source_info, shared: guard_source_changes)
         begin
           bytes = mapping.bytes
+          validate_source_stamp! if stamp
           @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
+          validate_source_stamp! if stamp
         rescue ex
           begin
             mapping.close
@@ -55,6 +66,18 @@ module CrystalClick
         @source_info = source_info
         @data = bytes
       end
+    end
+
+    def self.supports_source_change_guard? : Bool
+      {{ flag?(:unix) }}
+    end
+
+    # A worker checks before using the mapping. The ordered consumer checks
+    # again before handing off a prefetched batch. Touched frame checksums
+    # are still authenticated by the decoder.
+    def validate_unchanged_source! : Nil
+      raise CorruptPartError.new("Compact scan image is closed") if @closed
+      validate_source_stamp!
     end
 
     # Revalidates both the LC-plan identity and the current path before a
@@ -125,6 +148,7 @@ module CrystalClick
     private def open_mapping(
       budget : CompressedStreamBudget,
       expected_source_info : File::Info?,
+      shared : Bool,
     ) : {MMapDataSource::MappedFile, File::Info}
       data_path = @data_path
       data_size = @data_size
@@ -138,7 +162,7 @@ module CrystalClick
 
       if expected = expected_source_info
         descriptor_info = nil.as(File::Info?)
-        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes) do |opened_info|
+        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes, shared: shared) do |opened_info|
           unless same_source?(expected, opened_info) && same_source?(info_before, opened_info)
             raise CorruptPartError.new("Compact data source changed before scan image mmap")
           end
@@ -169,6 +193,14 @@ module CrystalClick
         mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes)
         {mapping, info_before}
       end
+    end
+
+    private def validate_source_stamp! : Nil
+      stamp = @source_stamp || raise(CorruptPartError.new("Compact scan image has no source stamp"))
+      unless stamp.matches?(CompactScanSourceStamp.read(@data_path))
+        raise CorruptPartError.new("Compact data source changed during parallel scan image use")
+      end
+      nil
     end
 
     private def source_info(data_path : String) : File::Info

@@ -17,9 +17,12 @@ parts with Crystal execution contexts enabled. It also admits one root JSON
 column with Advanced SharedData v2 or v3 and two buckets in Compact MRK4
 parts, or one root `LowCardinality(String)` in Compact MRK3 and MRK4 parts
 on little-endian hosts. Either selection can include ordinary `UInt64`
-columns. It rejects projection children and flattened `Nested` bindings.
+columns. The exact ordinary `UInt64` and `Array(Nullable(UInt64))` pair
+also supports Compact MRK4 parts on little-endian Unix hosts. The threaded
+path rejects projection children and flattened `Nested` bindings.
 See the [shared JSON part plan](COMPACT_TYPED_READER_FRONTIER.md#shared-advanced-json-part-plan)
-and [LowCardinality scan profile](#public-compact-lowcardinalitystring-parallel-scan).
+and the [LowCardinality scan profile](#public-compact-lowcardinalitystring-parallel-scan)
+and [nullable-array scan profile](#parallel-compact-uint64-and-nullable-array-scans).
 
 Each worker decodes on its own system thread with private decode state. The
 calling fiber consumes one physical mark at a time in source order, with the
@@ -3815,8 +3818,8 @@ Use the separate geometry probe to isolate budget contention.
 | 128 | 8.713/20.388 | 9.128/20.506 | 6.847/16.727 | 6.693/23.409 |
 | 256 | 18.744/36.820 | 17.784/36.707 | 8.306/18.451 | 7.247/21.006 |
 
-The nullable-array pair remains a serial public selection. On a separate
-65,536-row native MRK4 part with 32 marks, a scratch adapter opened one
+At that revision the nullable-array pair was a serial public selection.
+On a separate 65,536-row native MRK4 part with 32 marks, a scratch adapter opened one
 reader per worker and passed batches back to one ordered caller. It
 observed four distinct OS thread IDs with `CRYSTAL_WORKERS=1`.
 `CompactPartTable#scan_typed` and RowBinary measured 6.817/7.019 ms, and
@@ -3830,6 +3833,133 @@ before each scan. A later interleave on the 32-mark adapter showed no
 median win from batching the budget alone. Further scaling depends on
 the shared reader plan and mapping, worker-local storage, and a cap on
 concurrently live decoded batches.
+
+#### Parallel Compact UInt64 and nullable-array scans
+
+`TypedPartTable#scan_typed_parallel` admits selections of one ordinary
+`UInt64` and one `Array(Nullable(UInt64))` in either order across Compact
+MRK4 parts on little-endian Unix hosts with execution contexts. The
+physical part can contain other columns. All selected parts must admit
+the same two-column path.
+
+The caller shares the admitted physical index and one read-only
+`data.bin` mapping per part. It checks the mapped frame headers at
+admission. Each worker runs in a `Fiber::ExecutionContext::Isolated`
+on its own system thread. Workers use private decode storage and check
+each touched frame's checksum before consuming it. Callbacks run on the
+caller in selected part, mark, and row order. A worker waits for an
+acknowledgement after every callback before it can reuse its UInt64
+slab. A copied nullable-array view keeps its detached mark owner alive.
+The caller joins workers before closing the mappings on both normal
+and exceptional exits.
+
+Before launching workers, the reader bounds the admitted Compact metadata
+plus the largest live mark and workspace estimate for each worker against
+the 64 MiB logical materialization allowance. If the estimate does not fit,
+the request uses the serial scan before launching workers. This allowance
+covers scan-owned decoded state. Callers control the lifetime of data they
+retain from callbacks.
+
+The caller checks the combined device, inode, size, mtime, and ctime
+stamp before delivering each prefetched batch. Workers check it before
+decoding each mark. The part files must stay immutable for the
+reader's lifetime. The stamp checks catch ordinary same-mtime writes
+and replacements, and the frame checksum checks cover the compressed
+bytes each worker reads.
+
+The two 8,192-row fixtures from ClickHouse 26.12.1.1143 have the same
+ordered `RowBinary` output (313,856 bytes) and the same 485,888 decoded
+bytes. The 4-mark fixture stores those bytes in 8 LZ4 frames (137,690
+compressed bytes). The 256-mark fixture uses 512 frames (200,756
+compressed bytes). The larger 65,536-row fixture has 32 marks and 64
+LZ4 frames. These counts exclude the zero-row terminal mark. The
+4-mark and 256-mark comparison therefore measures differences in both
+per-mark work and compression layout.
+
+The fixtures are native MergeTree parts with `id UInt64` and
+`payload Array(Nullable(UInt64))`, ordered by `id`. The three
+`index_granularity` settings are 2048, 2048, and 32. They use LZ4,
+`min_compress_block_size=0`, `max_compress_block_size=4096`,
+`write_marks_for_substreams_in_compact_parts=1`, `compress_marks=0`,
+and `compress_primary_key=0`. Payloads vary across a deterministic
+16-row cycle that includes empty arrays, nulls, and unsigned boundary
+values. Both engines read the same parts. `CHECK TABLE` and file hashes
+verified the parts before and after the campaign, and every measured
+response matched the ordered `RowBinary` oracle byte for byte.
+
+The Crystal timer covers `scan_typed_parallel` and its callback writing
+`RowBinary` to a reusable in-memory buffer. A separate timer covers
+`open_selected_typed` on every iteration. The one-worker public path is
+the existing serial reader. The ClickHouse timer is the server-reported
+`X-ClickHouse-Summary.elapsed_ns` for
+`SELECT id, payload ... ORDER BY id FORMAT RowBinary`. It includes SQL
+execution and ordering. A matching C++ `readRows` profile for this column
+pair remains to be measured. Query, condition, prefix, and
+uncompressed caches were disabled on the server and
+`checksum_on_read=1` was explicit. A separate query-log witness confirmed
+the 1- and 4-reader runs. The query used `max_threads` 1 or 4,
+`optimize_read_in_order=0`, `query_plan_read_in_order=0`,
+`merge_tree_min_rows_for_concurrent_read=0`,
+`merge_tree_min_bytes_for_concurrent_read=0`, and
+`merge_tree_min_read_task_size=1`. The 4 MiB HTTP response buffer fit
+the largest `RowBinary` output (2,510,848 bytes).
+
+A separate control on the 32-mark part ran 20 samples per buffer and
+worker count. The default-buffer p95 was 39.63 ms at one reader and
+39.07 ms at four. With the 4 MiB buffer it was 3.69 ms and 1.86 ms.
+Separate query-log probes recorded one external-processing file and two
+file-descriptor writes per default-buffer query. The larger buffer removed
+these events. This control isolates an HTTP output cost from the reader
+comparison.
+
+The Release campaign ran on an Apple M2 Max with Crystal 1.22.3,
+LLVM 23.1.5, and Boehm 8.2.12. The Crystal binaries were built with
+`--release --no-debug -Dpreview_mt -Dexecution_context`. Each Crystal arm
+used a separate persistent process and called `GC.collect` outside the
+scan timer before each iteration. Each arm had 20 warmups per fixture.
+Seeds 2711 and 9217 each ran 150 rounds per fixture in randomized arm
+order. The table reports nearest-rank p50 and p95 across 300 samples per
+cell (4,500 timed scans overall). The native revision was 54517. The
+candidate source tree SHA-256 was
+`65908c81edf4cfcc45d814fca1d56fdb8f8ea160d85df494f878c9e8da0213f5`.
+
+| Data marks / rows | Crystal `cb7bb43` W1 p50/p95, ms | Crystal W1 p50/p95, ms | Crystal W4 p50/p95, ms | CH 26.12 W1 p50/p95, ms | CH 26.12 W4 p50/p95, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 / 8,192 | 0.707 / 0.772 | 0.692 / 0.746 | 0.555 / 0.616 | 1.144 / 1.428 | 0.924 / 1.193 |
+| 32 / 65,536 | 5.995 / 6.376 | 6.072 / 6.339 | 3.685 / 3.899 | 4.397 / 4.903 | 2.218 / 2.685 |
+| 256 / 8,192 | 5.106 / 5.451 | 6.154 / 6.809 | 5.158 / 5.900 | 1.984 / 2.290 | 2.652 / 3.036 |
+
+Adding Crystal's admission time to each sample before computing the quantiles
+gave W4 p50/p95 of 1.034/1.147, 4.559/4.865, and 6.023/6.909 ms in
+fixture order. The four-mark result is sensitive to that timing boundary.
+Crystal W1/W4 median allocation during the scan was 565/585, 4521/4090,
+and 4349/4299 KiB. The corresponding collection totals across 300
+samples were 0/0, 1177/900, and 1166/900. On the 256-mark W1 track,
+the baseline and candidate allocated median 4,452,736 and 4,453,104
+bytes, and the baseline collected 301 times. With the
+same 64 MiB `GC_INITIAL_HEAP_SIZE` in a separate 180-sample control per
+binary, neither collected during timed scans. Baseline and candidate
+p50/p95 were 4.571/4.917 and 4.559/4.923 ms, respectively. The slowdown
+observed with default settings was sensitive to the collector's heap state.
+
+A separate 20-sample-per-route instrumented run verified four distinct
+workers and the exact RowBinary output. For public W4 on 256 marks, the
+median was 3.323 ms and the median busy-only wait on the shared
+`CompressedStreamBudget` mutex was 24 microseconds. The accumulated
+wait was below 1% of accumulated scan elapsed time on all three parts.
+The median total acknowledgement wait across workers was 5.849 ms on the
+256-mark part. That wait overlaps across workers and includes the
+caller's ordered traversal and callback. The lock measurements cover the
+budget mutex. The Boehm measurements cover allocations and collections.
+
+With the same four-mark part and eight LZ4 frames, reducing
+`batch_rows` from 2048 to 32 increased callbacks from 4 to 256. Over 80
+samples per configuration, W1 scan p50 rose from 0.681 to 1.074 ms and
+W4 from 0.525 to 2.630 ms. W4 median allocation rose from 586 to
+1646 KiB. The W4 median also rose from 0.552 to 2.496 ms with a
+64 MiB initial Boehm heap and zero collections during timed scans. This
+control holds physical reads constant. It measures the combined cost of
+batch allocation, source stamp checks, and ordered handoffs.
 
 ## Reproduce the comparison
 
@@ -3993,6 +4123,21 @@ transform suites covered 86 passing examples. The offline transform suite
 uses a physically resolved `TMPDIR` for its path equality check. The mapping,
 parallel, mmap, and W124 transport specs passed 31 examples with
 `-Dwithout_mt`.
+
+For the nullable pair, the focused run passed 63 examples across these
+execution-context and transport checks and the `-Dwithout_mt` run.
+
+```sh
+crystal spec --no-debug --single-module --threads 4 -Dpreview_mt -Dexecution_context \
+  spec/compact_nullable_pair_parallel_scan_spec.cr
+crystal spec --no-debug --single-module --threads 4 -Dpreview_mt -Dexecution_context \
+  spec/compressed_mark_transport_w124_spec.cr \
+  spec/compact_physical_context_w259_adversary_spec.cr
+crystal spec --no-debug --single-module --threads 4 -Dpreview_mt -Dexecution_context \
+  spec/typed_part_table_parallel_scan_spec.cr
+crystal spec --no-debug --single-module --threads 4 -Dwithout_mt \
+  spec/typed_part_table_parallel_scan_spec.cr
+```
 
 ## Falsifiers
 

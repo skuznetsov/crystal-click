@@ -334,6 +334,53 @@ module CrystalClick
       total
     end
 
+    # Metadata-only physical payload bound for one exact MRK4
+    # Array(Nullable(UInt64)) mark. A nil result means the saved lane lengths
+    # cannot admit the exact ordinary encoding, so callers should use the
+    # established serial decoder to report the selected-mark error.
+    def nullable_uint64_array_mark_bounds(
+      column_name : String,
+      mark_index : Int,
+      expected_rows : UInt64,
+      slot_indexes : {Int32, Int32, Int32},
+    ) : {UInt64, UInt64}?
+      return nil unless @mode.mrk4? && mark_index >= 0 && mark_index < @mark_index.mark_count
+      return nil unless @mark_index.row_count_at(mark_index) == expected_rows
+
+      begin
+        return nil unless @columns_substreams.exact_three_slot_indexes_for_column?(column_name, slot_indexes)
+        data_bytes = logical_span_size(mark_index, slot_indexes[2])
+        null_bytes = logical_span_size(mark_index, slot_indexes[1])
+        sizes_bytes = logical_span_size(mark_index, slot_indexes[0])
+        return nil unless expected_rows <= UInt64::MAX // sizeof(UInt64).to_u64
+        return nil unless sizes_bytes == expected_rows * sizeof(UInt64).to_u64
+        return nil unless data_bytes % sizeof(UInt64).to_u64 == 0_u64
+        elements = data_bytes // sizeof(UInt64).to_u64
+        return nil unless null_bytes == elements
+        return nil if data_bytes > UInt64::MAX - null_bytes || data_bytes + null_bytes > UInt64::MAX - sizes_bytes
+        {data_bytes + null_bytes + sizes_bytes, elements}
+      rescue ex : ArgumentError | CorruptPartError
+        nil
+      end
+    end
+
+    # Exact selected-column byte count for one already-admitted mark. This is
+    # derived only from the saved MRK4 coordinates and does not inspect the
+    # compressed data payload.
+    def logical_bytes_for_mark(
+      column_name : String,
+      mark_index : Int,
+      slot_indexes : {Int32, Int32, Int32},
+    ) : UInt64
+      unless @mode.mrk4? && mark_index >= 0 && mark_index < @mark_index.mark_count
+        raise UnsupportedFormatError.new("one-mark Compact byte census requires an in-range MRK4 mark")
+      end
+      rows = @mark_index.row_count_at(mark_index)
+      bounds = nullable_uint64_array_mark_bounds(column_name, mark_index, rows, slot_indexes) ||
+               raise(CorruptPartError.new("Compact nullable-array mark lacks its exact admitted lane lengths"))
+      bounds[0]
+    end
+
     # Internal metadata-only guard for the hidden UInt64 sibling used by the
     # Compact projection Count reader. Its one callback must span exactly
     # eight bytes per parent row on every mark, including marks outside a
@@ -666,12 +713,22 @@ module CrystalClick
       mark_index : Int,
       coalesce_adjacent_lane_count : Int32 = 4,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : CompactPartPhysicalWindow
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
       end
       unless coalesce_adjacent_lane_count == 3 || coalesce_adjacent_lane_count == 4
         raise ArgumentError.new("authenticated Compact event window requires an exact three- or four-lane roster")
+      end
+      if scan_image
+        unless retained_mapping.nil? && decode_workspace && scan_image.transport_budget.same?(@budget)
+          raise ArgumentError.new("indexed Compact event reads require the admitted image budget and a private decoder workspace")
+        end
+        scan_image.validate_context!(self)
+      elsif decode_workspace
+        raise ArgumentError.new("Compact event decoder workspace requires a scan image")
       end
       read_window_internal(
         column_name,
@@ -681,6 +738,8 @@ module CrystalClick
         @mark_index.frame_index,
         retained_mapping,
         coalesce_adjacent_event_lane_count: coalesce_adjacent_lane_count,
+        scan_image: scan_image,
+        decode_workspace: decode_workspace,
       )
     end
 
@@ -716,6 +775,8 @@ module CrystalClick
       expected_frame_index : CompressedFrameIndex?,
       retained_mapping : CompactRetainedDataMapping? = nil,
       coalesce_adjacent_event_lane_count : Int32? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
@@ -772,15 +833,29 @@ module CrystalClick
         end
       end
 
-      read_payloads = CompressedMarkReader.read_ranges(
-        @data_input.data_path,
-        @data_input.data_size,
-        ranges_to_read,
-        budget,
-        expected_frame_index: expected_frame_index,
-        reuse_expected_frame_index: !expected_frame_index.nil?,
-        retained_mapping: retained_mapping,
-      )
+      read_payloads = if image = scan_image
+                        unless expected_frame_index && image.transport_budget.same?(budget)
+                          raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
+                        end
+                        image.validate_context!(self)
+                        CompressedMarkReader.read_ranges_indexed(
+                          image.data,
+                          image.frame_index,
+                          ranges_to_read,
+                          budget,
+                          workspace: decode_workspace,
+                        )
+                      else
+                        CompressedMarkReader.read_ranges(
+                          @data_input.data_path,
+                          @data_input.data_size,
+                          ranges_to_read,
+                          budget,
+                          expected_frame_index: expected_frame_index,
+                          reuse_expected_frame_index: !expected_frame_index.nil?,
+                          retained_mapping: retained_mapping,
+                        )
+                      end
       shard_bytes = if range = coalesced_range
                       unless read_payloads.size == 1
                         raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
@@ -831,6 +906,19 @@ module CrystalClick
         window_row_offset,
         granules
       )
+    end
+
+    private def logical_span_size(mark_index : Int, slot_index : Int) : UInt64
+      start = @mark_index.position_at(mark_index, slot_index)
+      finish = if slot_index + 1 < @mark_index.slot_count
+                 @mark_index.position_at(mark_index, slot_index + 1)
+               else
+                 @mark_index.position_at(mark_index + 1, 0)
+               end
+      if finish < start
+        raise CorruptPartError.new("Compact selected logical span has descending coordinates")
+      end
+      (finish - start).to_u64
     end
 
     private def coalesced_adjacent_event_range(

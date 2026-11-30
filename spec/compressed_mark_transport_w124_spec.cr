@@ -57,6 +57,30 @@ private def w124_oracle_read_budget(limits : CrystalClick::CompressedStreamLimit
 end
 
 describe "CompressedMarkReader caller-owned ranges" do
+  it "reads the full enclosing interval when a later range is nested inside it" do
+    first = Bytes[1_u8, 2_u8, 3_u8, 4_u8]
+    second = Bytes[5_u8, 6_u8, 7_u8, 8_u8]
+    stream = IO::Memory.new
+    stream.write(w124_oracle_frame(first))
+    stream.write(w124_oracle_frame(second))
+    data = stream.to_slice
+    ranges = [{1_i64, 3_i64}, {0_i64, 8_i64}, {4_i64, 4_i64}]
+    expected = [Bytes[2_u8, 3_u8], Bytes[1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8], Bytes.empty]
+
+    ordinary_budget = w124_oracle_read_budget
+    w124_oracle_files(data, Bytes.empty) do |data_path, _|
+      CrystalClick::CompressedMarkReader.read_ranges(data_path, data.size.to_i64, ranges, ordinary_budget).should eq(expected)
+    end
+
+    indexed_budget = w124_oracle_read_budget
+    index = CrystalClick::CompressedFrameIndex.new(data, indexed_budget.limits, w124_oracle_read_budget)
+    CrystalClick::CompressedMarkReader.read_ranges_indexed(data, index, ranges, indexed_budget).should eq(expected)
+    indexed_budget.decoded_byte_count.should eq(ordinary_budget.decoded_byte_count)
+    indexed_budget.decoded_byte_count.should eq(8_i64)
+    indexed_budget.result_byte_count.should eq(ordinary_budget.result_byte_count)
+    indexed_budget.result_byte_count.should eq(10_i64)
+  end
+
   it "fills only the destination slice and bypasses scratch for a complete frame" do
     raw = Bytes[1_u8, 2_u8, 3_u8, 4_u8]
     frame = w124_oracle_frame(raw)

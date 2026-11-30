@@ -4,10 +4,12 @@ require "../scripts/support/compact_physical_context_w259_fixture"
 class CrystalClick::CompressedFrameIndex
   class_property w259_read_range_bounds_probe_enabled = false
   class_property w259_read_range_bounds_calls = 0
+  class_property w259_read_range_bounds_last_interval : {Int64, Int64}? = nil
 
   def touched_frame_bounds(start : Int64, finish : Int64) : {Int32, Int32}
     if CompressedFrameIndex.w259_read_range_bounds_probe_enabled
       CompressedFrameIndex.w259_read_range_bounds_calls += 1
+      CompressedFrameIndex.w259_read_range_bounds_last_interval = {start, finish}
     end
     previous_def(start, finish)
   end
@@ -233,7 +235,7 @@ describe "W259 Compact physical context adversarial admission" do
     window.granules.first.shards.first.bytes.should eq("ab".to_slice)
   end
 
-  it "bounds one-range frame traversal and preserves multi-range outputs and charges" do
+  it "bounds both single and overlapping ranges while preserving outputs and charges" do
     root = File.tempname("crystal-click-w259-bounded-ranges")
     Dir.mkdir_p(root)
     begin
@@ -290,10 +292,12 @@ describe "W259 Compact physical context adversarial admission" do
       multi.map(&.to_a).should eq([raw[63, 2].to_a, raw[63, 2].to_a, raw[0, 1].to_a])
       multi_budget.decoded_byte_count.should eq(128_i64)
       multi_budget.result_byte_count.should eq(5_i64)
-      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(0)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(1)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_last_interval.should eq({0_i64, 65_i64})
     ensure
       CrystalClick::CompressedFrameIndex.w259_read_range_bounds_probe_enabled = false
       CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_last_interval = nil
       FileUtils.rm_rf(root)
     end
   end

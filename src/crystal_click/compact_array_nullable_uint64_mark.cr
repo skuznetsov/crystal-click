@@ -363,7 +363,7 @@ module CrystalClick
       offsets
     end
 
-    private def self.nested_output_workspace_bytes(rows : UInt64, elements : UInt64) : UInt64
+    protected def self.nested_output_workspace_bytes(rows : UInt64, elements : UInt64) : UInt64
       bytes = instance_sizeof(CompactArrayNullableUInt64Mark).to_u64
       # The zero-copy carrier additionally retains its mark mutex and one
       # UInt32 prefix index. Reserve those even when no legacy accessor runs;

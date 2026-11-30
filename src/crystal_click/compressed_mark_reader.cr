@@ -305,6 +305,47 @@ module CrystalClick
       results.not_nil!
     end
 
+    # Reads ordered logical intervals from an already admitted scan image.
+    # The frame geometry was checked when the image was opened, so this path
+    # reuses its index without another whole-file header sweep. Each touched
+    # frame is still checksummed immediately before decode, and range,
+    # decoded-work, and detached-result limits are charged for this operation.
+    def self.read_ranges_indexed(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      ranges : Array({Int64, Int64}),
+      budget : CompressedStreamBudget,
+      authenticated_frames : Array(CompressedFrameFingerprint)? = nil,
+      workspace : CompressedBlock::DecodeWorkspace? = nil,
+    ) : Array(Bytes)
+      budget.ensure_direction(false)
+      if data.empty? || data.size.to_i64 != index.data_size ||
+         data.size.to_i64 > budget.limits.max_file_bytes || data.size > Int32::MAX
+        raise CorruptPartError.new("compressed scan image differs from its admitted frame index")
+      end
+      if ranges.size > Int32::MAX
+        raise CorruptPartError.new("logical range count exceeds supported in-memory domain")
+      end
+
+      budget.reserve_records(ranges.size.to_i64)
+      spans = Array(RangeSpan).new(ranges.size)
+      total_result_size = 0_i64
+      ranges.each_with_index do |range, output_index|
+        start, finish = range
+        if start < 0 || finish < start
+          raise ArgumentError.new("logical range must be nonnegative and ordered")
+        end
+        size = finish - start
+        if finish > index.logical_size || size > Int32::MAX || size > Int64::MAX - total_result_size
+          raise CorruptPartError.new("logical range result exceeds its admitted stream or in-memory domain")
+        end
+        total_result_size += size
+        spans << RangeSpan.new(start, finish, output_index.to_i32) if finish > start
+      end
+      spans.sort_by! { |span| {span.start, span.finish, span.output_index} }
+      read_ranges_payload_from_index(data, index, ranges, spans, budget, authenticated_frames, workspace, total_result_size)
+    end
+
     private def self.read_ranges_from_bytes(
       data : Bytes,
       ranges : Array({Int64, Int64}),
@@ -336,17 +377,27 @@ module CrystalClick
         end
       end
 
-      # Geometry and caller ranges are admitted above. Reuse one descriptor
-      # bound for both accounting and decode; multi-range overlap handling
-      # keeps its full-index sweep.
-      frame_bounds = case spans.size
-                     when 0
+      read_ranges_payload_from_index(data, index, ranges, spans, budget, authenticated_frames, workspace, total_result_size)
+    end
+
+    private def self.read_ranges_payload_from_index(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      ranges : Array({Int64, Int64}),
+      spans : Array(RangeSpan),
+      budget : CompressedStreamBudget,
+      authenticated_frames : Array(CompressedFrameFingerprint)?,
+      workspace : CompressedBlock::DecodeWorkspace?,
+      total_result_size : Int64,
+    ) : Array(Bytes)
+      # All requested spans share one enclosing logical interval. Restricting
+      # the traversal to that interval avoids a whole-index sweep for sparse
+      # multi-lane mark reads while preserving range order and overlap rules.
+      frame_bounds = if spans.empty?
                        {0_i32, 0_i32}
-                     when 1
-                       span = spans.first
-                       index.touched_frame_bounds(span.start, span.finish)
                      else
-                       {0_i32, index.frames.size.to_i32}
+                       enclosing_finish = spans.max_of(&.finish)
+                       index.touched_frame_bounds(spans.first.start, enclosing_finish)
                      end
 
       decoded_work = 0_i64
@@ -355,16 +406,15 @@ module CrystalClick
         touched_frame_count = checked_add(touched_frame_count, 1_i64, "touched frame count")
         decoded_work = checked_add(decoded_work, frame.decompressed_size, "decoded work")
         if frame.method == CompressedBlock::METHOD_MULTIPLE
-          decoded_work = checked_add(decoded_work, multiple_nested_size(data, frame, limits), "nested decoded work")
+          decoded_work = checked_add(decoded_work, multiple_nested_size(data, frame, budget.limits), "nested decoded work")
         end
       end
-      # Reserve the complete touched decode and all output bytes before any
-      # result buffers or decoder workspace are grown.
       if authenticated_frames
         budget.reserve_records(touched_frame_count)
       end
       budget.reserve_decoded_bytes(decoded_work)
       budget.reserve_result_bytes(total_result_size)
+
       output = Array(Bytes).new(ranges.size)
       ranges.each do |range|
         output << Bytes.new((range[1] - range[0]).to_i)
@@ -377,9 +427,9 @@ module CrystalClick
            supports_frame_destination?(frame)
           offset = (frame.logical_start - span.start).to_i
           destination = output[span.output_index][offset, frame.decompressed_size.to_i]
-          decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames, destination)
+          decode_touched_frame(data, frame, frame_workspace, budget.limits, authenticated_frames, destination)
         else
-          decoded = decode_touched_frame(data, frame, frame_workspace, limits, authenticated_frames)
+          decoded = decode_touched_frame(data, frame, frame_workspace, budget.limits, authenticated_frames)
           active.each do |overlap|
             copy_range_intersection(decoded, frame, overlap, output[overlap.output_index])
           end

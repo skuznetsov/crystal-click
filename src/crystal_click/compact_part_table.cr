@@ -1987,3 +1987,5 @@ module CrystalClick
     end
   end
 end
+
+require "./compact_part_table_nullable_pair_scan"

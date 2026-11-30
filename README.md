@@ -226,6 +226,10 @@ with Crystal execution contexts. On little-endian hosts it also supports one
 root `LowCardinality(String)` column with optional ordinary `UInt64` columns
 in Compact MRK3 and MRK4 parts. See the
 [Compact LowCardinality scan profile](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan).
+Selecting one ordinary `UInt64` and one `Array(Nullable(UInt64))` also
+supports parallel scans of Compact MRK4 parts on little-endian Unix hosts.
+Workers share one read-only mapping per part. See the
+[Compact nullable-array scan profile](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#parallel-compact-uint64-and-nullable-array-scans).
 
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call

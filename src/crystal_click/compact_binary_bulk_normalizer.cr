@@ -66,6 +66,17 @@ module CrystalClick
       estimated_setup_workspace_bytes(@type)
     end
 
+    # One authenticated nullable-array mark has three body lanes and no
+    # prefixes. Bound the same accumulator used by the live observer.
+    protected def nullable_uint64_workspace_upper_bound(physical_workspace_bytes : UInt64, logical_bytes : UInt64) : UInt64?
+      setup = setup_workspace_upper_bound || return nil
+      temporary = Math.max(logical_bytes, estimated_variant_mode_workspace_bytes(3))
+      observed = normalization_workspace_bytes(
+        physical_workspace_bytes, 3, 1, logical_bytes, temporary, true,
+      )
+      checked_add(setup, observed)
+    end
+
     # Returns the normalized streams and the detached parent-row grid for the
     # supplied window. The caller chooses a complete part window when the
     # descriptor contains LowCardinality state that requires full-grid replay.
@@ -1000,6 +1011,19 @@ module CrystalClick
       temporary_bytes : UInt64,
       building_output : Bool = false,
     ) : Nil
+      observer.call(normalization_workspace_bytes(
+        physical_workspace_bytes, role_count, mark_count, lane_data_bytes, temporary_bytes, building_output,
+      ))
+    end
+
+    private def normalization_workspace_bytes(
+      physical_workspace_bytes : UInt64,
+      role_count : Int32,
+      mark_count : Int32,
+      lane_data_bytes : UInt64,
+      temporary_bytes : UInt64,
+      building_output : Bool,
+    ) : UInt64
       roles = role_count.to_u64
       marks = mark_count.to_u64
       offsets_per_lane = checked_add(marks, 1_u64)
@@ -1039,8 +1063,7 @@ module CrystalClick
         bytes = checked_add(bytes, instance_sizeof(BinaryBulkStreams).to_u64)
       end
 
-      observer.call(checked_add(physical_workspace_bytes, bytes))
-      nil
+      checked_add(physical_workspace_bytes, bytes)
     end
 
     private def sum_lane_data_bytes(lanes : Hash(String, CompactBinaryBulkLaneBuilder)) : UInt64

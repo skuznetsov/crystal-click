@@ -108,6 +108,18 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Confirms a caller's cached three-slot binding still names this column's
+    # exact observed roster order without cloning the selected slot objects.
+    def exact_three_slot_indexes_for_column?(
+      column_name : String,
+      indexes : {Int32, Int32, Int32},
+    ) : Bool
+      slots = @slots_by_column[column_name]?
+      return false unless slots && slots.size == 3
+      indexes[0] == slots[0].index && indexes[1] == slots[1].index && indexes[2] == slots[2].index
+    end
+
+    # :nodoc:
     # Resolve one exact MRK4 stream without cloning the retained slot roster.
     def unique_slot_index_for(column_name : String, stream_name : String) : Int32
       slots = @slots_by_column[column_name]? || raise(ArgumentError.new("unknown Compact column"))
