@@ -18,7 +18,7 @@ module CrystalClick
       getter element_count : UInt64
       getter present_count : UInt64
       getter carrier_estimate_bytes : UInt64
-      getter streams : BinaryBulkStreams
+      getter streams : BinaryBulkStreams | CompactPartPhysicalWindow
       getter outer_sizes : Bytes
       getter nulls : Bytes
       getter uint64_values : Bytes
@@ -28,7 +28,7 @@ module CrystalClick
         @element_count : UInt64,
         @present_count : UInt64,
         @carrier_estimate_bytes : UInt64,
-        @streams : BinaryBulkStreams,
+        @streams : BinaryBulkStreams | CompactPartPhysicalWindow,
         @outer_sizes : Bytes,
         @nulls : Bytes,
         @uint64_values : Bytes,
@@ -36,7 +36,7 @@ module CrystalClick
       end
     end
 
-    @streams : BinaryBulkStreams
+    @streams : BinaryBulkStreams | CompactPartPhysicalWindow
     @nulls : Bytes
     @uint64_values : Bytes
     @row_offsets : Array(UInt32)
@@ -44,7 +44,7 @@ module CrystalClick
     @legacy_rows_mutex : Thread::Mutex
 
     private def initialize(
-      @streams : BinaryBulkStreams,
+      @streams : BinaryBulkStreams | CompactPartPhysicalWindow,
       @nulls : Bytes,
       @uint64_values : Bytes,
       @row_offsets : Array(UInt32),
@@ -96,6 +96,20 @@ module CrystalClick
       )
     end
 
+    # :nodoc:
+    # Materialize directly from the authenticated physical callback lanes.
+    # The retained window is the owner for all borrowed read-only slices.
+    protected def self.materialize_authenticated_typed(
+      type : BinaryDataType,
+      authenticated : {window: CompactPartPhysicalWindow, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
+      budget : BinaryCodecBudget,
+      legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+      typed_output_preflight : Proc(UInt64, Nil),
+    ) : CompactArrayNullableUInt64Mark
+      prepared = prepare_authenticated(type, authenticated, budget)
+      materialize_prepared_owner(prepared, legacy_owner_charge, typed_output_preflight)
+    end
+
     private def self.materialize_prepared(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
@@ -107,6 +121,14 @@ module CrystalClick
     ) : CompactArrayNullableUInt64Mark
       prepared = prepare(type, streams, rows_per_mark, budget, use_normalized_census)
 
+      materialize_prepared_owner(prepared, legacy_owner_charge, typed_output_preflight)
+    end
+
+    private def self.materialize_prepared_owner(
+      prepared : PreparedMark,
+      legacy_owner_charge : Proc(UInt64, UInt64, Nil),
+      typed_output_preflight : Proc(UInt64, Nil),
+    ) : CompactArrayNullableUInt64Mark
       legacy_owner_charge.call(prepared.element_count, prepared.present_count)
       output_bytes = nested_output_workspace_bytes(
         prepared.row_count.to_u64,
@@ -127,8 +149,127 @@ module CrystalClick
       )
     end
 
-    # Return a row-bounded view. A copied view retains this mark, which in turn
-    # retains BinaryBulkStreams and their authenticated physical-window owner.
+    private def self.prepare_authenticated(
+      type : BinaryDataType,
+      authenticated : {window: CompactPartPhysicalWindow, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
+      budget : BinaryCodecBudget,
+    ) : PreparedMark
+      if budget.writing?
+        raise ArgumentError.new("Compact Array(Nullable(UInt64)) reader requires a read-direction budget")
+      end
+      unless array_nullable_uint64_type?(type)
+        raise UnsupportedFormatError.new("Compact direct reader requires exact Array(Nullable(UInt64))")
+      end
+
+      window = authenticated[:window]
+      mark_index = authenticated[:mark_index]
+      row_count = authenticated[:row_count]
+      outer_sizes = authenticated[:sizes]
+      null_bytes = authenticated[:nulls]
+      data_bytes = authenticated[:uint64_values]
+      element_count = authenticated[:element_count]
+      present_count = authenticated[:present_count]
+      unless window.mode.mrk4? && window.mark_count == 1 && window.first_mark == mark_index
+        raise ArgumentError.new("authenticated nullable-array mark owner does not match its physical window")
+      end
+      unless outer_sizes.read_only? && null_bytes.read_only? && data_bytes.read_only?
+        raise ArgumentError.new("authenticated nullable-array lanes must be read-only")
+      end
+
+      traversal = BinaryCodecContext.new(budget.limits, nil, false, budget, false, false)
+      traversal.validate_type_tree(type)
+
+      metadata_records = checked_add(checked_multiply(ROLES.size.to_u64, 2_u64), 1_u64)
+      unless budget.try_charge_traversal(metadata_records, metadata_records)
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) metadata exceeds codec traversal limits")
+      end
+
+      if row_count > MAX_ITEMS
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) row count exceeds its supported domain")
+      end
+      size_bytes = checked_multiply(row_count, sizeof(UInt64).to_u64)
+      unless outer_sizes.size.to_u64 == size_bytes
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) size lane differs from its parent row count")
+      end
+
+      wire_bytes = checked_add(
+        checked_add(size_bytes, null_bytes.size.to_u64),
+        data_bytes.size.to_u64,
+      )
+      budget.ensure_wire_bytes(wire_bytes)
+      budget.charge_wire_bytes(wire_bytes)
+
+      if element_count > MAX_ITEMS
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) element count exceeds its supported domain")
+      end
+      unless null_bytes.size.to_u64 == element_count
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) null lane differs from its size census")
+      end
+
+      prepare_materialization_tail(
+        traversal,
+        window,
+        row_count,
+        element_count,
+        present_count,
+        outer_sizes,
+        null_bytes,
+        data_bytes,
+        budget,
+      )
+    end
+
+    private def self.prepare_materialization_tail(
+      traversal : BinaryCodecContext,
+      owner : BinaryBulkStreams | CompactPartPhysicalWindow,
+      row_count : UInt64,
+      element_count : UInt64,
+      present_count : UInt64,
+      outer_sizes : Bytes,
+      null_bytes : Bytes,
+      data_bytes : Bytes,
+      budget : BinaryCodecBudget,
+    ) : PreparedMark
+      expected_data_bytes = checked_multiply(element_count, sizeof(UInt64).to_u64)
+      unless data_bytes.size.to_u64 == expected_data_bytes
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) UInt64 lane differs from its element count")
+      end
+      callback_slices = checked_add(row_count, WidePartTable::MAX_BATCH_ROWS.to_u64 - 1_u64) // WidePartTable::MAX_BATCH_ROWS.to_u64
+      carrier_estimate_bytes = BinaryValueTypedBatchAdapter.estimated_array_nullable_uint64_materialization_bytes(
+        row_count,
+        element_count,
+        present_count,
+        callback_slices,
+      ) || raise(CorruptPartError.new("Compact Array(Nullable(UInt64)) has no bounded typed carrier estimate"))
+
+      traversal.ensure_depth(1) if row_count > 0_u64
+      if element_count > 0_u64
+        traversal.ensure_depth(2)
+        traversal.ensure_depth(3)
+      end
+      traversal_nodes = checked_add(row_count, checked_multiply(element_count, 2_u64))
+      traversal_edges = checked_multiply(element_count, 2_u64)
+      unless budget.try_charge_traversal(traversal_nodes, traversal_edges)
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) traversal exceeds codec limits")
+      end
+      if carrier_estimate_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) mark exceeds the materialization limit")
+      end
+
+      PreparedMark.new(
+        row_count.to_i32,
+        element_count,
+        present_count,
+        carrier_estimate_bytes,
+        owner,
+        outer_sizes,
+        null_bytes,
+        data_bytes,
+      )
+    end
+
+    # Return a row-bounded view. The mark retains either its normalized streams
+    # or the authenticated physical window that owns its borrowed lanes.
     def view(row_offset : Int, row_count : Int) : CompactArrayNullableUInt64View
       if row_offset < 0 || row_count < 0 || row_offset > @row_count - row_count
         raise IndexError.new("Compact Array(Nullable(UInt64)) row view is outside its mark")
@@ -311,41 +452,16 @@ module CrystalClick
         end
       end
 
-      expected_data_bytes = checked_multiply(element_count, sizeof(UInt64).to_u64)
-      unless data_bytes.size.to_u64 == expected_data_bytes
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) UInt64 lane differs from its element count")
-      end
-      callback_slices = checked_add(row_count, WidePartTable::MAX_BATCH_ROWS.to_u64 - 1_u64) // WidePartTable::MAX_BATCH_ROWS.to_u64
-      carrier_estimate_bytes = BinaryValueTypedBatchAdapter.estimated_array_nullable_uint64_materialization_bytes(
+      prepare_materialization_tail(
+        traversal,
+        streams,
         row_count,
         element_count,
         present_count,
-        callback_slices,
-      ) || raise(CorruptPartError.new("Compact Array(Nullable(UInt64)) has no bounded typed carrier estimate"))
-
-      traversal.ensure_depth(1) if row_count > 0_u64
-      if element_count > 0_u64
-        traversal.ensure_depth(2)
-        traversal.ensure_depth(3)
-      end
-      traversal_nodes = checked_add(row_count, checked_multiply(element_count, 2_u64))
-      traversal_edges = checked_multiply(element_count, 2_u64)
-      unless budget.try_charge_traversal(traversal_nodes, traversal_edges)
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) traversal exceeds codec limits")
-      end
-      if carrier_estimate_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) mark exceeds the materialization limit")
-      end
-
-      PreparedMark.new(
-        row_count.to_i32,
-        element_count,
-        present_count,
-        carrier_estimate_bytes,
-        streams,
         outer_sizes,
         null_bytes,
         data_bytes,
+        budget,
       )
     end
 

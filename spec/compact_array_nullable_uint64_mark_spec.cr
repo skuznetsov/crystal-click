@@ -162,7 +162,7 @@ class CrystalClick::CompactArrayNullableUInt64CensusProbe
 end
 
 describe "Compact direct Array(Nullable(UInt64)) marks" do
-  it "borrows three authenticated MRK4 lanes without rebuilding frame geometry" do
+  it "uses the direct typed array path without rebuilding frame geometry or lane streams" do
     root = File.tempname("crystal-click-array-nullable-uint64-borrow-")
     part_path = File.join(root, "all_1_1_0")
     begin
@@ -199,12 +199,7 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       ])
       CrystalClick::CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_calls.should eq(0)
       CrystalClick::CompactArrayNullableUInt64Mark.array_nullable_uint64_w286_size_decode_probe_calls.should eq(8)
-      CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.size.should eq(12)
-      CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.uniq.sort.should eq([
-        "root.elements.nested.data",
-        "root.elements.nulls",
-        "root.sizes",
-      ])
+      CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrowed_build_roles.should be_empty
     ensure
       CrystalClick::CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_enabled = false
       CrystalClick::CompactBinaryBulkLaneBuilder.array_nullable_uint64_w285_borrow_probe_enabled = false

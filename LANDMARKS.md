@@ -31,6 +31,16 @@
   [direct-batch comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#direct-compact-nullable-array-callback-batches)
   after changing batch carriers, mark geometry, callback ownership, or the
   pinned fixture.
+- The exact MRK4 nullable-array decoder binds its three callbacks at
+  admission and retains their authenticated slices directly. Frame-header
+  validation reads both size fields together and still visits every header.
+  Against `c4503a7`, the 256-mark four-worker scan and RowBinary reached
+  1.461/1.795 ms p50/p95 with 53.8% fewer Boehm bytes. With admission the
+  same run took 1.904/2.278 ms. ClickHouse 26.11 with its default
+  `ReadPoolInOrder` took 1.081/1.202 ms with four readers. Refresh the
+  [fixed-lane comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#fixed-lane-compact-nullable-array-decoding)
+  after changes to bound lane names, codec or transport budgets, decoded
+  buffer ownership, scan timing, or the native fixture.
 - A Compact frame-geometry pass reserves its known header-record charge
   once when capacity permits. Header validation runs outside the budget
   mutex, and an interrupted pass returns only its unvisited credits.

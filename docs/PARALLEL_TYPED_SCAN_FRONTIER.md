@@ -4118,6 +4118,89 @@ typed and mapping suite passed 76 examples. A separate `-Dwithout_mt`
 replay checked a window starting inside a mark with reversed columns,
 borrowed key aliases, same-batch installer overlays, and retained views.
 
+#### Fixed-lane Compact nullable-array decoding
+
+The exact typed reader binds the recursive callback roster during
+admission, then uses the three authenticated size, null, and value
+slices directly for each ordinary MRK4 `Array(Nullable(UInt64))` mark.
+It retains the physical window with the mark. The decoder checks lane
+lengths and row sizes, counts valid NULL flags in the same validation
+pass, and preserves the wire, traversal, and workspace charges. Other
+layouts and caller-supplied codec budgets use recursive normalization.
+
+The serial exact-pair path traverses the complete frame index on each
+column read. Revalidation reads the two size fields as one little-endian
+word after the full-header bounds check. It visits the current headers
+outside the selected marks and retains the original frame-record charges
+and failure order. A shared writable mapping can change a header before
+file timestamps change. In a local differential probe against
+`c4503a7`, 9,987 cases matched the status, error, and all four transport
+budget counters, including unaligned input, partial record budgets, and
+mutations at both ends of the 512-frame index.
+
+Checksummed invalid sizes and NULL flags fail before delivery of their
+mark. The scan publishes the preceding valid callbacks in order. Copied
+nullable views retain their decoded bytes across later worker handoffs.
+
+The Release parallel spec passed 12 examples with
+`-Dpreview_mt -Dexecution_context`.
+[Parallel pair spec](../spec/compact_nullable_pair_parallel_scan_spec.cr)
+
+The nullable-mark and compressed-mark transport specs passed 39 examples
+with `-Dwithout_mt`.
+[Nullable mark spec](../spec/compact_array_nullable_uint64_mark_spec.cr)
+[Compressed transport spec](../spec/compressed_mark_transport_w124_root_spec.cr)
+
+The replay compares with `c4503a7` on the same 4- and 256-mark parts.
+The [direct-batch comparison above](#direct-compact-nullable-array-callback-batches)
+records the ClickHouse 26.11.1.2919 binary pin and the common scan,
+admission, and SQL timing boundaries. Both Crystal arms use the same
+Crystal 1.22.3 Release runner on an Apple M2 Max with Boehm enabled,
+`CRYSTAL_WORKERS=1` for the caller scheduler, and 1 or 4 scan workers.
+Each configuration has 300 measured samples per arm, in ten randomized
+pairs of process runs. Each process runs 20 warmups. Every sample
+matches the ordered 313,856-byte RowBinary oracle for all 8,192 rows.
+The candidate production diff SHA-256 is
+`9e2f1aa7809c78b6a2d53fd7f676e23a13a73ed16534a561e00877e260b6d60f`.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Fixed-lane scan p50/p95 (ms) | Fixed-lane open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.662 / 0.724 | 0.637 / 0.698 | 1.051 / 1.384 | 0.893 / 0.992 |
+| 4 | 4 | 0.500 / 0.548 | 0.486 / 0.535 | 0.846 / 0.930 | 0.714 / 0.840 |
+| 256 | 1 | 5.492 / 6.037 | 3.423 / 3.816 | 4.045 / 4.408 | 1.538 / 1.656 |
+| 256 | 4 | 2.647 / 3.228 | 1.461 / 1.795 | 1.904 / 2.278 | 1.641 / 2.244 |
+
+The table uses nearest-rank percentiles. The scan includes ordered
+RowBinary output to a reused memory buffer. Open and scan are timed
+separately, then added per sample for the combined percentiles.
+The server time includes SQL execution, ordering, and RowBinary output.
+The primary runs disable read-in-order planning. Separate thread-log
+probes confirm one and four readers with positive row counts. Both parts
+pass `CHECK TABLE` before and after the runs. All 11 files for each part
+match their preflight hashes. The C++ `readRows` harness lacks this column
+pair.
+
+On 256 marks, the scan p50 improved in all ten paired runs at both
+worker counts. Four workers reduce the candidate scan p50 by a factor
+of 2.34 versus one. Median Boehm bytes per scan fell from 3,356,704 to
+1,635,696 at one worker and from 3,201,744 to 1,478,192 at four. Natural
+collections during the 300 timed samples fell from 1,006 to 345 and
+from 570 to 164, respectively. The four-mark control also improved
+its scan median in all ten paired runs at both worker counts.
+
+On the 256-mark four-worker run, scan p50/p95 fell 44.8%/44.4% from
+`c4503a7` and were 11.0%/20.0% below ClickHouse SQL. With reader
+admission included, the same p50/p95 were 16.0%/1.5% above ClickHouse.
+
+An additional 300-sample server control per worker count leaves both
+read-in-order settings at their enabled defaults. On the 256-mark part,
+`EXPLAIN PIPELINE` reports `ReadPoolInOrder` with the `InOrder` algorithm.
+The positive-read thread counts are still one and four. ClickHouse
+p50/p95 are 1.613/1.732 ms at one reader and 1.081/1.202 ms at four.
+Compared with this four-reader plan, the Crystal scan is 35.2%/49.4%
+slower at p50/p95. With admission included it is 76.2%/89.6% slower.
+The configured read-order plan is material to the comparison.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -654,24 +654,38 @@ module CrystalClick
         @nullable_uint64_array_mark_slot_indexes ||
         raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots")),
       ) : nil
-      normalized, rows, _ = read_normalized_window(
+      logical_read_bytes = mark_logical_bytes || @logical_read_bytes
+      workspace_observer.call(logical_read_bytes)
+      physical_workspace = if scan_image
+                             parallel_nullable_uint64_physical_workspace_bytes(logical_read_bytes)
+                           else
+                             physical_window_workspace_bytes(1_i32, logical_read_bytes)
+                           end
+      workspace_observer.call(physical_workspace)
+      window = @context.read_authenticated_single_mark_event_window(
+        @column_name,
         mark_index,
-        1,
-        codec_budget,
-        workspace_observer,
+        3_i32,
         retained_mapping: retained_mapping,
-        authenticated_event_selection: CompactAuthenticatedSingleMarkEventSelection::ArrayNullableUInt64,
         scan_image: scan_image,
         decode_workspace: decode_workspace,
-        workspace_logical_read_bytes: mark_logical_bytes,
       )
-      unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) normalized row count differs from its mark")
+      authenticated = @normalizer.normalize_authenticated_array_nullable_uint64_lanes(
+        window,
+        codec_budget,
+        workspace_observer,
+        physical_workspace,
+        mark_index.to_i32,
+        @physical_stream_names,
+        @nullable_uint64_array_mark_slot_indexes ||
+        raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots")),
+      )
+      unless authenticated[:row_count] == @mark_row_counts[mark_index]
+        raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
       end
-      CompactArrayNullableUInt64Mark.materialize_normalized_typed(
+      CompactArrayNullableUInt64Mark.materialize_authenticated_typed(
         @type,
-        normalized,
-        rows,
+        authenticated,
         codec_budget,
         legacy_owner_charge,
         typed_output_preflight,

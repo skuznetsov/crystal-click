@@ -105,10 +105,14 @@ module CrystalClick
           raise CorruptPartError.new("compressed frame header is truncated")
         end
 
+        # The complete frame header fits by the guard above. Use a byte
+        # slice so the two little-endian sizes can share an unaligned load.
         header_offset = offset.to_i + CompressedBlock::CHECKSUM_SIZE
-        method = data[header_offset]
-        compressed_size = read_u32(data, header_offset + 1).to_i64
-        decompressed_size = read_u32(data, header_offset + 5).to_i64
+        header = data.to_unsafe + header_offset
+        method = header.value
+        sizes = IO::ByteFormat::LittleEndian.decode(UInt64, Bytes.new(header + 1, sizeof(UInt64), read_only: true))
+        compressed_size = sizes.to_u32!.to_i64
+        decompressed_size = (sizes >> 32).to_i64
         if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > limits.max_frame_compressed_bytes
           raise CorruptPartError.new("compressed frame size is invalid")
         end

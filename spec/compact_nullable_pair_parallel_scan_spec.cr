@@ -221,6 +221,29 @@ require "./support/compact_part_writer_w265_fixture"
     physical.frame_index.frames[bounds[1] - 1].compressed_offset
   end
 
+  private def rewrite_nullable_pair_lane_byte(part : String, mark : Int32, stream : String, value : UInt8) : Nil
+    physical = CrystalClick::CompactPartPhysicalContext.open(part)
+    lane = physical.read_window("arr", mark, 1).granules.first.shards.find! { |shard| shard.stream_name == stream }
+    start = lane.logical_start
+    frame_index, _ = physical.frame_index.touched_frame_bounds(start, start + 1)
+    frame = physical.frame_index.frames[frame_index]
+    path = File.join(part, "data.bin")
+    bytes = File.read(path).to_slice.dup
+    decoded = CrystalClick::CompressedBlock.decode_frame(bytes, frame.compressed_offset).output
+    literal_start = frame.end_offset.to_i - decoded.size
+    bytes[literal_start, decoded.size].should eq(decoded)
+    bytes[literal_start + (start - frame.logical_start).to_i] = value
+
+    offset = frame.compressed_offset.to_i
+    checksum_size = CrystalClick::CompressedBlock::CHECKSUM_SIZE
+    checksum = CrystalClick::CityHashV1.hash128(bytes[offset + checksum_size, frame.compressed_size.to_i])
+    IO::ByteFormat::LittleEndian.encode(checksum[0], bytes[offset, 8])
+    IO::ByteFormat::LittleEndian.encode(checksum[1], bytes[offset + 8, 8])
+    File.write(path, bytes)
+    authenticated = physical.read_window("arr", mark, 1).granules.first.shards.find! { |shard| shard.stream_name == stream }
+    authenticated.byte_at(0).should eq(value)
+  end
+
   describe "Compact MRK4 UInt64 and nullable-array parallel scans" do
     it "emits exact pair batches without a sidecar in either column order" do
       with_nullable_pair_parts(2) do |parts|
@@ -411,6 +434,29 @@ require "./support/compact_part_writer_w265_fixture"
           [nil, 9_u64] of UInt64?, [] of UInt64?, [42_u64] of UInt64?, [] of UInt64?,
         ])
         CrystalClick::CompactPartTable.nullable_pair_probe_threads.size.should eq(4)
+      end
+    end
+
+    it "rejects checksum-valid invalid array sizes and null flags after the valid prefix" do
+      mutations = [
+        {"arr.size0", 127_u8, "Compact callback tape is truncated"},
+        {"arr.null", 2_u8, "Compact Nullable null-map value is not zero or one"},
+      ]
+      mutations.each do |stream, value, error|
+        with_nullable_pair_parts do |parts|
+          table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])
+          rewrite_nullable_pair_lane_byte(parts.first, 3, stream, value)
+
+          [1, 4].each do |workers|
+            offsets = [] of UInt64
+            expect_raises(CrystalClick::CorruptPartError, error) do
+              scan_nullable_pair(table, workers: workers, batch_rows: 1) do |batch|
+                offsets << batch.source_row_offset
+              end
+            end
+            offsets.should eq((0_u64...6_u64).to_a)
+          end
+        end
       end
     end
 
