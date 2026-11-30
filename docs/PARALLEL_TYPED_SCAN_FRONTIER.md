@@ -4201,6 +4201,73 @@ Compared with this four-reader plan, the Crystal scan is 35.2%/49.4%
 slower at p50/p95. With admission included it is 76.2%/89.6% slower.
 The configured read-order plan is material to the comparison.
 
+#### Direct decoding for one compressed interval
+
+For one coalesced physical interval without a fingerprint sink, the
+indexed reader uses its single-interval decoder. It reserves the same
+transport charges before allocating the detached result and verifies
+each touched frame's checksum before decoding it. Complete LZ4 and ZSTD
+frames decode into that result.
+Partial frames use the reusable decode workspace. A probe of 256 short
+intervals removed 224 Boehm allocation bytes per interval. A differential
+checked range results, checksum failures, fingerprints, budget counters,
+and detached bytes after workspace reuse. The transport and physical-context
+specs passed 57 examples. The Release nullable-pair parallel spec passed 12.
+
+The native replay compares with `01289c5`. The candidate source diff
+has SHA-256 `5a872b22bd066a00718d74e61cc68e98b72c37e841e5f18779b829194cd2a270`.
+Both 8,192-row parts reproduce the four- and 256-mark fixtures above.
+Each Crystal sample opens a fresh reader, then times
+`scan_typed_parallel` with ordered RowBinary output to a reused memory
+buffer. The Release binaries use Boehm and `CRYSTAL_WORKERS=1` for the
+calling scheduler. Each run checks all 313,856 output bytes outside the
+timer. ClickHouse 26.11.1.2919 reports server elapsed time for the
+ordered RowBinary query with checksum verification and default
+read-in-order planning. The concurrency thresholds permit 1 or 4
+positive readers on both parts, as confirmed by the thread log.
+
+Each arm has 300 samples across ten randomized blocks with 20 warmups
+per arm per block. The percentiles use nearest rank. Both parts passed
+`CHECK TABLE` before and after the run, with all 11 files per part
+matching their preflight hashes. A C++ `readRows` comparison for this
+schema remains open.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Direct scan p50/p95 (ms) | Direct open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.457 / 0.751 | 0.539 / 0.737 | 1.015 / 1.216 | 1.654 / 1.991 |
+| 4 | 4 | 0.327 / 0.627 | 0.331 / 0.619 | 0.747 / 1.101 | 1.519 / 1.997 |
+| 256 | 1 | 3.447 / 3.682 | 3.390 / 3.608 | 3.890 / 4.208 | 2.260 / 3.002 |
+| 256 | 4 | 1.697 / 1.970 | 1.687 / 1.917 | 2.171 / 2.414 | 1.742 / 2.552 |
+
+On 256 marks, Boehm scan allocation fell from 1,631,648 to 1,518,128
+bytes at one worker and from 1,476,080 to 1,418,736 at four. The block
+median improved in eight of ten pairs at one worker and four of ten
+at four. Admission p50/p95 was 0.475/0.662 ms at one worker and
+0.479/0.535 ms at four. Four workers reduced the candidate scan p50
+by a factor of 2.01. Its four-worker p50 including admission was 24.7%
+above the server SQL p50 in this run. The server timings are specific
+to this campaign and vary from the preceding read-in-order run.
+
+The four-mark, one-worker pooled p50 varied across blocks. A follow-up
+without concurrent SQL queries used 20 order-balanced A/B pairs with 20
+samples and 10 warmups per arm per pair. Baseline and candidate scan
+p50/p95 were 0.441/0.702 and 0.440/0.701 ms, and each arm won ten block
+medians. Each output again matched the RowBinary oracle.
+
+A separate four-worker diagnostic on the 256-mark baseline tested
+group sizes of 4, 8, 16, and 32. At 16, group handoffs fell from 64 to
+16. Across 13 sequential samples per size, scan p50 was 1.537 ms at 4
+and 1.612 ms at 16. The first callback arrived later in the instrumented
+samples at 16. An order-balanced replay would be needed to establish a
+latency gain at a different size.
+
+A focused serial probe tried advancing by the admitted frame end after
+matching the live header against the retained descriptor. Seven paired
+samples each checked 512 passes over the 512-frame native part and
+charged all 262,144 records. The candidate was slower in all seven pairs
+and raised p50 from 1.546 to 1.790 ms. The scan keeps its existing
+frame-geometry loop.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -390,6 +390,17 @@ module CrystalClick
       workspace : CompressedBlock::DecodeWorkspace?,
       total_result_size : Int64,
     ) : Array(Bytes)
+      # A single interval has no overlap set to maintain during either pass.
+      if ranges.size == 1 && authenticated_frames.nil?
+        start, finish = ranges[0]
+        bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
+        reserve_indexed_decode_work!(data, index, bounds, total_result_size, budget)
+        output = Bytes.new(total_result_size.to_i)
+        decode_indexed_range_into(data, index, bounds, start, finish, output,
+          workspace || CompressedBlock::DecodeWorkspace.new, budget)
+        return [output]
+      end
+
       # All requested spans share one enclosing logical interval. Restricting
       # the traversal to that interval avoids a whole-index sweep for sparse
       # multi-lane mark reads while preserving range order and overlap rules.
