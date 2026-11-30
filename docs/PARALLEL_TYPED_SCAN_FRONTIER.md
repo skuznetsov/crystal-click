@@ -3433,6 +3433,61 @@ times and 1.08×/0.94× the four-reader times. On 32 marks the ratios are
 RowBinary writes and 3.94 ms in the rest of the scan. These measurements
 cover the two Compact MRK4 fixtures and the stated timing boundaries.
 
+#### LZ4 input reads after cursor validation
+
+The LZ4 token read uses the loop bound and the nonnegative input cursor.
+The two distance bytes and each length extension use their existing input
+range checks. Each cursor advance stays within the compressed slice.
+Frame checksums precede decode for both exact and padded destinations.
+
+The focused Release suite passed 119 examples. A differential run against
+`23cece2` matched decoded bytes, errors, partial writes, and output guard
+bytes on 6,375 blocks in exact and padded mode. A protected page at the
+input boundary verified all 72 native fixture frames, 720 truncated
+prefixes, and 10 edge inputs in both modes.
+
+The warm comparison uses the same native Compact MRK4 parts and RowBinary
+oracles above, with one Crystal `scan_typed` worker. Crystal 1.22.3 uses the
+same Release flags and Boehm 8.2.12. The timed scan writes RowBinary into a
+reused buffer. Fresh reader admission is measured separately. ClickHouse
+26.12.1.1076 testing at `897ca5d6079c8e5ff9c19b58f3d21d18ae6b1722`
+reports server `elapsed_ns` for the SQL pipeline and buffered RowBinary.
+Its arm64 binary SHA-256 is
+`b0dff0093173cb8fcf22013a33a82bbc233585c036a94316a2a4fd046ad566c2`.
+Diagnostics confirmed one selected part, all four or 32 marks, one or
+four actual reader threads, and `checksum_on_read=1`.
+
+Two randomized schedules used seeds 2711 and 9217, with 20 warmups and
+200 timed trials per seed, fixture, and reader. The table pools 400 timed
+samples per row. All 3,520 outputs matched the independent RowBinary
+bytes outside the timers. `CHECK TABLE` and the 11 live and detached
+file hashes matched before and after the campaign.
+
+| Marks | Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `23cece2`, one worker | 0.628 | 0.747 | 586,808 |
+| 4 | Crystal guarded LZ4 reads, one worker | 0.623 | 0.754 | 577,952 |
+| 4 | ClickHouse 26.12.1.1076, one reader | 0.969 | 1.180 | |
+| 4 | ClickHouse 26.12.1.1076, four readers | 0.780 | 0.987 | |
+| 32 | Crystal `23cece2`, one worker | 5.656 | 5.892 | 4,638,360 |
+| 32 | Crystal guarded LZ4 reads, one worker | 5.572 | 5.822 | 4,642,624 |
+| 32 | ClickHouse 26.12.1.1076, one reader | 4.181 | 4.725 | |
+| 32 | ClickHouse 26.12.1.1076, four readers | 2.048 | 3.452 | |
+
+On 32 marks, Crystal p50 and p95 fell by 1.5% and 1.2%. Both improved
+in each seed and the candidate was faster in 269 of 400 rounds. On four
+marks, p50 fell by 0.9% and p95 rose by 0.9%. Crystal's 32-mark p50/p95
+are 1.33×/1.23× ClickHouse with one reader and 2.72×/1.69× with four.
+Median Crystal admission on 32 marks was 0.897 ms before and 0.873 ms
+after. The median collection count within those scans was four for both
+builds. These results cover the pinned fixtures and the stated timers.
+
+The separate packed frame-size experiment left the 32-mark scan median
+effectively flat and was reverted. The native 32-mark stream had 173
+distance-one matches out of 263,034, so the distance-one specialization
+was deferred. A short whole-worker sample put more samples in
+LZ4 and compressed range allocation than in frame geometry validation.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

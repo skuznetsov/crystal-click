@@ -44,7 +44,7 @@ module CrystalClick
         lz4_started = Time.instant
       {% end %}
       while input_index < input.size
-        token = input[input_index]
+        token = input.unsafe_fetch(input_index)
         input_index += 1
 
         literal_length, input_index = length(input, input_index, token >> 4)
@@ -61,7 +61,7 @@ module CrystalClick
         break if input_index == input.size
 
         ensure_input(input_index, 2, input.size)
-        distance = input[input_index].to_i | (input[input_index + 1].to_i << 8)
+        distance = input.unsafe_fetch(input_index).to_i | (input.unsafe_fetch(input_index + 1).to_i << 8)
         input_index += 2
         raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
 
@@ -178,7 +178,7 @@ module CrystalClick
       current = index
       loop do
         ensure_input(current, 1, input.size)
-        extension = input[current].to_i
+        extension = input.unsafe_fetch(current).to_i
         current += 1
         total += extension
         break unless extension == 255
