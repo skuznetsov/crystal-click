@@ -601,6 +601,7 @@ module CrystalClick
         1,
         codec_budget,
         workspace_observer,
+        authenticated_event_selection: CompactAuthenticatedSingleMarkEventSelection::ArrayNullableUInt64,
       )
       unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) normalized row count differs from its mark")
@@ -673,13 +674,17 @@ module CrystalClick
       validate_selection!(mark_index, 1)
 
       codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
-      borrow_authenticated_single_mark_events = @context.mode.mrk4? && @ordinary_profile.with_size_stream?
+      authenticated_event_selection = if @context.mode.mrk4? && @ordinary_profile.with_size_stream?
+                                        CompactAuthenticatedSingleMarkEventSelection::ArrayTupleUInt64String
+                                      else
+                                        nil
+                                      end
       normalized, rows, physical_workspace = read_normalized_window(
         mark_index,
         1,
         codec_budget,
         workspace_observer,
-        borrow_authenticated_single_mark_events: borrow_authenticated_single_mark_events,
+        authenticated_event_selection: authenticated_event_selection,
       )
       {normalized, rows, codec_budget, physical_workspace}
     end
@@ -698,8 +703,26 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       transport_budget : CompressedStreamBudget? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
-      borrow_authenticated_single_mark_events : Bool = false,
+      authenticated_event_selection : CompactAuthenticatedSingleMarkEventSelection? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
+      selection = authenticated_event_selection
+      if selection
+        unless mark_count == 1 && @context.mode.mrk4? &&
+               @projection_aggregate_descriptor.nil? && transport_budget.nil?
+          raise ArgumentError.new("authenticated event borrowing requires one admitted MRK4 array mark")
+        end
+        case selection
+        when .array_tuple_u_int64_string?
+          unless @ordinary_profile.with_size_stream? &&
+                 @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+            raise ArgumentError.new("authenticated event borrowing is limited to one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+          end
+        when .array_nullable_u_int64?
+          unless array_nullable_uint64_mark_direct?
+            raise UnsupportedFormatError.new("Compact direct reader requires an ordinary MRK4 Array(Nullable(UInt64)) mark")
+          end
+        end
+      end
       # Bound the raw window and detached shards that coexist during normalization.
       workspace_observer.call(@logical_read_bytes)
       physical_workspace = physical_window_workspace_bytes(mark_count.to_i32)
@@ -712,23 +735,36 @@ module CrystalClick
                    operation_budget,
                    retained_mapping,
                  )
-               elsif borrow_authenticated_single_mark_events
-                 @context.read_authenticated_single_mark_event_window(@column_name, first_mark)
+               elsif selection
+                 lane_count = selection.array_tuple_u_int64_string? ? 4_i32 : 3_i32
+                 @context.read_authenticated_single_mark_event_window(
+                   @column_name,
+                   first_mark,
+                   lane_count,
+                 )
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
-      normalized, rows = if borrow_authenticated_single_mark_events
-                           unless mark_count == 1 && @context.mode.mrk4? && @ordinary_profile.with_size_stream? &&
-                                  @projection_aggregate_descriptor.nil? &&
-                                  @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
-                             raise ArgumentError.new("authenticated event borrowing is limited to one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+      normalized, rows = if selection
+                           case selection
+                           when .array_tuple_u_int64_string?
+                             @normalizer.normalize_authenticated_single_mark_events(
+                               window,
+                               codec_budget,
+                               workspace_observer,
+                               physical_workspace,
+                             )
+                           when .array_nullable_u_int64?
+                             @normalizer.normalize_authenticated_single_mark_events_for_selection(
+                               window,
+                               codec_budget,
+                               workspace_observer,
+                               physical_workspace,
+                               selection,
+                             )
+                           else
+                             raise ArgumentError.new("unknown authenticated event selection")
                            end
-                           @normalizer.normalize_authenticated_single_mark_events(
-                             window,
-                             codec_budget,
-                             workspace_observer,
-                             physical_workspace,
-                           )
                          else
                            @normalizer.normalize(window, codec_budget, workspace_observer, physical_workspace)
                          end

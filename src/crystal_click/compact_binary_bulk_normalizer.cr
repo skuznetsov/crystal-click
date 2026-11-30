@@ -1,4 +1,9 @@
 module CrystalClick
+  enum CompactAuthenticatedSingleMarkEventSelection
+    ArrayTupleUInt64String
+    ArrayNullableUInt64
+  end
+
   # Translates one detached Compact callback window into the role-addressed
   # BinaryBulk lanes consumed by the existing recursive decoder. This owner
   # interprets physical callback framing; it does not decode typed values.
@@ -87,7 +92,23 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
-      normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, window)
+      normalize_authenticated_single_mark_events_for_selection(
+        window,
+        budget,
+        workspace_observer,
+        physical_workspace_bytes,
+        CompactAuthenticatedSingleMarkEventSelection::ArrayTupleUInt64String,
+      )
+    end
+
+    protected def normalize_authenticated_single_mark_events_for_selection(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+      selection : CompactAuthenticatedSingleMarkEventSelection,
+    ) : Tuple(BinaryBulkStreams, Array(UInt64))
+      normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, selection)
     end
 
     private def normalize_internal(
@@ -95,7 +116,7 @@ module CrystalClick
       budget : BinaryCodecBudget,
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
-      borrowed_window : CompactPartPhysicalWindow?,
+      borrowed_selection : CompactAuthenticatedSingleMarkEventSelection?,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
       unless !budget.writing?
         raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
@@ -105,10 +126,22 @@ module CrystalClick
       end
 
       mark_count = window.mark_count
-      if borrowed_window
-        unless mark_count == 1 && window.mode.mrk4? && @profile.with_size_stream? &&
-               exact_array_tuple_uint64_string_type?
-          raise ArgumentError.new("authenticated event borrowing requires one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+      if selection = borrowed_selection
+        valid_selection = case selection
+                          when .array_tuple_u_int64_string?
+                            window.mode.mrk4? && @profile.with_size_stream? && exact_array_tuple_uint64_string_type?
+                          when .array_nullable_u_int64?
+                            window.mode.mrk4? && exact_array_nullable_uint64_type?
+                          else
+                            false
+                          end
+        unless mark_count == 1 && valid_selection
+          message = if selection.array_tuple_u_int64_string?
+                      "authenticated event borrowing requires one MRK4 Array(Tuple(UInt64, String)) v1 mark"
+                    else
+                      "authenticated event borrowing requires one exact MRK4 Array(Nullable(UInt64)) mark"
+                    end
+          raise ArgumentError.new(message)
         end
       end
       setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
@@ -124,8 +157,19 @@ module CrystalClick
       type_context.validate_type_tree(@type)
       physical_plan = validated_physical_plan
       roles = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false).roles
-      if borrowed_window && roles.size != 4
-        raise CorruptPartError.new("authenticated Array(Tuple(UInt64, String)) lane roster is incomplete")
+      if selection = borrowed_selection
+        if selection.array_tuple_u_int64_string?
+          unless roles.size == 4
+            raise CorruptPartError.new("authenticated Array(Tuple(UInt64, String)) lane roster is incomplete")
+          end
+        else
+          unless roles.size == 3 &&
+                 roles.includes?("root.sizes") &&
+                 roles.includes?("root.elements.nulls") &&
+                 roles.includes?("root.elements.nested.data")
+            raise CorruptPartError.new("authenticated Array(Nullable(UInt64)) lane roster differs from its exact type")
+          end
+        end
       end
 
       observe_workspace(
@@ -165,7 +209,7 @@ module CrystalClick
       roles.each do |role|
         dictionary_header = role.ends_with?(".dictionary")
         lane = CompactBinaryBulkLaneBuilder.new(String.new(role.to_slice), dictionary_header ? 8_u64 : 0_u64)
-        lane.enable_authenticated_window_borrow(borrowed_window) if borrowed_window
+        lane.enable_authenticated_window_borrow(window) if borrowed_selection
         if dictionary_header
           observe_workspace(
             operation_observer,
@@ -249,6 +293,14 @@ module CrystalClick
       tuple.tag == BinaryDataType::TAG_NAMED_TUPLE && tuple.child_count == 2 &&
         tuple.child_at(0).tag == BinaryDataType::TAG_UINT64 &&
         tuple.child_at(1).tag == BinaryDataType::TAG_STRING
+    end
+
+    private def exact_array_nullable_uint64_type? : Bool
+      @type.tag == BinaryDataType::TAG_ARRAY &&
+        @type.child_count == 1 &&
+        @type.child_at(0).tag == BinaryDataType::TAG_NULLABLE &&
+        @type.child_at(0).child_count == 1 &&
+        @type.child_at(0).child_at(0).tag == BinaryDataType::TAG_UINT64
     end
 
     # Dynamic requires one complete first-granule prefix to learn the actual

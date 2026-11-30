@@ -3116,6 +3116,57 @@ measurement boundaries.
 | Fixture `data.mrk4` | `0776f031a761d2b140e26a1d5811d021662ebd29d396e8ae0f4e71da9ba96fa0` |
 | Ordered RowBinary | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
 
+#### Borrowed MRK4 nullable-array lanes
+
+The direct nullable-array reader reuses the admitted frame index and
+validates current headers against it. It checks the checksum of each
+touched frame. Adjacent size, null, and UInt64 ranges share one decoded
+buffer. The normalizer borrows read-only slices from that buffer and the
+typed decoder still produces owned rows. The focused specs check borrowing
+all three lanes without rebuilding the frame index and rejecting a
+checksum change in a later granule. The combined Release suites passed
+50 examples. An independent mixed-column audit matched the baseline's
+transport charges after each mark in two column orders, including an
+empty child lane. An allowance short by one record blocked the last mark
+before it emitted a batch. A header change in an unselected frame after
+admission was rejected before the first batch.
+
+The rerun uses the same part and RowBinary digest above with ClickHouse
+26.12.1.1024 at `af1ccf09d2500a739f3039c8a54aace320a508b0`. The executable
+SHA-256 is `9a15d3e6945d995d5f48afc69f5f49dc3bc1967c80fed67ba3234b98a683b9e3`.
+Both Crystal builds use the same Release flags and Boehm 8.2.12 on the
+M2 Max. The same seeds, warmup counts, and nearest-rank timing quantiles
+yield 400 timed samples per arm. Crystal opens a fresh table per trial to
+start with a fresh transport budget. Its scan timer covers the public
+serial scan and buffered RowBinary writes. ClickHouse reports buffered
+server time including the SQL pipeline and RowBinary. Transfer and
+result validation are outside both timers.
+
+| Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (MiB) |
+| --- | ---: | ---: | ---: |
+| Crystal `e4bc868`, one worker | 1.429 | 1.833 | 2.835 |
+| Crystal with borrowed lanes, one worker | 0.973 | 1.490 | 1.615 |
+| ClickHouse 26.12.1.1024, one reader | 0.877 | 0.967 | |
+| ClickHouse 26.12.1.1024, four readers | 0.742 | 0.836 | |
+
+Pooled Crystal p50/p95 fell 31.9%/18.7% and median allocated bytes fell
+43.1%. The p50 reductions by seed were 15.7% and 30.8%, and the p95
+reductions were 19.3% and 8.8%. Boehm's collection counter increased by
+390 on the baseline and 165 on the candidate across the timed scans.
+Table admission p50 was 0.528 ms on the baseline and 0.524 ms on the
+candidate. Including admission, p50/p95 were 1.984/2.515 ms and
+1.572/2.110 ms, respectively. Crystal's scan p50/p95 were 1.11×/1.54× the
+single-reader ClickHouse times and 1.31×/1.78× the four-reader times.
+
+All 1,760 outputs matched the oracle size and SHA-256. The diagnostic
+queries confirmed one selected part, four selected marks, and
+`checksum_on_read=1`, with one or four threads actually reading rows.
+`CHECK TABLE` passed before and after each seed, and all 11 part file
+hashes matched the original fixture. These results cover the serial
+Crystal path for this type on this part. Repeat the comparison after
+changes to frame validation, lane ownership, the collector, or the
+measurement boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -665,15 +665,19 @@ module CrystalClick
     end
 
     # :nodoc:
-    # Exact MRK4 Array(Tuple(UInt64, String)) reads bind their selected window
-    # to the frame geometry admitted with this mark grid. Payload checksums
-    # remain lazy and are still verified for every touched frame.
+    # Exact MRK4 array event reads bind their selected window to the frame
+    # geometry admitted with this mark grid. Payload checksums remain lazy and
+    # are still verified for every touched frame.
     def read_authenticated_single_mark_event_window(
       column_name : String,
       mark_index : Int,
+      coalesce_adjacent_lane_count : Int32 = 4,
     ) : CompactPartPhysicalWindow
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
+      end
+      unless coalesce_adjacent_lane_count == 3 || coalesce_adjacent_lane_count == 4
+        raise ArgumentError.new("authenticated Compact event window requires an exact three- or four-lane roster")
       end
       read_window_internal(
         column_name,
@@ -681,7 +685,7 @@ module CrystalClick
         1,
         @budget,
         @mark_index.frame_index,
-        coalesce_adjacent_event_ranges: true,
+        coalesce_adjacent_event_lane_count: coalesce_adjacent_lane_count,
       )
     end
 
@@ -716,7 +720,7 @@ module CrystalClick
       budget : CompressedStreamBudget,
       expected_frame_index : CompressedFrameIndex?,
       retained_mapping : CompactRetainedDataMapping? = nil,
-      coalesce_adjacent_event_ranges : Bool = false,
+      coalesce_adjacent_event_lane_count : Int32? = nil,
     ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
@@ -763,10 +767,10 @@ module CrystalClick
 
       ranges_to_read = ranges
       coalesced_range = nil.as({Int64, Int64}?)
-      if coalesce_adjacent_event_ranges
-        if range = coalesced_adjacent_event_range(ranges)
+      if lane_count = coalesce_adjacent_event_lane_count
+        if range = coalesced_adjacent_event_range(ranges, lane_count)
           # read_ranges consumes one range record for the combined interval.
-          # Precharge the difference so the original four-lane budget remains.
+          # Precharge the difference to retain the original per-lane charges.
           budget.reserve_records(ranges.size.to_i64 - 1_i64)
           ranges_to_read = [{range[0], range[1]}]
           coalesced_range = range
@@ -835,8 +839,9 @@ module CrystalClick
 
     private def coalesced_adjacent_event_range(
       ranges : Array({Int64, Int64}),
+      expected_lane_count : Int32,
     ) : {Int64, Int64}?
-      return nil unless ranges.size == 4
+      return nil unless ranges.size == expected_lane_count
       ordered = ranges.sort_by { |range| {range[0], range[1]} }
       combined_start = ordered[0][0]
       combined_end = combined_start
