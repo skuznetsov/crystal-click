@@ -155,8 +155,7 @@ module CrystalClick
 
       type_context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
       type_context.validate_type_tree(@type)
-      physical_plan = validated_physical_plan
-      roles = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false).roles
+      physical_plan, roles = validated_physical_plan_and_roles
       if selection = borrowed_selection
         if selection.array_tuple_u_int64_string?
           unless roles.size == 4
@@ -506,7 +505,8 @@ module CrystalClick
     # binding. mrk3 is intentionally not name-bound: its one physical slot is
     # a grammar-delimited tape and callers must not fabricate substream names.
     def expected_physical_callback_roster : Array(String)
-      callback_roster(validated_physical_plan)
+      physical, _roles = validated_physical_plan_and_roles
+      callback_roster(physical)
     end
 
     # Shared census for a prepared Dynamic plan retained by a reader. Keep the
@@ -518,14 +518,15 @@ module CrystalClick
       estimated_dynamic_prepared_workspace_bytes(context)
     end
 
-    private def validated_physical_plan : BinaryBulkPhysicalPlan
+    private def validated_physical_plan_and_roles : Tuple(BinaryBulkPhysicalPlan, Array(String))
       type_plan = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false)
       physical = BinaryBulkPhysicalPlan.new(@type, @column, @profile, @limits)
       names = physical.stream_names
-      unless names.keys.sort! == type_plan.roles
+      roles = type_plan.roles
+      unless names.keys.sort! == roles
         raise CorruptPartError.new("Compact physical roles differ from the selected recursive descriptor")
       end
-      physical
+      {physical, roles}
     end
 
     private def callback_roster(
@@ -736,10 +737,20 @@ module CrystalClick
       when BinaryDataType::TAG_NULLABLE
         null_role = "#{role}.nulls"
         nulls = exact_event(null_role, count, 1_u64, cursor, physical)
-        nulls.each do |value|
-          if value > 1_u8
+        null_offset = 0
+        while null_offset <= nulls.size - sizeof(UInt64)
+          flags = IO::ByteFormat::LittleEndian.decode(UInt64, nulls[null_offset, sizeof(UInt64)])
+          unless (flags & ~0x0101_0101_0101_0101_u64) == 0_u64
             raise CorruptPartError.new("Compact Nullable null-map value is not zero or one")
           end
+          null_offset += sizeof(UInt64)
+        end
+        while null_offset < nulls.size
+          flag = nulls[null_offset]
+          unless flag == 0_u8 || flag == 1_u8
+            raise CorruptPartError.new("Compact Nullable null-map value is not zero or one")
+          end
+          null_offset += 1
         end
         append_lane(lanes, null_role, nulls, budget, workspace_observer, physical_workspace_bytes, mark_count)
         walk_body(

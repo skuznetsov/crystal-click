@@ -740,6 +740,33 @@ describe CrystalClick::CompactBinaryBulkNormalizer do
     copy_counts.should eq([0, 0])
   end
 
+  it "rejects invalid nullable flags in word and tail positions before nested data" do
+    type = w260_parse_type("Array(Nullable(UInt64))")
+    profile = CrystalClick::BinaryBulkProfile.single_stream
+    physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, "payload", profile)
+
+    [CrystalClick::CompactMarkFormat::Mrk3, CrystalClick::CompactMarkFormat::Mrk4].each do |mode|
+      [7, 8].each do |invalid_index|
+        flags = Bytes.new(9, 0_u8)
+        flags[invalid_index] = 2_u8
+        events = if mode.mrk3?
+                   tape = w260_join_bytes([w260_u64_bytes(9_u64), flags, Bytes[0_u8]])
+                   [{nil, tape}] of W260NormalizerEvent
+                 else
+                   [
+                     w260_body_event(physical, "root.sizes", w260_u64_bytes(9_u64)),
+                     w260_body_event(physical, "root.elements.nulls", flags),
+                     w260_body_event(physical, "root.elements.nested.data", Bytes[0_u8]),
+                   ] of W260NormalizerEvent
+                 end
+
+        expect_raises(CrystalClick::CorruptPartError, /Compact Nullable null-map value is not zero or one/) do
+          w260_normalize_window(type, profile, mode, [events], [1_u64])
+        end
+      end
+    end
+  end
+
   it "keeps borrowed cursor slices read-only and public cursor reads detached" do
     source = Bytes[1_u8, 2_u8, 3_u8]
     shard = CrystalClick::CompactPartPhysicalShard.new(0_i32, nil, 0_i64, 3_i64, source)

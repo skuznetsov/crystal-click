@@ -3488,6 +3488,70 @@ distance-one matches out of 263,034, so the distance-one specialization
 was deferred. A short whole-worker sample put more samples in
 LZ4 and compressed range allocation than in frame geometry validation.
 
+#### Compact nullable normalization
+
+The recursive normalizer checks eight nullable flags per word and checks
+the remaining bytes individually. The check runs on the bounded event
+slice before it is appended, with the same error precedence and wire
+charges. The normalizer also reuses the sorted role list from physical
+plan validation for the rest of that operation.
+
+The focused Release suite passed 112 examples. The nullable regression
+checks invalid flags in a word and in the tail before a truncated nested
+lane in MRK3 and MRK4. A separate 6,742-case Release comparison matched
+`917f926` on lane bytes, offset grids, errors, budget charges, and
+workspace observations for copied MRK3 and MRK4 events and authenticated
+borrowed MRK4 events.
+
+The two native Compact MRK4 parts reproduce the `data.bin`, `data.mrk4`,
+and independent ordered RowBinary digests above. ClickHouse
+26.12.1.1087 testing reports revision 54517 and commit
+`7ec1ea84b2b74947124dd5ae043f6da3acbc8a4b`. The executed arm64 binary
+SHA-256 is `21bff754aa30a62f3b54a995ba7e01896217c99bcb99a6fbc1ba89d6e5a21341`.
+Diagnostics confirmed the full selected mark range and one or four
+threads reading rows with `checksum_on_read=1`.
+
+Crystal 1.22.3 uses the same Release flags and Boehm 8.2.12 on an M2 Max.
+The timer covers serial `CompactPartTable#scan_typed` with 2,048 rows per
+batch and buffered RowBinary writes. Each trial admits a fresh reader
+and measures admission separately. A forced Boehm collection precedes
+the scan timer. ClickHouse `elapsed_ns` covers the SQL pipeline and
+buffered RowBinary for `SELECT id, payload ORDER BY id`.
+Transfer and output verification are outside both timers.
+
+Each of the two randomized schedules used 20 warmups and 200 timed
+trials per fixture and arm. The schedules included a role-list-only arm,
+and all 4,400 outputs matched the independent RowBinary oracles.
+`CHECK TABLE` passed and the 11 file hashes of each live part agreed
+before and after. The table pools 400 timed samples per row.
+
+| Marks | Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `917f926`, one worker | 0.645 | 0.712 | 577,912 |
+| 4 | Crystal optimized normalization, one worker | 0.632 | 0.719 | 583,072 |
+| 4 | ClickHouse 26.12.1.1087, one reader | 1.001 | 1.275 | |
+| 4 | ClickHouse 26.12.1.1087, four readers | 0.788 | 1.076 | |
+| 32 | Crystal `917f926`, one worker | 5.643 | 5.854 | 4,640,088 |
+| 32 | Crystal optimized normalization, one worker | 5.431 | 5.700 | 4,626,896 |
+| 32 | ClickHouse 26.12.1.1087, one reader | 4.080 | 4.488 | |
+| 32 | ClickHouse 26.12.1.1087, four readers | 1.989 | 2.653 | |
+
+On 32 marks, p50 and p95 fell by 3.8% and 2.6%. Both improved in each
+seed and the candidate was faster in 326 of 400 rounds. Median bytes
+allocated per scan fell by 13,192, with four Boehm collections
+per scan at the median for both builds. Crystal's p50/p95 on 32 marks
+are 1.33×/1.27× the one-reader ClickHouse times and 2.73×/2.15× the
+four-reader times. On four marks, the pooled p50 fell by 2.0%, p95 rose
+by 1.1%, and median allocation increased by 5,160 bytes. Median
+admission moved from 0.465 to 0.465 ms on four marks and from 0.578
+to 0.573 ms on 32 marks.
+
+The separate baseline probe reused one reader and reached the default
+64 MiB cumulative decoded transport limit on the 139th scan of the
+four-mark part. The fresh-admission comparison measures the scan
+after opening and preserves that limit. Refresh these results when the
+part shape, worker counts, or timing boundaries change.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
