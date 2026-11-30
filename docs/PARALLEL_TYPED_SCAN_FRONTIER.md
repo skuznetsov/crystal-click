@@ -3847,9 +3847,10 @@ The caller shares the admitted physical index and one read-only
 admission. Each worker runs in a `Fiber::ExecutionContext::Isolated`
 on its own system thread. Workers use private decode storage and check
 each touched frame's checksum before consuming it. Callbacks run on the
-caller in selected part, mark, and row order. A worker waits for an
-acknowledgement after every callback before it can reuse its UInt64
-slab. A copied nullable-array view keeps its detached mark owner alive.
+caller in selected part, mark, and row order. In the initial `1d72916`
+implementation, a worker waited for an acknowledgement after every
+callback before reusing its UInt64 slab. A copied nullable-array view
+keeps its detached mark owner alive.
 The caller joins workers before closing the mappings on both normal
 and exceptional exits.
 
@@ -3960,6 +3961,90 @@ W4 from 0.525 to 2.630 ms. W4 median allocation rose from 586 to
 64 MiB initial Boehm heap and zero collections during timed scans. This
 control holds physical reads constant. It measures the combined cost of
 batch allocation, source stamp checks, and ordered handoffs.
+
+#### Grouped Compact nullable-array handoffs
+
+The exact two-column Compact MRK4 route assigns small groups of consecutive
+marks within each part to isolated workers. Each worker keeps one group
+pending. It decodes into a reusable UInt64 slab and retains the nullable
+mark owners until the caller acknowledges the group. The caller builds and
+delivers the original row-sized batches in order, then acknowledges the last
+one. A group's first callback waits for the worker to finish decoding that
+group or to report its valid prefix and an error.
+
+Admission tries groups of four, two, or one mark. It selects a width with
+work for every active worker that fits the 64 MiB logical allowance. The
+estimate includes the shared readers, schedule, caller batch, and each
+worker's high-water slab, decoder workspace, and pending mark owners.
+The legacy BinaryValue and typed-adapter materialization checks still apply
+to each mark. The group estimate sums bounds for retained typed owners and
+their possible lazy nested rows.
+When even one mark per worker exceeds the allowance, the scan uses the
+serial reader.
+
+Decoders authenticate every touched frame. The worker checks the source
+stamp before each mark, and the caller checks it before each callback.
+A later checksum or decode failure is relayed after the group's valid
+prefix as long as the source stamp still matches. Early exit and callback
+failure cancel the pending groups and join their workers before the part
+mappings are closed. Borrowed key slices expire with their callback.
+Copied nullable-array views retain their own detached mark owners.
+
+The paired benchmark uses baseline `1d72916` and the grouped implementation
+on an Apple M2 Max with Crystal 1.22.3 and Boehm enabled. Both binaries use
+`--release --no-debug -Dpreview_mt -Dexecution_context`, with
+`CRYSTAL_WORKERS=1` for the caller scheduler. Both native Compact MRK4
+parts contain 8,192 identical rows. One contains four data
+marks of 2,048 rows and eight LZ4 frames. The other contains 256 data marks
+of 32 rows and 512 LZ4 frames. The four-mark part is also scanned with a
+32-row batch size to vary callback frequency while holding frames constant.
+
+The Crystal timer covers `scan_typed_parallel` and ordered RowBinary
+serialization into a reused buffer. Reader admission is measured separately.
+The paired runs interleave both builds in two randomized orders. Each
+worker and part configuration has 300 measured samples per build, with 80
+per build for the 32-row control. Every output is checked byte for byte
+against the same 313,856-byte RowBinary oracle
+(`bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`).
+
+The ClickHouse 26.11.1.2919 reference uses server elapsed time for
+`SELECT id, payload ... ORDER BY id FORMAT RowBinary` on the same parts
+with checksum verification enabled. It includes the SQL pipeline and
+serialization. Each configuration has 300 measured requests with the same
+byte check. Both parts passed `CHECK TABLE` before and after the runs.
+
+| Data marks | Batch rows | Workers | Baseline scan p50/p95 (ms) | Grouped scan p50/p95 (ms) | Grouped open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 4096 | 1 | 0.655 / 0.711 | 0.648 / 0.726 | 1.042 / 1.126 | 1.085 / 1.303 |
+| 4 | 4096 | 4 | 0.514 / 0.600 | 0.514 / 0.603 | 0.916 / 1.015 | 0.900 / 1.238 |
+| 256 | 4096 | 1 | 5.075 / 6.014 | 5.022 / 6.037 | 5.568 / 6.640 | 1.575 / 1.792 |
+| 256 | 4096 | 4 | 3.955 / 4.543 | 3.448 / 4.267 | 4.127 / 4.958 | 1.764 / 2.417 |
+| 4 | 32 | 1 | 1.175 / 1.397 | 1.051 / 1.190 | 1.436 / 1.596 | — |
+| 4 | 32 | 4 | 2.626 / 2.809 | 1.235 / 1.389 | 1.621 / 1.769 | — |
+
+Before timing, an OS thread probe observed four distinct named Crystal
+workers simultaneously in each four-worker configuration for both builds.
+It observed zero isolated worker threads in the serial control. ClickHouse
+query-thread logs also showed four reading threads on each part in its
+four-worker probe. The 32-row control changes Crystal callback frequency.
+The ClickHouse query uses its own pipeline block sizes.
+
+On the 256-mark part with four workers, grouped scan p50 and p95 fell
+12.8% and 6.1%. The candidate won 248 of 300 pairs. The two seed medians
+improved by 191 and 709 microseconds. Including open, its p50 and p95 were
+2.34× and 2.05× the ClickHouse server time. Median Boehm allocation rose
+from 4,401,696 to 4,560,160 bytes per scan. The four-mark 32-row control
+delivered 256 callbacks with four acknowledgements and improved in all 80
+pairs. Its median Boehm allocation fell from 1,682,816 to 1,674,768 bytes.
+The four-mark full-size batches showed similar timings on both builds.
+
+The focused Release spec covers actual four-worker dispatch, ordered split
+batches, retained nullable views, a valid prefix before a later checksum
+error within one group, the source stamp guard, and cleanup on cancellation.
+It passed 10 examples. The 37 neighboring typed, mapping, and nullable-mark
+examples also passed with a 32 MiB stack for the non-Release test binary.
+The runner typechecked with `-Dwithout_mt`. The timed tracked source SHA-256
+is `c24777bbc533d01c71a01d67467c694ceb5d553c0f9666955002f9056405f37d`.
 
 ## Reproduce the comparison
 

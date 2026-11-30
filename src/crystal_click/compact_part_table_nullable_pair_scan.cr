@@ -1,4 +1,91 @@
 module CrystalClick
+  # :nodoc:
+  # Part-local mark coordinates carried by the grouped nullable-pair plan.
+  struct CompactNullablePairMarkSelection
+    getter mark_index : Int32
+    getter part_row_offset : UInt64
+    getter row_count : UInt64
+
+    def initialize(@mark_index : Int32, @part_row_offset : UInt64, @row_count : UInt64)
+    end
+  end
+
+  # :nodoc:
+  # One decoded mark retained by the nullable-pair worker until the group's
+  # last callback is acknowledged. The enclosing group result retains the key
+  # slab workspace; this value retains the independent nullable owner.
+  struct CompactNullablePairScanMark
+    getter mark_index : Int32
+    getter mark_start : UInt64
+    getter row_count : UInt64
+    getter key_values : Slice(UInt64)
+    getter nullable_values : CompactArrayNullableUInt64Mark
+
+    def initialize(
+      @mark_index : Int32,
+      @mark_start : UInt64,
+      @row_count : UInt64,
+      @key_values : Slice(UInt64),
+      @nullable_values : CompactArrayNullableUInt64Mark,
+    )
+    end
+  end
+
+  # :nodoc:
+  # A bounded worker handoff. The shared workspace keeps every key slice valid
+  # until the caller has delivered the group's final public batch and ACKed.
+  struct CompactNullablePairGroupResult
+    getter marks : Array(CompactNullablePairScanMark)
+    getter workspace : CompactUInt64ScanWorkspace
+    getter error : Exception?
+
+    def initialize(
+      @marks : Array(CompactNullablePairScanMark),
+      @workspace : CompactUInt64ScanWorkspace,
+      @error : Exception?,
+    )
+    end
+  end
+
+  # :nodoc:
+  # Part-wide maxima are computed once before candidate group widths are
+  # evaluated. This keeps dense-grid admission linear in the part's marks.
+  struct CompactNullablePairGroupWorkspaceBounds
+    getter positive_mark_count : Int32
+    getter part_shared_retained_bytes : UInt64
+    getter max_mark_rows : UInt64
+    getter decoder_bytes : UInt64
+    getter max_mark_retained_bytes : UInt64
+    getter semantic_mark_limit : UInt64
+
+    def initialize(
+      @positive_mark_count : Int32,
+      @part_shared_retained_bytes : UInt64,
+      @max_mark_rows : UInt64,
+      @decoder_bytes : UInt64,
+      @max_mark_retained_bytes : UInt64,
+      @semantic_mark_limit : UInt64,
+    )
+    end
+  end
+
+  # :nodoc:
+  # Per-mark output estimates used by the nullable-pair admission and decode
+  # paths. Legacy graph and adapter estimates remain semantic cap checks;
+  # nested output is the typed owner charged to the grouped live workspace.
+  struct CompactNullablePairMarkOutputWorkspaceBounds
+    getter nested_output_bytes : UInt64
+    getter legacy_logical_bytes : UInt64
+    getter carrier_bytes : UInt64
+
+    def initialize(
+      @nested_output_bytes : UInt64,
+      @legacy_logical_bytes : UInt64,
+      @carrier_bytes : UInt64,
+    )
+    end
+  end
+
   class CompactPartTable
     # :nodoc:
     # Exact internal parallel profile: one ordinary UInt64 and one ordinary
@@ -55,55 +142,118 @@ module CrystalClick
     end
 
     # :nodoc:
-    # Conservative per-worker peak across a fresh workspace scoped to one
-    # part. The dispatcher multiplies this by active workers and adds shared
-    # retained owners. Invalid metadata bounds and overflow saturate to signal
-    # an ordinary serial fallback.
-    def parallel_nullable_pair_worker_peak_bytes : UInt64
-      context = parallel_nullable_pair_scan_context || return UInt64::MAX
-      indexes = nullable_pair_reader_indexes || return UInt64::MAX
+    # Conservative peak for one bounded group handoff. The slab is charged at
+    # the part's maximum possible group width so a worker can reuse a larger
+    # earlier group allocation without exceeding the estimate. Each nullable
+    # mark owner and payload slot is charged until the group's final ACK.
+    def parallel_nullable_pair_group_worker_peak_bytes(
+      group_width : Int,
+      bounds : CompactNullablePairGroupWorkspaceBounds,
+    ) : UInt64
+      return UInt64::MAX if group_width < 1 || bounds.max_mark_rows == 0_u64
+      slab_bytes = nullable_pair_bound_multiply(bounds.max_mark_rows, group_width.to_u64)
+      slab_bytes = nullable_pair_bound_multiply(slab_bytes, sizeof(UInt64).to_u64)
+      decode_bytes = nullable_pair_bound_multiply(bounds.decoder_bytes, 2_u64)
+      retained_owner_bytes = nullable_pair_bound_multiply(bounds.max_mark_retained_bytes, group_width.to_u64)
+      peak = nullable_pair_bound_add(instance_sizeof(CompactUInt64ScanWorkspace).to_u64,
+        instance_sizeof(CompressedBlock::DecodeWorkspace).to_u64)
+      peak = nullable_pair_bound_add(peak, slab_bytes)
+      peak = nullable_pair_bound_add(peak, decode_bytes)
+      peak = nullable_pair_bound_add(peak, retained_owner_bytes)
+      peak = nullable_pair_bound_add(peak, instance_sizeof(Array(CompactNullablePairScanMark)).to_u64)
+      peak = nullable_pair_bound_add(peak,
+        nullable_pair_bound_multiply(group_width.to_u64, sizeof(CompactNullablePairScanMark).to_u64))
+      peak = nullable_pair_bound_add(peak, sizeof(CompactNullablePairGroupResult).to_u64)
+      peak
+    rescue ex : Error
+      UInt64::MAX
+    end
+
+    # :nodoc:
+    # One part-wide census used to bound all candidate group widths. The
+    # complete frame-index maximum and mark loop run once per part.
+    def parallel_nullable_pair_group_scan_bounds : CompactNullablePairGroupWorkspaceBounds?
+      context = parallel_nullable_pair_scan_context || return nil
+      indexes = nullable_pair_reader_indexes || return nil
       nullable_reader = @readers[indexes[1]][3].as(CompactBinaryBulkColumnReader)
-      nullable_slot_indexes = nullable_reader.nullable_uint64_array_mark_slot_indexes || return UInt64::MAX
-      max_rows = 0_u64
-      max_mark_output = 0_u64
+      nullable_slot_indexes = nullable_reader.nullable_uint64_array_mark_slot_indexes || return nil
+      array_type = @readers[indexes[1]][2]
+      positive_mark_count = 0_i32
+      max_mark_rows = 0_u64
+      max_mark_retained_bytes = 0_u64
+      max_mark_semantic_owner_bytes = 0_u64
+      part_shared_retained_bytes = parallel_nullable_pair_shared_retained_bytes
+      return nil if part_shared_retained_bytes == UInt64::MAX
       @mark_row_counts.each_with_index do |rows, mark_index|
-        max_rows = rows if rows > max_rows
+        next if rows == 0_u64
+        positive_mark_count += 1
+        max_mark_rows = rows if rows > max_mark_rows
         bounds = context.nullable_uint64_array_mark_bounds(
           @readers[indexes[1]][0],
           mark_index,
           rows,
           nullable_slot_indexes,
-        ) ||
-                 return UInt64::MAX
-        normalization = nullable_reader.parallel_nullable_uint64_mark_workspace_bytes(bounds[0]) ||
-                        return UInt64::MAX
-        output = nullable_pair_mark_output_workspace_bytes(@readers[indexes[1]][2], rows, bounds[1]) ||
-                 return UInt64::MAX
-        mark_bytes = nullable_pair_bound_add(normalization, output)
-        return UInt64::MAX if mark_bytes == UInt64::MAX
-        max_mark_output = mark_bytes if mark_bytes > max_mark_output
+        ) || return nil
+        nullable_workspace = nullable_reader.parallel_nullable_uint64_mark_workspace_bytes(bounds[0]) ||
+                             return nil
+        mark_output_bounds = nullable_pair_mark_output_workspace_bytes(array_type, rows, bounds[1]) || return nil
+        retained = nullable_pair_bound_add(nullable_workspace, mark_output_bounds.nested_output_bytes)
+        max_mark_retained_bytes = retained if retained > max_mark_retained_bytes
+        semantic_owner = nullable_pair_bound_add(nullable_workspace, mark_output_bounds.legacy_logical_bytes)
+        max_output_owner = mark_output_bounds.nested_output_bytes > mark_output_bounds.carrier_bytes ? mark_output_bounds.nested_output_bytes : mark_output_bounds.carrier_bytes
+        semantic_owner = nullable_pair_bound_add(semantic_owner, max_output_owner)
+        max_mark_semantic_owner_bytes = semantic_owner if semantic_owner > max_mark_semantic_owner_bytes
       end
-
-      workspace = nullable_pair_bound_add(
+      decoder_bytes = context.maximum_indexed_decode_workspace_bytes
+      semantic_fixed_bytes = nullable_pair_bound_add(
+        part_shared_retained_bytes,
         instance_sizeof(CompactUInt64ScanWorkspace).to_u64,
+      )
+      semantic_fixed_bytes = nullable_pair_bound_add(
+        semantic_fixed_bytes,
         instance_sizeof(CompressedBlock::DecodeWorkspace).to_u64,
       )
-      workspace = nullable_pair_bound_add(workspace,
-        nullable_pair_bound_multiply(max_rows, sizeof(UInt64).to_u64))
-      decode = context.maximum_indexed_decode_workspace_bytes
-      workspace = nullable_pair_bound_add(workspace, nullable_pair_bound_multiply(decode, 2_u64))
-      workspace = nullable_pair_bound_add(workspace, max_mark_output)
-      workspace = nullable_pair_bound_add(workspace, direct_mark_workspace_bytes)
-      workspace = nullable_pair_bound_add(workspace, parallel_batch_workspace_upper_bound)
-      # The nullable view lives in a lazy hash outside the eager batch sidecar.
-      workspace = nullable_pair_bound_add(workspace,
-        instance_sizeof(Hash(String, CompactArrayNullableUInt64View)).to_u64)
-      workspace = nullable_pair_bound_add(workspace, parallel_hash_backing_workspace_upper_bound(
+      semantic_fixed_bytes = nullable_pair_bound_add(
+        semantic_fixed_bytes,
+        nullable_pair_bound_multiply(max_mark_rows, sizeof(UInt64).to_u64),
+      )
+      semantic_fixed_bytes = nullable_pair_bound_add(
+        semantic_fixed_bytes,
+        nullable_pair_bound_multiply(decoder_bytes, 2_u64),
+      )
+      mark_cap = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+      # The one-mark per-worker slab was historically a selected-mark
+      # high-water. Use the part maximum once at admission and fall back before
+      # dispatch if that conservative horizon leaves no semantic mark budget.
+      return nil if semantic_fixed_bytes >= mark_cap
+      semantic_mark_limit = mark_cap - semantic_fixed_bytes
+      return nil if max_mark_semantic_owner_bytes > semantic_mark_limit
+      CompactNullablePairGroupWorkspaceBounds.new(
+        positive_mark_count,
+        part_shared_retained_bytes,
+        max_mark_rows,
+        decoder_bytes,
+        max_mark_retained_bytes,
+        semantic_mark_limit,
+      )
+    rescue ex : Error
+      nil
+    end
+
+    # :nodoc:
+    # One public batch is assembled on the caller thread at a time; nullable
+    # view backing is included separately from the eager batch sidecar bound.
+    def parallel_nullable_pair_callback_batch_workspace_bytes : UInt64
+      bytes = parallel_batch_workspace_upper_bound
+      bytes = nullable_pair_bound_add(bytes, instance_sizeof(Hash(String, CompactArrayNullableUInt64View)).to_u64)
+      bytes = nullable_pair_bound_add(bytes, parallel_hash_backing_workspace_upper_bound(
         1_u64,
         sizeof(Hash::Entry(String, CompactArrayNullableUInt64View)).to_u64,
       ))
-      workspace = nullable_pair_bound_add(workspace, instance_sizeof(Array(CompactJsonColumnMark)).to_u64)
-      workspace
+      bytes = nullable_pair_bound_add(bytes,
+        array_storage_bytes(@readers.size, sizeof(CompactBinaryMarkCarrier).to_u64))
+      nullable_pair_bound_add(bytes,
+        array_storage_bytes(@json_readers.size, sizeof(CompactJsonColumnMark).to_u64))
     rescue ex : Error
       UInt64::MAX
     end
@@ -113,11 +263,14 @@ module CrystalClick
     # workspace and image remain caller-owned; no normalized lane owner is
     # recycled while a callback batch can still retain its view.
     def scan_parallel_nullable_pair_mark_indices(
-      marks : Array(Int32),
+      marks : Array(CompactNullablePairMarkSelection),
       batch_rows : Int,
       workspace : CompactUInt64ScanWorkspace,
       scan_image : CompactUInt64ScanImage,
-      & : WidePartTableBatch -> Nil
+      shared_bytes : UInt64,
+      semantic_mark_limit : UInt64,
+      max_decode_bytes : UInt64,
+      & : CompactNullablePairScanMark -> Nil
     ) : Nil
       validate_batch_rows(batch_rows)
       context = parallel_nullable_pair_scan_context ||
@@ -129,37 +282,45 @@ module CrystalClick
         raise(CorruptPartError.new("Compact nullable-pair image has a different transport budget"))
       end
       previous = -1_i32
+      group_rows = 0_u64
+      expected_row_offset = 0_u64
       marks.each do |mark|
-        unless mark > previous && mark < @mark_row_counts.size
+        unless mark.mark_index > previous && mark.mark_index < @mark_row_counts.size &&
+               mark.row_count > 0_u64 && @mark_row_counts[mark.mark_index] == mark.row_count
           raise BoundsError.new("parallel Compact nullable-pair marks are unordered or outside the grid")
         end
-        previous = mark
+        if previous >= 0_i32 && mark.part_row_offset != expected_row_offset
+          raise BoundsError.new("parallel Compact nullable-pair marks are not row-contiguous")
+        end
+        group_rows = nullable_pair_bound_add(group_rows, mark.row_count)
+        if group_rows == UInt64::MAX || group_rows > Int32::MAX.to_u64
+          raise CorruptPartError.new("Compact nullable-pair group key slab exceeds its in-memory bound")
+        end
+        previous = mark.mark_index
+        expected_row_offset = nullable_pair_bound_add(mark.part_row_offset, mark.row_count)
+        raise CorruptPartError.new("Compact nullable-pair mark row offset overflows") if expected_row_offset == UInt64::MAX
       end
       raise BoundsError.new("parallel Compact nullable-pair mark list is empty") if marks.empty?
+      required_slab_bytes = nullable_pair_bound_multiply(group_rows, sizeof(UInt64).to_u64)
+      if required_slab_bytes > workspace.retained_slab_bytes
+        workspace.prepare_capacity!(group_rows)
+      end
 
       uint64_reader = @readers[indexes[0]][3].as(CompactBinaryBulkColumnReader)
       nullable_reader = @readers[indexes[1]][3].as(CompactBinaryBulkColumnReader)
       nullable_slot_indexes = nullable_reader.nullable_uint64_array_mark_slot_indexes ||
                               raise(CorruptPartError.new("Compact nullable-array reader lost its admitted mark slots"))
-      # These are part-wide charges. The index maximum is a full descriptor
-      # sweep; hoist it out of the per-mark loop and retain one shared-table
-      # estimate for the part.
-      shared_bytes = parallel_nullable_pair_shared_retained_bytes
-      max_decode_bytes = nullable_pair_bound_multiply(
-        context.maximum_indexed_decode_workspace_bytes,
-        2_u64,
+      slab_row_offset = 0_u64
+      retained_owner_bytes = 0_u64
+      group_payload_bytes = nullable_pair_bound_add(
+        instance_sizeof(Array(CompactNullablePairScanMark)).to_u64,
+        nullable_pair_bound_multiply(marks.size.to_u64, sizeof(CompactNullablePairScanMark).to_u64),
       )
-      key_destination_slot = 0_i32
-      selected_cursor = 0
-      part_row_offset = 0_u64
-      @mark_row_counts.each_with_index do |rows, mark_index|
-        if rows > UInt64::MAX - part_row_offset
-          raise CorruptPartError.new("Compact nullable-pair row offset overflows")
-        end
-        mark_start = part_row_offset
-        part_row_offset += rows
-        next if selected_cursor >= marks.size || marks[selected_cursor] != mark_index
-        selected_cursor += 1
+      mark_cap = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+      marks.each do |selection|
+        mark_index = selection.mark_index
+        rows = selection.row_count
+        mark_start = selection.part_row_offset
 
         physical_bounds = context.nullable_uint64_array_mark_bounds(
           @readers[indexes[1]][0],
@@ -169,32 +330,32 @@ module CrystalClick
         ) || raise(CorruptPartError.new("Compact nullable-array mark lengths differ from the admitted exact profile"))
         nullable_workspace = nullable_reader.parallel_nullable_uint64_mark_workspace_bytes(physical_bounds[0]) ||
                              raise(CorruptPartError.new("Compact nullable-array mark workspace is not bounded"))
-        mark_output_workspace = nullable_pair_mark_output_workspace_bytes(
+        mark_output_bounds = nullable_pair_mark_output_workspace_bytes(
           @readers[indexes[1]][2],
           rows,
           physical_bounds[1],
         ) || raise(CorruptPartError.new("Compact nullable-array mark output is not bounded"))
-        required_slab_bytes = nullable_pair_bound_multiply(rows, sizeof(UInt64).to_u64)
+        mark_output_workspace = mark_output_bounds.nested_output_bytes
         slab_bytes = workspace.retained_slab_bytes
-        if required_slab_bytes > slab_bytes
-          slab_bytes = required_slab_bytes
-        end
         fixed_bytes = nullable_pair_bound_add(shared_bytes, workspace.retained_header_bytes)
         fixed_bytes = nullable_pair_bound_add(fixed_bytes, slab_bytes)
         fixed_bytes = nullable_pair_bound_add(fixed_bytes, max_decode_bytes)
-        mark_cap = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+        fixed_bytes = nullable_pair_bound_add(fixed_bytes, group_payload_bytes)
+        fixed_bytes = nullable_pair_bound_add(fixed_bytes, retained_owner_bytes)
         if fixed_bytes >= mark_cap
           raise CorruptPartError.new("Compact nullable-pair worker exceeds aggregate materialization limit")
         end
-        mark_limit = mark_cap - fixed_bytes
-        if nullable_workspace > mark_limit || mark_output_workspace > mark_limit - nullable_workspace
+        physical_mark_limit = mark_cap - fixed_bytes
+        current_owner_bytes = nullable_pair_bound_add(nullable_workspace, mark_output_workspace)
+        if current_owner_bytes > physical_mark_limit
           raise CorruptPartError.new("Compact nullable-pair selected mark exceeds aggregate materialization limit")
         end
 
-        # The supplied workspace belongs to this worker/part. Keep its slab
-        # high-water allocation instead of resizing for every smaller mark.
-        workspace.prepare_capacity!(rows) if workspace.retained_slab_bytes < required_slab_bytes
-        values = workspace.values_for(rows, key_destination_slot, 1)
+        # One group slab retains every decoded key lane until the final group
+        # acknowledgement. Each mark writes to its disjoint planned range.
+        values = workspace.values_for_group_mark(rows, slab_row_offset)
+        slab_row_offset = nullable_pair_bound_add(slab_row_offset, rows)
+        raise CorruptPartError.new("Compact nullable-pair group slab offset overflows") if slab_row_offset == UInt64::MAX
         destination = Bytes.new(
           values.to_unsafe.unsafe_as(Pointer(UInt8)),
           values.size * sizeof(UInt64),
@@ -209,7 +370,10 @@ module CrystalClick
           scan_image,
         )
 
-        charge = ObjectValuesMaterializationBudget.new(logical_limit: mark_limit)
+        # Preserve each mark's original virtual BinaryValue and adapter cap.
+        # Group-held physical owners are accounted separately and do not charge
+        # hypothetical legacy owners from earlier marks in this group.
+        charge = ObjectValuesMaterializationBudget.new(logical_limit: semantic_mark_limit)
         begin
           charge.reserve_binary_values_base(rows, 0_u64)
         rescue ex : BoundsError
@@ -257,33 +421,60 @@ module CrystalClick
           scan_image: scan_image,
           decode_workspace: workspace.transport_workspace,
         )
-        owner_bytes = nullable_pair_bound_add(charge.retained_logical_bytes, peak_workspace)
-        owner_bytes = nullable_pair_bound_add(owner_bytes, nullable_mark.carrier_estimate_bytes)
-        if owner_bytes > mark_limit
+        legacy_owner_bytes = nullable_pair_bound_add(charge.retained_logical_bytes, peak_workspace)
+        legacy_owner_bytes = nullable_pair_bound_add(legacy_owner_bytes, nullable_mark.carrier_estimate_bytes)
+        if legacy_owner_bytes > semantic_mark_limit
           raise CorruptPartError.new("Compact nullable-pair selected mark exceeds aggregate materialization limit")
         end
-
-        values_by_column = Array(CompactBinaryMarkCarrier).new(@readers.size, [] of BinaryValue)
-        values_by_column[indexes[0]] = values
-        values_by_column[indexes[1]] = nullable_mark
-        json_carriers = [] of CompactJsonColumnMark
-        cursor = 0_u64
-        while cursor < rows
-          slice_rows = (rows - cursor) < batch_rows.to_u64 ? (rows - cursor) : batch_rows.to_u64
-          emit_batch(
-            mark_index,
-            mark_start,
-            cursor,
-            slice_rows,
-            values_by_column,
-            json_carriers,
-            EMPTY_JSON_UINT32_PATH_VALUES,
-          ) { |batch| yield batch }
-          cursor += slice_rows
+        owner_bytes = nullable_pair_bound_add(peak_workspace, mark_output_workspace)
+        if owner_bytes > physical_mark_limit
+          raise CorruptPartError.new("Compact nullable-pair selected mark exceeds aggregate materialization limit")
         end
+        retained_owner_bytes = nullable_pair_bound_add(retained_owner_bytes, owner_bytes)
+        if retained_owner_bytes == UInt64::MAX
+          raise CorruptPartError.new("Compact nullable-pair group owner estimate overflows")
+        end
+
+        yield CompactNullablePairScanMark.new(mark_index.to_i32, mark_start, rows, values, nullable_mark)
       end
-      unless selected_cursor == marks.size && part_row_offset == @total_row_count
+      unless slab_row_offset == group_rows
         raise CorruptPartError.new("Compact nullable-pair worker did not cover its selected mark grid")
+      end
+      nil
+    end
+
+    # :nodoc:
+    # Recreate the original public batch boundaries on the caller thread from
+    # one retained mark payload. No batch collection is built for the group.
+    def emit_parallel_nullable_pair_mark_batches(
+      mark : CompactNullablePairScanMark,
+      batch_rows : Int,
+      & : WidePartTableBatch -> Nil
+    ) : Nil
+      validate_batch_rows(batch_rows)
+      indexes = nullable_pair_reader_indexes ||
+                raise(CorruptPartError.new("Compact nullable-pair table lost its selected readers"))
+      unless mark.row_count == mark.nullable_values.row_count.to_u64 && mark.row_count == mark.key_values.size.to_u64
+        raise CorruptPartError.new("Compact nullable-pair retained mark payload differs from its selected rows")
+      end
+
+      values_by_column = Array(CompactBinaryMarkCarrier).new(@readers.size, [] of BinaryValue)
+      values_by_column[indexes[0]] = mark.key_values
+      values_by_column[indexes[1]] = mark.nullable_values
+      json_carriers = [] of CompactJsonColumnMark
+      cursor = 0_u64
+      while cursor < mark.row_count
+        slice_rows = (mark.row_count - cursor) < batch_rows.to_u64 ? (mark.row_count - cursor) : batch_rows.to_u64
+        emit_batch(
+          mark.mark_index,
+          mark.mark_start,
+          cursor,
+          slice_rows,
+          values_by_column,
+          json_carriers,
+          EMPTY_JSON_UINT32_PATH_VALUES,
+        ) { |batch| yield batch }
+        cursor += slice_rows
       end
       nil
     end
@@ -325,7 +516,7 @@ module CrystalClick
       type : BinaryDataType,
       rows : UInt64,
       elements : UInt64,
-    ) : UInt64?
+    ) : CompactNullablePairMarkOutputWorkspaceBounds?
       return nil if rows == 0_u64 || rows > WidePartTable::MAX_MARK_ROWS.to_u64
       budget = ObjectValuesMaterializationBudget.new(
         logical_limit: WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64,
@@ -349,9 +540,11 @@ module CrystalClick
       total = nullable_pair_bound_add(budget.retained_logical_bytes, nested)
       total = nullable_pair_bound_add(total, carrier)
       return nil if total == UInt64::MAX || total > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
-      # The legacy BinaryValue graph and adapter are checked per mark, but
-      # this scan only holds the flat typed mark and possible lazy nested rows.
-      nested
+      CompactNullablePairMarkOutputWorkspaceBounds.new(
+        nested,
+        budget.retained_logical_bytes,
+        carrier,
+      )
     end
 
     private def nullable_pair_type_workspace_bytes(type : BinaryDataType) : UInt64

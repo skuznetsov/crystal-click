@@ -39,8 +39,9 @@ module CrystalClick
       nil
     end
 
-    # Scan round-robin physical marks on isolated worker contexts. Each worker
-    # opens one independent reader per touched part except admitted ordinary
+    # Scan physical marks on isolated worker contexts. Marks or bounded groups
+    # of marks are assigned round-robin. Each worker opens one independent
+    # reader per touched part except admitted ordinary
     # Compact UInt64, Compact UInt64 plus Array(Nullable(UInt64)), Compact
     # Advanced JSON, Compact LowCardinality(String), and Wide primitive numeric
     # tables, whose per-part bindings are shared.
@@ -55,9 +56,10 @@ module CrystalClick
     #
     # Callbacks run serially on the caller in selected part and row order. A
     # batch's slices borrow reader-owned storage and are valid only until its
-    # callback returns. Worker count is limited to 32; each worker has at most
-    # one queued batch, and every dispatched job reaches a terminal before
-    # return or re-raise. The admitted Wide UInt64 cohort may remain idle.
+    # callback returns. Worker count is limited to 32. Each worker has at most
+    # one queued batch or, for the admitted Compact nullable-array pair, one
+    # bounded group. Every dispatched job reaches a terminal before return or
+    # re-raise. The admitted Wide UInt64 cohort may remain idle.
     def scan_typed_parallel(
       workers : Int,
       batch_rows : Int = WidePartTable::DEFAULT_BATCH_ROWS,

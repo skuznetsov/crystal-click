@@ -19,8 +19,11 @@
 
 - The typed part reader and offline catalog assign ordinary Wide and Compact
   marks to isolated workers. The caller sees the serial order and coordinates.
-  Each worker waits for the callback to release its borrowed batch before
-  reusing buffers. Compact workers share one transport budget per part.
+  Workers wait for acknowledgements before reusing borrowed buffers.
+  The exact Compact UInt64 and nullable-array pair acknowledges a bounded
+  group after its last callback. Compact workers share one transport budget
+  per part. Refresh the [grouped handoff checks and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#grouped-compact-nullable-array-handoffs)
+  after changing group width, workspace limits, or callback ownership.
 - A Compact frame-geometry pass reserves its known header-record charge
   once when capacity permits. Header validation runs outside the budget
   mutex, and an interrupted pass returns only its unvisited credits.

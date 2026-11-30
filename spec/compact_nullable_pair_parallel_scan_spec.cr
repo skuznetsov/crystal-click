@@ -81,24 +81,60 @@ require "./support/compact_part_writer_w265_fixture"
       @@nullable_pair_probe_batches.set(0)
     end
 
-    def parallel_nullable_pair_worker_peak_bytes : UInt64
-      CompactPartTable.nullable_pair_probe_peak || previous_def
+    def parallel_nullable_pair_group_worker_peak_bytes(
+      group_width : Int,
+      bounds : CrystalClick::CompactNullablePairGroupWorkspaceBounds,
+    ) : UInt64
+      CompactPartTable.nullable_pair_probe_peak || previous_def(group_width, bounds)
     end
 
     def scan_parallel_nullable_pair_mark_indices(
-      marks : Array(Int32),
+      marks : Array(CrystalClick::CompactNullablePairMarkSelection),
       batch_rows : Int,
       workspace : CrystalClick::CompactUInt64ScanWorkspace,
       scan_image : CrystalClick::CompactUInt64ScanImage,
-      & : CrystalClick::WidePartTableBatch -> Nil
+      shared_bytes : UInt64,
+      semantic_mark_limit : UInt64,
+      max_decode_bytes : UInt64,
+      & : CrystalClick::CompactNullablePairScanMark -> Nil
     ) : Nil
       @@nullable_pair_probe_lock.synchronize do
         CompactPartTable.nullable_pair_probe_threads.add(Thread.current.object_id)
       end
-      previous_def(marks, batch_rows, workspace, scan_image) do |batch|
+      previous_def(marks, batch_rows, workspace, scan_image, shared_bytes, semantic_mark_limit, max_decode_bytes) do |mark|
         @@nullable_pair_probe_batches.add(1)
-        yield batch
+        yield mark
       end
+    end
+  end
+
+  class CrystalClick::TypedPartTable
+    @@nullable_pair_probe_batch_handoffs = Atomic(Int32).new(0)
+    @@nullable_pair_probe_failed_group_prefix_size = Atomic(Int32).new(0)
+
+    def self.nullable_pair_probe_batch_handoffs : Int32
+      @@nullable_pair_probe_batch_handoffs.get
+    end
+
+    def self.reset_nullable_pair_probe_batch_handoffs! : Nil
+      @@nullable_pair_probe_batch_handoffs.set(0)
+      @@nullable_pair_probe_failed_group_prefix_size.set(0)
+    end
+
+    def self.nullable_pair_probe_failed_group_prefix_size : Int32
+      @@nullable_pair_probe_failed_group_prefix_size.get
+    end
+
+    private def send_parallel_nullable_pair_group!(
+      result : CrystalClick::CompactNullablePairGroupResult,
+      output : Channel(CrystalClick::CompactNullablePairGroupResult),
+      acknowledgement : Channel(Nil),
+    ) : Nil
+      @@nullable_pair_probe_batch_handoffs.add(1)
+      if result.error && !result.marks.empty?
+        @@nullable_pair_probe_failed_group_prefix_size.set(result.marks.size)
+      end
+      previous_def
     end
   end
 
@@ -122,12 +158,51 @@ require "./support/compact_part_writer_w265_fixture"
       CrystalClick::CompactUInt64ScanImage.nullable_pair_open_count = 0
       CrystalClick::CompactUInt64ScanImage.nullable_pair_close_count = 0
       CrystalClick::CompactPartTable.reset_nullable_pair_probe_batches!
+      CrystalClick::TypedPartTable.reset_nullable_pair_probe_batch_handoffs!
       CrystalClick::CompactPartTable.nullable_pair_probe_threads.clear
       yield parts
     ensure
       CrystalClick::CompactPartTable.nullable_pair_probe_peak = nil
       FileUtils.rm_rf(root)
     end
+  end
+
+  private def write_m4_scale_nullable_pair_part(destination : String) : String
+    row_count = 8192
+    rows_per_mark = 2048
+    keys = Slice(UInt64).new(row_count) { |index| index.to_u64 }
+    uint64_type = CrystalClick::BinaryDataType.primitive("UInt64")
+    nullable_type = CrystalClick::BinaryDataType.nullable(uint64_type)
+    array_type = CrystalClick::BinaryDataType.array(nullable_type)
+    granules = [] of Array(CrystalClick::BinaryValue)
+
+    4.times do |mark_index|
+      mark_rows = [] of CrystalClick::BinaryValue
+      rows_per_mark.times do |row_index|
+        key = (mark_index * rows_per_mark + row_index).to_u64
+        items = [nil, key, key + 1_u64, key + 2_u64] of UInt64?
+        children = items.map do |value|
+          if present = value
+            CrystalClick::BinaryValue.nullable(nullable_type, CrystalClick::BinaryValue.uint64(present))
+          else
+            CrystalClick::BinaryValue.nullable(nullable_type)
+          end
+        end
+        mark_rows << CrystalClick::BinaryValue.array(array_type, children)
+      end
+      granules << mark_rows
+    end
+
+    columns = [CrystalClick::CompactPartColumn.binary_bulk("arr", array_type, granules)]
+    CrystalClick::CompactPartWriter.write_uint64_columns(
+      destination,
+      "u",
+      keys,
+      columns,
+      rows_per_mark: rows_per_mark,
+      frame_bytes: 4096,
+      mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+    )
   end
 
   private def nullable_pair_last_array_frame(part : String) : Int64
@@ -141,6 +216,67 @@ require "./support/compact_part_writer_w265_fixture"
   end
 
   describe "Compact MRK4 UInt64 and nullable-array parallel scans" do
+    it "dispatches four workers for the m4 scale four-mark part" do
+      root = File.tempname("crystal-click-compact-nullable-pair-m4-")
+      Dir.mkdir(root)
+      begin
+        part = write_m4_scale_nullable_pair_part(File.join(root, "all_1_1_0"))
+        table = CrystalClick::TypedPartTable.open_selected_typed([part], ["u", "arr"])
+        CrystalClick::CompactPartTable.reset_nullable_pair_probe_batches!
+        CrystalClick::TypedPartTable.reset_nullable_pair_probe_batch_handoffs!
+        CrystalClick::CompactPartTable.nullable_pair_probe_threads.clear
+
+        callbacks = 0
+        rows_seen = 0_u64
+        scan_nullable_pair(table, workers: 4, batch_rows: 4096) do |batch|
+          callbacks += 1
+          rows_seen += batch.row_count.not_nil!
+        end
+
+        rows_seen.should eq(8192_u64)
+        callbacks.should eq(4)
+        CrystalClick::CompactPartTable.nullable_pair_probe_threads.size.should eq(4)
+        CrystalClick::CompactPartTable.nullable_pair_probe_batches.should eq(4)
+        CrystalClick::TypedPartTable.nullable_pair_probe_batch_handoffs.should eq(4)
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "reduces worker handoffs below public batches" do
+      with_nullable_pair_parts do |parts|
+        table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])
+        callbacks = 0
+        scan_nullable_pair(table, batch_rows: 1) { |_batch| callbacks += 1 }
+        callbacks.should eq(8)
+        CrystalClick::TypedPartTable.nullable_pair_probe_batch_handoffs.should be < callbacks
+      end
+    end
+
+    it "delivers a healthy prefix from the same group before a later mark checksum error" do
+      with_nullable_pair_parts do |parts|
+        part = parts.first
+        offset = nullable_pair_last_array_frame(part)
+        table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])
+        File.open(File.join(part, "data.bin"), "r+") do |file|
+          file.seek(offset)
+          old_byte = file.read_byte.not_nil!
+          file.seek(offset)
+          file.write_byte(old_byte ^ 1_u8)
+        end
+
+        offsets = [] of UInt64
+        expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+          scan_nullable_pair(table, workers: 2, batch_rows: 1) do |batch|
+            offsets << batch.source_row_offset
+          end
+        end
+        offsets.should eq((0_u64...6_u64).to_a)
+        CrystalClick::TypedPartTable.nullable_pair_probe_batch_handoffs.should eq(2)
+        CrystalClick::TypedPartTable.nullable_pair_probe_failed_group_prefix_size.should eq(1)
+      end
+    end
+
     it "shares one checked image per part, isolates worker slabs and preserves ordered split batches" do
       with_nullable_pair_parts(2) do |parts|
         table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["arr", "u"])
@@ -266,10 +402,10 @@ require "./support/compact_part_writer_w265_fixture"
     it "joins all workers and releases the image after early exit or a callback exception" do
       with_nullable_pair_parts do |parts|
         table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])
-        table.scan_typed_parallel(workers: 4, batch_rows: 1) { |_batch| break }
+        table.scan_typed_parallel(workers: 2, batch_rows: 1) { |_batch| break }
         CrystalClick::CompactUInt64ScanImage.nullable_pair_close_count.should eq(1)
         expect_raises(ArgumentError, "observer failed") do
-          scan_nullable_pair(table, batch_rows: 1) do |_batch|
+          scan_nullable_pair(table, workers: 2, batch_rows: 1) do |_batch|
             raise ArgumentError.new("observer failed")
           end
         end

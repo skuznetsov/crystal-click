@@ -72,5 +72,16 @@ module CrystalClick
       offset = rows.to_i * slot_index
       Slice(UInt64).new(@values.to_unsafe + offset, rows.to_i)
     end
+
+    # A nullable-pair group keeps several mark slices live until its final
+    # callback acknowledgement. Reserve one contiguous slab for the group and
+    # borrow each mark's key lane at its planned row offset.
+    def values_for_group_mark(rows : UInt64, row_offset : UInt64) : Slice(UInt64)
+      if rows == 0_u64 || rows > Int32::MAX.to_u64 || row_offset > @values.size.to_u64 ||
+         rows > @values.size.to_u64 - row_offset
+        raise CorruptPartError.new("Compact UInt64 scan group slab selection is invalid")
+      end
+      Slice(UInt64).new(@values.to_unsafe + row_offset.to_i, rows.to_i)
+    end
   end
 end
