@@ -3287,6 +3287,86 @@ serial Crystal pair on one Compact part. Refresh them after a change
 to the mark geometry, frame validation, mapping lifetime, or timing
 boundaries.
 
+#### Indexed traversal for Compact range reads
+
+The range reader walks frame descriptors twice, once to charge decode
+work and once to authenticate and decode. For a single nonempty interval,
+it computes both frame bounds once from the index and uses those bounds
+in both walks. An empty selection has no frames in either walk. Multiple
+nonempty intervals use the existing ordered traversal.
+
+Header validation still covers every frame in the current data image,
+and every touched payload still passes its checksum before decoding.
+Range results continue to own their bytes. An independent Release
+comparison matched data bytes, errors, frame fingerprints, and transport
+charges across 628 range cases. These included empty, partial, crossing,
+overlapping, and duplicate ranges, exhausted budgets, corrupted headers
+and payloads, and native ZSTD and Delta+ZSTD frames.
+
+The focused transport and Compact regression run passed 139 Release
+examples. On the native `UInt64` and `Array(Nullable(UInt64))` fixtures,
+each selected mark has one key frame and one coalesced array frame.
+From the frame and mark grids, the two range walks visit 16 descriptors
+instead of 128 on the four-mark part, and 128 instead of 8,192 on the
+32-mark part. These counts exclude the bounds searches and the full
+header validation pass per range.
+
+The warm comparison uses two native Compact MRK4 parts with the same
+schema and 2,048 rows per mark. The first has 8,192 rows and reproduces
+the four-mark data, mark, and RowBinary digests above. The second has
+65,536 rows, `data.bin` SHA-256
+`8845aa6e2fdff78b2be766578df068c6d10e4fd636ff3ea768d747a8cb1fb6df`,
+`data.mrk4` SHA-256
+`8d228a31c9791d5e7bb74a59baf8d06c836d2236aa79bb04fe19c8fc9a67d6c1`,
+and a 2,510,848-byte RowBinary oracle with SHA-256
+`b3d8ee1d5d560061f8b2c5b92dec1814b9225a3e9c7900adb6478688fbc3b619`.
+The ClickHouse binary reports 26.12.1.1059 testing at
+`dc122ff23688ebaaeda32ad351c85429612848bb`, arm64 executable SHA-256
+`4c6b72bd4cb5c4592f1be4a815674fff42646d4240f26a843b6dfd439ba0fade`.
+Diagnostics confirmed one part, each fixture's full mark range, and one
+or four threads actually reading rows with `checksum_on_read=1`.
+
+Both Crystal builds use serial `CompactPartTable#scan_typed` with the
+flat nullable-array accessor, a reusable RowBinary buffer, and Crystal
+1.22.3 `--release --no-debug -Dpreview_mt -Dexecution_context` with Boehm
+8.2.12 on an M2 Max. Each trial admits a fresh table separately. Crystal
+times scan plus RowBinary writes. ClickHouse `elapsed_ns` covers its SQL
+pipeline and buffered RowBinary for `SELECT id, payload ORDER BY id`.
+Transfer and byte verification are outside both timers.
+
+Two randomized seeds (2711 and 9217) ran 20 warmups and 200 timed trials
+per fixture and reader. The table pools 400 samples per row using
+nearest-rank quantiles. All 3,520 outputs matched the independent
+RowBinary bytes. `CHECK TABLE` and all 11 file hashes agreed in the live
+and detached parts before and after each seed. Every in-run host
+snapshot stayed within the load gate.
+
+| Marks | Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (MiB) |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal `5496a27`, one worker | 0.915 | 1.008 | 0.554 |
+| 4 | Crystal indexed traversal, one worker | 0.906 | 1.000 | 0.554 |
+| 4 | ClickHouse 26.12.1.1059, one reader | 0.986 | 1.207 | |
+| 4 | ClickHouse 26.12.1.1059, four readers | 0.906 | 1.169 | |
+| 32 | Crystal `5496a27`, one worker | 5.980 | 6.260 | 4.434 |
+| 32 | Crystal indexed traversal, one worker | 5.952 | 6.267 | 4.428 |
+| 32 | ClickHouse 26.12.1.1059, one reader | 2.845 | 3.182 | |
+| 32 | ClickHouse 26.12.1.1059, four readers | 1.860 | 2.232 | |
+
+Pooled Crystal p50 fell by 1.0% on the four-mark part and 0.5% on the
+32-mark part. Pooled p95 moved by −0.9% and +0.1%, with opposite
+directions across seeds on both parts. Median admission changed from
+0.680 to 0.675 ms and from 0.545 to 0.541 ms, respectively. Boehm's
+collection counter inside the scan timer rose by 309 and 325 across 400
+scans of the small part, and by 1,766 and 1,730 on the larger one.
+
+Crystal p50/p95 were 0.92×/0.83× the single-reader ClickHouse times
+and 1.00×/0.86× the four-reader times on the four-mark part. On the
+32-mark part those ratios were 2.09×/1.97× and 3.20×/2.81×. The
+descriptor bounds reduce range traversal work, with a small change
+in total scan time and a substantial remaining gap on the larger part.
+Refresh these timings when frame geometry, validation, worker counts,
+or the measurement boundaries change.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -1,6 +1,18 @@
 require "./spec_helper"
 require "../scripts/support/compact_physical_context_w259_fixture"
 
+class CrystalClick::CompressedFrameIndex
+  class_property w259_read_range_bounds_probe_enabled = false
+  class_property w259_read_range_bounds_calls = 0
+
+  def touched_frame_bounds(start : Int64, finish : Int64) : {Int32, Int32}
+    if CompressedFrameIndex.w259_read_range_bounds_probe_enabled
+      CompressedFrameIndex.w259_read_range_bounds_calls += 1
+    end
+    previous_def(start, finish)
+  end
+end
+
 private def cpw259_with_part(mode : CrystalClick::CompactMarkFormat, &)
   root = File.tempname("crystal-click-w259-adversary")
   part = File.join(root, "part")
@@ -219,6 +231,71 @@ describe "W259 Compact physical context adversarial admission" do
     caller_granules.clear
     window.granules.size.should eq(1)
     window.granules.first.shards.first.bytes.should eq("ab".to_slice)
+  end
+
+  it "bounds one-range frame traversal and preserves multi-range outputs and charges" do
+    root = File.tempname("crystal-click-w259-bounded-ranges")
+    Dir.mkdir_p(root)
+    begin
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_probe_enabled = true
+      raw = Bytes.new(4096) { |index| (index % 251).to_u8 }
+      encoded = CrystalClick::CompressedMarkWriter.encode_all(raw, frame_bytes: 64)
+      data_path = File.join(root, "data.bin")
+      File.write(data_path, encoded)
+
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      partial_budget = CrystalClick::CompressedStreamBudget.read_default
+      fingerprints = [] of CrystalClick::CompressedFrameFingerprint
+      partial = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path,
+        encoded.size.to_i64,
+        [{63_i64, 65_i64}],
+        partial_budget,
+        fingerprints
+      )
+      partial.first.should eq(raw[63, 2])
+      fingerprints.size.should eq(2)
+      partial_budget.record_count.should eq(67_i64)
+      partial_budget.decoded_byte_count.should eq(128_i64)
+      partial_budget.result_byte_count.should eq(2_i64)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(1)
+
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      full_budget = CrystalClick::CompressedStreamBudget.read_default
+      full = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path, encoded.size.to_i64, [{64_i64, 128_i64}], full_budget
+      )
+      full.first.should eq(raw[64, 64])
+      full_budget.decoded_byte_count.should eq(64_i64)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(1)
+
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      empty_budget = CrystalClick::CompressedStreamBudget.read_default
+      empty = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path, encoded.size.to_i64, [{64_i64, 64_i64}], empty_budget
+      )
+      empty.first.should be_empty
+      empty_budget.decoded_byte_count.should eq(0_i64)
+      empty_budget.result_byte_count.should eq(0_i64)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(0)
+
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      multi_budget = CrystalClick::CompressedStreamBudget.read_default
+      multi = CrystalClick::CompressedMarkReader.read_ranges(
+        data_path,
+        encoded.size.to_i64,
+        [{63_i64, 65_i64}, {63_i64, 65_i64}, {0_i64, 1_i64}],
+        multi_budget
+      )
+      multi.map(&.to_a).should eq([raw[63, 2].to_a, raw[63, 2].to_a, raw[0, 1].to_a])
+      multi_budget.decoded_byte_count.should eq(128_i64)
+      multi_budget.result_byte_count.should eq(5_i64)
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls.should eq(0)
+    ensure
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_probe_enabled = false
+      CrystalClick::CompressedFrameIndex.w259_read_range_bounds_calls = 0
+      FileUtils.rm_rf(root)
+    end
   end
 
   it "leaves a strictly-inside empty interval untouched and decodes overlapping ranges once" do

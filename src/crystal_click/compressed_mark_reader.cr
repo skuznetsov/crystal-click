@@ -336,9 +336,22 @@ module CrystalClick
         end
       end
 
+      # Geometry and caller ranges are admitted above. Reuse one descriptor
+      # bound for both accounting and decode; multi-range overlap handling
+      # keeps its full-index sweep.
+      frame_bounds = case spans.size
+                     when 0
+                       {0_i32, 0_i32}
+                     when 1
+                       span = spans.first
+                       index.touched_frame_bounds(span.start, span.finish)
+                     else
+                       {0_i32, index.frames.size.to_i32}
+                     end
+
       decoded_work = 0_i64
       touched_frame_count = 0_i64
-      each_touched_frame(index.frames, spans) do |frame, _active|
+      each_touched_frame(index.frames, spans, frame_bounds) do |frame, _active|
         touched_frame_count = checked_add(touched_frame_count, 1_i64, "touched frame count")
         decoded_work = checked_add(decoded_work, frame.decompressed_size, "decoded work")
         if frame.method == CompressedBlock::METHOD_MULTIPLE
@@ -358,7 +371,7 @@ module CrystalClick
       end
 
       frame_workspace = workspace || CompressedBlock::DecodeWorkspace.new
-      each_touched_frame(index.frames, spans) do |frame, active|
+      each_touched_frame(index.frames, spans, frame_bounds) do |frame, active|
         span = active.first
         if active.size == 1 && span.start <= frame.logical_start && span.finish >= frame.logical_end &&
            supports_frame_destination?(frame)
@@ -634,11 +647,15 @@ module CrystalClick
     private def self.each_touched_frame(
       frames : Array(CompressedFrameDescriptor),
       spans : Array(RangeSpan),
+      frame_bounds : {Int32, Int32},
       & : CompressedFrameDescriptor, Array(RangeSpan) ->
     ) : Nil
       span_cursor = 0
       active = Array(RangeSpan).new
-      frames.each do |frame|
+      first_frame, frame_limit = frame_bounds
+      frame_index = first_frame
+      while frame_index < frame_limit
+        frame = frames[frame_index]
         write_index = 0
         active.each do |span|
           if span.finish > frame.logical_start
@@ -653,6 +670,7 @@ module CrystalClick
           span_cursor += 1
         end
         yield frame, active unless active.empty?
+        frame_index += 1
       end
     end
 
