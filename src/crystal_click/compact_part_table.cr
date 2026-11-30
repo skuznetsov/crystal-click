@@ -1672,9 +1672,11 @@ module CrystalClick
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_array_tuple_uint64_string_values(entry[0], slice, rows.to_i32)
           elsif values = carrier.as?(CompactArrayNullableUInt64Mark)
-            batch.retain_binary_value_typed_owner(values.rows)
-            slice = Slice.new(values.rows.to_unsafe + row_offset.to_i, rows.to_i)
-            batch.install_compact_array_nullable_uint64_values(entry[0], slice, rows.to_i32)
+            batch.install_compact_array_nullable_uint64_view(
+              entry[0],
+              values.view(row_offset.to_i, rows.to_i),
+              rows.to_i32,
+            )
           else
             values = carrier.as(Array(BinaryValue))
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)

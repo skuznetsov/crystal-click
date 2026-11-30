@@ -1,11 +1,11 @@
 module CrystalClick
-  # Exact owned typed carrier for one ordinary Compact
-  # Array(Nullable(UInt64)) mark. The nested arrays retain the public legacy
-  # carrier while the row's BinaryValue tree is never built.
+  # Retained owner and exact typed view for one ordinary Compact
+  # Array(Nullable(UInt64)) mark. The physical lanes stay borrowed and the
+  # legacy nested arrays are built only if an old accessor is requested.
   class CompactArrayNullableUInt64Mark
     MAX_ITEMS = (Int32::MAX - 1).to_u64
 
-    getter rows : Array(Array(UInt64?))
+    getter row_count : Int32
     getter element_count : UInt64
     getter present_count : UInt64
     getter carrier_estimate_bytes : UInt64
@@ -17,6 +17,7 @@ module CrystalClick
       getter element_count : UInt64
       getter present_count : UInt64
       getter carrier_estimate_bytes : UInt64
+      getter streams : BinaryBulkStreams
       getter outer_sizes : Bytes
       getter nulls : Bytes
       getter uint64_values : Bytes
@@ -26,6 +27,7 @@ module CrystalClick
         @element_count : UInt64,
         @present_count : UInt64,
         @carrier_estimate_bytes : UInt64,
+        @streams : BinaryBulkStreams,
         @outer_sizes : Bytes,
         @nulls : Bytes,
         @uint64_values : Bytes,
@@ -33,17 +35,31 @@ module CrystalClick
       end
     end
 
+    @streams : BinaryBulkStreams
+    @nulls : Bytes
+    @uint64_values : Bytes
+    @row_offsets : Array(UInt32)
+    @legacy_rows : Array(Array(UInt64?))?
+    @legacy_rows_mutex : Thread::Mutex
+
     private def initialize(
-      @rows : Array(Array(UInt64?)),
+      @streams : BinaryBulkStreams,
+      @nulls : Bytes,
+      @uint64_values : Bytes,
+      @row_offsets : Array(UInt32),
+      @row_count : Int32,
       @element_count : UInt64,
       @present_count : UInt64,
       @carrier_estimate_bytes : UInt64,
     )
+      @legacy_rows = nil
+      @legacy_rows_mutex = Thread::Mutex.new
     end
 
     # :nodoc:
-    # Validate normalized lanes, reserve legacy-equivalent BinaryValue owner
-    # usage, and preflight the eventual typed carrier before allocating rows.
+    # Validate and charge every lane before the mark is exposed to a callback.
+    # The eventual preflight retains the existing conservative nested-carrier
+    # bound even though the fast view itself owns only a row-prefix index.
     def self.materialize_typed(
       type : BinaryDataType,
       streams : BinaryBulkStreams,
@@ -52,12 +68,7 @@ module CrystalClick
       legacy_owner_charge : Proc(UInt64, UInt64, Nil),
       typed_output_preflight : Proc(UInt64, Nil),
     ) : CompactArrayNullableUInt64Mark
-      prepared = prepare(
-        type,
-        streams,
-        rows_per_mark,
-        budget,
-      )
+      prepared = prepare(type, streams, rows_per_mark, budget)
 
       legacy_owner_charge.call(prepared.element_count, prepared.present_count)
       output_bytes = nested_output_workspace_bytes(
@@ -66,13 +77,76 @@ module CrystalClick
       )
       typed_output_preflight.call(output_bytes)
 
-      rows = materialize_rows(prepared)
+      row_offsets = materialize_row_offsets(prepared)
       new(
-        rows,
+        prepared.streams,
+        prepared.nulls,
+        prepared.uint64_values,
+        row_offsets,
+        prepared.row_count,
         prepared.element_count,
         prepared.present_count,
         prepared.carrier_estimate_bytes,
       )
+    end
+
+    # Return a row-bounded view. A copied view retains this mark, which in turn
+    # retains BinaryBulkStreams and their authenticated physical-window owner.
+    def view(row_offset : Int, row_count : Int) : CompactArrayNullableUInt64View
+      if row_offset < 0 || row_count < 0 || row_offset > @row_count - row_count
+        raise IndexError.new("Compact Array(Nullable(UInt64)) row view is outside its mark")
+      end
+      CompactArrayNullableUInt64View.new(self, row_offset.to_i32, row_count.to_i32)
+    end
+
+    # :nodoc:
+    # Read-only row-prefix index shared by every batch view of this mark.
+    def row_offsets : Slice(UInt32)
+      Slice.new(@row_offsets.to_unsafe, @row_offsets.size, read_only: true)
+    end
+
+    # :nodoc:
+    # Legacy mutable nested arrays are materialized once per mark and shared
+    # by both exact and generic accessors. The mutex protects retained batches
+    # whose callers request these accessors concurrently.
+    def legacy_rows_slice(row_offset : Int, row_count : Int) : Slice(Array(UInt64?))
+      if row_offset < 0 || row_count < 0 || row_offset > @row_count - row_count
+        raise IndexError.new("Compact Array(Nullable(UInt64)) legacy row view is outside its mark")
+      end
+      cached_rows = rows
+      Slice.new(cached_rows.to_unsafe + row_offset, row_count)
+    end
+
+    # Preserve the original mark carrier accessor. Reading it opts into the
+    # same lazy mutable nested rows used by the old batch accessors.
+    def rows : Array(Array(UInt64?))
+      @legacy_rows_mutex.synchronize do
+        @legacy_rows ||= materialize_legacy_rows
+      end
+    end
+
+    # :nodoc:
+    # Read a prevalidated nullable value without aligned or borrowed-pointer
+    # loads. ByteFormat decodes little-endian UInt64 from its exact byte range.
+    def value_at(element_index : UInt32) : UInt64?
+      index = element_index.to_u64
+      unless index < @element_count
+        raise IndexError.new("Compact Array(Nullable(UInt64)) element index is outside its mark")
+      end
+      null_flag = @nulls[index.to_i]
+      return nil if null_flag == 1_u8
+      byte_offset = (index * sizeof(UInt64).to_u64).to_i
+      IO::ByteFormat::LittleEndian.decode(UInt64, @uint64_values[byte_offset, sizeof(UInt64)])
+    end
+
+    private def materialize_legacy_rows : Array(Array(UInt64?))
+      Array(Array(UInt64?)).new(@row_count) do |row_index|
+        first = @row_offsets[row_index]
+        limit = @row_offsets[row_index + 1]
+        Array(UInt64?).new((limit - first).to_i32) do |element_offset|
+          value_at(first + element_offset.to_u32)
+        end
+      end
     end
 
     private def self.prepare(
@@ -102,7 +176,7 @@ module CrystalClick
       end
 
       # Keep the one-mark descriptor-grid charges aligned with the recursive
-      # BinaryBulk decoder, before allocating or traversing the physical lanes.
+      # BinaryBulk decoder, before traversing the physical lanes.
       metadata_records = checked_add(checked_multiply(ROLES.size.to_u64, 2_u64), 1_u64)
       unless budget.try_charge_traversal(metadata_records, metadata_records)
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) metadata exceeds codec traversal limits")
@@ -184,45 +258,35 @@ module CrystalClick
         element_count,
         present_count,
         carrier_estimate_bytes,
+        streams,
         outer_sizes,
         null_bytes,
         data_bytes,
       )
     end
 
-    private def self.materialize_rows(prepared : PreparedMark) : Array(Array(UInt64?))
-      rows = Array(Array(UInt64?)).new(prepared.row_count)
-      null_cursor = 0
-      value_cursor = 0
+    private def self.materialize_row_offsets(prepared : PreparedMark) : Array(UInt32)
+      offsets = Array(UInt32).new(prepared.row_count + 1, 0_u32)
+      cursor = 0_u64
       prepared.row_count.times do |row_index|
-        count = read_u64_le(prepared.outer_sizes, row_index * 8)
-        if count > MAX_ITEMS
-          raise CorruptPartError.new("Compact Array(Nullable(UInt64)) row exceeds its supported domain")
-        end
-        row = Array(UInt64?).new(count.to_i32)
-        count.to_i.times do
-          flag = prepared.nulls[null_cursor]?
-          if flag == 1_u8
-            row << nil
-          else
-            value = IO::ByteFormat::LittleEndian.decode(UInt64, prepared.uint64_values[value_cursor, sizeof(UInt64)])
-            row << value
-          end
-          null_cursor += 1
-          value_cursor += 8
-        end
-        rows << row
+        offsets[row_index] = cursor.to_u32
+        cursor += read_u64_le(prepared.outer_sizes, row_index * 8)
       end
-
-      unless rows.size == prepared.row_count && null_cursor == prepared.nulls.size &&
-             value_cursor == prepared.uint64_values.size
-        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) traversal differs from its lane census")
+      offsets[prepared.row_count] = cursor.to_u32
+      unless cursor == prepared.element_count
+        raise CorruptPartError.new("Compact Array(Nullable(UInt64)) row-prefix index differs from its census")
       end
-      rows
+      offsets
     end
 
     private def self.nested_output_workspace_bytes(rows : UInt64, elements : UInt64) : UInt64
       bytes = instance_sizeof(CompactArrayNullableUInt64Mark).to_u64
+      # The zero-copy carrier additionally retains its mark mutex and one
+      # UInt32 prefix index. Reserve those even when no legacy accessor runs;
+      # the existing nested bound continues to cover a later lazy conversion.
+      bytes = checked_add(bytes, instance_sizeof(Thread::Mutex).to_u64)
+      bytes = checked_add(bytes, instance_sizeof(Array(UInt32)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(checked_add(rows, 1_u64), sizeof(UInt32).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(Array(UInt64?))).to_u64)
       bytes = checked_add(bytes, checked_multiply(rows, sizeof(Pointer(Array(UInt64?))).to_u64))
       bytes = checked_add(bytes, checked_multiply(rows, instance_sizeof(Array(UInt64?)).to_u64))

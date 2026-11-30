@@ -580,10 +580,10 @@ module CrystalClick
         @limits.same?(BinaryBulkCodec::DEFAULT_LIMITS)
     end
 
-    # Read one exact Array(Nullable(UInt64)) mark into its existing nested
-    # typed carrier, while retaining the legacy BinaryValue logical owner
-    # charge and separate adapter estimate for the table's later aggregate
-    # preflight.
+    # Read one exact Array(Nullable(UInt64)) mark into an immutable flat view
+    # over the authenticated normalized lanes. Keep the legacy BinaryValue
+    # logical owner charge and aggregate typed-carrier preflight unchanged;
+    # legacy nested rows are materialized only if an old accessor requests them.
     def read_array_nullable_uint64_typed_mark(
       mark_index : Int,
       workspace_observer : Proc(UInt64, Nil),

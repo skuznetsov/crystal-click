@@ -3167,6 +3167,65 @@ Crystal path for this type on this part. Repeat the comparison after
 changes to frame validation, lane ownership, the collector, or the
 measurement boundaries.
 
+#### Retained flat nullable-array batches
+
+The serial `scan_typed` batch exposes `array_nullable_uint64_view_for(column)`
+for exact `Array(Nullable(UInt64))` columns on the ordinary Compact MRK4
+direct path. The view yields read-only rows over the checked null and value
+lanes. Each row exposes its size and iterates `UInt64?` elements in source
+order. A UInt32 prefix index gives each row a bounded slice of the lanes
+even when a mark spans several callback batches. A retained row or view
+keeps its decoded storage alive after the scan returns.
+
+Both legacy accessors, `array_nullable_uint64s_for` and
+`array_nullable_numeric_values`, materialize the same mutable row storage on
+the first request for a mark. The flat view yields the values decoded from
+the part, including after a legacy mutation. The reader validates checksums,
+lane extents, null flags, and legacy materialization limits before the mark's
+first callback. The focused and adjacent Release suites passed 53 examples.
+An independent two-column, two-part test kept a row readable after the part
+files were removed and Boehm ran three collections.
+
+ClickHouse 26.12.1.1029 at `9767a1951a1f296054fe705804d24c290b0efc80`
+reproduced the same `data.bin`, `data.mrk4`, and ordered RowBinary digests
+listed above. Its executable SHA-256 is
+`ea3c38b53159b38d864022d53b475ebef4a7ca1b29aaa9218ac27dd4564d5070`.
+The comparison uses the same buffered RowBinary timing boundaries as the
+borrowed-lane run. Crystal 1.22.3 uses Release with
+`-Dpreview_mt -Dexecution_context` and Boehm 8.2.12 on an M2 Max. Each
+Crystal arm uses a separate process and opens a fresh table per trial.
+The table pools 400 timed samples per arm using nearest-rank quantiles
+from seeds 2711 and 9217, with 20 warmups per arm and seed. A build on the
+host overlapped the initial run. The table uses the rerun after restarting
+the Crystal workers, with no compiler found in 11 in-run samples.
+
+| Reader | p50 (ms) | p95 (ms) | Median Boehm allocation (MiB) |
+| --- | ---: | ---: | ---: |
+| Crystal `80d7e9b`, legacy accessor, one worker | 1.085 | 1.583 | 1.614 |
+| Crystal candidate, legacy accessor, one worker | 1.061 | 1.542 | 1.645 |
+| Crystal candidate, flat view, one worker | 0.769 | 1.205 | 0.558 |
+| ClickHouse 26.12.1.1029, one reader | 0.859 | 0.986 | |
+| ClickHouse 26.12.1.1029, four readers | 0.757 | 0.931 | |
+
+The flat view reduced scan p50/p95 by 29.2%/23.9% from the baseline and
+median Boehm allocation by 65.4%. The p50 reductions were 41.3% and
+28.7% across the two seeds, and the p95 reductions were 24.8% and 23.7%.
+Boehm's collection counter rose by 161, 191, and 119 across 400 timed
+scans for the baseline, candidate legacy accessor, and flat view,
+respectively. Crystal table admission p50 was 0.464 ms on the baseline
+and 0.476 ms on the flat arm. Including admission, pooled p50/p95 were
+1.697/2.152 ms and 1.500/1.772 ms, respectively.
+
+The flat scan took 0.90×/1.22× the single-reader ClickHouse p50/p95 and
+1.02×/1.29× the four-reader times. ClickHouse time includes SQL and
+RowBinary output. Diagnostics confirmed four selected marks and one or
+four threads reading rows at `checksum_on_read=1`. All 2,200 outputs in
+the rerun matched the 313,856-byte oracle. `CHECK TABLE` passed before and
+after the rerun, and all 11 part file hashes matched in both locations.
+These timings cover this serial Crystal scan on one Compact part. Refresh
+the comparison when mark geometry, lane ownership, worker counts, or the
+timing boundaries change.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -21,6 +21,7 @@ module CrystalClick
     @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64))
     @batch_sidecar : WidePartTableBatchSidecar? = nil
     @direct_value_window : {Int32, Int32}? = nil
+    @compact_array_nullable_uint64_views : Hash(String, CompactArrayNullableUInt64View)? = nil
 
     def initialize(
       @part_index : Int32,
@@ -356,6 +357,16 @@ module CrystalClick
       raise CorruptPartError.new("Compact Array(Nullable(UInt64)) carrier row count mismatch") unless values.size == expected_rows
       batch_sidecar.array_nullable_uint64_values[column] = values
       batch_sidecar.array_nullable_numeric_values[column] = values.as(WidePartArrayNullableNumericSlice)
+      nil
+    end
+
+    # Install the retained flat view for the exact ordinary MRK4 direct lane.
+    # The view owns the typed mark and authenticated physical buffers.
+    def install_compact_array_nullable_uint64_view(column : String, view : CompactArrayNullableUInt64View, expected_rows : Int32) : Nil
+      index = column_index(column)
+      raise CorruptPartError.new("Compact Array(Nullable(UInt64)) view received a different declaration") unless @column_types[index] == "Array(Nullable(UInt64))"
+      raise CorruptPartError.new("Compact Array(Nullable(UInt64)) view row count mismatch") unless view.size == expected_rows
+      (@compact_array_nullable_uint64_views ||= Hash(String, CompactArrayNullableUInt64View).new)[column] = view
       nil
     end
 
@@ -1308,6 +1319,13 @@ module CrystalClick
       unless WidePart.nullable_numeric_array_element_type(@column_types[index]) == type_name
         raise UnsupportedFormatError.new("typed nullable Array accessor requires an exact Array(Nullable(T)) numeric column")
       end
+      {% if T == UInt64 %}
+        if @column_types[index] == "Array(Nullable(UInt64))"
+          if view = @compact_array_nullable_uint64_views.try(&.[column]?)
+            return view.legacy_rows_slice.as(Slice(Array(T?)))
+          end
+        end
+      {% end %}
       values = batch_sidecar.array_nullable_numeric_values[column]? || raise(UnsupportedFormatError.new("Array nullable numeric column was not materialized in this batch"))
       values.as(Slice(Array(T?)))
     end
@@ -1610,7 +1628,19 @@ module CrystalClick
     def array_nullable_uint64s_for(column : String) : Slice(Array(UInt64?))
       index = column_index(column)
       raise UnsupportedFormatError.new("Array(Nullable(UInt64)) accessor requires an exact Array(Nullable(UInt64)) column") unless @column_types[index] == "Array(Nullable(UInt64))"
+      if view = @compact_array_nullable_uint64_views.try(&.[column]?)
+        return view.legacy_rows_slice
+      end
       batch_sidecar.array_nullable_uint64_values[column]? || raise(UnsupportedFormatError.new("Array(Nullable(UInt64)) column was not materialized in this batch"))
+    end
+
+    # Immutable flat row/value access for the exact ordinary MRK4 direct lane.
+    # Copy the returned view to retain its physical owner beyond the callback.
+    def array_nullable_uint64_view_for(column : String) : CompactArrayNullableUInt64View
+      index = column_index(column)
+      raise UnsupportedFormatError.new("Array(Nullable(UInt64)) view requires an exact Array(Nullable(UInt64)) column") unless @column_types[index] == "Array(Nullable(UInt64))"
+      @compact_array_nullable_uint64_views.try(&.[column]?) ||
+        raise(UnsupportedFormatError.new("Array(Nullable(UInt64)) flat view was not materialized by the direct Compact lane"))
     end
 
     def tuples_for(column : String) : Slice(Tuple(UInt64, String))

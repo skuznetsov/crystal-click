@@ -52,6 +52,18 @@ class CrystalClick::CompactBinaryBulkColumnReader
   end
 end
 
+class CrystalClick::CompactArrayNullableUInt64Mark
+  def array_nullable_uint64_w286_legacy_rows_materialized? : Bool
+    @legacy_rows_mutex.synchronize { !@legacy_rows.nil? }
+  end
+end
+
+struct CrystalClick::CompactArrayNullableUInt64View
+  def array_nullable_uint64_w286_legacy_rows_materialized? : Bool
+    @owner.array_nullable_uint64_w286_legacy_rows_materialized?
+  end
+end
+
 describe "Compact direct Array(Nullable(UInt64)) marks" do
   it "borrows three authenticated MRK4 lanes without rebuilding frame geometry" do
     root = File.tempname("crystal-click-array-nullable-uint64-borrow-")
@@ -124,12 +136,16 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
 
       table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["arr"])
       data_path = File.join(part_path, "data.bin")
-      original = File.read(data_path).to_slice.dup
-      retained_row = [] of UInt64?
+      retained_view = nil.as(CrystalClick::CompactArrayNullableUInt64View?)
+      retained_row = nil.as(CrystalClick::CompactArrayNullableUInt64View::Row?)
       callbacks = 0
       error = expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
         table.scan_typed(batch_rows: 1) do |batch|
-          retained_row = batch.array_nullable_uint64s_for("arr")[0].to_a if callbacks == 1
+          if callbacks == 1
+            retained_view = batch.array_nullable_uint64_view_for("arr")
+            retained_view.not_nil!.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
+            retained_row = retained_view.not_nil![0]
+          end
           callbacks += 1
           if callbacks == 2
             mutated = File.read(data_path).to_slice.dup
@@ -141,7 +157,8 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       end
       error.message.not_nil!.should contain("checksum mismatch")
       callbacks.should be < CompactPartWriterW264Fixture::ROW_COUNT
-      retained_row.should eq([nil] of UInt64?)
+      retained_row.not_nil!.to_a.should eq([nil] of UInt64?)
+      retained_view.not_nil!.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
     ensure
       # The directory is test-owned; cleanup also removes any checksum-mutated
       # fixture left by an assertion failure.
@@ -186,6 +203,119 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     ensure
       FileUtils.rm_rf(root)
     end
+  end
+
+  it "streams immutable flat views in batch order and keeps a copied row alive" do
+    root = File.tempname("crystal-click-array-nullable-uint64-flat-view-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      CompactPartWriterW265Fixture.write(part_path)
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["arr"])
+
+      expected = [
+        [] of UInt64?,
+        [nil] of UInt64?,
+        [0_u64, nil, 5_u64],
+        [] of UInt64?,
+        [50_u64] of UInt64?,
+        [nil, 0_u64],
+        [42_u64, 42_u64, 42_u64],
+        [1_u64],
+      ]
+      actual = [] of Array(UInt64?)
+      retained_views = [] of CrystalClick::CompactArrayNullableUInt64View
+      retained_rows = [] of CrystalClick::CompactArrayNullableUInt64View::Row
+
+      table.scan_typed(batch_rows: 1) do |batch|
+        view = batch.array_nullable_uint64_view_for("arr")
+        retained_views << view
+        view.each do |row|
+          actual << row.to_a
+          retained_rows << row if row.size == 3 && retained_rows.empty?
+        end
+      end
+
+      actual.should eq(expected)
+      retained_views.size.should eq(8)
+      retained_rows.size.should eq(1)
+      retained_views.each { |view| view.size.should be > 0 }
+      retained_views.clear
+      GC.collect
+      retained_rows[0].size.should eq(3)
+      retained_rows[0].to_a.should eq([0_u64, nil, 5_u64])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "defers legacy nested rows and preserves exact/generic mutable aliasing" do
+    root = File.tempname("crystal-click-array-nullable-uint64-lazy-legacy-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      CompactPartWriterW265Fixture.write(part_path)
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["arr"])
+      callbacks = 0
+
+      table.scan_typed(batch_rows: 2) do |batch|
+        next unless callbacks == 0
+        callbacks += 1
+
+        view = batch.array_nullable_uint64_view_for("arr")
+        view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
+        batch.array_nullable_uint64_view_for("arr").array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
+
+        exact = batch.array_nullable_uint64s_for("arr")
+        view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_true
+        generic = batch.array_nullable_numeric_values("arr", UInt64)
+        exact[1].same?(generic[1]).should be_true
+        exact[1] << UInt64::MAX
+        generic[1].should eq([nil, UInt64::MAX])
+      end
+
+      callbacks.should eq(1)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "reads empty, NULL, zero, and UInt64::MAX rows through the borrowed lanes" do
+    type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse("Array(Nullable(UInt64))").not_nil!
+    sizes = Bytes.new(24, 0_u8)
+    [0_u64, 3_u64, 1_u64].each_with_index do |count, index|
+      IO::ByteFormat::LittleEndian.encode(count, sizes[index * 8, 8])
+    end
+    nulls = Bytes[1_u8, 0_u8, 0_u8, 0_u8]
+    data = Bytes.new(32, 0_u8)
+    [0_u64, 0_u64, UInt64::MAX, UInt64::MAX].each_with_index do |value, index|
+      IO::ByteFormat::LittleEndian.encode(value, data[index * 8, 8])
+    end
+    streams = CrystalClick::BinaryBulkStreams.new(1, {
+      "root.elements.nested.data" => CrystalClick::BinaryBulkStream.new(data, [0_u64, data.size.to_u64]),
+      "root.elements.nulls"       => CrystalClick::BinaryBulkStream.new(nulls, [0_u64, nulls.size.to_u64]),
+      "root.sizes"                => CrystalClick::BinaryBulkStream.new(sizes, [0_u64, sizes.size.to_u64]),
+    })
+    owner_charge = {0_u64, 0_u64}
+    mark = CrystalClick::CompactArrayNullableUInt64Mark.materialize_typed(
+      type,
+      streams,
+      [3_u64],
+      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+      ->(elements : UInt64, present : UInt64) { owner_charge = {elements, present}; nil },
+      ->(_bytes : UInt64) { nil },
+    )
+
+    owner_charge.should eq({4_u64, 3_u64})
+    view = mark.view(0, 3)
+    actual = [] of Array(UInt64?)
+    view.each { |row| actual << row.to_a }
+    actual.should eq([
+      [] of UInt64?,
+      [nil, 0_u64, UInt64::MAX],
+      [UInt64::MAX],
+    ])
+    view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
   end
 
   it "keeps MRK3 Array(Nullable(UInt64)) scans on the recursive reader" do
