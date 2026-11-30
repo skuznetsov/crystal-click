@@ -74,6 +74,15 @@ private def w124_root_literal : {Bytes, Bytes}
   {output.to_slice, w124_root_marks(grid)}
 end
 
+private def w124_root_change_decompressed_size(data : Bytes, frame_offset : Int64, size : UInt32) : Bytes
+  changed = data.dup
+  size_offset = frame_offset.to_i + CrystalClick::CompressedBlock::CHECKSUM_SIZE + 5
+  4.times do |index|
+    changed[size_offset + index] = ((size >> (index * 8)) & 0xff_u32).to_u8
+  end
+  changed
+end
+
 describe "W124 independent compressed mark transport" do
   it "does not mistake a valid plain grid for compressed marks from row-count bytes" do
     data = w124_root_frame(Bytes[0x41_u8])
@@ -367,6 +376,123 @@ describe "W124 independent compressed mark transport" do
       budget.record_count.should eq(1)
     end
   end
+
+  it "charges each admitted frame once when revalidating unchanged geometry" do
+    data, _ = w124_root_literal
+    limits = CrystalClick::CompressedStreamLimits.new
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      limits,
+      CrystalClick::CompressedStreamBudget.new(limits),
+    )
+    budget = CrystalClick::CompressedStreamBudget.new(limits)
+    budget.enable_synchronization!
+
+    frame_index.validate_data_geometry!(data, limits, budget)
+
+    frame_index.frames.size.should eq(3)
+    budget.record_count.should eq(3)
+  end
+
+  it "refunds unvisited frame credits after early geometry corruption" do
+    data, _ = w124_root_literal
+    limits = CrystalClick::CompressedStreamLimits.new(max_records: 16)
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      CrystalClick::CompressedStreamLimits.new,
+      CrystalClick::CompressedStreamBudget.read_default,
+    )
+    changed = w124_root_change_decompressed_size(data, frame_index.frames[1].compressed_offset, 4_u32)
+    budget = CrystalClick::CompressedStreamBudget.new(limits)
+    budget.enable_synchronization!
+
+    error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(changed, limits, budget)
+    end
+
+    error.message.should eq("compressed data frame geometry changed since Compact mark-grid admission")
+    budget.record_count.should eq(2)
+  end
+
+  it "preserves incremental prefix and error precedence when a whole geometry pass will not fit" do
+    data, _ = w124_root_literal
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      CrystalClick::CompressedStreamLimits.new,
+      CrystalClick::CompressedStreamBudget.read_default,
+    )
+    changed = w124_root_change_decompressed_size(data, frame_index.frames[1].compressed_offset, 4_u32)
+
+    two_record_limits = CrystalClick::CompressedStreamLimits.new(max_records: 2)
+    two_record_budget = CrystalClick::CompressedStreamBudget.new(two_record_limits)
+    geometry_error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(changed, two_record_limits, two_record_budget)
+    end
+    geometry_error.message.should eq("compressed data frame geometry changed since Compact mark-grid admission")
+    two_record_budget.record_count.should eq(2)
+
+    one_record_limits = CrystalClick::CompressedStreamLimits.new(max_records: 1)
+    one_record_budget = CrystalClick::CompressedStreamBudget.new(one_record_limits)
+    budget_error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(changed, one_record_limits, one_record_budget)
+    end
+    budget_error.message.should eq("compressed stream header-record limit exceeded")
+    one_record_budget.record_count.should eq(1)
+  end
+
+  {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+    it "keeps concurrent geometry pass charges within one synchronized record limit" do
+      data, _ = w124_root_literal
+      worker_count = 8
+      capacity = 23 # Seven complete three-frame passes and a two-record prefix.
+      limits = CrystalClick::CompressedStreamLimits.new(max_records: capacity)
+      frame_index = CrystalClick::CompressedFrameIndex.new(
+        data,
+        CrystalClick::CompressedStreamLimits.new,
+        CrystalClick::CompressedStreamBudget.read_default,
+      )
+      budget = CrystalClick::CompressedStreamBudget.new(limits)
+      budget.enable_synchronization!
+      successes = Atomic(Int32).new(0)
+      limit_failures = Atomic(Int32).new(0)
+      unexpected_failures = Atomic(Int32).new(0)
+      ready_workers = Atomic(Int32).new(0)
+      start_workers = Atomic(Int32).new(0)
+
+      threads = Array(Thread).new(worker_count) do
+        Thread.new do
+          ready_workers.add(1)
+          # Plain Thread workers have no execution context to yield or sleep on.
+          while start_workers.get == 0
+            ready_workers.get
+          end
+          begin
+            frame_index.validate_data_geometry!(data, limits, budget)
+            successes.add(1)
+          rescue ex : CrystalClick::CorruptPartError
+            if ex.message == "compressed stream header-record limit exceeded"
+              limit_failures.add(1)
+            else
+              unexpected_failures.add(1)
+            end
+          rescue
+            unexpected_failures.add(1)
+          end
+        end
+      end
+
+      while ready_workers.get < worker_count
+        start_workers.get
+      end
+      start_workers.add(1)
+      threads.each(&.join)
+
+      successes.get.should eq(7)
+      limit_failures.get.should eq(1)
+      unexpected_failures.get.should eq(0)
+      budget.record_count.should eq(capacity.to_i64)
+    end
+  {% end %}
 
   it "reads stock ZSTD and admitted Delta/ZSTD bytes without changing their frame methods" do
     {"wide_u64_zstd_cmrk2", "wide_u64_delta_zstd"}.each do |profile|

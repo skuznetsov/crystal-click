@@ -96,8 +96,11 @@ module CrystalClick
 
       offset = 0_i64
       logical_offset = 0_i64
-      @frames.each do |frame|
-        budget.reserve_records(1_i64)
+      # The admitted index fixes this pass's record count. Charge the bounded
+      # pass once when it fits, while preserving per-header checks and charges
+      # if corruption stops validation early.
+      budget.each_charged_record(@frames.size.to_i32) do |frame_index|
+        frame = @frames[frame_index]
         if offset > @data_size - CompressedBlock::FRAME_HEADER_SIZE
           raise CorruptPartError.new("compressed frame header is truncated")
         end

@@ -21,6 +21,12 @@
   marks to isolated workers. The caller sees the serial order and coordinates.
   Each worker waits for the callback to release its borrowed batch before
   reusing buffers. Compact workers share one transport budget per part.
+- A Compact frame-geometry pass reserves its known header-record charge
+  once when capacity permits. Header validation runs outside the budget
+  mutex, and an interrupted pass returns only its unvisited credits.
+  Dense grids still repeat full header validation. Refresh the
+  [contention and worker measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#batching-compact-frame-record-charges)
+  after changing budget reservations, geometry, or worker ownership.
 - The native-backed comparison pins `main` at `09d3d95` and ClickHouse at
   `26.10.1.1201`. The Compact pilot exposed cumulative file-byte and single-mark
   materialization limits before timing. The admitted workload has 16 marks of

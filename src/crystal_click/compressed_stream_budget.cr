@@ -106,6 +106,37 @@ module CrystalClick
       nil
     end
 
+    # Charges a bounded pass one record at a time before yielding each record.
+    # When the full known pass fits, reserve its credits under one lock and run
+    # the checks outside the lock. If a check exits early, return the unused
+    # suffix so only attempted records remain charged. When the full pass does
+    # not fit, retain incremental charging to preserve the existing prefix and
+    # limit-error order.
+    # :nodoc:
+    def each_charged_record(count : Int32, & : Int32 -> Nil) : Nil
+      count_i64 = count.to_i64
+      ensure_nonnegative(count_i64)
+
+      if try_reserve_records(count_i64)
+        consumed = 0_i32
+        begin
+          count.times do |record_index|
+            consumed += 1
+            yield record_index
+          end
+        ensure
+          unused = count - consumed
+          refund_records(unused.to_i64) if unused > 0
+        end
+      else
+        count.times do |record_index|
+          reserve_records(1_i64)
+          yield record_index
+        end
+      end
+      nil
+    end
+
     def reserve_decoded_bytes(count : Int64) : Nil
       ensure_nonnegative(count)
       with_budget_lock do
@@ -169,6 +200,23 @@ module CrystalClick
 
     private def ensure_nonnegative(count : Int64) : Nil
       raise ArgumentError.new("negative compressed stream budget charge") if count < 0
+    end
+
+    private def try_reserve_records(count : Int64) : Bool
+      with_budget_lock do
+        remaining = @limits.max_records - @record_count
+        if remaining >= count
+          @record_count += count
+          true
+        else
+          false
+        end
+      end
+    end
+
+    private def refund_records(count : Int64) : Nil
+      with_budget_lock { @record_count -= count }
+      nil
     end
 
     private def validate_initial_charges! : Nil

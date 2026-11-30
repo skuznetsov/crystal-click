@@ -3768,6 +3768,69 @@ hit the default header-record budget during the baseline scan. The
 sparse retained-mapping regression covers mutations to an unselected
 frame with the original modification time restored.
 
+#### Batching Compact frame record charges
+
+Compact workers sharing a transport budget previously locked it for
+every checked frame header. A geometry pass whose known record count
+fits now reserves those credits once and validates headers outside the
+mutex. If validation exits early, it refunds the unvisited suffix.
+Near the limit, incremental charging preserves the prefix and error
+order of a single pass. Outstanding reservations count toward the same
+shared cap. Each header check and selected frame checksum still runs.
+
+A differential against `1e8a3fc` checked 414 combinations of source
+mutations, record limits, and synchronized or ordinary budgets. It matched
+the exception class and message and all four final counters. The transport
+spec also covers concurrent passes competing for the same record cap.
+
+The Release geometry probe shared the 512-frame index from the 256-mark
+part above. Four isolated OS threads performed 512 passes in total and
+charged 262,144 records in every sample. Across 41 interleaved samples per
+arm, p50/p95 fell from 28.892/34.993 to 1.317/2.093 ms. One isolated thread
+with a serial budget measured 4.921/6.417 before and 4.398/5.597 ms after.
+The timer includes worker release and completion. It covers header
+validation and budget accounting, with no payload decode or callback.
+
+At 256 marks, the public one-worker `UInt64` and nullable-array scan
+with ordered RowBinary measured 16.482/17.408 ms before and
+15.852/16.735 ms after in a Crystal-only interleave. The paired median
+changes were −549 and −549 µs across the two seeds. Each arm had 150
+samples. Boehm allocation was about 4.45 MB per scan on both builds.
+Four-mark results showed no repeatable gain. The part bytes and the
+complete output matched throughout.
+
+A separate interleave reran the public scan and the native SQL query
+against the same parts. Times below include Crystal reader admission or
+ClickHouse server SQL execution through RowBinary output, with checksums
+enabled. Each cell uses 96 samples. The four-thread ClickHouse diagnostic
+reported three readers with positive `read_rows` on the 256-mark part and
+four on the other parts. Tail latencies were wide in this replay, and the
+paired median scan change at 256 marks reversed direction between seeds.
+Use the separate geometry probe to isolate budget contention.
+
+| Marks | Crystal 1 before p50/p95 (ms) | Crystal 1 batched p50/p95 (ms) | ClickHouse 1 p50/p95 (ms) | ClickHouse max_threads=4 p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 3.231/7.649 | 3.342/6.608 | 6.286/15.892 | 6.495/19.638 |
+| 32 | 4.547/9.245 | 4.480/7.855 | 6.788/18.604 | 6.332/26.639 |
+| 128 | 8.713/20.388 | 9.128/20.506 | 6.847/16.727 | 6.693/23.409 |
+| 256 | 18.744/36.820 | 17.784/36.707 | 8.306/18.451 | 7.247/21.006 |
+
+The nullable-array pair remains a serial public selection. On a separate
+65,536-row native MRK4 part with 32 marks, a scratch adapter opened one
+reader per worker and passed batches back to one ordered caller. It
+observed four distinct OS thread IDs with `CRYSTAL_WORKERS=1`.
+`CompactPartTable#scan_typed` and RowBinary measured 6.817/7.019 ms, and
+the four-worker adapter measured 4.164/4.500 ms, or 5.667/6.191 ms with
+setup. ClickHouse 26.11.1.2919 measured 10.108/12.386 ms with one reader
+and 7.369/15.572 ms with four readers including SQL execution. All 42
+samples per arm matched the complete 2,510,848-byte RowBinary output.
+On an 8,192-row four-mark part, duplicate worker setup raised total p50
+from 1.547 to 1.754 ms. Both Crystal arms used Boehm, with a collection
+before each scan. A later interleave on the 32-mark adapter showed no
+median win from batching the budget alone. Further scaling depends on
+the shared reader plan and mapping, worker-local storage, and a cap on
+concurrently live decoded batches.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
