@@ -463,6 +463,7 @@ module CrystalClick
     def read_ordinary_uint64_mark(
       mark_index : Int,
       scan_image : CompactUInt64ScanImage? = nil,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : Bytes
       slot_index, expected_stream_name = ordinary_uint64_read_target
       @context.read_uint64_mark(
@@ -471,6 +472,7 @@ module CrystalClick
         mark_index,
         expected_stream_name,
         scan_image,
+        retained_mapping,
       )
     end
 
@@ -589,6 +591,7 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       legacy_owner_charge : Proc(UInt64, UInt64, Nil),
       typed_output_preflight : Proc(UInt64, Nil),
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : CompactArrayNullableUInt64Mark
       unless array_nullable_uint64_mark_direct?
         raise UnsupportedFormatError.new("Compact direct reader requires an ordinary MRK4 Array(Nullable(UInt64)) mark")
@@ -601,6 +604,7 @@ module CrystalClick
         1,
         codec_budget,
         workspace_observer,
+        retained_mapping: retained_mapping,
         authenticated_event_selection: CompactAuthenticatedSingleMarkEventSelection::ArrayNullableUInt64,
       )
       unless rows.size == 1 && rows[0] == @mark_row_counts[mark_index]
@@ -741,6 +745,7 @@ module CrystalClick
                    @column_name,
                    first_mark,
                    lane_count,
+                   retained_mapping: retained_mapping,
                  )
                else
                  @context.read_window(@column_name, first_mark, mark_count)

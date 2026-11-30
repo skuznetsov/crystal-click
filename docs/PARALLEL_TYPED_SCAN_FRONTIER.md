@@ -3226,6 +3226,67 @@ These timings cover this serial Crystal scan on one Compact part. Refresh
 the comparison when mark geometry, lane ownership, worker counts, or the
 timing boundaries change.
 
+#### Shared mapping for the Compact nullable-array pair
+
+The ordinary serial MRK4 selection of one `UInt64` and one
+`Array(Nullable(UInt64))` shares its admitted physical frame index and
+one read-only `data.bin` mapping per scan. The first selected mark acquires
+the mapping, and the scan closes it on exit. Each read validates the
+mapped file's identity, size, modification time, and current frame
+geometry, then checks the checksums of the frames it touches. The
+decoded UInt64 values and retained nullable rows own their buffers.
+
+On the four-mark spec part in either column order, physical admissions
+fell from two to one, data mappings during the scan from eight to one,
+and fresh frame index builds from four to zero. The reader validates
+geometry eight times. An empty mark selection opens zero data mappings.
+The focused Release spec passed 12 examples, and the adjacent suite
+passed 64. The sparse scan rejects a changed checksum in a selected
+frame, a changed header in an unselected frame, and a same-size,
+same-mtime replacement before the affected callback. The focused
+spec also covers callback failure cleanup and the MRK3 recursive
+reader. An independent Release audit matched the baseline's values,
+batch coordinates, and transport charges per emitted mark for full,
+sparse, and windowed scans. A retained flat row survived source removal
+and three Boehm collections.
+
+The comparison uses the same 8,192-row native part, four 2,048-row
+marks, and ClickHouse 26.12.1.1029 build and digests as the flat-view
+run above. Both Crystal builds use the flat accessor and reuse a
+buffered RowBinary destination. Crystal 1.22.3 Release runs with Boehm
+8.2.12 on the M2 Max. Each trial opens a fresh Crystal table. The scan
+timer includes RowBinary serialization. ClickHouse server time includes
+the SQL pipeline and buffered RowBinary output. Both timers exclude
+transfer and output verification.
+
+Each seed, 2711 and 9217, interleaves 20 warmups and 200 timed trials per
+reader in randomized order. The table pools 400 timed samples per reader
+using nearest-rank quantiles. All 1,760 outputs matched the 313,856-byte
+RowBinary oracle. `CHECK TABLE` passed and all 11 part file hashes agreed
+in both locations before and after each seed. Diagnostic queries
+confirmed one selected part, four marks, and one or four threads actually
+reading rows with `checksum_on_read=1`.
+
+| Reader | Scan p50 (ms) | Scan p95 (ms) | Median Boehm allocation (MiB) |
+| --- | ---: | ---: | ---: |
+| Crystal `f3386e5`, one worker | 0.875 | 1.339 | 0.559 |
+| Crystal shared mapping, one worker | 0.757 | 1.148 | 0.555 |
+| ClickHouse 26.12.1.1029, one reader | 0.914 | 1.273 | |
+| ClickHouse 26.12.1.1029, four readers | 0.784 | 1.140 | |
+
+Crystal scan p50/p95 fell by 13.5%/14.3%. The p50 reductions were
+15.3% and 13.1%, and the p95 reductions were 16.1% and 14.1% across
+the two seeds. Median scan allocation fell from 585,888 to 582,208
+bytes. Boehm's collection counter rose by 122 and 107 across 400 timed
+scans. Admission p50 fell from 0.540 to 0.406 ms. Including admission,
+pooled p50/p95 fell from 1.620/1.968 ms to 1.323/1.642 ms.
+
+Crystal scan p50/p95 were 0.83×/0.90× the one-reader ClickHouse
+times and 0.97×/1.01× the four-reader times. The timings cover the
+serial Crystal pair on one Compact part. Refresh them after a change
+to the mark geometry, frame validation, mapping lifetime, or timing
+boundaries.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

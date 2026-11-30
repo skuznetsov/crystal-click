@@ -5,10 +5,73 @@ require "./support/compact_part_writer_w265_fixture"
 class CrystalClick::CompressedFrameIndex
   class_property array_nullable_uint64_w285_reindex_probe_enabled = false
   class_property array_nullable_uint64_w285_reindex_probe_calls = 0
+  class_property array_nullable_uint64_pair_reindex_probe_enabled = false
+  class_property array_nullable_uint64_pair_reindex_probe_calls = 0
+  class_property array_nullable_uint64_pair_geometry_probe_enabled = false
+  class_property array_nullable_uint64_pair_geometry_calls = 0
 
   def initialize(data : Bytes, limits : CrystalClick::CompressedStreamLimits, budget : CrystalClick::CompressedStreamBudget)
     if CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_enabled
       CompressedFrameIndex.array_nullable_uint64_w285_reindex_probe_calls += 1
+    end
+    if CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_enabled
+      CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_calls += 1
+    end
+    previous_def
+  end
+
+  def validate_data_geometry!(data : Bytes, limits : CrystalClick::CompressedStreamLimits, budget : CrystalClick::CompressedStreamBudget) : Nil
+    if CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled
+      CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls += 1
+    end
+    previous_def
+  end
+end
+
+module CrystalClick
+  class CompactPartPhysicalContext
+    class_property array_nullable_uint64_pair_probe_enabled = false
+    class_property array_nullable_uint64_pair_context_opens = 0
+
+    def self.open(
+      part_path : String,
+      budget : CompressedStreamBudget = CompressedStreamBudget.read_default,
+    ) : CompactPartPhysicalContext
+      if CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled
+        CompactPartPhysicalContext.array_nullable_uint64_pair_context_opens += 1
+      end
+      previous_def
+    end
+  end
+end
+
+module CrystalClick::MMapDataSource
+  class_property array_nullable_uint64_pair_probe_enabled = false
+  class_property array_nullable_uint64_pair_transient_maps = 0
+
+  def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes -> Nil) : Nil
+    if MMapDataSource.array_nullable_uint64_pair_probe_enabled && File.basename(path) == "data.bin"
+      MMapDataSource.array_nullable_uint64_pair_transient_maps += 1
+    end
+    previous_def(path, expected_size, max_size) { |bytes| yield bytes }
+  end
+end
+
+class CrystalClick::CompactRetainedDataMapping
+  class_property array_nullable_uint64_pair_probe_enabled = false
+  class_property array_nullable_uint64_pair_mapping_opens = 0
+  class_property array_nullable_uint64_pair_mapping_closes = 0
+
+  def initialize(data_path : String, data_size : Int64, budget : CrystalClick::CompressedStreamBudget)
+    if CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled
+      CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens += 1
+    end
+    previous_def
+  end
+
+  def close : Nil
+    if CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled
+      CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes += 1
     end
     previous_def
   end
@@ -166,6 +229,128 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     end
   end
 
+  it "revalidates a retained pair mapping before the next sparse callback" do
+    [
+      {"checksum", "checksum mismatch"},
+      {"geometry", "compressed data frame geometry changed"},
+      {"identity", "Compact data source changed"},
+    ].each do |mutation, expected_message|
+      root = File.tempname("crystal-click-array-nullable-uint64-pair-#{mutation}-")
+      part_path = File.join(root, "all_1_1_0")
+      begin
+        Dir.mkdir(root)
+        CompactPartWriterW265Fixture.write(part_path)
+        data_path = File.join(part_path, "data.bin")
+        stable_mtime = Time.unix(1_700_000_000)
+        File.utime(stable_mtime, stable_mtime, data_path)
+        original_data = File.read(data_path).to_slice.dup
+        admitted_info = File.info(data_path)
+        physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+        selected_marks = [0, physical.granule_count - 1]
+        selected_intervals = [] of Tuple(Int64, Int64)
+        selected_marks.each do |mark|
+          ["u", "arr"].each do |column|
+            physical.read_window(column, mark, 1).granules.each do |granule|
+              granule.shards.each do |shard|
+                if shard.logical_end > shard.logical_start
+                  selected_intervals << {shard.logical_start, shard.logical_end}
+                end
+              end
+            end
+          end
+        end
+
+        late_mark = selected_marks.last
+        late_window = physical.read_window("arr", late_mark, 1)
+        late_shard = late_window.granules.first.shards.find do |shard|
+          shard.logical_end > shard.logical_start
+        end || raise "last Array(Nullable(UInt64)) mark has no nonempty lane"
+        late_bounds = physical.frame_index.touched_frame_bounds(late_shard.logical_start, late_shard.logical_end)
+        if mutation == "checksum"
+          late_frame = physical.frame_index.frames[late_bounds[1] - 1]
+        end
+
+        unselected_mark = 1
+        unselected_intervals = [] of Tuple(Int64, Int64)
+        ["u", "arr"].each do |column|
+          physical.read_window(column, unselected_mark, 1).granules.each do |granule|
+            granule.shards.each do |shard|
+              if shard.logical_end > shard.logical_start
+                unselected_intervals << {shard.logical_start, shard.logical_end}
+              end
+            end
+          end
+        end
+        if mutation == "geometry"
+          unselected_frame = physical.frame_index.frames.find do |frame|
+            unselected_intervals.any? do |start, finish|
+              frame.logical_start < finish && frame.logical_end > start
+            end && selected_intervals.none? do |start, finish|
+              frame.logical_start < finish && frame.logical_end > start
+            end
+          end || raise "fixture has no unselected mark frame outside the sparse selection"
+        end
+
+        table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["u", "arr"])
+        callbacks = 0
+        error = expect_raises(CrystalClick::CorruptPartError, expected_message) do
+          table.scan_typed_candidate_marks([[0, physical.granule_count - 1]]) do |batch|
+            if callbacks == 0
+              batch.source_row_offset.should eq(0_u64)
+              case mutation
+              when "checksum"
+                mutated = original_data.dup
+                checksum_offset = late_frame.not_nil!.compressed_offset.to_i
+                mutated[checksum_offset] = mutated[checksum_offset] ^ 0x01_u8
+                File.open(data_path, "r+") do |file|
+                  file.seek(checksum_offset)
+                  file.write_byte(mutated[checksum_offset])
+                end
+                File.utime(stable_mtime, stable_mtime, data_path)
+                changed_info = File.info(data_path)
+                changed_info.same_file?(admitted_info).should be_true
+                changed_info.size.should eq(admitted_info.size)
+                changed_info.modification_time.should eq(admitted_info.modification_time)
+              when "geometry"
+                mutated = original_data.dup
+                geometry_offset = unselected_frame.not_nil!.compressed_offset.to_i +
+                                  CrystalClick::CompressedBlock::CHECKSUM_SIZE + 5
+                decoded_size = IO::ByteFormat::LittleEndian.decode(UInt32, mutated[geometry_offset, 4])
+                IO::ByteFormat::LittleEndian.encode(decoded_size + 1_u32, mutated[geometry_offset, 4])
+                File.open(data_path, "r+") do |file|
+                  file.seek(geometry_offset)
+                  file.write(mutated[geometry_offset, 4])
+                end
+                File.utime(stable_mtime, stable_mtime, data_path)
+                changed_info = File.info(data_path)
+                changed_info.same_file?(admitted_info).should be_true
+                changed_info.size.should eq(admitted_info.size)
+                changed_info.modification_time.should eq(admitted_info.modification_time)
+              when "identity"
+                replacement_path = File.join(root, "replacement.data")
+                File.write(replacement_path, original_data)
+                File.utime(stable_mtime, stable_mtime, replacement_path)
+                File.rename(replacement_path, data_path)
+                File.utime(stable_mtime, stable_mtime, data_path)
+                changed_info = File.info(data_path)
+                changed_info.same_file?(admitted_info).should be_false
+                changed_info.size.should eq(admitted_info.size)
+                changed_info.modification_time.should eq(admitted_info.modification_time)
+              else
+                raise "unknown retained-mapping mutation: #{mutation}"
+              end
+            end
+            callbacks += 1
+          end
+        end
+        error.message.not_nil!.should contain(expected_message)
+        callbacks.should eq(1)
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
   it "keeps ordinary MRK4 scans off the recursive BinaryValue reader" do
     root = File.tempname("crystal-click-array-nullable-uint64-direct-")
     part_path = File.join(root, "all_1_1_0")
@@ -201,6 +386,98 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
         [1_u64],
       ])
     ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "probes per-column physical work for the ordinary UInt64 and nullable-array pair" do
+    root = File.tempname("crystal-click-array-nullable-uint64-pair-probe-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      CompactPartWriterW265Fixture.write(part_path)
+
+      [["u", "arr"], ["arr", "u"]].each do |columns|
+        CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_context_opens = 0
+        CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps = 0
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens = 0
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes = 0
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_calls = 0
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls = 0
+
+        CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = true
+        CrystalClick::MMapDataSource.array_nullable_uint64_pair_probe_enabled = true
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = true
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_enabled = true
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled = true
+        actual_uint64 = [] of UInt64
+        actual_arrays = [] of Array(UInt64?)
+        begin
+          table = CrystalClick::CompactPartTable.open_selected_typed([part_path], columns)
+          CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps = 0
+          CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_calls = 0
+          CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls = 0
+          table.scan_typed(batch_rows: 1) do |batch|
+            actual_uint64.concat(batch.values_for("u").to_a)
+            batch.array_nullable_uint64_view_for("arr").each do |row|
+              actual_arrays << row.to_a
+            end
+          end
+        ensure
+          CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = false
+          CrystalClick::MMapDataSource.array_nullable_uint64_pair_probe_enabled = false
+          CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = false
+          CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_enabled = false
+          CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled = false
+        end
+
+        actual_uint64.should eq(CompactPartWriterW264Fixture.values_for("u").map(&.as_uint64))
+        actual_arrays.should eq([
+          [] of UInt64?,
+          [nil] of UInt64?,
+          [0_u64, nil, 5_u64],
+          [] of UInt64?,
+          [50_u64] of UInt64?,
+          [nil, 0_u64],
+          [42_u64, 42_u64, 42_u64],
+          [1_u64],
+        ])
+        CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_context_opens.should eq(1)
+        CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps.should eq(0)
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens.should eq(1)
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes.should eq(1)
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_calls.should eq(0)
+        CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls.should eq(8)
+      end
+
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["u", "arr"])
+      CrystalClick::MMapDataSource.array_nullable_uint64_pair_probe_enabled = true
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = true
+      CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps = 0
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens = 0
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes = 0
+      callback_count = 0
+      table.scan_typed_candidate_marks([[] of Int32]) { |_batch| callback_count += 1 }
+      callback_count.should eq(0)
+      CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps.should eq(0)
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens.should eq(0)
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes.should eq(0)
+
+      callback_error = expect_raises(ArgumentError, /pair callback failure/) do
+        table.scan_typed(batch_rows: 1) do |_batch|
+          raise ArgumentError.new("pair callback failure")
+        end
+      end
+      callback_error.message.should eq("pair callback failure")
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens.should eq(1)
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_closes.should eq(1)
+      CrystalClick::MMapDataSource.array_nullable_uint64_pair_transient_maps.should eq(0)
+    ensure
+      CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = false
+      CrystalClick::MMapDataSource.array_nullable_uint64_pair_probe_enabled = false
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = false
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_reindex_probe_enabled = false
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled = false
       FileUtils.rm_rf(root)
     end
   end
@@ -324,20 +601,31 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     begin
       Dir.mkdir(root)
       CompactPartWriterW265Fixture.write(part_path, mark_format: CrystalClick::CompactMarkFormat::Mrk3)
-      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["arr"])
+      CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_context_opens = 0
+      CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = true
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens = 0
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = true
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["arr", "u"])
 
       actual = [] of Array(UInt64?)
+      actual_uint64 = [] of UInt64
       CrystalClick::CompactBinaryBulkColumnReader.array_nullable_uint64_w281_binary_value_probe_calls = 0
       CrystalClick::CompactBinaryBulkColumnReader.array_nullable_uint64_w281_binary_value_probe_enabled = true
       begin
         table.scan_typed(batch_rows: 1) do |batch|
           actual << batch.array_nullable_uint64s_for("arr")[0].to_a
+          actual_uint64.concat(batch.values_for("u").to_a)
         end
       ensure
         CrystalClick::CompactBinaryBulkColumnReader.array_nullable_uint64_w281_binary_value_probe_enabled = false
+        CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = false
+        CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = false
       end
 
+      CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_context_opens.should eq(2)
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens.should eq(0)
       CrystalClick::CompactBinaryBulkColumnReader.array_nullable_uint64_w281_binary_value_probe_calls.should be > 0
+      actual_uint64.should eq(CompactPartWriterW264Fixture.values_for("u").map(&.as_uint64))
       actual.should eq([
         [] of UInt64?,
         [nil] of UInt64?,
@@ -349,6 +637,8 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
         [1_u64],
       ])
     ensure
+      CrystalClick::CompactPartPhysicalContext.array_nullable_uint64_pair_probe_enabled = false
+      CrystalClick::CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled = false
       FileUtils.rm_rf(root)
     end
   end

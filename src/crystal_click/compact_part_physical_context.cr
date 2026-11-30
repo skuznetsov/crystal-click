@@ -672,6 +672,7 @@ module CrystalClick
       column_name : String,
       mark_index : Int,
       coalesce_adjacent_lane_count : Int32 = 4,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : CompactPartPhysicalWindow
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
@@ -685,6 +686,7 @@ module CrystalClick
         1,
         @budget,
         @mark_index.frame_index,
+        retained_mapping,
         coalesce_adjacent_event_lane_count: coalesce_adjacent_lane_count,
       )
     end
@@ -1238,6 +1240,7 @@ module CrystalClick
       mark_index : Int,
       expected_stream_name : String?,
       scan_image : CompactUInt64ScanImage? = nil,
+      retained_mapping : CompactRetainedDataMapping? = nil,
     ) : Bytes
       budget = scan_image.try(&.transport_budget) || @budget
       start, finish, expected_bytes = validated_uint64_mark_range(
@@ -1265,11 +1268,17 @@ module CrystalClick
         return bytes
       end
       ranges = [{start, finish}]
+      if retained_mapping && !@mode.mrk4?
+        raise UnsupportedFormatError.new("retained Compact pair mapping requires MRK4 marks")
+      end
       authenticated = CompressedMarkReader.read_ranges(
         @data_input.data_path,
         @data_input.data_size,
         ranges,
         budget,
+        expected_frame_index: retained_mapping ? @mark_index.frame_index : nil,
+        reuse_expected_frame_index: !retained_mapping.nil?,
+        retained_mapping: retained_mapping,
       )
       unless authenticated.size == 1 && authenticated[0].size.to_u64 == expected_bytes
         raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")

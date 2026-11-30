@@ -37,6 +37,7 @@ module CrystalClick
     @transport_budget : CompressedStreamBudget
     @low_cardinality_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @direct_uint64_scan_context : CompactPartPhysicalContext?
+    @array_nullable_uint64_pair_scan_context : CompactPartPhysicalContext?
 
     def self.open_selected_typed(parts : Array(String), columns : Array(String)) : CompactPartTable
       new(parts, columns)
@@ -108,6 +109,7 @@ module CrystalClick
       @transport_budget = budget
       @low_cardinality_scan_admission_charges = nil
       @direct_uint64_scan_context = nil
+      @array_nullable_uint64_pair_scan_context = nil
       projection_admission_session = if projection_name
                                        CompactProjectionAggregateReaderAdmissionSession.new(@part_path, budget)
                                      end
@@ -134,6 +136,10 @@ module CrystalClick
                                          {% else %}
                                            false
                                          {% end %}
+      pair_reader_context = nil.as(CompactPartPhysicalContext?)
+      ordinary_array_nullable_uint64_pair_selection = projection_name.nil? && @columns.size == 2 &&
+                                                      @columns.count { |column| physical_types[column]? == "UInt64" } == 1 &&
+                                                      @columns.count { |column| physical_types[column]? == "Array(Nullable(UInt64))" } == 1
       if shared_scan_context
         unless direct_plain_uint64_selection &&
                shared_scan_context.data_path == File.join(@part_path, "data.bin") &&
@@ -143,6 +149,13 @@ module CrystalClick
         @direct_uint64_scan_context = shared_scan_context
       elsif direct_plain_uint64_selection || low_cardinality_uint64_selection
         @direct_uint64_scan_context = CompactPartPhysicalContext.open(@part_path, budget)
+      elsif ordinary_array_nullable_uint64_pair_selection
+        context = CompactPartPhysicalContext.open(@part_path, budget)
+        if context.mode.mrk4?
+          @array_nullable_uint64_pair_scan_context = context
+        else
+          pair_reader_context = context
+        end
       end
 
       @readers = Array(SelectedReader).new(@columns.size)
@@ -290,9 +303,10 @@ module CrystalClick
             column,
             type,
             transport_budget: budget,
-            context: @direct_uint64_scan_context,
+            context: @direct_uint64_scan_context || @array_nullable_uint64_pair_scan_context || pair_reader_context,
           )
         end
+        pair_reader_context = nil
         if projection_name && projection_aggregate_descriptor.nil? && type.name == "UInt64"
           if session = projection_admission_session
             if compact_reader = reader.as?(CompactBinaryBulkColumnReader)
@@ -924,6 +938,7 @@ module CrystalClick
                                    else
                                      low_cardinality_string_scan_cache_candidate(advanced_json_plan)
                                    end
+      pair_retained_mapping = nil.as(CompactRetainedDataMapping?)
       loop_error = nil.as(Exception?)
       @mark_row_counts.each_with_index do |mark_rows, mark_index|
         if mark_rows > UInt64::MAX - part_row_offset
@@ -959,6 +974,16 @@ module CrystalClick
           end
         end
 
+        if !retained_mapping_provider && !scan_image && !low_cardinality_plan
+          if context = @array_nullable_uint64_pair_scan_context
+            pair_retained_mapping ||= CompactRetainedDataMapping.new(
+              context.data_path,
+              context.data_size,
+              @transport_budget,
+            )
+          end
+        end
+
         values_by_column, json_carriers, path_values, retained_charge = materialize_mark(
           mark_index,
           mark_rows,
@@ -970,6 +995,7 @@ module CrystalClick
           low_cardinality_plan,
           low_cardinality_transport_budget,
           retained_mapping_provider,
+          pair_retained_mapping,
         )
         cursor = row_start
         while cursor < row_end
@@ -1016,6 +1042,16 @@ module CrystalClick
       loop_error = ex
       raise ex
     ensure
+      if mapping = pair_retained_mapping
+        begin
+          mapping.close
+        rescue cleanup_error : Error
+          if original = loop_error
+            raise MMapCleanupError.new(original, cleanup_error)
+          end
+          raise cleanup_error
+        end
+      end
       if cache = low_cardinality_scan_cache
         if image = cache.scan_image
           CompactUInt64ScanImage.close_preserving_error!(image, loop_error)
@@ -1154,6 +1190,7 @@ module CrystalClick
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
+      pair_retained_mapping : CompactRetainedDataMapping? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1395,7 +1432,12 @@ module CrystalClick
           if reusable_direct_workspace
             workspace = scan_workspace || raise(CorruptPartError.new("Compact UInt64 scan lost its local workspace"))
             lane = workspace.values_for(rows, reusable_slot, reusable_direct_count)
-            reader.read_ordinary_uint64_mark_into(mark_index, lane.to_unsafe_bytes, workspace.transport_workspace, active_scan_image)
+            reader.read_ordinary_uint64_mark_into(
+              mark_index,
+              lane.to_unsafe_bytes,
+              workspace.transport_workspace,
+              active_scan_image,
+            )
             values_by_column << lane
             reusable_slot += 1
             next
@@ -1410,7 +1452,7 @@ module CrystalClick
           bytes = if plan = advanced_json_plan
                     plan.uint64_mark_bytes(entry[0], mark_index)
                   else
-                    reader.read_ordinary_uint64_mark(mark_index, active_scan_image)
+                    reader.read_ordinary_uint64_mark(mark_index, active_scan_image, pair_retained_mapping)
                   end
           unless bytes.size.to_u64 == direct_bytes
             raise CorruptPartError.new("Compact direct UInt64 reader returned an invalid mark width")
@@ -1493,6 +1535,7 @@ module CrystalClick
             workspace_observer,
             legacy_owner_charge,
             typed_output_preflight,
+            pair_retained_mapping,
           )
         else
           decoded_marks = reader.read_marks(mark_index, 1, workspace_observer)
