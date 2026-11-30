@@ -5,6 +5,21 @@ module CrystalClick
   # Column slices alias per-mark arrays and are valid only until the callback
   # returns; callers that need to retain values must copy them.
   struct WidePartTableBatch
+    private struct CompactNullablePairValues
+      getter key_column_index : Int32
+      getter key_values : Slice(UInt64)
+      getter nullable_column_index : Int32
+      getter nullable_view : CompactArrayNullableUInt64View
+
+      def initialize(
+        @key_column_index : Int32,
+        @key_values : Slice(UInt64),
+        @nullable_column_index : Int32,
+        @nullable_view : CompactArrayNullableUInt64View,
+      )
+      end
+    end
+
     getter part_index : Int32
     getter part_name : String
     getter part_path : String
@@ -18,7 +33,7 @@ module CrystalClick
 
     @column_names : Array(String)
     @column_types : Array(String)
-    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64))
+    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64)) | CompactNullablePairValues
     @batch_sidecar : WidePartTableBatchSidecar? = nil
     @direct_value_window : {Int32, Int32}? = nil
     @compact_array_nullable_uint64_views : Hash(String, CompactArrayNullableUInt64View)? = nil
@@ -207,21 +222,22 @@ module CrystalClick
       @source_row_offset : UInt64,
       @column_names : Array(String),
       @column_types : Array(String),
-      @column_values : Array(Slice(UInt64)),
+      column_values : Array(Slice(UInt64)),
       row_count : UInt64,
       direct_value_window : {Int32, Int32},
     )
       @direct_value_window = direct_value_window
-      raise CorruptPartError.new("UInt64 window column roster differs") unless @column_types.size == @column_values.size
+      raise CorruptPartError.new("UInt64 window column roster differs") unless @column_types.size == column_values.size
       raise CorruptPartError.new("UInt64 window declaration differs") unless @column_types.all? { |type_name| type_name == "UInt64" }
       offset, length = direct_value_window
-      @column_values.each do |values|
+      column_values.each do |values|
         if offset < 0 || length < 0 || offset > values.size || length > values.size - offset
           raise CorruptPartError.new("UInt64 callback window is outside its selected mark")
         end
       end
       raise CorruptPartError.new("UInt64 callback row count differs from its window") unless row_count == length.to_u64
       @row_count = row_count
+      @column_values = column_values
       @batch_sidecar = nil
     end
 
@@ -259,12 +275,99 @@ module CrystalClick
       )
     end
 
+    # :nodoc:
+    # Internal exact-carrier constructor for the Compact MRK4 nullable pair.
+    # The key slice is borrowed; the view owns its nullable mark. Neither needs
+    # a sidecar.
+    def self.compact_nullable_uint64_pair(
+      part_index : Int32,
+      part_name : String,
+      part_path : String,
+      mark_index : Int32,
+      mark_row_offset : UInt64,
+      part_row_offset : UInt64,
+      source_row_offset : UInt64,
+      column_names : Array(String),
+      column_types : Array(String),
+      key_column_index : Int32,
+      key_values : Slice(UInt64),
+      nullable_column_index : Int32,
+      nullable_view : CompactArrayNullableUInt64View,
+      row_count : UInt64,
+    ) : WidePartTableBatch
+      unless column_names.size == column_types.size && column_names.size == 2 &&
+             key_column_index >= 0 && key_column_index < column_types.size &&
+             nullable_column_index >= 0 && nullable_column_index < column_types.size &&
+             key_column_index != nullable_column_index
+        raise CorruptPartError.new("Compact nullable-pair batch column roster differs")
+      end
+      unless column_types[key_column_index] == "UInt64" &&
+             column_types[nullable_column_index] == "Array(Nullable(UInt64))"
+        raise CorruptPartError.new("Compact nullable-pair batch declarations differ")
+      end
+      if row_count > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact nullable-pair batch row count is out of range")
+      end
+      expected_rows = row_count.to_i32
+      unless key_values.size == expected_rows && nullable_view.size == expected_rows
+        raise CorruptPartError.new("Compact nullable-pair batch row count mismatch")
+      end
+
+      new(
+        part_index,
+        part_name,
+        part_path,
+        mark_index,
+        mark_row_offset,
+        part_row_offset,
+        source_row_offset,
+        column_names,
+        column_types,
+        key_column_index,
+        key_values,
+        nullable_column_index,
+        nullable_view,
+        row_count,
+      )
+    end
+
+    private def initialize(
+      @part_index : Int32,
+      @part_name : String,
+      @part_path : String,
+      @mark_index : Int32,
+      @mark_row_offset : UInt64,
+      @part_row_offset : UInt64,
+      @source_row_offset : UInt64,
+      @column_names : Array(String),
+      @column_types : Array(String),
+      key_column_index : Int32,
+      key_values : Slice(UInt64),
+      nullable_column_index : Int32,
+      nullable_view : CompactArrayNullableUInt64View,
+      row_count : UInt64,
+    )
+      @row_count = row_count
+      @batch_sidecar = nil
+      @direct_value_window = nil
+      @compact_array_nullable_uint64_views = nil
+      @column_values = CompactNullablePairValues.new(
+        key_column_index,
+        key_values,
+        nullable_column_index,
+        nullable_view,
+      )
+    end
+
     private def batch_sidecar : WidePartTableBatchSidecar
       @batch_sidecar ||= WidePartTableBatchSidecar.new
     end
 
     private def numeric_values_for(column : String, index : Int) : WidePartNumericSlice
-      @batch_sidecar.try(&.typed_numeric_values[column]?) || column_value_slice(index)
+      if values = @batch_sidecar.try(&.typed_numeric_values[column]?)
+        return values
+      end
+      column_value_slice(index)
     end
 
     private def column_value_slice(index : Int) : WidePartNumericSlice
@@ -273,6 +376,12 @@ module CrystalClick
                 stored_values[index]
               when Array(Slice(UInt64))
                 stored_values[index].as(WidePartNumericSlice)
+              when CompactNullablePairValues
+                if stored_values.key_column_index == index
+                  stored_values.key_values.as(WidePartNumericSlice)
+                else
+                  raise CorruptPartError.new("Compact nullable-pair batch has no numeric carrier for this column")
+                end
               else
                 raise CorruptPartError.new("batch column values use an unsupported carrier")
               end
@@ -296,6 +405,22 @@ module CrystalClick
       raise BoundsError.new("part index must be nonnegative") if part_index < 0
       @part_index = part_index
       @source_row_offset = source_row_offset
+      nil
+    end
+
+    private def compact_array_nullable_uint64_view_for(
+      column : String,
+      index : Int,
+    ) : CompactArrayNullableUInt64View?
+      if views = @compact_array_nullable_uint64_views
+        if view = views[column]?
+          return view
+        end
+      end
+      case values = @column_values
+      when CompactNullablePairValues
+        return values.nullable_view if values.nullable_column_index == index
+      end
       nil
     end
 
@@ -1321,7 +1446,7 @@ module CrystalClick
       end
       {% if T == UInt64 %}
         if @column_types[index] == "Array(Nullable(UInt64))"
-          if view = @compact_array_nullable_uint64_views.try(&.[column]?)
+          if view = compact_array_nullable_uint64_view_for(column, index)
             return view.legacy_rows_slice.as(Slice(Array(T?)))
           end
         end
@@ -1628,7 +1753,7 @@ module CrystalClick
     def array_nullable_uint64s_for(column : String) : Slice(Array(UInt64?))
       index = column_index(column)
       raise UnsupportedFormatError.new("Array(Nullable(UInt64)) accessor requires an exact Array(Nullable(UInt64)) column") unless @column_types[index] == "Array(Nullable(UInt64))"
-      if view = @compact_array_nullable_uint64_views.try(&.[column]?)
+      if view = compact_array_nullable_uint64_view_for(column, index)
         return view.legacy_rows_slice
       end
       batch_sidecar.array_nullable_uint64_values[column]? || raise(UnsupportedFormatError.new("Array(Nullable(UInt64)) column was not materialized in this batch"))
@@ -1639,7 +1764,7 @@ module CrystalClick
     def array_nullable_uint64_view_for(column : String) : CompactArrayNullableUInt64View
       index = column_index(column)
       raise UnsupportedFormatError.new("Array(Nullable(UInt64)) view requires an exact Array(Nullable(UInt64)) column") unless @column_types[index] == "Array(Nullable(UInt64))"
-      @compact_array_nullable_uint64_views.try(&.[column]?) ||
+      compact_array_nullable_uint64_view_for(column, index) ||
         raise(UnsupportedFormatError.new("Array(Nullable(UInt64)) flat view was not materialized by the direct Compact lane"))
     end
 

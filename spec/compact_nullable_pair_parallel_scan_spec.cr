@@ -3,6 +3,12 @@ require "./support/compact_part_writer_w264_fixture"
 require "./support/compact_part_writer_w265_fixture"
 
 {% if flag?(:unix) && !flag?(:without_mt) && (!flag?(:preview_mt) || flag?(:execution_context)) %}
+  struct CrystalClick::WidePartTableBatch
+    def nullable_pair_sidecar_present? : Bool
+      !@batch_sidecar.nil?
+    end
+  end
+
   class CrystalClick::CompressedFrameIndex
     @@nullable_pair_geometry_passes = Atomic(Int32).new(0)
 
@@ -216,6 +222,52 @@ require "./support/compact_part_writer_w265_fixture"
   end
 
   describe "Compact MRK4 UInt64 and nullable-array parallel scans" do
+    it "emits exact pair batches without a sidecar in either column order" do
+      with_nullable_pair_parts(2) do |parts|
+        observations_by_order = [] of Array({UInt64, Array(UInt64?)})
+        retained_view = nil.as(CrystalClick::CompactArrayNullableUInt64View?)
+        retained_legacy_rows = nil.as(Slice(Array(UInt64?))?)
+
+        [["u", "arr"], ["arr", "u"]].each do |columns|
+          table = CrystalClick::TypedPartTable.open_selected_typed(parts, columns)
+          observations = [] of {UInt64, Array(UInt64?)}
+          callbacks = 0_u64
+          scan_nullable_pair(table, batch_rows: 1) do |batch|
+            batch.nullable_pair_sidecar_present?.should be_false
+            batch.column_names.should eq(columns)
+            batch.row_count.should eq(1_u64)
+
+            source_row = callbacks
+            part_index, part_row = source_row.divmod(CompactPartWriterW264Fixture::ROW_COUNT)
+            batch.part_index.should eq(part_index.to_i32)
+            batch.source_row_offset.should eq(source_row)
+            batch.part_row_offset.should eq(part_row)
+            batch.mark_index.should eq((part_row // 2).to_i32)
+            batch.mark_row_offset.should eq(part_row % 2)
+
+            view = batch.array_nullable_uint64_view_for("arr")
+            legacy_rows = batch.array_nullable_uint64s_for("arr")
+            generic_rows = batch.array_nullable_numeric_values("arr", UInt64)
+            legacy_rows.to_unsafe.address.should eq(generic_rows.to_unsafe.address)
+            nested = view[0].to_a
+            legacy_rows[0].should eq(nested)
+            observations << {batch.values_for("u", UInt64)[0], nested}
+            retained_view = view if source_row == 1_u64
+            retained_legacy_rows = legacy_rows if source_row == 1_u64
+            batch.nullable_pair_sidecar_present?.should be_false
+            callbacks += 1_u64
+          end
+
+          callbacks.should eq(CompactPartWriterW264Fixture::ROW_COUNT.to_u64 * parts.size)
+          observations_by_order << observations
+        end
+
+        observations_by_order[0].should eq(observations_by_order[1])
+        retained_view.not_nil![0].to_a.should eq([nil] of UInt64?)
+        retained_legacy_rows.not_nil![0].should eq([nil] of UInt64?)
+      end
+    end
+
     it "dispatches four workers for the m4 scale four-mark part" do
       root = File.tempname("crystal-click-compact-nullable-pair-m4-")
       Dir.mkdir(root)

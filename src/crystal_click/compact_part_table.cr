@@ -24,6 +24,7 @@ module CrystalClick
 
     @columns : Array(String)
     @column_types : Array({String, String})
+    @batch_column_types : Array(String)?
     @column_sources : Array({String, String, String})
     @readers : Array(SelectedReader)
     @direct_uint64_readers : Array(Bool)
@@ -38,6 +39,7 @@ module CrystalClick
     @low_cardinality_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @direct_uint64_scan_context : CompactPartPhysicalContext?
     @array_nullable_uint64_pair_scan_context : CompactPartPhysicalContext?
+    @nullable_pair_reader_indexes : {Int32, Int32}?
 
     def self.open_selected_typed(parts : Array(String), columns : Array(String)) : CompactPartTable
       new(parts, columns)
@@ -364,6 +366,10 @@ module CrystalClick
       if shared_transport_budget.nil? && parallel_low_cardinality_string_scan_candidate?
         @low_cardinality_scan_admission_charges = @transport_budget.charge_snapshot
       end
+      @nullable_pair_reader_indexes = compute_nullable_pair_reader_indexes
+      @batch_column_types = if @nullable_pair_reader_indexes
+                              Array(String).new(@column_types.size) { |index| @column_types[index][1] }
+                            end
     end
 
     # :nodoc:
@@ -1684,8 +1690,28 @@ module CrystalClick
       path_values : Array(Slice(UInt32)),
       & : WidePartTableBatch -> Nil
     ) : Nil
+      if indexes = nullable_pair_reader_indexes
+        if json_carriers.empty? && path_values.empty?
+          key_values = values_by_column[indexes[0]].as?(Slice(UInt64))
+          nullable_values = values_by_column[indexes[1]].as?(CompactArrayNullableUInt64Mark)
+          if key_values && nullable_values
+            emit_compact_nullable_pair_batch(
+              mark_index,
+              mark_start,
+              row_offset,
+              rows,
+              indexes[0],
+              key_values,
+              indexes[1],
+              nullable_values,
+            ) { |batch| yield batch }
+            return nil
+          end
+        end
+      end
+
       row_end = row_offset + rows
-      type_names = @column_types.map(&.[1])
+      type_names = @batch_column_types || @column_types.map(&.[1])
       batch = WidePartTableBatch.new(
         0_i32,
         @emit_part_name,
@@ -1761,6 +1787,41 @@ module CrystalClick
           end
         end
       end
+      yield batch
+      nil
+    end
+
+    private def emit_compact_nullable_pair_batch(
+      mark_index : Int32,
+      mark_start : UInt64,
+      row_offset : UInt64,
+      rows : UInt64,
+      key_column_index : Int32,
+      key_values : Slice(UInt64),
+      nullable_column_index : Int32,
+      nullable_values : CompactArrayNullableUInt64Mark,
+      & : WidePartTableBatch -> Nil
+    ) : Nil
+      if row_offset > key_values.size.to_u64 || rows > key_values.size.to_u64 - row_offset
+        raise CorruptPartError.new("Compact nullable-pair key window is outside its selected mark")
+      end
+      batch_rows = rows.to_i
+      batch = WidePartTableBatch.compact_nullable_uint64_pair(
+        0_i32,
+        @emit_part_name,
+        @emit_part_path,
+        mark_index,
+        row_offset,
+        mark_start + row_offset,
+        mark_start + row_offset,
+        @columns,
+        @batch_column_types || raise(CorruptPartError.new("Compact nullable-pair batch lost its type roster")),
+        key_column_index,
+        key_values[row_offset.to_i, batch_rows],
+        nullable_column_index,
+        nullable_values.view(row_offset.to_i, batch_rows),
+        rows,
+      )
       yield batch
       nil
     end

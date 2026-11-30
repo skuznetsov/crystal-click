@@ -105,6 +105,7 @@ module CrystalClick
     # conservative; overflow saturates so the dispatcher chooses serial work.
     def parallel_nullable_pair_shared_retained_bytes : UInt64
       return UInt64::MAX unless nullable_pair_reader_indexes
+      batch_column_types = @batch_column_types || return UInt64::MAX
       total = instance_sizeof(CompactPartTable).to_u64
       @readers.each do |entry|
         total = nullable_pair_bound_add(total, entry[3].retained_workspace_bytes)
@@ -115,6 +116,7 @@ module CrystalClick
       total = nullable_pair_bound_add(total, instance_sizeof(CompressedStreamBudget).to_u64)
       total = nullable_pair_bound_add(total, array_storage_bytes(@columns.size, instance_sizeof(String).to_u64))
       @columns.each { |name| total = nullable_pair_bound_add(total, nullable_pair_string_bytes(name)) }
+      total = nullable_pair_bound_add(total, array_storage_bytes(batch_column_types.size, instance_sizeof(String).to_u64))
       total = nullable_pair_bound_add(total, array_storage_bytes(@column_types.size, sizeof(Tuple(String, String)).to_u64))
       @column_types.each do |column, type|
         total = nullable_pair_bound_add(total, nullable_pair_string_bytes(column))
@@ -242,7 +244,7 @@ module CrystalClick
 
     # :nodoc:
     # One public batch is assembled on the caller thread at a time; nullable
-    # view backing is included separately from the eager batch sidecar bound.
+    # view backing is included separately from the conservative legacy sidecar bound.
     def parallel_nullable_pair_callback_batch_workspace_bytes : UInt64
       bytes = parallel_batch_workspace_upper_bound
       bytes = nullable_pair_bound_add(bytes, instance_sizeof(Hash(String, CompactArrayNullableUInt64View)).to_u64)
@@ -458,21 +460,18 @@ module CrystalClick
         raise CorruptPartError.new("Compact nullable-pair retained mark payload differs from its selected rows")
       end
 
-      values_by_column = Array(CompactBinaryMarkCarrier).new(@readers.size, [] of BinaryValue)
-      values_by_column[indexes[0]] = mark.key_values
-      values_by_column[indexes[1]] = mark.nullable_values
-      json_carriers = [] of CompactJsonColumnMark
       cursor = 0_u64
       while cursor < mark.row_count
         slice_rows = (mark.row_count - cursor) < batch_rows.to_u64 ? (mark.row_count - cursor) : batch_rows.to_u64
-        emit_batch(
+        emit_compact_nullable_pair_batch(
           mark.mark_index,
           mark.mark_start,
           cursor,
           slice_rows,
-          values_by_column,
-          json_carriers,
-          EMPTY_JSON_UINT32_PATH_VALUES,
+          indexes[0],
+          mark.key_values,
+          indexes[1],
+          mark.nullable_values,
         ) { |batch| yield batch }
         cursor += slice_rows
       end
@@ -480,6 +479,10 @@ module CrystalClick
     end
 
     private def nullable_pair_reader_indexes : {Int32, Int32}?
+      @nullable_pair_reader_indexes
+    end
+
+    private def compute_nullable_pair_reader_indexes : {Int32, Int32}?
       return nil unless @part_count == 1 && @columns.size == 2 && @readers.size == 2
       return nil unless @emit_part_path == @part_path && @direct_uint64_readers.size == 2
       return nil unless @column_reader_slots.size == 2

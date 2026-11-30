@@ -4046,6 +4046,78 @@ examples also passed with a 32 MiB stack for the non-Release test binary.
 The runner typechecked with `-Dwithout_mt`. The timed tracked source SHA-256
 is `c24777bbc533d01c71a01d67467c694ceb5d553c0f9666955002f9056405f37d`.
 
+#### Direct Compact nullable-array callback batches
+
+The ordinary Compact MRK4 selection of one `UInt64` and one
+`Array(Nullable(UInt64))` carries both typed views directly in
+`WidePartTableBatch`. Reader admission binds their column indexes and
+type names once. The serial reader and the grouped workers deliver the
+same callback row windows. The key slice borrows the decoder's storage
+for the duration of the callback. A copied nullable view retains its
+decoded mark, and the two legacy accessors still share that mark's
+lazily materialized nested rows.
+
+In `e194dde`, each callback for this pair initialized 59 hash objects in
+the generic batch sidecar, including the map that received the key slice.
+The emitter also installed the nullable view in its own map. The exact
+pair now delivers both columns without allocating those maps.
+Every touched frame still passes checksum validation. The grouped reader
+checks the source stamp before mark decoding and again before callback
+delivery. Parallel admission keeps its conservative callback allowance.
+
+The replay uses baseline `e194dde` and candidate tracked-source SHA-256
+`221059ac893dfdf6eed6b3bada8ba57895f679d6eff62ea52ed36a8b728b557d`.
+Both runners use the same source, Crystal 1.22.3 Release with
+`-Dpreview_mt -Dexecution_context`, and Boehm on an Apple M2 Max.
+The caller scheduler uses `CRYSTAL_WORKERS=1`. Each configuration runs
+ten pairs of processes in randomized order, with 20 warmups and 30
+measured samples per process. Both arms call `GC.collect` before each
+trial, outside the timed intervals. Each response matches the same
+313,856-byte RowBinary oracle byte for byte. The parts reproduce the four-mark and
+256-mark `data.bin` hashes used for the grouped handoff comparison.
+
+Crystal scans use `batch_rows=4096`. Each mark yields one callback, so
+the parts compare four large batches with 256 small batches over the
+same 8,192 rows. Scan time includes ordered RowBinary output into a
+reused memory buffer. Reader admission is timed separately and the
+combined percentiles use the sum within each sample.
+
+The ClickHouse 26.11.1.2919 binary has SHA-256
+`f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514`.
+The reference uses the server-reported elapsed time for ordered SQL and
+RowBinary output. Its warmups and 300 timed
+requests per configuration use a 4 MiB HTTP buffer with
+`wait_end_of_query=1`, explicit `checksum_on_read=1`, and disabled query,
+condition, uncompressed, and deserialization-prefix caches. Query and
+thread logging are disabled during timing. Separate diagnostics verify
+one and four ClickHouse threads with positive read counts on both parts.
+Process sampling confirms four distinct Crystal worker threads on the
+256-mark part in both builds. Both parts passed `CHECK TABLE` before
+and after measurement, with identical hashes for all 11 files per part.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Direct batch scan p50/p95 (ms) | Direct batch open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.709 / 1.030 | 0.677 / 0.992 | 1.222 / 1.658 | 1.129 / 1.473 |
+| 4 | 4 | 0.544 / 0.856 | 0.514 / 0.691 | 1.051 / 1.322 | 0.981 / 1.494 |
+| 256 | 1 | 6.666 / 7.460 | 6.166 / 6.583 | 6.774 / 7.255 | 1.784 / 2.174 |
+| 256 | 4 | 4.338 / 5.559 | 3.358 / 4.854 | 4.003 / 5.770 | 2.523 / 3.610 |
+
+On the 256-mark part, median Boehm scan allocation fell from 4,456,176
+to 3,356,872 bytes at one worker and from 4,559,936 to 3,201,512 bytes
+at four workers. Four-worker p50/p95 fell 22.6%/12.7%. The candidate
+improved the four-worker scan median in all ten paired blocks. Four
+workers reduced the candidate p50 by a factor of 1.84 versus its serial
+scan. Its four-worker p50 was 1.33× the ClickHouse SQL time, or 1.59×
+including reader admission. The ClickHouse comparison covers its SQL
+pipeline. The C++ `readRows` harness has no profile for this column pair.
+
+The focused Release spec passed 11 examples, including ordered two-part
+and split-batch delivery, retained views, a valid prefix before a later
+checksum failure, source mutation, and worker cleanup. The neighboring
+typed and mapping suite passed 76 examples. A separate `-Dwithout_mt`
+replay checked a window starting inside a mark with reversed columns,
+borrowed key aliases, same-batch installer overlays, and retained views.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

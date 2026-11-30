@@ -24,6 +24,13 @@
   group after its last callback. Compact workers share one transport budget
   per part. Refresh the [grouped handoff checks and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#grouped-compact-nullable-array-handoffs)
   after changing group width, workspace limits, or callback ownership.
+- The same exact Compact pair delivers its key slice and retained nullable
+  view directly in the batch. On the 256-mark MRK4 part, four-worker scan
+  and RowBinary p50/p95 fell from 4.338/5.559 to 3.358/4.854 ms, with
+  29.8% fewer bytes allocated by Boehm. Refresh the
+  [direct-batch comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#direct-compact-nullable-array-callback-batches)
+  after changing batch carriers, mark geometry, callback ownership, or the
+  pinned fixture.
 - A Compact frame-geometry pass reserves its known header-record charge
   once when capacity permits. Header validation runs outside the budget
   mutex, and an interrupted pass returns only its unvisited credits.
