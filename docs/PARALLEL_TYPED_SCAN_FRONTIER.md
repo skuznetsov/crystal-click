@@ -4431,6 +4431,69 @@ and four workers. Including reader admission, these ratios were 2.65×
 and 2.26×. A storage-only comparison for this schema needs a matched
 `readRows` benchmark.
 
+#### Lower allocation in retained Compact range reads
+
+The serial MRK4 `UInt64` and `Array(Nullable(UInt64))` lanes pass a single
+logical interval to the retained mapping reader and receive its detached
+bytes directly. The reader shares admission and decode with the generic
+transport. It still checks the source identity and the live geometry of
+every frame for each access, charges the same transport limits, and checks
+each decoded frame's checksum.
+
+The shared single-interval decoder creates scratch only when a partial
+frame or `MULTIPLE` needs it. Complete LZ4 and ZSTD frames decode directly
+into the detached result. On the 256-mark native part, both intervals for
+each mark contain only complete LZ4 frames. The serial scan therefore
+skips 512 scratch workspace allocations on that part.
+
+The differential against `95a08f7` matched all 840 observations over MRK3
+and MRK4, including sparse marks, both column orders, and all four transport
+limits. It compared the delivered rows, the exact error, and the charged
+file bytes, records, decoded bytes, and result bytes. In 368 observations
+a cap was reached after at least one callback. The differential output
+SHA-256 is `62ec8e4ee820066c94fc6b1275634b38bd770fce7fee633cfa380b7fb5739461`.
+The focused transport spec passed 15 examples covering partial and empty
+intervals and error precedence. The broader execution-context suite passed
+94 examples with a 32 MiB main stack, including live header mutation between
+callbacks, nullable-pair scans, and shared mapping checks.
+
+The replay compares `95a08f7` and the candidate using the same native
+parts, Crystal 1.22.3 Release, and ClickHouse 26.11.1.2919 as above. Boehm
+remained enabled, with no explicit pretrial collection. Each arm, part,
+and worker count has 300 measured samples in 12 order-balanced blocks.
+Each invocation had 20 warmups. The machine also ran an unrelated Adamas
+workload during the campaign.
+
+Every timed scan produced the same 313,856-byte RowBinary output, with
+SHA-256 `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`.
+Both parts passed `CHECK TABLE` before and after replay, and the hashes
+of all 22 files stayed the same. The candidate rejected a deliberately
+damaged last LZ4 frame with a checksum error at both worker counts.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.827 / 0.957 | 0.839 / 0.962 | 1.344 / 1.678 | 0.814 / 0.963 |
+| 4 | 4 | 0.725 / 0.853 | 0.732 / 0.854 | 1.269 / 1.568 | 0.702 / 0.833 |
+| 256 | 1 | 3.254 / 3.526 | 3.264 / 3.628 | 4.044 / 4.402 | 1.591 / 1.965 |
+| 256 | 4 | 1.802 / 2.498 | 1.812 / 2.140 | 2.361 / 2.719 | 1.060 / 1.202 |
+
+On 256 marks, median allocation fell 8.5% at one worker, from 1,064,352
+to 974,256 bytes per scan. Boehm ran twice in 22 baseline scans and 55
+candidate scans. The candidate median was 0.3% higher, with lower medians
+in 5 of 12 blocks. Its p95 was 2.9% higher. At four workers, median
+allocation moved from 1,004,576 to 1,006,336 bytes. The four-worker pooled
+p95 fell, with lower p95 in 5 of 12 blocks. The replay establishes an
+allocation reduction for the serial path. A repeatable latency improvement
+remains unverified.
+
+On 256 marks, the candidate's p50/p95 was 2.05×/1.85× the ClickHouse SQL
+time at one worker and 1.71×/1.78× at four. Four workers gave 1.80× the
+serial Crystal scan throughput at p50. Both paths include ordered
+RowBinary output. The ClickHouse timer includes its SQL pipeline, and a
+storage-only `readRows` comparison for this schema remains open. The
+production diff SHA-256 is
+`4dc53e581c6ffce42143baca1a68f1d4339ecdbf12c244c3b56caec6d3300346`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

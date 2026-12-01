@@ -797,32 +797,44 @@ module CrystalClick
       budget.reserve_records(descriptor_charge)
       budget.reserve_records(2_i64)
 
-      range = [{ranges[0], ranges[5]}]
-      payloads = if image = scan_image
-                   unless image.transport_budget.same?(budget)
-                     raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
-                   end
-                   CompressedMarkReader.read_ranges_indexed(
-                     image.data,
-                     image.frame_index,
-                     range,
-                     budget,
-                     workspace: decode_workspace,
-                   )
-                 else
-                   CompressedMarkReader.read_ranges(
-                     @data_input.data_path,
-                     @data_input.data_size,
-                     range,
-                     budget,
-                     expected_frame_index: @mark_index.frame_index,
-                     reuse_expected_frame_index: true,
-                     retained_mapping: retained_mapping,
-                   )
-                 end
-      unless payloads.size == 1
-        raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
-      end
+      payload = if mapping = retained_mapping
+                  CompressedMarkReader.read_retained_range(
+                    @data_input.data_path,
+                    @data_input.data_size,
+                    ranges[0],
+                    ranges[5],
+                    budget,
+                    @mark_index.frame_index,
+                    mapping,
+                  )
+                else
+                  range = [{ranges[0], ranges[5]}]
+                  payloads = if image = scan_image
+                               unless image.transport_budget.same?(budget)
+                                 raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
+                               end
+                               CompressedMarkReader.read_ranges_indexed(
+                                 image.data,
+                                 image.frame_index,
+                                 range,
+                                 budget,
+                                 workspace: decode_workspace,
+                               )
+                             else
+                               CompressedMarkReader.read_ranges(
+                                 @data_input.data_path,
+                                 @data_input.data_size,
+                                 range,
+                                 budget,
+                                 expected_frame_index: @mark_index.frame_index,
+                                 reuse_expected_frame_index: true,
+                               )
+                             end
+                  unless payloads.size == 1
+                    raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
+                  end
+                  payloads[0]
+                end
 
       # Preserve the generic window's post-read row-offset validation even
       # though the specialized lane owner does not need a granule descriptor.
@@ -833,7 +845,7 @@ module CrystalClick
         column_name,
         mark_index.to_i32,
         row_count,
-        payloads[0],
+        payload,
         ranges[0] - combined_start,
         ranges[1] - ranges[0],
         ranges[2] - combined_start,
@@ -1464,18 +1476,31 @@ module CrystalClick
         end
         return bytes
       end
-      ranges = [{start, finish}]
-      if retained_mapping && !@mode.mrk4?
-        raise UnsupportedFormatError.new("retained Compact pair mapping requires MRK4 marks")
+      if mapping = retained_mapping
+        unless @mode.mrk4?
+          raise UnsupportedFormatError.new("retained Compact pair mapping requires MRK4 marks")
+        end
+        bytes = CompressedMarkReader.read_retained_range(
+          @data_input.data_path,
+          @data_input.data_size,
+          start,
+          finish,
+          budget,
+          @mark_index.frame_index,
+          mapping,
+        )
+        unless bytes.size.to_u64 == expected_bytes
+          raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")
+        end
+        return bytes
       end
+
+      ranges = [{start, finish}]
       authenticated = CompressedMarkReader.read_ranges(
         @data_input.data_path,
         @data_input.data_size,
         ranges,
         budget,
-        expected_frame_index: retained_mapping ? @mark_index.frame_index : nil,
-        reuse_expected_frame_index: !retained_mapping.nil?,
-        retained_mapping: retained_mapping,
       )
       unless authenticated.size == 1 && authenticated[0].size.to_u64 == expected_bytes
         raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")

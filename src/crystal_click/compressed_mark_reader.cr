@@ -254,14 +254,7 @@ module CrystalClick
       reuse_expected_frame_index : Bool = false,
       retained_mapping : CompactRetainedDataMapping? = nil,
     ) : Array(Bytes)
-      budget.ensure_direction(false)
-      validate_expected_size(expected_data_size, "data")
-      if expected_data_size == 0
-        raise CorruptPartError.new("empty compressed stream is unsupported without a mark grid")
-      end
-      if expected_data_size > budget.limits.max_file_bytes || expected_data_size > Int32::MAX
-        raise CorruptPartError.new("data file exceeds supported in-memory limit")
-      end
+      validate_range_file_request!(expected_data_size, budget)
       if ranges.size > Int32::MAX
         raise CorruptPartError.new("logical range count exceeds supported in-memory domain")
       end
@@ -303,6 +296,53 @@ module CrystalClick
         end
       end
       results.not_nil!
+    end
+
+    # :nodoc:
+    # Reads one scalar interval from a retained Compact mapping. Keep this
+    # path paired with read_ranges' admission, full live geometry check, and
+    # single-interval decode so callers can avoid singleton range/result
+    # arrays without weakening the per-read source or frame guards.
+    def self.read_retained_range(
+      data_path : String,
+      expected_data_size : Int64,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      expected_frame_index : CompressedFrameIndex,
+      retained_mapping : CompactRetainedDataMapping,
+    ) : Bytes
+      validate_range_file_request!(expected_data_size, budget)
+
+      # Match read_ranges' charge-before-range-validation order for one range.
+      budget.reserve_records(1_i64)
+      if start < 0 || finish < start
+        raise ArgumentError.new("logical range must be nonnegative and ordered")
+      end
+      result_size = finish - start
+      if result_size > Int32::MAX
+        raise CorruptPartError.new("logical range result exceeds supported in-memory domain")
+      end
+
+      data = retained_mapping.checked_data(data_path, expected_data_size)
+      budget.reserve_file_bytes(expected_data_size)
+      index = frame_index_for_read(data, budget, expected_frame_index, true)
+      if finish > index.logical_size
+        raise ArgumentError.new("logical range is outside the decompressed stream")
+      end
+      read_single_range_payload_from_index(data, index, start, finish, budget, nil)
+    end
+
+    private def self.validate_range_file_request!(expected_data_size : Int64, budget : CompressedStreamBudget) : Nil
+      budget.ensure_direction(false)
+      validate_expected_size(expected_data_size, "data")
+      if expected_data_size == 0
+        raise CorruptPartError.new("empty compressed stream is unsupported without a mark grid")
+      end
+      if expected_data_size > budget.limits.max_file_bytes || expected_data_size > Int32::MAX
+        raise CorruptPartError.new("data file exceeds supported in-memory limit")
+      end
+      nil
     end
 
     # Reads ordered logical intervals from an already admitted scan image.
@@ -357,20 +397,7 @@ module CrystalClick
       reuse_expected_frame_index : Bool,
       total_result_size : Int64,
     ) : Array(Bytes)
-      limits = budget.limits
-      index = if reuse_expected_frame_index
-                retained_index = expected_frame_index ||
-                                 raise(ArgumentError.new("frame-index reuse requires an admitted expected index"))
-                # This checks every current frame header and charges the same
-                # frame-record work as building a fresh index, while
-                # reusing its already admitted descriptors.
-                retained_index.validate_data_geometry!(data, limits, budget)
-                retained_index
-              else
-                fresh_index = CompressedFrameIndex.new(data, limits, budget)
-                expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
-                fresh_index
-              end
+      index = frame_index_for_read(data, budget, expected_frame_index, reuse_expected_frame_index)
       ranges.each do |range|
         if range[1] > index.logical_size
           raise ArgumentError.new("logical range is outside the decompressed stream")
@@ -378,6 +405,28 @@ module CrystalClick
       end
 
       read_ranges_payload_from_index(data, index, ranges, spans, budget, authenticated_frames, workspace, total_result_size)
+    end
+
+    private def self.frame_index_for_read(
+      data : Bytes,
+      budget : CompressedStreamBudget,
+      expected_frame_index : CompressedFrameIndex?,
+      reuse_expected_frame_index : Bool,
+    ) : CompressedFrameIndex
+      limits = budget.limits
+      if reuse_expected_frame_index
+        retained_index = expected_frame_index ||
+                         raise(ArgumentError.new("frame-index reuse requires an admitted expected index"))
+        # This checks every current frame header and charges the same
+        # frame-record work as building a fresh index, while reusing its
+        # already admitted descriptors.
+        retained_index.validate_data_geometry!(data, limits, budget)
+        retained_index
+      else
+        fresh_index = CompressedFrameIndex.new(data, limits, budget)
+        expected_frame_index.try &.validate_data_geometry_readonly!(data, limits)
+        fresh_index
+      end
     end
 
     private def self.read_ranges_payload_from_index(
@@ -393,12 +442,7 @@ module CrystalClick
       # A single interval has no overlap set to maintain during either pass.
       unless spans
         start, finish = ranges[0]
-        bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
-        reserve_indexed_decode_work!(data, index, bounds, total_result_size, budget)
-        output = Bytes.new(total_result_size.to_i)
-        decode_indexed_range_into(data, index, bounds, start, finish, output,
-          workspace || CompressedBlock::DecodeWorkspace.new, budget)
-        return [output]
+        return [read_single_range_payload_from_index(data, index, start, finish, budget, workspace)]
       end
 
       # All requested spans share one enclosing logical interval. Restricting
@@ -446,6 +490,31 @@ module CrystalClick
           end
         end
       end
+      output
+    end
+
+    private def self.read_single_range_payload_from_index(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      workspace : CompressedBlock::DecodeWorkspace?,
+    ) : Bytes
+      result_size = finish - start
+      bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
+      reserve_indexed_decode_work!(data, index, bounds, result_size, budget)
+      output = Bytes.new(result_size.to_i)
+      decode_indexed_range_into(
+        data,
+        index,
+        bounds,
+        start,
+        finish,
+        output,
+        workspace,
+        budget,
+      )
       output
     end
 
@@ -661,11 +730,12 @@ module CrystalClick
       start : Int64,
       finish : Int64,
       destination : Bytes,
-      workspace : CompressedBlock::DecodeWorkspace,
+      workspace : CompressedBlock::DecodeWorkspace?,
       budget : CompressedStreamBudget,
     ) : Nil
       # Both variants are charged in the shared preflight above; the detached
       # variant allocates its result only after that reservation returns.
+      frame_workspace = workspace
       frame_index = bounds[0]
       while frame_index < bounds[1]
         frame = index.frames[frame_index]
@@ -678,7 +748,11 @@ module CrystalClick
           frame_size = frame.decompressed_size.to_i
           decode_indexed_frame(data, frame, workspace, budget.limits, destination[destination_offset, frame_size])
         else
-          decoded = decode_indexed_frame(data, frame, workspace, budget.limits)
+          # Complete supported frames decode directly into the detached result
+          # and never need scratch. Create one workspace lazily for partial or
+          # MULTIPLE frames, after this frame's checksum has passed.
+          frame_workspace ||= CompressedBlock::DecodeWorkspace.new
+          decoded = decode_indexed_frame(data, frame, frame_workspace.not_nil!, budget.limits)
           copy_interval(decoded, frame, start, finish, destination, -start)
         end
         frame_index += 1
@@ -1038,7 +1112,7 @@ module CrystalClick
     private def self.decode_indexed_frame(
       data : Bytes,
       frame : CompressedFrameDescriptor,
-      workspace : CompressedBlock::DecodeWorkspace,
+      workspace : CompressedBlock::DecodeWorkspace?,
       limits : CompressedStreamLimits,
       destination : Bytes? = nil,
     ) : Bytes
@@ -1054,7 +1128,7 @@ module CrystalClick
                   CompressedBlock.decode_frame_into(
                     data,
                     frame.compressed_offset,
-                    workspace,
+                    workspace.not_nil!,
                     limits.max_frame_compressed_bytes,
                     limits.max_frame_decompressed_bytes,
                   )

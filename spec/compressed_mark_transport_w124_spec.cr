@@ -56,6 +56,125 @@ private def w124_oracle_read_budget(limits : CrystalClick::CompressedStreamLimit
   CrystalClick::CompressedStreamBudget.new(limits)
 end
 
+describe "CompressedMarkReader retained scalar range" do
+  it "matches one ranged interval's result and transport charges" do
+    first = w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8])
+    second = w124_oracle_frame(Bytes[5_u8, 6_u8, 7_u8, 8_u8])
+    data = Bytes.new(first.size + second.size)
+    first.copy_to(data[0, first.size])
+    second.copy_to(data[first.size, second.size])
+    limits = CrystalClick::CompressedStreamLimits.new
+    index = CrystalClick::CompressedFrameIndex.new(data, limits, w124_oracle_read_budget)
+
+    w124_oracle_files(data, Bytes.empty) do |data_path, _|
+      mapping = CrystalClick::CompactRetainedDataMapping.new(data_path, data.size.to_i64, w124_oracle_read_budget)
+      begin
+        ranged_budget = w124_oracle_read_budget
+        scalar_budget = w124_oracle_read_budget
+        ranged = CrystalClick::CompressedMarkReader.read_ranges(
+          data_path,
+          data.size.to_i64,
+          [{1_i64, 7_i64}],
+          ranged_budget,
+          expected_frame_index: index,
+          reuse_expected_frame_index: true,
+          retained_mapping: mapping,
+        )
+        scalar = CrystalClick::CompressedMarkReader.read_retained_range(
+          data_path,
+          data.size.to_i64,
+          1_i64,
+          7_i64,
+          scalar_budget,
+          index,
+          mapping,
+        )
+
+        scalar.should eq(ranged[0])
+        scalar.should eq(Bytes[2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8])
+        scalar_budget.file_byte_count.should eq(ranged_budget.file_byte_count)
+        scalar_budget.record_count.should eq(ranged_budget.record_count)
+        scalar_budget.decoded_byte_count.should eq(ranged_budget.decoded_byte_count)
+        scalar_budget.result_byte_count.should eq(ranged_budget.result_byte_count)
+
+        empty_ranged_budget = w124_oracle_read_budget
+        empty_scalar_budget = w124_oracle_read_budget
+        empty_ranged = CrystalClick::CompressedMarkReader.read_ranges(
+          data_path,
+          data.size.to_i64,
+          [{4_i64, 4_i64}],
+          empty_ranged_budget,
+          expected_frame_index: index,
+          reuse_expected_frame_index: true,
+          retained_mapping: mapping,
+        )
+        empty_scalar = CrystalClick::CompressedMarkReader.read_retained_range(
+          data_path,
+          data.size.to_i64,
+          4_i64,
+          4_i64,
+          empty_scalar_budget,
+          index,
+          mapping,
+        )
+        empty_scalar.should eq(empty_ranged[0])
+        empty_scalar.should be_empty
+        empty_scalar_budget.file_byte_count.should eq(empty_ranged_budget.file_byte_count)
+        empty_scalar_budget.record_count.should eq(empty_ranged_budget.record_count)
+        empty_scalar_budget.decoded_byte_count.should eq(empty_ranged_budget.decoded_byte_count)
+        empty_scalar_budget.result_byte_count.should eq(empty_ranged_budget.result_byte_count)
+      ensure
+        mapping.close
+      end
+    end
+  end
+
+  it "preserves the record-limit error before an out-of-stream range" do
+    frame = w124_oracle_frame(Bytes[0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8])
+    limits = CrystalClick::CompressedStreamLimits.new(max_records: 1)
+    index = CrystalClick::CompressedFrameIndex.new(frame, CrystalClick::CompressedStreamLimits.new, w124_oracle_read_budget)
+
+    w124_oracle_files(frame, Bytes.empty) do |data_path, _|
+      mapping = CrystalClick::CompactRetainedDataMapping.new(data_path, frame.size.to_i64, w124_oracle_read_budget(limits))
+      begin
+        ranged_budget = w124_oracle_read_budget(limits)
+        scalar_budget = w124_oracle_read_budget(limits)
+        ranged_error = expect_raises(CrystalClick::CorruptPartError) do
+          CrystalClick::CompressedMarkReader.read_ranges(
+            data_path,
+            frame.size.to_i64,
+            [{0_i64, 5_i64}],
+            ranged_budget,
+            expected_frame_index: index,
+            reuse_expected_frame_index: true,
+            retained_mapping: mapping,
+          )
+        end
+        scalar_error = expect_raises(CrystalClick::CorruptPartError) do
+          CrystalClick::CompressedMarkReader.read_retained_range(
+            data_path,
+            frame.size.to_i64,
+            0_i64,
+            5_i64,
+            scalar_budget,
+            index,
+            mapping,
+          )
+        end
+
+        scalar_error.message.should eq(ranged_error.message)
+        scalar_error.message.not_nil!.should contain("record limit")
+        scalar_budget.file_byte_count.should eq(ranged_budget.file_byte_count)
+        scalar_budget.record_count.should eq(ranged_budget.record_count)
+        scalar_budget.decoded_byte_count.should eq(ranged_budget.decoded_byte_count)
+        scalar_budget.result_byte_count.should eq(ranged_budget.result_byte_count)
+      ensure
+        mapping.close
+      end
+    end
+  end
+end
+
 describe "CompressedMarkReader caller-owned ranges" do
   it "reads the full enclosing interval when a later range is nested inside it" do
     first = Bytes[1_u8, 2_u8, 3_u8, 4_u8]
