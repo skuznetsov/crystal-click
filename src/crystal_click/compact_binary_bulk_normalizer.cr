@@ -158,25 +158,18 @@ module CrystalClick
       setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
       workspace_observer.call(checked_add(physical_workspace_bytes, setup_workspace_bytes))
 
-      type_context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
-      type_context.validate_type_tree(@type)
+      validate_authenticated_nullable_uint64_type_tree!(budget)
 
       unless observed_callback_roster.size == 3
         raise CorruptPartError.new("Compact selected callback roster differs from its recursive physical plan")
       end
 
-      operation_observer = ->(lane_data_bytes : UInt64, temporary_bytes : UInt64, building_output : Bool) {
-        observe_nullable_workspace(
-          workspace_observer,
-          physical_workspace_bytes,
-          setup_workspace_bytes,
-          lane_data_bytes,
-          temporary_bytes,
-          building_output,
-        )
-      }
-      operation_observer.call(0_u64, 0_u64, false)
-      operation_observer.call(0_u64, 0_u64, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+      )
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+      )
 
       # One exact mark has three callbacks and two coordinates per callback.
       # Preserve the generic normalizer's traversal charge before checking the
@@ -184,11 +177,15 @@ module CrystalClick
       grid_records = 3_u64 * 2_u64
       budget.preflight_children(grid_records)
       grid_records.times { budget.charge_node }
-      operation_observer.call(0_u64, 0_u64, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+      )
 
       # The recursive normalizer reserves one parent-row coordinate before
       # walking the complete physical callback roster.
-      operation_observer.call(0_u64, sizeof(UInt64).to_u64, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, sizeof(UInt64).to_u64, false,
+      )
 
       row_count, sizes, nulls, uint64_values, owner = case source
                                                       when CompactPartPhysicalWindow
@@ -212,12 +209,21 @@ module CrystalClick
                                                       else
                                                         raise CorruptPartError.new("Compact authenticated nullable-array source is unavailable")
                                                       end
-      operation_observer.call(0_u64, estimated_variant_mode_workspace_bytes(3), false)
+      observe_nullable_workspace(
+        workspace_observer,
+        physical_workspace_bytes,
+        setup_workspace_bytes,
+        0_u64,
+        estimated_variant_mode_workspace_bytes(3),
+        false,
+      )
 
       size_extent = multiply_checked(row_count, sizeof(UInt64).to_u64)
       authenticated_callback_extent!(sizes, size_extent)
       element_count = sum_u64_values(sizes, row_count, @limits.max_elements.to_u64)
-      operation_observer.call(size_extent, size_extent, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, size_extent, size_extent, false,
+      )
       budget.charge_wire_bytes(size_extent)
 
       null_extent = element_count
@@ -225,15 +231,21 @@ module CrystalClick
       null_count = count_authenticated_null_flags(nulls)
       present_count = element_count - null_count
       size_and_null_extent = checked_add(size_extent, null_extent)
-      operation_observer.call(size_and_null_extent, null_extent, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, size_and_null_extent, null_extent, false,
+      )
       budget.charge_wire_bytes(null_extent)
 
       data_extent = multiply_checked(element_count, sizeof(UInt64).to_u64)
       authenticated_callback_extent!(uint64_values, data_extent)
       total_lane_extent = checked_add(size_and_null_extent, data_extent)
-      operation_observer.call(total_lane_extent, data_extent, false)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, total_lane_extent, data_extent, false,
+      )
       budget.charge_wire_bytes(data_extent)
-      operation_observer.call(total_lane_extent, 0_u64, true)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, total_lane_extent, 0_u64, true,
+      )
 
       # The third tuple value is the exact physical row count. The selected
       # mark-grid check remains in the reader, after all normalizer semantics.
@@ -247,6 +259,20 @@ module CrystalClick
         element_count: element_count,
         present_count: present_count,
       }
+    end
+
+    # The admitted exact Array(Nullable(UInt64)) descriptor has the same
+    # three-node, two-edge visit order as BinaryCodecContext#validate_type_tree.
+    private def validate_authenticated_nullable_uint64_type_tree!(budget : BinaryCodecBudget) : Nil
+      unless same_limits?(@limits, budget.limits)
+        raise ArgumentError.new("binary codec context and shared budget limits differ")
+      end
+
+      budget.visit_node(1)
+      budget.preflight_children(1_u64)
+      budget.visit_node(2)
+      budget.preflight_children(1_u64)
+      budget.visit_node(3)
     end
 
     private def observe_nullable_workspace(

@@ -179,8 +179,11 @@ module CrystalClick
         raise ArgumentError.new("authenticated nullable-array lanes must be read-only")
       end
 
-      traversal = BinaryCodecContext.new(budget.limits, nil, false, budget, false, false)
-      traversal.validate_type_tree(type)
+      budget.visit_node(1)
+      budget.preflight_children(1_u64)
+      budget.visit_node(2)
+      budget.preflight_children(1_u64)
+      budget.visit_node(3)
 
       metadata_records = checked_add(checked_multiply(ROLES.size.to_u64, 2_u64), 1_u64)
       unless budget.try_charge_traversal(metadata_records, metadata_records)
@@ -210,7 +213,7 @@ module CrystalClick
       end
 
       prepare_materialization_tail(
-        traversal,
+        budget,
         owner,
         row_count,
         element_count,
@@ -218,12 +221,11 @@ module CrystalClick
         outer_sizes,
         null_bytes,
         data_bytes,
-        budget,
       )
     end
 
     private def self.prepare_materialization_tail(
-      traversal : BinaryCodecContext,
+      traversal_budget : BinaryCodecBudget,
       owner : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner,
       row_count : UInt64,
       element_count : UInt64,
@@ -231,7 +233,6 @@ module CrystalClick
       outer_sizes : Bytes,
       null_bytes : Bytes,
       data_bytes : Bytes,
-      budget : BinaryCodecBudget,
     ) : PreparedMark
       expected_data_bytes = checked_multiply(element_count, sizeof(UInt64).to_u64)
       unless data_bytes.size.to_u64 == expected_data_bytes
@@ -245,14 +246,14 @@ module CrystalClick
         callback_slices,
       ) || raise(CorruptPartError.new("Compact Array(Nullable(UInt64)) has no bounded typed carrier estimate"))
 
-      traversal.ensure_depth(1) if row_count > 0_u64
+      traversal_budget.ensure_depth(1) if row_count > 0_u64
       if element_count > 0_u64
-        traversal.ensure_depth(2)
-        traversal.ensure_depth(3)
+        traversal_budget.ensure_depth(2)
+        traversal_budget.ensure_depth(3)
       end
       traversal_nodes = checked_add(row_count, checked_multiply(element_count, 2_u64))
       traversal_edges = checked_multiply(element_count, 2_u64)
-      unless budget.try_charge_traversal(traversal_nodes, traversal_edges)
+      unless traversal_budget.try_charge_traversal(traversal_nodes, traversal_edges)
         raise CorruptPartError.new("Compact Array(Nullable(UInt64)) traversal exceeds codec limits")
       end
       if carrier_estimate_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
@@ -459,7 +460,7 @@ module CrystalClick
       end
 
       prepare_materialization_tail(
-        traversal,
+        budget,
         streams,
         row_count,
         element_count,
@@ -467,7 +468,6 @@ module CrystalClick
         outer_sizes,
         null_bytes,
         data_bytes,
-        budget,
       )
     end
 
@@ -509,7 +509,7 @@ module CrystalClick
     end
 
     private def self.array_nullable_uint64_type?(type : BinaryDataType) : Bool
-      type.name == "Array(Nullable(UInt64))" && type.tag == BinaryDataType::TAG_ARRAY &&
+      type.tag == BinaryDataType::TAG_ARRAY &&
         type.child_count == 1 && type.child_at(0).tag == BinaryDataType::TAG_NULLABLE &&
         type.child_at(0).child_count == 1 && type.child_at(0).child_at(0).tag == BinaryDataType::TAG_UINT64 &&
         type.child_at(0).child_at(0).child_count == 0

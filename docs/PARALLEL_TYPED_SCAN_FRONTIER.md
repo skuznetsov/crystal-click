@@ -4554,6 +4554,67 @@ manifests. The post-run host snapshot showed filesystem indexing and a
 one-minute load average of 8.34. The raw timing log SHA-256 is
 `960d0d144075d0366015f0b223ba23d6903b30fee99f555cebb421b4a89c1721`.
 
+#### Allocation-free descriptor checks for Compact nullable arrays
+
+For the authenticated MRK4 `Array(Nullable(UInt64))` path, normalization
+and mark materialization charge the three descriptor nodes and two child
+edges in their original order directly through the shared codec budget.
+The normalizer invokes the workspace observer at the same preflight
+boundaries without a capturing adapter. The mark's type gate uses the
+immutable descriptor tags and children without rendering its name.
+
+Against `9b982bc`, the end-to-end differential matched 10,613 observations
+across the physical window and detached lane owners. It compared typed
+and legacy values, workspace and output callback traces, error classes
+and messages, and codec counters with both fresh and partly used budgets.
+The output SHA-256 is
+`5bd8fd783cac2a771c811885070bd712351849a3b505d69dc5ff7c9887f8b075`.
+The focused Release suite passed 127 examples with execution contexts and
+a 32 MiB main stack. The production diff SHA-256 is
+`700f1be76694cf1c606557a19cca638522ff51cf3cf9a435636579b695bf5778`.
+
+The same native 8,192-row parts and pinned ClickHouse 26.11.1.2919 were
+used in 12 order-balanced blocks of 25 measured samples per arm and cell,
+with 20 warmups per arm invocation. Crystal 1.22.3 Release used Boehm on its
+normal schedule. The scan timer includes ordered RowBinary serialization,
+and the open + scan percentiles sum those durations within each sample.
+ClickHouse reports server elapsed time for ordered SQL and RowBinary. A
+logging probe confirmed one and four active readers with checksum
+verification enabled.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.856 / 0.987 | 0.859 / 0.991 | 1.438 / 1.789 | 0.998 / 1.272 |
+| 4 | 4 | 0.677 / 0.834 | 0.697 / 0.847 | 1.294 / 1.603 | 0.884 / 1.063 |
+| 256 | 1 | 2.587 / 2.786 | 2.541 / 2.880 | 3.331 / 3.625 | 1.723 / 2.037 |
+| 256 | 4 | 1.609 / 1.948 | 1.564 / 1.785 | 2.150 / 2.550 | 1.222 / 1.418 |
+
+On 256 marks, the median scan allocation fell from 974,536 to 857,232
+bytes with one worker and from 1,006,512 to 891,272 with four. The
+one-worker scan p50 fell 1.8% and was lower in 9 of 12 blocks. Its p95
+rose 3.4%. The 16 slowest candidate scans each observed two Boehm
+collections inside the scan interval. Two collections fell inside 45
+candidate scans and four baseline scans. Including reader admission,
+one-worker p50/p95 fell from 3.459/3.729 to 3.331/3.625 ms. The four-worker
+scan p50/p95 on 256 marks fell 2.8%/8.4%, both lower in 10 of 12 blocks.
+At p50, four workers give 1.63× the serial throughput on that part.
+
+The focused follow-up used 12 balanced blocks of 50 samples per arm and
+cell with 40 warmups per invocation while unrelated builds ran on the
+host. On 256 marks with one worker, scan p50/p95 moved from 2.584/2.902
+to 2.488/2.903 ms. Including reader admission, it moved from
+3.415/3.763 to 3.276/3.635 ms. On four marks with four workers, scan
+p50/p95 moved from 0.700/0.822 to 0.698/0.846 ms. All 2,400 timed
+outputs matched the same RowBinary oracle. The follow-up log SHA-256 is
+`f3e5fbf0f9048cd6aad170ba7e3aa2a82b98231bf24b8968144d8e36e64fc210`.
+
+All 3,600 timed outputs matched the 313,856-byte RowBinary oracle. Both
+Crystal builds rejected a damaged final frame on both parts at both
+worker counts. Both parts passed `CHECK TABLE` before and after the
+measurements. The live and detached copies matched all 11 original file
+hashes per part. The raw timing log SHA-256 is
+`5c12afafe41f6a16b948e00e44b33cb8e3f64de7068a235fc65358008a5eeeef`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
