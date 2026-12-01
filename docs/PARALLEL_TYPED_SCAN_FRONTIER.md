@@ -4714,6 +4714,104 @@ two raw timing log SHA-256 digests are
 `20b9b3fa43787139cf880c91b5b832b8a7a5f2a2df39b188fbb280db76c049f4`
 and `8fcd0b07e8469cca420a73a4ce1031180108a580ddc51fd6d57dafd98bc3822f`.
 
+#### Compact nullable-array bounds experiment
+
+The candidate parallel `UInt64` and `Array(Nullable(UInt64))` scan derives
+lane lengths and workspace bounds once per nonempty mark at admission.
+The workers reuse scalar bounds from that plan, tied to the selected
+reader, its physical context, and its slot indexes. The dispatcher charges
+the memory for every plan before allocating any of the per-mark arrays.
+An unadmitted plan falls back to the serial scan, including its original
+error and the order of any rows emitted before that error. The physical
+read still checks the source, verifies each touched frame checksum, and
+decodes and validates the nullable lanes before delivery.
+
+The four-worker regression counts four lane-bound calculations for four
+marks. On `99330c8` it counted 12. Another test reseals the mark grid
+after corrupting the third mark's NULL lane length and checks that the
+four-worker call emits the same prefix and error as the serial scan.
+The focused execution-context Release spec passed 14 examples. The
+broader Compact, parallel scan, writer, and transport run passed 95.
+
+The selection pilot used six order-balanced blocks of 20 measured scans
+on 256 marks at each worker count. With four workers, median Boehm scan
+allocation fell from 891,152 to 854,576 bytes with the bounds plan. A
+separate candidate that skipped the singleton range and result arrays
+allocated 858,224 bytes. Its pooled p95 rose from 1.952 to 2.056 ms and
+it improved p95 in one of six blocks. The bounds plan's p95 was 1.913 ms
+and improved in four blocks. The pilot selected the bounds plan for the
+two-seed native comparison.
+
+The native replay compares `99330c8` and the bounds plan on the same
+4- and 256-mark MRK4 parts, with 8,192 rows each. Crystal 1.22.3 runs in
+Release with execution contexts and Boehm enabled on the Apple M2 Max.
+The Crystal timer covers the ordered scan and serialization into a reused
+RowBinary buffer. Reader admission is timed separately. ClickHouse
+26.11.1.2919 runs the ordered SQL query with `checksum_on_read=1`.
+The thread-log witnesses show one or four positive readers with
+`ReadPoolInOrder`. The HTTP request waits for query completion and stages
+the entire output in memory with `http_wait_end_of_query=1` and
+`http_response_buffer_size=4194304`. A separate `QueryFinish` record
+confirms the final row count, and each timed response must report all
+8,192 rows in its summary. The first attempt was discarded after a
+summary emitted during streaming reported only 6,144 rows for a correct
+RowBinary body. A storage-only `readRows` comparison for this schema
+remains open.
+
+Each seed runs 12 blocks per part and worker count, twice per three-arm
+permutation. Each arm runs 20 warmups and 25 samples per block.
+The table uses nearest-rank percentiles over 300 samples for each arm and
+cell. Open and scan times are added per sample before computing combined
+percentiles.
+
+| Seed | Data marks | Workers | Baseline scan p50/p95 (ms) | Bounds scan p50/p95 (ms) | Baseline open + scan p50/p95 (ms) | Bounds open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 724160331 | 4 | 1 | 0.819 / 0.949 | 0.805 / 0.942 | 1.294 / 1.596 | 1.263 / 1.597 | 0.887 / 1.110 |
+| 724160331 | 4 | 4 | 0.692 / 0.806 | 0.667 / 0.825 | 1.146 / 1.454 | 1.166 / 1.511 | 0.740 / 0.874 |
+| 724160331 | 256 | 1 | 2.573 / 2.871 | 2.581 / 2.953 | 3.278 / 3.600 | 3.250 / 3.602 | 1.516 / 1.804 |
+| 724160331 | 256 | 4 | 1.666 / 2.029 | 1.588 / 2.005 | 2.196 / 2.604 | 2.109 / 2.658 | 1.024 / 2.024 |
+| 724160332 | 4 | 1 | 0.803 / 0.953 | 0.786 / 0.940 | 1.298 / 1.619 | 1.267 / 1.566 | 0.892 / 1.078 |
+| 724160332 | 4 | 4 | 0.680 / 0.809 | 0.653 / 0.808 | 1.167 / 1.471 | 1.180 / 1.489 | 0.786 / 0.995 |
+| 724160332 | 256 | 1 | 2.664 / 2.975 | 2.589 / 5.612 | 3.358 / 3.729 | 3.241 / 6.969 | 1.536 / 1.874 |
+| 724160332 | 256 | 4 | 1.550 / 1.974 | 1.544 / 1.968 | 2.039 / 2.516 | 2.046 / 2.554 | 0.978 / 1.294 |
+
+On 256 marks and four workers, Boehm allocation fell from 891,520 to
+853,744 bytes per scan in the first seed and from 891,232 to 853,536 in
+the second. Collection counts over the timed samples fell from 291 to
+281 and from 293 to 286. Scan p50 improved 4.7% and 0.4%, with lower
+block medians in eight and six of 12 blocks. Scan p95 fell 1.2% and
+0.3%, with six of 12 block wins in each seed. Including open, the
+four-worker dense-part median fell from 2.196 to 2.109 ms and rose from
+2.039 to 2.046 ms. The repeatable gain for the dense part is in allocated
+bytes. Scan medians remained 55–58% above the ClickHouse SQL medians.
+On four marks, Crystal's scan p50 and p95 were below the SQL times in
+both seeds and at both worker counts. The open-plus-scan times exceeded
+the SQL times in all four cases.
+
+The second seed's one-worker 5.612 ms p95 contains a single clustered
+spike. All 17 samples over 4 ms in that cell came from one candidate
+process. The scored distribution includes every observation.
+An independent Crystal-only A/B control used 12 order-balanced blocks
+and 300 samples per arm and worker count on the 256-mark part. At one
+worker, baseline and candidate scan p95 were 3.003 and 3.092 ms. Both
+maxima were below 4 ms. The candidate improved scan p95 in one of 12
+paired blocks. At four workers, scan p50/p95 were
+1.663/2.028 and 1.682/2.034 ms, respectively. Median allocation fell
+from 892,016 to 853,504 bytes. The bounds plan stayed experimental
+because the allocation savings did not yield repeatable lower latency
+on the dense part.
+
+All 7,200 scored observations matched the 313,856-byte RowBinary oracle
+`bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`.
+Both parts passed `CHECK TABLE` before and after the score. The live
+parts and the detached copies retained all 11 file hashes per part.
+Both Crystal builds rejected a modified compressed checksum at both
+worker counts on the 256-mark part. The production diff SHA-256 is
+`0289e11248371a1847696a0045719e690ed10b8c788b8c9f93dbb1c73017a1f6`.
+The scored timing log and the separate A/B control have SHA-256 digests
+`e8f9624906a66760e492df461463d5ddf3e7a9adcc7cd3faf89e47c298259d48`
+and `9b3b4513b97bfd6506a885a1efb99d02ab98d7ad0eaa71910fd74943c17ec2e6`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

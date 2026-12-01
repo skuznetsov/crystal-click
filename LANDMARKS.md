@@ -45,6 +45,11 @@
   [fixed-lane comparison and guards](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#fixed-lane-compact-nullable-array-decoding)
   after changes to bound lane names, codec or transport budgets, decoded
   buffer ownership, scan timing, or the native fixture.
+- Reusing the parallel MRK4 nullable-array pair's per-mark workspace
+  bounds saved 4.2% of Boehm bytes on 256 marks with four workers. The
+  latency gain did not repeat. Revisit the
+  [bounds-plan experiment](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-array-bounds-experiment)
+  after changes to lane validation, workspace accounting, or scan admission.
 - A Compact frame-geometry pass reserves its known header-record charge
   once when capacity permits. Header validation runs outside the budget
   mutex, and an interrupted pass returns only its unvisited credits.
