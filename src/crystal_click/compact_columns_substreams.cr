@@ -63,6 +63,13 @@ module CrystalClick
       slots.map(&.detached_copy)
     end
 
+    # Physical-window assembly uses the retained slot coordinates and copies
+    # each stream name into the resulting shard.
+    protected def slots_for_physical_reader(column_name : String) : Slice(CompactPhysicalSlot)
+      slots = @slots_by_column[column_name]? || raise(ArgumentError.new("unknown Compact column"))
+      Slice(CompactPhysicalSlot).new(slots.to_unsafe, slots.size, read_only: true)
+    end
+
     def slot_count : Int32
       @slots.size.to_i32
     end

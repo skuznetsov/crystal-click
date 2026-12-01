@@ -55,6 +55,12 @@ module CrystalClick
       @shards.dup
     end
 
+    # The nullable-array reader checks and consumes the ordered roster while
+    # retaining the window. Neither the roster nor its names escape the read.
+    protected def shard_view_for_authenticated_reader : Slice(CompactPartPhysicalShard)
+      Slice(CompactPartPhysicalShard).new(@shards.to_unsafe, @shards.size, read_only: true)
+    end
+
     def shard_count : Int32
       @shards.size
     end

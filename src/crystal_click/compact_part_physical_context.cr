@@ -787,15 +787,15 @@ module CrystalClick
         raise ArgumentError.new("Compact mark selection exceeds supported in-memory domain")
       end
 
-      slot_count = @columns_substreams.slot_count_for(column_name)
+      slots = @columns_substreams.slots_for_physical_reader(column_name)
+      slot_count = slots.size
       shard_count = mark_count.to_i64 * slot_count.to_i64
       if shard_count > Int32::MAX || mark_count > Int32::MAX
         raise CorruptPartError.new("Compact window descriptor count exceeds supported in-memory domain")
       end
-      # Include the detached per-window slot copy even for an empty window.
-      # Context descriptors and selected-slot clones are charged before the
-      # range tape is allocated; read_ranges consumes its own range-record
-      # charge before making its detached output descriptors.
+      # Keep the per-window slot record charge, including for an empty window.
+      # read_ranges consumes its own range-record charge before making its
+      # detached output descriptors.
       descriptor_charge = mark_count.to_i64 + shard_count + slot_count.to_i64
       if shard_count > Int64::MAX - descriptor_charge
         raise CorruptPartError.new("Compact window descriptor count overflows")
@@ -803,7 +803,6 @@ module CrystalClick
       budget.preflight_records(descriptor_charge + shard_count)
       budget.reserve_records(descriptor_charge)
 
-      slots = @columns_substreams.slots_for(column_name)
       ranges = Array({Int64, Int64}).new(shard_count.to_i)
       mark_count.times do |window_index|
         mark = first_mark + window_index

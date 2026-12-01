@@ -4320,6 +4320,61 @@ cadence, the four-mark p50 differed by at most 1.5%.
 The focused Release suite passed 92 examples. The production diff SHA-256
 is `918afd409300b094c0027a366b454031844fd595e545f079cee71152a574daad`.
 
+#### Borrowed Compact slot rosters and live frame checks
+
+Compact window assembly walks a read-only view of the admitted slots. It
+copies the stream names into the owned shards. The nullable-array lane reader
+also walks the window's shard roster through a read-only view. The public
+slot and shard accessors still return detached snapshots.
+
+The serial geometry pass compares each live header with the retained frame
+coordinates and the current read limits in one predicate. A mismatch enters
+the ordered validator. On the 256-mark part, isolated p50/p95 fell from
+0.830/0.876 ms to 0.769/0.796 ms across 108 samples per build, with lower
+medians in all 12 order-balanced blocks. Each sample checks and charges all
+262,144 headers across 512 passes. The replay scans still authenticate every
+decoded frame before use.
+
+The native replay compares with `946f30e` on the same 8,192 rows and uses
+the [same timing boundaries](#direct-compact-nullable-array-callback-batches).
+Both runners use Crystal 1.22.3 Release and `CRYSTAL_WORKERS=1` on an
+Apple M2 Max. Each trial opens a fresh reader. Boehm collects on its normal
+schedule. Each build, part, and worker count has 300 measured samples in 12
+order-balanced process blocks, with 20 warmups per invocation. Each
+ClickHouse 26.11.1.2919 cell also has 300 measured samples, using
+`ReadPoolInOrder` and the verified number of active reading threads. Every
+output matched the 313,856-byte RowBinary oracle. Both parts passed
+`CHECK TABLE` before and after replay and all 22 part-file hashes matched.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.771 / 0.901 | 0.774 / 0.872 | 1.248 / 1.516 | 0.775 / 0.815 |
+| 4 | 4 | 0.705 / 0.817 | 0.697 / 0.807 | 1.173 / 1.468 | 0.679 / 0.777 |
+| 256 | 1 | 3.303 / 3.525 | 3.245 / 3.431 | 3.740 / 4.058 | 1.353 / 1.424 |
+| 256 | 4 | 1.612 / 1.990 | 1.590 / 1.922 | 2.051 / 2.426 | 0.891 / 0.964 |
+
+On 256 marks, scan p50/p95 fell 1.8%/2.7% on one worker and 1.4%/3.5%
+on four. The candidate had lower medians in 9 of 12 and 8 of 12 blocks,
+respectively. Median Boehm allocation fell from 1,310,496 to 1,204,880
+bytes on one worker and from 1,256,464 to 1,150,168 on four. The serial
+candidate triggered two collections in 269 of its 300 scans, up from
+229. The four-worker candidate triggered two in 24 scans, down from 56.
+The four-mark control moved less than 0.01 ms at p50 in both worker modes.
+
+Four workers gave 2.04× the serial Crystal throughput on 256 marks. Its
+scan p50 was 2.40× the ClickHouse SQL time with one worker and 1.78× with
+four. Including reader admission, these ratios were 2.76× and 2.30×.
+Both timings include ordered RowBinary output. ClickHouse time covers the
+SQL pipeline and the direct `readRows` comparison for this schema remains
+open.
+
+The focused Release suite passed 53 examples covering header revalidation,
+current limits, record charging, and detached public snapshots. The broader
+non-Release suite passed 96 examples, including mutation between sparse
+callbacks, ordered parallel batches, and checksum failures. The production
+diff SHA-256 is
+`44c19f6c895217b0d8406f533723e032ca01f40623eaac8ff4efe43cb1849e95`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

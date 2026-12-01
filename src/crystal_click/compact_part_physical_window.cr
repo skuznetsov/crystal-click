@@ -72,7 +72,7 @@ module CrystalClick
       if granule.row_count > Int32::MAX.to_u64
         raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
       end
-      shards = granule.shards_for_authenticated_reader
+      shards = granule.shard_view_for_authenticated_reader
       lane_sizes = nil.as(Bytes?)
       lane_nulls = nil.as(Bytes?)
       lane_values = nil.as(Bytes?)

@@ -394,6 +394,46 @@ describe "W124 independent compressed mark transport" do
     budget.record_count.should eq(3)
   end
 
+  it "rechecks a changed later header in the same mapped byte view" do
+    data, _ = w124_root_literal
+    limits = CrystalClick::CompressedStreamLimits.new
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      limits,
+      CrystalClick::CompressedStreamBudget.new(limits),
+    )
+    frame_index.validate_data_geometry!(data, limits, CrystalClick::CompressedStreamBudget.new(limits))
+
+    unselected = frame_index.frames[2]
+    size_offset = unselected.compressed_offset.to_i + CrystalClick::CompressedBlock::CHECKSUM_SIZE + 5
+    IO::ByteFormat::LittleEndian.encode(3_u32, data[size_offset, sizeof(UInt32)])
+    budget = CrystalClick::CompressedStreamBudget.new(limits)
+    error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(data, limits, budget)
+    end
+
+    error.message.should eq("compressed data frame geometry changed since Compact mark-grid admission")
+    budget.record_count.should eq(3)
+  end
+
+  it "applies the current limits when the same index is checked again" do
+    data, _ = w124_root_literal
+    admission_limits = CrystalClick::CompressedStreamLimits.new
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      admission_limits,
+      CrystalClick::CompressedStreamBudget.new(admission_limits),
+    )
+    current_limits = CrystalClick::CompressedStreamLimits.new(max_frame_decompressed_bytes: 8)
+    budget = CrystalClick::CompressedStreamBudget.new(current_limits)
+    error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(data, current_limits, budget)
+    end
+
+    error.message.should eq("decompressed frame size is invalid")
+    budget.record_count.should eq(1)
+  end
+
   it "keeps ordered diagnostics for an overflowing frame descriptor" do
     data, _ = w124_root_literal
     limits = CrystalClick::CompressedStreamLimits.new

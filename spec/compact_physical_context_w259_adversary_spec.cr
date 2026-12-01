@@ -188,6 +188,11 @@ describe "W259 Compact physical context adversarial admission" do
     mutable_streams[0][1][0] = "changed"
     detached.columns.should eq([{"alpha", "String"}, {"beta", "String"}])
     detached.roster.map(&.stream_name).should eq(["shared", "shared"])
+
+    slots = detached.slots_for("alpha")
+    slots.first.stream_name.not_nil!.to_unsafe[0] = 'X'.ord.to_u8
+    slots.clear
+    detached.slots_for("alpha").map(&.stream_name).should eq(["shared"])
   end
 
   it "guards public physical shard carriers and detaches caller-owned collections" do
@@ -231,7 +236,11 @@ describe "W259 Compact physical context adversarial admission" do
     source_bytes[0] = 'X'.ord.to_u8
     caller_granules = window.granules
     caller_granules.clear
+    caller_shards = window.granules.first.shards
+    caller_shards.first.stream_name.not_nil!.to_unsafe[0] = 'X'.ord.to_u8
+    caller_shards.clear
     window.granules.size.should eq(1)
+    window.granules.first.shards.first.stream_name.should eq("shared")
     window.granules.first.shards.first.bytes.should eq("ab".to_slice)
   end
 
