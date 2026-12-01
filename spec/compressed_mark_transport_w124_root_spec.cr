@@ -394,6 +394,42 @@ describe "W124 independent compressed mark transport" do
     budget.record_count.should eq(3)
   end
 
+  it "keeps ordered diagnostics for an overflowing frame descriptor" do
+    data, _ = w124_root_literal
+    limits = CrystalClick::CompressedStreamLimits.new
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      limits,
+      CrystalClick::CompressedStreamBudget.new(limits),
+    )
+    admitted = frame_index.frames[0]
+    malformed = ->(offset : Int64) do
+      CrystalClick::CompressedFrameDescriptor.new(
+        offset,
+        Int64::MIN,
+        admitted.logical_start,
+        admitted.logical_end,
+        admitted.method,
+      )
+    end
+
+    frame_index.frames[0] = malformed.call(admitted.compressed_offset)
+    overflow_budget = CrystalClick::CompressedStreamBudget.new(limits)
+    expect_raises(OverflowError) do
+      frame_index.validate_data_geometry!(data, limits, overflow_budget)
+    end
+    overflow_budget.record_count.should eq(1)
+
+    frame_index.frames[0] = malformed.call(admitted.compressed_offset + 1_i64)
+    budget = CrystalClick::CompressedStreamBudget.new(limits)
+    error = expect_raises(CrystalClick::CorruptPartError) do
+      frame_index.validate_data_geometry!(data, limits, budget)
+    end
+
+    error.message.should eq("compressed data frame geometry changed since Compact mark-grid admission")
+    budget.record_count.should eq(1)
+  end
+
   it "refunds unvisited frame credits after early geometry corruption" do
     data, _ = w124_root_literal
     limits = CrystalClick::CompressedStreamLimits.new(max_records: 16)

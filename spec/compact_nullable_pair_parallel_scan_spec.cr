@@ -318,6 +318,35 @@ require "./support/compact_part_writer_w265_fixture"
       end
     end
 
+    it "shares one lazy nested carrier across threads reading a retained mark" do
+      with_nullable_pair_parts do |parts|
+        table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])
+        retained = nil.as(CrystalClick::WidePartTableBatch?)
+        scan_nullable_pair(table) do |batch|
+          retained ||= batch
+        end
+        batch = retained.not_nil!
+        view = batch.array_nullable_uint64_view_for("arr")
+        expected = Array.new(view.size) { |index| view[index].to_a }
+
+        results = Array(Slice(Array(UInt64?))?).new(4, nil)
+        gate = Thread::Mutex.new
+        threads = gate.synchronize do
+          Array(Thread).new(results.size) do |index|
+            Thread.new do
+              gate.synchronize { nil }
+              results[index] = batch.array_nullable_uint64s_for("arr")
+            end
+          end
+        end
+        threads.each(&.join)
+
+        first = results.first.not_nil!
+        first.to_a.should eq(expected)
+        results.each { |result| result.not_nil!.to_unsafe.should eq(first.to_unsafe) }
+      end
+    end
+
     it "reduces worker handoffs below public batches" do
       with_nullable_pair_parts do |parts|
         table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["u", "arr"])

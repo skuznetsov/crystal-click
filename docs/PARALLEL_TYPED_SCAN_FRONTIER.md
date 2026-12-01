@@ -4268,6 +4268,58 @@ charged all 262,144 records. The candidate was slower in all seven pairs
 and raised p50 from 1.546 to 1.790 ms. The scan keeps its existing
 frame-geometry loop.
 
+#### Lower per-mark costs for Compact nullable arrays
+
+The single-interval reader skips the temporary range plan when no frame
+fingerprints are requested. The coalesced event path uses the admitted lane
+order and forms each checked read-only slice over the decoded extent.
+The flat nullable-array carrier allocates its mark mutex on the first call
+to the nested `rows` accessor. Four simultaneous readers tested the
+publication of one nested owner.
+
+The serial frame guard compares the live header with the admitted frame
+endpoints. The mismatch path preserves the original diagnostic order and
+record charging. On the 256-mark fixture, the isolated geometry median
+fell from 1.103 to 0.917 ms in seven paired runs, each checking and charging
+all 262,144 frame records across 512 passes. The scan still verifies the
+checksum of every decoded frame.
+
+The native replay compares with `d0d594d` on the same 8,192-row parts
+and uses the [same timing boundaries](#direct-compact-nullable-array-callback-batches).
+Each worker/part/build combination has 300 measured samples in 12 process
+blocks, with 20 warmups per process and balanced arm order. Both Crystal
+builds use Crystal 1.22.3 Release and `CRYSTAL_WORKERS=1` for the caller
+scheduler on an Apple M2 Max. Boehm collects on its normal schedule across
+trials, each of which opens a fresh reader. ClickHouse 26.11.1.2919 uses
+`ReadPoolInOrder` with one or four positive readers. Every output matched
+the 313,856-byte RowBinary oracle. Both parts passed `CHECK TABLE` and all
+22 part-file hashes matched.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.856 / 1.010 | 0.868 / 0.979 | 1.442 / 1.750 | 0.987 / 1.260 |
+| 4 | 4 | 0.743 / 0.880 | 0.748 / 0.857 | 1.351 / 1.646 | 0.901 / 1.187 |
+| 256 | 1 | 4.144 / 4.546 | 3.849 / 4.167 | 4.498 / 4.836 | 1.724 / 1.966 |
+| 256 | 4 | 2.005 / 2.410 | 1.904 / 2.354 | 2.507 / 3.000 | 1.176 / 1.423 |
+
+The percentiles use nearest rank. On 256 marks, scan p50 fell 7.1% at one
+worker and 5.0% at four, with lower block medians in 12 of 12 and 9 of 12
+blocks, respectively. Median Boehm allocation fell from 1,517,360 to
+1,313,504 bytes at one worker and from 1,420,416 to 1,256,576 at four.
+Four workers delivered 2.02× the candidate serial scan throughput. The
+candidate scan p50 is 2.23× and 1.62× the ClickHouse SQL time at one and
+four workers. A direct `readRows` measurement for this schema remains open.
+
+A separate 300-sample balanced replay called `GC.collect` before each
+trial outside the timer. On 256 marks, scan p50 fell 8.4% at one worker
+and 18.5% at four, with lower block medians in all 12 blocks at both
+worker counts. On four marks, pooled p50 shifted with the share of timed
+scans that triggered a collection. In the main replay with normal GC
+cadence, the four-mark p50 differed by at most 1.5%.
+
+The focused Release suite passed 92 examples. The production diff SHA-256
+is `918afd409300b094c0027a366b454031844fd595e545f079cee71152a574daad`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

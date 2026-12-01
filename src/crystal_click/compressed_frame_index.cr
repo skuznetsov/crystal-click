@@ -129,12 +129,28 @@ module CrystalClick
         end
         frame_end = offset + CompressedBlock::CHECKSUM_SIZE + compressed_size
         logical_end = logical_offset + decompressed_size
-        unless frame.compressed_offset == offset && frame.logical_start == logical_offset &&
-               frame.logical_end == logical_end && frame.method == method &&
-               frame.compressed_size == compressed_size && frame.decompressed_size == decompressed_size
-          raise CorruptPartError.new("compressed data frame geometry changed since Compact mark-grid admission")
+        geometry_matches =
+          (frame.compressed_offset == offset) &
+            (frame.logical_start == logical_offset) &
+            (frame.logical_end == logical_end) &
+            (frame.method == method) &
+            (frame.end_offset == frame_end)
+        unless geometry_matches
+          # Keep the exact ordered diagnostics cold: in particular, a
+          # mutable descriptor endpoint at Int64::MIN can overflow the
+          # original compressed_size subtraction.
+          unless frame.compressed_offset == offset && frame.logical_start == logical_offset &&
+                 frame.logical_end == logical_end && frame.method == method &&
+                 frame.compressed_size == compressed_size && frame.decompressed_size == decompressed_size
+            raise CorruptPartError.new("compressed data frame geometry changed since Compact mark-grid admission")
+          end
+          if frame.end_offset != frame_end || frame.end_offset > @data_size || frame.end_offset <= offset
+            raise CorruptPartError.new("compressed frame index exceeds the mapped data file")
+          end
         end
-        if frame.end_offset != frame_end || frame.end_offset > @data_size || frame.end_offset <= offset
+        # A successful live header has a positive compressed size, so the
+        # matching computed endpoint is strictly greater than offset.
+        if frame.end_offset > @data_size
           raise CorruptPartError.new("compressed frame index exceeds the mapped data file")
         end
         offset = frame.end_offset

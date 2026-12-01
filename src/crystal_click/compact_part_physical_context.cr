@@ -856,15 +856,11 @@ module CrystalClick
                           retained_mapping: retained_mapping,
                         )
                       end
-      shard_bytes = if range = coalesced_range
-                      unless read_payloads.size == 1
-                        raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
-                      end
-                      split_coalesced_event_payload(read_payloads[0], ranges, range[0])
-                    else
-                      read_payloads
-                    end
-      unless shard_bytes.size == ranges.size
+      if coalesced_range
+        unless read_payloads.size == 1
+          raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
+        end
+      elsif read_payloads.size != ranges.size
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")
       end
 
@@ -878,12 +874,17 @@ module CrystalClick
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
           start, finish = ranges[shard_index]
+          bytes = if range = coalesced_range
+                    coalesced_event_lane_view(read_payloads[0], start, finish, range[0])
+                  else
+                    read_payloads[shard_index]
+                  end
           shards << CompactPartPhysicalShard.from_owned_bytes(
             slot.index,
             slot.stream_name,
             start,
             finish,
-            shard_bytes[shard_index]
+            bytes
           )
           shard_index += 1
         end
@@ -926,10 +927,10 @@ module CrystalClick
       expected_lane_count : Int32,
     ) : {Int64, Int64}?
       return nil unless ranges.size == expected_lane_count
-      ordered = ranges.sort_by { |range| {range[0], range[1]} }
-      combined_start = ordered[0][0]
+      # Ranges follow the physical slot roster and the admitted mark grid.
+      combined_start = ranges[0][0]
       combined_end = combined_start
-      ordered.each do |range|
+      ranges.each do |range|
         unless range[0] == combined_end && range[1] >= range[0]
           return nil
         end
@@ -939,31 +940,23 @@ module CrystalClick
       {combined_start, combined_end}
     end
 
-    private def split_coalesced_event_payload(
+    private def coalesced_event_lane_view(
       combined_payload : Bytes,
-      ranges : Array({Int64, Int64}),
+      start : Int64,
+      finish : Int64,
       combined_start : Int64,
-    ) : Array(Bytes)
-      shards = Array(Bytes).new(ranges.size)
-      ranges.each do |range|
-        start, finish = range
-        offset = start - combined_start
-        size = finish - start
-        if offset < 0 || size < 0 || offset > combined_payload.size.to_i64 ||
-           size > combined_payload.size.to_i64 - offset
-          raise CorruptPartError.new("Compact event lane exceeds its coalesced extent")
-        end
-        if combined_payload.empty?
-          shards << Bytes.new(0, read_only: true)
-        else
-          shards << Bytes.new(
-            combined_payload.to_unsafe + offset.to_i,
-            size.to_i,
-            read_only: true,
-          )
-        end
+    ) : Bytes
+      offset = start - combined_start
+      size = finish - start
+      if offset < 0 || size < 0 || offset > combined_payload.size.to_i64 ||
+         size > combined_payload.size.to_i64 - offset
+        raise CorruptPartError.new("Compact event lane exceeds its coalesced extent")
       end
-      shards
+      if combined_payload.empty?
+        Bytes.new(0, read_only: true)
+      else
+        Bytes.new(combined_payload.to_unsafe + offset.to_i, size.to_i, read_only: true)
+      end
     end
 
     # Reads complete mark windows for several selected columns through one

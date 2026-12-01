@@ -131,7 +131,8 @@ class CrystalClick::CompactArrayNullableUInt64Mark
   end
 
   def array_nullable_uint64_w286_legacy_rows_materialized? : Bool
-    @legacy_rows_mutex.synchronize { !@legacy_rows.nil? }
+    mutex = @legacy_rows_mutex.get
+    mutex ? mutex.synchronize { !@legacy_rows.nil? } : false
   end
 end
 

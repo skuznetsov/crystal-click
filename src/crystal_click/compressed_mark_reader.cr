@@ -269,7 +269,7 @@ module CrystalClick
       # Charge even zero-byte ranges before allocating their detached result
       # descriptors. Empty intervals still carry caller-visible order.
       budget.reserve_records(ranges.size.to_i64)
-      spans = Array(RangeSpan).new(ranges.size)
+      spans = Array(RangeSpan).new(ranges.size) if ranges.size != 1 || authenticated_frames
       total_result_size = 0_i64
       ranges.each_with_index do |range, index|
         start, finish = range
@@ -281,9 +281,9 @@ module CrystalClick
           raise CorruptPartError.new("logical range result exceeds supported in-memory domain")
         end
         total_result_size += size
-        spans << RangeSpan.new(start, finish, index.to_i32) if finish > start
+        spans << RangeSpan.new(start, finish, index.to_i32) if spans && finish > start
       end
-      spans.sort_by! { |span| {span.start, span.finish, span.output_index} }
+      spans.try &.sort_by! { |span| {span.start, span.finish, span.output_index} }
 
       mapped_data = if mapping = retained_mapping
                       mapping.checked_data(data_path, expected_data_size)
@@ -328,7 +328,7 @@ module CrystalClick
       end
 
       budget.reserve_records(ranges.size.to_i64)
-      spans = Array(RangeSpan).new(ranges.size)
+      spans = Array(RangeSpan).new(ranges.size) if ranges.size != 1 || authenticated_frames
       total_result_size = 0_i64
       ranges.each_with_index do |range, output_index|
         start, finish = range
@@ -340,16 +340,16 @@ module CrystalClick
           raise CorruptPartError.new("logical range result exceeds its admitted stream or in-memory domain")
         end
         total_result_size += size
-        spans << RangeSpan.new(start, finish, output_index.to_i32) if finish > start
+        spans << RangeSpan.new(start, finish, output_index.to_i32) if spans && finish > start
       end
-      spans.sort_by! { |span| {span.start, span.finish, span.output_index} }
+      spans.try &.sort_by! { |span| {span.start, span.finish, span.output_index} }
       read_ranges_payload_from_index(data, index, ranges, spans, budget, authenticated_frames, workspace, total_result_size)
     end
 
     private def self.read_ranges_from_bytes(
       data : Bytes,
       ranges : Array({Int64, Int64}),
-      spans : Array(RangeSpan),
+      spans : Array(RangeSpan)?,
       budget : CompressedStreamBudget,
       authenticated_frames : Array(CompressedFrameFingerprint)?,
       expected_frame_index : CompressedFrameIndex?,
@@ -384,14 +384,14 @@ module CrystalClick
       data : Bytes,
       index : CompressedFrameIndex,
       ranges : Array({Int64, Int64}),
-      spans : Array(RangeSpan),
+      spans : Array(RangeSpan)?,
       budget : CompressedStreamBudget,
       authenticated_frames : Array(CompressedFrameFingerprint)?,
       workspace : CompressedBlock::DecodeWorkspace?,
       total_result_size : Int64,
     ) : Array(Bytes)
       # A single interval has no overlap set to maintain during either pass.
-      if ranges.size == 1 && authenticated_frames.nil?
+      unless spans
         start, finish = ranges[0]
         bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
         reserve_indexed_decode_work!(data, index, bounds, total_result_size, budget)
@@ -1214,12 +1214,11 @@ module CrystalClick
     end
 
     private def self.read_u64(bytes : Bytes, offset : Int) : UInt64
-      if offset < 0 || offset > bytes.size - 8
+      if offset < 0 || offset > bytes.size - sizeof(UInt64)
         raise CorruptPartError.new("truncated UInt64 value")
       end
-      value = 0_u64
-      8.times { |index| value |= bytes[offset + index].to_u64 << (index * 8) }
-      value
+      word = Bytes.new(bytes.to_unsafe + offset, sizeof(UInt64), read_only: true)
+      IO::ByteFormat::LittleEndian.decode(UInt64, word)
     end
   end
 end

@@ -11,7 +11,8 @@ module CrystalClick
     getter present_count : UInt64
     getter carrier_estimate_bytes : UInt64
 
-    private ROLES = ["root.elements.nested.data", "root.elements.nulls", "root.sizes"]
+    private ROLES                       = ["root.elements.nested.data", "root.elements.nulls", "root.sizes"]
+    private LEGACY_MUTEX_INITIALIZATION = Thread::Mutex.new
 
     private struct PreparedMark
       getter row_count : Int32
@@ -41,7 +42,7 @@ module CrystalClick
     @uint64_values : Bytes
     @row_offsets : Array(UInt32)
     @legacy_rows : Array(Array(UInt64?))?
-    @legacy_rows_mutex : Thread::Mutex
+    @legacy_rows_mutex : Atomic(Thread::Mutex?)
 
     private def initialize(
       @streams : BinaryBulkStreams | CompactPartPhysicalWindow,
@@ -54,7 +55,7 @@ module CrystalClick
       @carrier_estimate_bytes : UInt64,
     )
       @legacy_rows = nil
-      @legacy_rows_mutex = Thread::Mutex.new
+      @legacy_rows_mutex = Atomic(Thread::Mutex?).new(nil)
     end
 
     # :nodoc:
@@ -298,7 +299,10 @@ module CrystalClick
     # Preserve the original mark carrier accessor. Reading it opts into the
     # same lazy mutable nested rows used by the old batch accessors.
     def rows : Array(Array(UInt64?))
-      @legacy_rows_mutex.synchronize do
+      mutex = @legacy_rows_mutex.get || LEGACY_MUTEX_INITIALIZATION.synchronize do
+        @legacy_rows_mutex.get || Thread::Mutex.new.tap { |new_mutex| @legacy_rows_mutex.set(new_mutex) }
+      end
+      mutex.synchronize do
         @legacy_rows ||= materialize_legacy_rows
       end
     end
@@ -481,9 +485,8 @@ module CrystalClick
 
     protected def self.nested_output_workspace_bytes(rows : UInt64, elements : UInt64) : UInt64
       bytes = instance_sizeof(CompactArrayNullableUInt64Mark).to_u64
-      # The zero-copy carrier additionally retains its mark mutex and one
-      # UInt32 prefix index. Reserve those even when no legacy accessor runs;
-      # the existing nested bound continues to cover a later lazy conversion.
+      # Include the UInt32 prefix index and the mutex and nested arrays that
+      # a later legacy accessor may initialize.
       bytes = checked_add(bytes, instance_sizeof(Thread::Mutex).to_u64)
       bytes = checked_add(bytes, instance_sizeof(Array(UInt32)).to_u64)
       bytes = checked_add(bytes, checked_multiply(checked_add(rows, 1_u64), sizeof(UInt32).to_u64))
