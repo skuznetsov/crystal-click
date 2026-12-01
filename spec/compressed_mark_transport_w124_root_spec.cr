@@ -416,6 +416,34 @@ describe "W124 independent compressed mark transport" do
     budget.record_count.should eq(3)
   end
 
+  it "rejects an unsupported live method even when the retained descriptor matches" do
+    data, _ = w124_root_literal
+    limits = CrystalClick::CompressedStreamLimits.new
+    frame_index = CrystalClick::CompressedFrameIndex.new(
+      data,
+      limits,
+      CrystalClick::CompressedStreamBudget.new(limits),
+    )
+    method = 0x83_u8
+    admitted = frame_index.frames[1]
+    data[admitted.compressed_offset.to_i + CrystalClick::CompressedBlock::CHECKSUM_SIZE] = method
+    frame_index.frames[1] = CrystalClick::CompressedFrameDescriptor.new(
+      admitted.compressed_offset,
+      admitted.end_offset,
+      admitted.logical_start,
+      admitted.logical_end,
+      method,
+    )
+    frame_index.frames[1].method.should eq(method)
+
+    budget = CrystalClick::CompressedStreamBudget.new(limits)
+    error = expect_raises(CrystalClick::UnsupportedFormatError) do
+      frame_index.validate_data_geometry!(data, limits, budget)
+    end
+    error.message.should eq("unsupported ClickHouse compression method")
+    budget.record_count.should eq(2)
+  end
+
   it "applies the current limits when the same index is checked again" do
     data, _ = w124_root_literal
     admission_limits = CrystalClick::CompressedStreamLimits.new

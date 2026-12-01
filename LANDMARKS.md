@@ -14,6 +14,10 @@
   repeated full frame-header validation still limits dense mark grids.
   Refresh the [mark-grid comparison and mutation guard](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-cumulative-row-boundaries)
   after changing frame validation, transport budgets, or the fixture.
+- A shared APFS mapping changed a live frame header without changing the
+  observed file identity, size, mtime, or ctime. See the
+  [retained frame validation checks](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#precomputed-method-validation-for-retained-frame-descriptors)
+  before changing either live geometry pass in a scan.
 
 ## Ordered parallel typed part scans
 

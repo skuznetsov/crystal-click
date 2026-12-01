@@ -4615,6 +4615,105 @@ measurements. The live and detached copies matched all 11 original file
 hashes per part. The raw timing log SHA-256 is
 `5c12afafe41f6a16b948e00e44b33cb8e3f64de7068a235fc65358008a5eeeef`.
 
+#### Precomputed method validation for retained frame descriptors
+
+Each retained descriptor stores the method byte and an unsupported-method
+bit in one word. Comparing that word with the current mapped method byte
+checks equality and support together. On arm64 macOS, the 40-byte
+descriptor fits the word in its alignment padding. The cold validator
+reports size, method, and geometry errors in that order and charges each
+visited record.
+
+A disposable copy of the 256-mark part on APFS exposed a changed frame
+header through a second mapping after two stores to the same shared
+mapping page. The device, inode, size, mtime, and ctime were identical
+across the second store. A serial nullable-pair scan runs two live geometry
+passes per mark through its retained mapping. The parallel reader runs one
+at scan image admission, checks the source stamp at the mark and delivery
+boundaries, and uses indexed reads. Both paths verify the checksums of
+touched payloads before decode.
+
+The Release differential against `ca4e9b0` compared 123,192 observations
+including every method byte, mutable descriptors, frame limits, error
+messages, and all transport budget counters. The descriptor layout line
+and observation output matched SHA-256
+`56dc51ff7e46b1908b90f37e0214c1618f67b93ca8c1f41a7ff8cbea2b47f00a`.
+The new regression sets a retained descriptor and its live header to the
+same unsupported method. A scratch build that only compared method bytes
+accepted that pair and failed the regression.
+The focused Release suite passed 128 examples with execution contexts
+and a 32 MiB main stack. The production diff SHA-256 is
+`03c20cca4818a521da3748ae4fdb62b9fa421b4d9b7ff8a98e8b34e6a5c0ecf9`.
+
+On the 256-mark native part, an instrumented serial baseline attributed
+0.652 ms at the median to geometry validation and 0.773 ms to checking
+the mapped source. Each full scan visited 262,144 frame headers. The
+isolated prototype ran 60 samples per arm, each containing one scan's worth
+of header visits. LZ4 geometry p50/p95 fell from 571.1/605.7 to
+495.5/526.3 µs. A control that replaced only method bytes with ZSTD and
+rebuilt the descriptors fell from 563.0/588.2 to 498.0/514.2 µs. The
+isolated timer covers header validation, with original LZ4 payload bytes
+in the ZSTD control. Removing only the redundant logical monotonicity
+test from `ca4e9b0` improved isolated p50 by 1.7% on LZ4 and 1.9% on the
+ZSTD-method control across 30 samples per case. The selected change keeps
+that comparison and uses the precomputed method word.
+
+The end-to-end Crystal replay reads the key slice with `values_for("id", UInt64)`
+and serializes from `array_nullable_uint64_view_for("payload")`. Calling
+`array_nullable_uint64s_for` materializes the legacy nested arrays and
+changes the measured allocation workload.
+
+The native fixtures each have 8,192 rows and 4 or 256 data marks. The
+Apple M2 Max runs Crystal 1.22.3 with `--release --no-debug -Dpreview_mt
+-Dexecution_context` and Boehm enabled. Each scan opens a fresh typed
+table. The scan timer covers ordered callbacks and
+RowBinary serialization into a reused output buffer. Reader admission is
+timed separately. ClickHouse 26.11.1.2919 reports server elapsed time for
+ordered SQL and RowBinary. A logging probe confirmed one or four active
+`ReadPoolInOrder` readers, and the timed queries set `checksum_on_read=1`.
+A matched storage-only `readRows` replay for this schema remains open.
+
+Each seed uses 12 blocks per part and worker count. Every three-arm
+permutation runs twice per cell. Each arm invocation warms up 20 times
+and records 25 samples. Percentiles use nearest rank over the 300 measured
+samples per arm and cell. The two seeds use the same Crystal binaries,
+server build, and part bytes.
+
+| Seed | Data marks | Workers | Baseline scan p50/p95 (ms) | Method word scan p50/p95 (ms) | Method word open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 724160331 | 4 | 1 | 0.832 / 0.980 | 0.847 / 0.998 | 1.403 / 1.756 | 0.956 / 2.815 |
+| 724160331 | 4 | 4 | 0.729 / 5.054 | 0.755 / 4.964 | 1.355 / 5.771 | 0.831 / 2.998 |
+| 724160331 | 256 | 1 | 2.555 / 7.434 | 2.526 / 4.761 | 3.342 / 6.471 | 1.680 / 5.258 |
+| 724160331 | 256 | 4 | 1.398 / 9.701 | 1.472 / 2.980 | 2.081 / 3.921 | 1.097 / 3.131 |
+| 724160332 | 4 | 1 | 0.845 / 0.974 | 0.860 / 1.010 | 1.427 / 1.791 | 0.986 / 1.324 |
+| 724160332 | 4 | 4 | 0.709 / 0.827 | 0.688 / 0.842 | 1.271 / 1.578 | 0.852 / 1.078 |
+| 724160332 | 256 | 1 | 2.532 / 2.865 | 2.421 / 2.837 | 3.171 / 3.627 | 1.660 / 2.000 |
+| 724160332 | 256 | 4 | 1.509 / 1.883 | 1.537 / 1.789 | 2.109 / 2.518 | 1.219 / 1.665 |
+
+For one worker on 256 marks, scan p50 fell 1.2% and 4.4%, with lower
+medians in eight of 12 blocks in each run. The corresponding four-worker
+p50 rose 5.3% and 1.9%. Its pooled p95 fell, with lower p95 in four and
+five of 12 blocks. On four marks, the one-worker p50 rose 1.7% in each
+run, and the four-worker median changed direction between runs.
+Median Boehm allocation changed by at most 816 bytes per scan. The
+first run showed larger variations in collection counts and tails.
+The parallel route calls the optimized pass once. The method field also
+feeds frame dispatch, where arm64 code generation changes a byte load to
+a halfword load in the indexed fixed-width decoder. These measurements
+leave the cause of the parallel median increase unresolved.
+In the second run on 256 marks, four workers increased Crystal's scan
+throughput 1.58× at p50. Its p50/p95 was 1.46×/1.42× the ClickHouse SQL
+time at one worker and 1.26×/1.07× at four.
+
+All 7,200 timed outputs matched the 313,856-byte RowBinary oracle
+`bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`.
+Both builds rejected a damaged final data frame at both worker counts.
+Both parts passed `CHECK TABLE` before and after each run, and all 11
+file hashes per part matched in both the live and detached copies. The
+two raw timing log SHA-256 digests are
+`20b9b3fa43787139cf880c91b5b832b8a7a5f2a2df39b188fbb280db76c049f4`
+and `8fcd0b07e8469cca420a73a4ce1031180108a580ddc51fd6d57dafd98bc3822f`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

@@ -222,14 +222,10 @@ module CrystalClick
         (frame.compressed_offset ^ offset) |
           (frame.logical_start ^ logical_offset) |
           (frame.logical_end ^ logical_end) |
-          (frame.method.to_i64 ^ method.to_i64) |
+          frame.live_method_mismatch(method) |
           (frame.end_offset ^ frame_end)
-      method_valid =
-        (method == CompressedBlock::METHOD_LZ4) |
-          (method == CompressedBlock::METHOD_ZSTD) |
-          (method == CompressedBlock::METHOD_MULTIPLE)
 
-      (size_range >= 0) & method_valid & (frame_mismatch == 0) & (frame.logical_end > logical_offset)
+      (size_range >= 0) & (frame_mismatch == 0) & (frame.logical_end > logical_offset)
     end
 
     # Read-only geometry guard for a previously admitted index. It checks all
