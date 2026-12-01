@@ -96,19 +96,24 @@ module CrystalClick
 
       offset = 0_i64
       logical_offset = 0_i64
+      data_size = @data_size
+      compressed_size_limit = limits.max_frame_compressed_bytes
+      decompressed_size_limit = limits.max_frame_decompressed_bytes
+      data_pointer = data.to_unsafe
       # The admitted index fixes this pass's record count. Charge the bounded
       # pass once when it fits, while preserving per-header checks and charges
       # if corruption stops validation early.
       budget.each_charged_record(@frames.size.to_i32) do |frame_index|
         frame = @frames[frame_index]
-        if offset > @data_size - CompressedBlock::FRAME_HEADER_SIZE
+        if offset > data_size - CompressedBlock::FRAME_HEADER_SIZE
           raise CorruptPartError.new("compressed frame header is truncated")
         end
 
-        # The complete frame header fits by the guard above. Use a byte
-        # slice so the two little-endian sizes can share an unaligned load.
-        header_offset = offset.to_i + CompressedBlock::CHECKSUM_SIZE
-        header = data.to_unsafe + header_offset
+        # Offset starts at zero and advances only to positive, in-file frame
+        # ends. Together with data_size <= Int32::MAX and the header-fit guard
+        # above, this bounds offset by Int32::MAX - FRAME_HEADER_SIZE. Keep the
+        # pointer offset Int64 and avoid narrowing it to Int.
+        header = data_pointer + (offset &+ CompressedBlock::CHECKSUM_SIZE.to_i64)
         method = header.value
         sizes = IO::ByteFormat::LittleEndian.decode(UInt64, Bytes.new(header + 1, sizeof(UInt64), read_only: true))
 
@@ -118,16 +123,26 @@ module CrystalClick
         # Callers can replace retained descriptors through the public array.
         # Check each descriptor against the live header and current limits.
         # Mismatches continue through the ordered validator below.
-        if live_header_matches_frame?(frame, offset, logical_offset, method, compressed_size, decompressed_size, limits)
+        if live_header_matches_frame?(
+             frame,
+             offset,
+             logical_offset,
+             method,
+             compressed_size,
+             decompressed_size,
+             compressed_size_limit,
+             decompressed_size_limit,
+             data_size,
+           )
           offset = frame.end_offset
           logical_offset = frame.logical_end
           next
         end
 
-        if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > limits.max_frame_compressed_bytes
+        if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > compressed_size_limit
           raise CorruptPartError.new("compressed frame size is invalid")
         end
-        if decompressed_size <= 0 || decompressed_size > limits.max_frame_decompressed_bytes
+        if decompressed_size <= 0 || decompressed_size > decompressed_size_limit
           raise CorruptPartError.new("decompressed frame size is invalid")
         end
         unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
@@ -161,7 +176,7 @@ module CrystalClick
         end
         # A successful live header has a positive compressed size, so the
         # matching computed endpoint is strictly greater than offset.
-        if frame.end_offset > @data_size
+        if frame.end_offset > data_size
           raise CorruptPartError.new("compressed frame index exceeds the mapped data file")
         end
         offset = frame.end_offset
@@ -181,30 +196,40 @@ module CrystalClick
       method : UInt8,
       compressed_size : Int64,
       decompressed_size : Int64,
-      limits : CompressedStreamLimits,
+      compressed_size_limit : Int64,
+      decompressed_size_limit : Int64,
+      data_size : Int64,
     ) : Bool
-      compressed_size_valid =
-        (compressed_size >= CompressedBlock::HEADER_SIZE) &
-          (compressed_size <= limits.max_frame_compressed_bytes)
-      decompressed_size_valid =
-        (decompressed_size > 0) &
-          (decompressed_size <= limits.max_frame_decompressed_bytes)
+      # offset <= Int32::MAX - FRAME_HEADER_SIZE and compressed_size is UInt32,
+      # so this physical endpoint is below 2^33 and safely representable in
+      # Int64; wrapping addition avoids redundant checked-add branches.
+      frame_end = (offset &+ CompressedBlock::CHECKSUM_SIZE.to_i64) &+ compressed_size
+      logical_end = logical_offset &+ decompressed_size
+
+      # Each valid size contributes a nonnegative difference. OR-ing those
+      # differences keeps all range checks on one signed high-bit test. These
+      # subtractions are bounded by the UInt32 header sizes and Int64 limits.
+      size_range =
+        (compressed_size &- CompressedBlock::HEADER_SIZE.to_i64) |
+          (compressed_size_limit &- compressed_size) |
+          (decompressed_size &- 1_i64) |
+          (decompressed_size_limit &- decompressed_size) |
+          (data_size &- frame_end)
+
+      # Exact fields collapse into one mismatch value. Keep logical monotonicity
+      # separate because the expected logical end uses wrapping addition.
+      frame_mismatch =
+        (frame.compressed_offset ^ offset) |
+          (frame.logical_start ^ logical_offset) |
+          (frame.logical_end ^ logical_end) |
+          (frame.method.to_i64 ^ method.to_i64) |
+          (frame.end_offset ^ frame_end)
       method_valid =
         (method == CompressedBlock::METHOD_LZ4) |
           (method == CompressedBlock::METHOD_ZSTD) |
           (method == CompressedBlock::METHOD_MULTIPLE)
-      frame_geometry_matches =
-        (frame.compressed_offset == offset) &
-          (frame.logical_start == logical_offset) &
-          # The end must also be after the start, which rules out wraparound
-          # from the nonnegative logical offset and positive frame size.
-          (frame.logical_end == (logical_offset &+ decompressed_size)) &
-          (frame.logical_end > logical_offset) &
-          (frame.method == method) &
-          (frame.end_offset == offset + CompressedBlock::CHECKSUM_SIZE + compressed_size) &
-          (frame.end_offset <= @data_size)
 
-      compressed_size_valid & decompressed_size_valid & method_valid & frame_geometry_matches
+      (size_range >= 0) & method_valid & (frame_mismatch == 0) & (frame.logical_end > logical_offset)
     end
 
     # Read-only geometry guard for a previously admitted index. It checks all

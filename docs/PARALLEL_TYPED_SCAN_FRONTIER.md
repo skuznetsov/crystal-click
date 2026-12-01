@@ -4494,6 +4494,66 @@ storage-only `readRows` comparison for this schema remains open. The
 production diff SHA-256 is
 `4dc53e581c6ffce42143baca1a68f1d4339ecdbf12c244c3b56caec6d3300346`.
 
+#### Combined checks for retained Compact frame headers
+
+The serial Compact range reader checks each live frame header against the
+retained index for every range access. The fast path combines exact field
+comparisons with XOR and OR. It combines size bounds by testing the sign
+of differences that fit in Int64. The file size and UInt32 header fields
+also bound the physical endpoint arithmetic. A failed predicate routes
+through the existing ordered error checks and record accounting.
+
+On the native 256-mark part, two range accesses per mark visit 262,144
+headers per scan. An isolated Release benchmark used those same 512 LZ4
+headers and checked the record count on every sample. Across 12 balanced
+blocks of 25 samples per arm, the baseline p50/p95 was 0.893/0.927 ms.
+The comparison mask with checked arithmetic took 0.755/0.809 ms. The
+selected mask with bounded arithmetic took 0.627/0.655 ms and lowered
+both percentiles in all 12 blocks.
+
+The differential against `dea6d5b` matched all 47,263 observations,
+including mutated headers and retained descriptors, tighter current
+limits, and competing corruption and quota errors. It compared exact
+error classes and messages and all four transport counters. The output
+SHA-256 is `6453a73df6edce90fbd487d2debe7019460c072da41caec6aad3b3442140a990`.
+The execution-context suite passed 99 examples, including live header
+mutation, compressed mark transport, and ordered typed scans. It used a
+32 MiB main stack.
+The production diff SHA-256 is
+`568537f714280379e2a2bcda58c8f2fdb88f221bf9ccb7d8bea40e9ace8b39e5`.
+
+The full replay interleaves `dea6d5b`, the candidate, and ClickHouse
+26.11.1.2919 in 12 balanced blocks of 25 measured samples per arm and cell.
+Each arm invocation has 20 warmups. The native parts and timer boundaries
+match the previous replay. Crystal 1.22.3 Release runs on an Apple M2 Max
+with Boehm on its normal schedule. Both sides produce
+8,192 ordered rows. ClickHouse `ReadPoolInOrder` uses the verified one or
+four active readers and `checksum_on_read=1`.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.807 / 0.914 | 0.802 / 0.911 | 1.221 / 1.524 | 0.762 / 0.818 |
+| 4 | 4 | 0.719 / 0.821 | 0.712 / 0.810 | 1.132 / 1.442 | 0.659 / 0.716 |
+| 256 | 1 | 2.552 / 2.711 | 2.347 / 2.500 | 3.036 / 3.290 | 1.348 / 1.408 |
+| 256 | 4 | 1.371 / 1.670 | 1.367 / 1.687 | 1.819 / 2.217 | 0.866 / 0.919 |
+
+On 256 marks, serial scan p50/p95 fell 8.0%/7.8%, with both percentiles
+lower in all 12 blocks. Including reader admission, p50/p95 fell from
+3.271/3.506 ms to 3.036/3.290 ms. Median Boehm allocation was 977,200
+bytes before and 975,328 after. The four-worker p50/p95 changed by
+−0.3%/+1.0%, with lower percentiles in five of 12 blocks. At p50, four
+workers give 1.72× the candidate's serial scan throughput. Candidate
+scan p50/p95 was 1.74×/1.78× the ClickHouse time with one worker and
+1.58×/1.84× with four. The ClickHouse timer includes its SQL pipeline.
+
+All 3,600 timed outputs matched the 313,856-byte RowBinary oracle. The
+baseline and candidate rejected a last-frame checksum mutation at both
+worker counts. Both parts passed `CHECK TABLE` before and after the replay,
+and the hashes of all 22 live and copied part files matched their initial
+manifests. The post-run host snapshot showed filesystem indexing and a
+one-minute load average of 8.34. The raw timing log SHA-256 is
+`960d0d144075d0366015f0b223ba23d6903b30fee99f555cebb421b4a89c1721`.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
