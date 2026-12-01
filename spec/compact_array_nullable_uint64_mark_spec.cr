@@ -120,6 +120,24 @@ class CrystalClick::CompactBinaryBulkColumnReader
 end
 
 class CrystalClick::CompactArrayNullableUInt64Mark
+  def array_nullable_uint64_w290_lane_owner? : Bool
+    @streams.is_a?(CompactArrayNullableUInt64LaneOwner)
+  end
+end
+
+struct CrystalClick::CompactArrayNullableUInt64View
+  def array_nullable_uint64_w290_lane_owner? : Bool
+    @owner.array_nullable_uint64_w290_lane_owner?
+  end
+end
+
+struct CrystalClick::WidePartTableBatch
+  def array_nullable_uint64_w290_sidecar_present? : Bool
+    !@batch_sidecar.nil?
+  end
+end
+
+class CrystalClick::CompactArrayNullableUInt64Mark
   class_property array_nullable_uint64_w286_size_decode_probe_enabled = false
   class_property array_nullable_uint64_w286_size_decode_probe_calls = 0
 
@@ -559,6 +577,38 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       FileUtils.rm_rf(root)
     end
   end
+
+  {% if flag?(:unix) && !flag?(:without_mt) && (!flag?(:preview_mt) || flag?(:execution_context)) %}
+    it "retains the coalesced owner through parallel acknowledgement, part removal, and GC" do
+      root = File.tempname("crystal-click-array-nullable-uint64-parallel-owner-")
+      part_path = File.join(root, "all_1_1_0")
+      retained_row = nil.as(CrystalClick::CompactArrayNullableUInt64View::Row?)
+      callbacks = 0
+      begin
+        Dir.mkdir(root)
+        CompactPartWriterW265Fixture.write(part_path)
+        table = CrystalClick::TypedPartTable.open_selected_typed([part_path], ["pk", "arr"])
+
+        table.scan_typed_parallel(workers: 4, batch_rows: 1) do |batch|
+          batch.array_nullable_uint64_w290_sidecar_present?.should be_false
+          if batch.source_row_offset == 2_u64
+            view = batch.array_nullable_uint64_view_for("arr")
+            view.array_nullable_uint64_w290_lane_owner?.should be_true
+            retained_row = view[0]
+          end
+          callbacks += 1
+        end
+
+        callbacks.should eq(8)
+        retained_row.should_not be_nil
+        FileUtils.rm_rf(root)
+        GC.collect
+        retained_row.not_nil!.to_a.should eq([0_u64, nil, 5_u64])
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  {% end %}
 
   it "defers legacy nested rows and preserves exact/generic mutable aliasing" do
     root = File.tempname("crystal-click-array-nullable-uint64-lazy-legacy-")

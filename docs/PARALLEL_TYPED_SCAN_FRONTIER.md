@@ -4375,6 +4375,62 @@ callbacks, ordered parallel batches, and checksum failures. The production
 diff SHA-256 is
 `44c19f6c895217b0d8406f533723e032ca01f40623eaac8ff4efe43cb1849e95`.
 
+#### Direct ownership of Compact nullable-array lanes
+
+For an admitted MRK4 `Array(Nullable(UInt64))` mark with adjacent size, null,
+and value ranges, the reader authenticates and decodes one physical extent.
+The typed mark keeps three read-only slices into that detached buffer.
+This removes the per-mark physical window, its shard and granule rosters,
+and the copies of the three stream names. Other bindings use the generic
+window. Frame checksums, transport charges, and workspace limits apply to
+both paths.
+
+The focused suite passed 58 examples. A copied row retained its values
+after a four-worker scan, part removal, and `GC.collect`. Across 916
+paired observations, fresh, retained, and indexed reads returned the same
+values or errors, with identical transport counters and workspace events.
+The Release runners also rejected a deliberately damaged last frame.
+The production diff SHA-256 is
+`e437aee08cc4dcec0d5ef813a3799046306c9a9587a07195854cf3a4626e012a`.
+
+The replay compares `12baef8` and the candidate on an Apple M2 Max. Both
+use Crystal 1.22.3 Release and Boehm on its normal schedule. Each trial
+opens a fresh reader. The scan timer covers `scan_typed_parallel` and
+ordered RowBinary output into a reused buffer. Admission is measured
+separately. The ClickHouse 26.11.1.2919 server timer covers ordered SQL
+and RowBinary output with an explicit 4 MiB HTTP buffer. A separate
+alternating control on 256 marks found that the default buffer added
+about 0.86 ms at p50 (40 measured requests per arm and worker count).
+
+The two native Compact parts contain the same 8,192 rows. Each arm, part,
+and worker count has 300 measured samples in 12 order-balanced blocks,
+with 20 warmups per invocation. ClickHouse uses `ReadPoolInOrder` with the
+verified one or four active readers and `checksum_on_read=1`. All outputs
+matched the 313,856-byte RowBinary oracle. Both parts passed `CHECK TABLE`
+before and after replay, with unchanged hashes for all 22 part files.
+The table reports nearest-rank percentiles.
+
+| Data marks | Workers | Baseline scan p50/p95 (ms) | Candidate scan p50/p95 (ms) | Candidate open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.810 / 0.974 | 0.807 / 0.969 | 1.325 / 1.680 | 0.761 / 1.684 |
+| 4 | 4 | 0.759 / 0.917 | 0.742 / 0.865 | 1.291 / 1.645 | 0.799 / 1.003 |
+| 256 | 1 | 3.497 / 3.722 | 3.193 / 3.392 | 4.013 / 4.292 | 1.517 / 1.846 |
+| 256 | 4 | 1.687 / 2.080 | 1.691 / 2.063 | 2.207 / 2.603 | 0.975 / 1.155 |
+
+On 256 marks, one-worker scan p50/p95 fell 8.7%/8.9%, with lower medians
+in all 12 blocks. Four-worker scan p50 changed by 0.004 ms and p95 fell
+by 0.017 ms. With admission included, p50 fell 0.6% at one worker and
+2.7% at four. Median Boehm allocation during the scan fell from 1,205,048
+to 1,062,328 bytes at one worker and from 1,151,328 to 1,006,744 at four.
+Two collections occurred in 273 and 25 baseline scans at one and four
+workers. Candidate scans triggered at most one collection in both modes.
+
+Four workers gave 1.89× the serial Crystal scan throughput on 256 marks.
+The candidate scan p50 was 2.10× and 1.73× the ClickHouse SQL time at one
+and four workers. Including reader admission, these ratios were 2.65×
+and 2.26×. A storage-only comparison for this schema needs a matched
+`readRows` benchmark.
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned

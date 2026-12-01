@@ -662,7 +662,17 @@ module CrystalClick
                              physical_window_workspace_bytes(1_i32, logical_read_bytes)
                            end
       workspace_observer.call(physical_workspace)
-      window = @context.read_authenticated_single_mark_event_window(
+      slot_indexes = @nullable_uint64_array_mark_slot_indexes ||
+                     raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots"))
+      source = @context.read_authenticated_nullable_uint64_lanes(
+        @column_name,
+        mark_index,
+        @physical_stream_names,
+        slot_indexes,
+        retained_mapping: retained_mapping,
+        scan_image: scan_image,
+        decode_workspace: decode_workspace,
+      ) || @context.read_authenticated_single_mark_event_window(
         @column_name,
         mark_index,
         3_i32,
@@ -671,14 +681,13 @@ module CrystalClick
         decode_workspace: decode_workspace,
       )
       authenticated = @normalizer.normalize_authenticated_array_nullable_uint64_lanes(
-        window,
+        source,
         codec_budget,
         workspace_observer,
         physical_workspace,
         mark_index.to_i32,
         @physical_stream_names,
-        @nullable_uint64_array_mark_slot_indexes ||
-        raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots")),
+        slot_indexes,
       )
       unless authenticated[:row_count] == @mark_row_counts[mark_index]
         raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")

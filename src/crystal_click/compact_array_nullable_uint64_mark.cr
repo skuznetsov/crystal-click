@@ -19,7 +19,7 @@ module CrystalClick
       getter element_count : UInt64
       getter present_count : UInt64
       getter carrier_estimate_bytes : UInt64
-      getter streams : BinaryBulkStreams | CompactPartPhysicalWindow
+      getter streams : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner
       getter outer_sizes : Bytes
       getter nulls : Bytes
       getter uint64_values : Bytes
@@ -29,7 +29,7 @@ module CrystalClick
         @element_count : UInt64,
         @present_count : UInt64,
         @carrier_estimate_bytes : UInt64,
-        @streams : BinaryBulkStreams | CompactPartPhysicalWindow,
+        @streams : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner,
         @outer_sizes : Bytes,
         @nulls : Bytes,
         @uint64_values : Bytes,
@@ -37,7 +37,7 @@ module CrystalClick
       end
     end
 
-    @streams : BinaryBulkStreams | CompactPartPhysicalWindow
+    @streams : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner
     @nulls : Bytes
     @uint64_values : Bytes
     @row_offsets : Array(UInt32)
@@ -45,7 +45,7 @@ module CrystalClick
     @legacy_rows_mutex : Atomic(Thread::Mutex?)
 
     private def initialize(
-      @streams : BinaryBulkStreams | CompactPartPhysicalWindow,
+      @streams : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner,
       @nulls : Bytes,
       @uint64_values : Bytes,
       @row_offsets : Array(UInt32),
@@ -99,10 +99,10 @@ module CrystalClick
 
     # :nodoc:
     # Materialize directly from the authenticated physical callback lanes.
-    # The retained window is the owner for all borrowed read-only slices.
+    # The authenticated window or detached lane owner retains the borrowed slices.
     protected def self.materialize_authenticated_typed(
       type : BinaryDataType,
-      authenticated : {window: CompactPartPhysicalWindow, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
+      authenticated : {owner: CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
       budget : BinaryCodecBudget,
       legacy_owner_charge : Proc(UInt64, UInt64, Nil),
       typed_output_preflight : Proc(UInt64, Nil),
@@ -152,7 +152,7 @@ module CrystalClick
 
     private def self.prepare_authenticated(
       type : BinaryDataType,
-      authenticated : {window: CompactPartPhysicalWindow, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
+      authenticated : {owner: CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64},
       budget : BinaryCodecBudget,
     ) : PreparedMark
       if budget.writing?
@@ -162,7 +162,7 @@ module CrystalClick
         raise UnsupportedFormatError.new("Compact direct reader requires exact Array(Nullable(UInt64))")
       end
 
-      window = authenticated[:window]
+      owner = authenticated[:owner]
       mark_index = authenticated[:mark_index]
       row_count = authenticated[:row_count]
       outer_sizes = authenticated[:sizes]
@@ -170,8 +170,10 @@ module CrystalClick
       data_bytes = authenticated[:uint64_values]
       element_count = authenticated[:element_count]
       present_count = authenticated[:present_count]
-      unless window.mode.mrk4? && window.mark_count == 1 && window.first_mark == mark_index
-        raise ArgumentError.new("authenticated nullable-array mark owner does not match its physical window")
+      if window = owner.as?(CompactPartPhysicalWindow)
+        unless window.mode.mrk4? && window.mark_count == 1 && window.first_mark == mark_index
+          raise ArgumentError.new("authenticated nullable-array mark owner does not match its physical window")
+        end
       end
       unless outer_sizes.read_only? && null_bytes.read_only? && data_bytes.read_only?
         raise ArgumentError.new("authenticated nullable-array lanes must be read-only")
@@ -209,7 +211,7 @@ module CrystalClick
 
       prepare_materialization_tail(
         traversal,
-        window,
+        owner,
         row_count,
         element_count,
         present_count,
@@ -222,7 +224,7 @@ module CrystalClick
 
     private def self.prepare_materialization_tail(
       traversal : BinaryCodecContext,
-      owner : BinaryBulkStreams | CompactPartPhysicalWindow,
+      owner : BinaryBulkStreams | CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner,
       row_count : UInt64,
       element_count : UInt64,
       present_count : UInt64,

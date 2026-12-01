@@ -744,6 +744,106 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Exact nullable UInt64 scans can retain the one coalesced detached payload
+    # directly. Return nil without touching the budget whenever the selected
+    # physical binding or interval is outside that narrow shape; the caller
+    # then uses the generic authenticated window path and its existing errors.
+    def read_authenticated_nullable_uint64_lanes(
+      column_name : String,
+      mark_index : Int,
+      observed_callback_roster : Array(String),
+      slot_indexes : {Int32, Int32, Int32},
+      retained_mapping : CompactRetainedDataMapping? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+    ) : CompactArrayNullableUInt64Lanes?
+      unless @mode.mrk4?
+        raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
+      end
+      if scan_image
+        unless retained_mapping.nil? && decode_workspace && scan_image.transport_budget.same?(@budget)
+          raise ArgumentError.new("indexed Compact event reads require the admitted image budget and a private decoder workspace")
+        end
+        scan_image.validate_context!(self)
+      elsif decode_workspace
+        raise ArgumentError.new("Compact event decoder workspace requires a scan image")
+      end
+
+      return nil if mark_index < 0 || mark_index >= @mark_index.mark_count
+      return nil unless observed_callback_roster.size == 3 &&
+                        @columns_substreams.exact_three_slot_indexes_for_column?(column_name, slot_indexes)
+
+      slots = @columns_substreams.slots_for_physical_reader(column_name)
+      return nil unless slots.size == 3
+      return nil unless slots[0].index == slot_indexes[0] &&
+                        slots[1].index == slot_indexes[1] &&
+                        slots[2].index == slot_indexes[2] &&
+                        slot_indexes[1] == slot_indexes[0] + 1 &&
+                        slot_indexes[2] == slot_indexes[1] + 1
+      3.times do |index|
+        unless @columns_substreams.slot_matches?(slot_indexes[index], column_name, observed_callback_roster[index])
+          return nil
+        end
+      end
+
+      ranges = nullable_uint64_coalesced_ranges(mark_index, slot_indexes) || return nil
+
+      # Keep the old descriptor and range record order. The old window path
+      # charged 7 descriptor records, prepaid the two discarded lane ranges,
+      # and let the transport charge its one combined range.
+      descriptor_charge = 7_i64
+      budget = @budget
+      budget.preflight_records(descriptor_charge + 3_i64)
+      budget.reserve_records(descriptor_charge)
+      budget.reserve_records(2_i64)
+
+      range = [{ranges[0], ranges[5]}]
+      payloads = if image = scan_image
+                   unless image.transport_budget.same?(budget)
+                     raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
+                   end
+                   CompressedMarkReader.read_ranges_indexed(
+                     image.data,
+                     image.frame_index,
+                     range,
+                     budget,
+                     workspace: decode_workspace,
+                   )
+                 else
+                   CompressedMarkReader.read_ranges(
+                     @data_input.data_path,
+                     @data_input.data_size,
+                     range,
+                     budget,
+                     expected_frame_index: @mark_index.frame_index,
+                     reuse_expected_frame_index: true,
+                     retained_mapping: retained_mapping,
+                   )
+                 end
+      unless payloads.size == 1
+        raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
+      end
+
+      # Preserve the generic window's post-read row-offset validation even
+      # though the specialized lane owner does not need a granule descriptor.
+      @mark_index.row_offset_at(mark_index)
+      row_count = @mark_index.row_count_at(mark_index)
+      combined_start = ranges[0]
+      CompactArrayNullableUInt64Lanes.from_owned_payload(
+        column_name,
+        mark_index.to_i32,
+        row_count,
+        payloads[0],
+        ranges[0] - combined_start,
+        ranges[1] - ranges[0],
+        ranges[2] - combined_start,
+        ranges[3] - ranges[2],
+        ranges[4] - combined_start,
+        ranges[5] - ranges[4],
+      )
+    end
+
+    # :nodoc:
     # The exact root LowCardinality scan path owns one operation budget and
     # reuses the frame descriptors retained with this admitted mark grid.
     def read_low_cardinality_scan_window(
@@ -919,6 +1019,34 @@ module CrystalClick
         raise CorruptPartError.new("Compact selected logical span has descending coordinates")
       end
       (finish - start).to_u64
+    end
+
+    private def nullable_uint64_coalesced_ranges(
+      mark_index : Int,
+      slot_indexes : {Int32, Int32, Int32},
+    ) : Tuple(Int64, Int64, Int64, Int64, Int64, Int64)?
+      ranges = uninitialized Int64[6]
+      3.times do |index|
+        slot_index = slot_indexes[index]
+        start = @mark_index.position_at(mark_index, slot_index)
+        finish = if slot_index + 1 < @mark_index.slot_count
+                   @mark_index.position_at(mark_index, slot_index + 1)
+                 else
+                   @mark_index.position_at(mark_index + 1, 0)
+                 end
+        return nil if finish < start
+        ranges[index * 2] = start
+        ranges[index * 2 + 1] = finish
+      end
+      return nil unless ranges[2] == ranges[1] && ranges[4] == ranges[3]
+      return nil if ranges[5] - ranges[0] > Int32::MAX.to_i64
+
+      {
+        ranges[0], ranges[1], ranges[2],
+        ranges[3], ranges[4], ranges[5],
+      }
+    rescue ex : ArgumentError | CorruptPartError
+      nil
     end
 
     private def coalesced_adjacent_event_range(

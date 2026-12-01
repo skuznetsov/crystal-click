@@ -126,23 +126,33 @@ module CrystalClick
     # callback roster and codec charges as the recursive normalizer while
     # returning borrowed lanes directly to the typed mark materializer.
     protected def normalize_authenticated_array_nullable_uint64_lanes(
-      window : CompactPartPhysicalWindow,
+      source : CompactPartPhysicalWindow | CompactArrayNullableUInt64Lanes,
       budget : BinaryCodecBudget,
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
       mark_index : Int32,
       observed_callback_roster : Array(String),
       slot_indexes : {Int32, Int32, Int32},
-    ) : {window: CompactPartPhysicalWindow, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64}
+    ) : {owner: CompactPartPhysicalWindow | CompactArrayNullableUInt64LaneOwner, mark_index: Int32, row_count: UInt64, sizes: Bytes, nulls: Bytes, uint64_values: Bytes, element_count: UInt64, present_count: UInt64}
       unless !budget.writing?
         raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
       end
-      unless window.column == @column
-        raise ArgumentError.new("Compact physical window does not match the selected column")
-      end
-      unless window.mode.mrk4? && exact_array_nullable_uint64_type? &&
-             window.mark_count == 1 && window.first_mark == mark_index
-        raise ArgumentError.new("authenticated event borrowing requires one exact MRK4 Array(Nullable(UInt64)) mark")
+      case source
+      when CompactPartPhysicalWindow
+        unless source.column == @column
+          raise ArgumentError.new("Compact physical window does not match the selected column")
+        end
+        unless source.mode.mrk4? && exact_array_nullable_uint64_type? &&
+               source.mark_count == 1 && source.first_mark == mark_index
+          raise ArgumentError.new("authenticated event borrowing requires one exact MRK4 Array(Nullable(UInt64)) mark")
+        end
+      when CompactArrayNullableUInt64Lanes
+        unless source.column == @column
+          raise ArgumentError.new("Compact physical window does not match the selected column")
+        end
+        unless exact_array_nullable_uint64_type? && source.mark_index == mark_index
+          raise ArgumentError.new("authenticated event borrowing requires one exact MRK4 Array(Nullable(UInt64)) mark")
+        end
       end
 
       setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
@@ -180,11 +190,28 @@ module CrystalClick
       # walking the complete physical callback roster.
       operation_observer.call(0_u64, sizeof(UInt64).to_u64, false)
 
-      row_count, sizes, nulls, uint64_values = window.authenticated_array_nullable_uint64_lanes(
-        mark_index,
-        observed_callback_roster,
-        slot_indexes,
-      )
+      row_count, sizes, nulls, uint64_values, owner = case source
+                                                      when CompactPartPhysicalWindow
+                                                        row_count, sizes, nulls, uint64_values = source.authenticated_array_nullable_uint64_lanes(
+                                                          mark_index,
+                                                          observed_callback_roster,
+                                                          slot_indexes,
+                                                        )
+                                                        {row_count, sizes, nulls, uint64_values, source}
+                                                      when CompactArrayNullableUInt64Lanes
+                                                        if source.row_count > Int32::MAX.to_u64
+                                                          raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
+                                                        end
+                                                        {
+                                                          source.row_count,
+                                                          source.sizes,
+                                                          source.nulls,
+                                                          source.uint64_values,
+                                                          source.owner,
+                                                        }
+                                                      else
+                                                        raise CorruptPartError.new("Compact authenticated nullable-array source is unavailable")
+                                                      end
       operation_observer.call(0_u64, estimated_variant_mode_workspace_bytes(3), false)
 
       size_extent = multiply_checked(row_count, sizeof(UInt64).to_u64)
@@ -211,7 +238,7 @@ module CrystalClick
       # The third tuple value is the exact physical row count. The selected
       # mark-grid check remains in the reader, after all normalizer semantics.
       {
-        window:        window,
+        owner:         owner,
         mark_index:    mark_index,
         row_count:     row_count,
         sizes:         sizes,
