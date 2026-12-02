@@ -3,22 +3,24 @@
 The [parallel scan comparison](PARALLEL_TYPED_SCAN_FRONTIER.md) covers a
 separate LZ4 workload on current Wide and Compact readers.
 
-## Deferred Compact event scan work
+## Compact event scan work
 
-The `efcbe61` Compact MRK4 reader selects `id, events` with
-`events Array(Tuple(a UInt64, b String))`, four positive marks, and 8,192
-rows. The repeated serial Crystal scan and buffered RowBinary took
-1.340 / 1.450 ms p50/p95 against 1.642 / 1.929 ms for one ClickHouse reader
-and 1.295 / 1.615 ms for four. The ClickHouse timer includes its SQL
-pipeline. Coalesced event windows lowered median Boehm allocation by 15.2%.
-See the [fixture, guards, and comparison](COMPACT_JSON_SCAN_BENCHMARK.md#coalesced-mrk4-event-windows).
-Prioritize measured gaps on other scan shapes before revisiting this lane.
+The `ea27ceb` Compact MRK4 reader selects `id, events` with
+`events Array(Tuple(a UInt64, b String))` and 8,192 rows. With 32 positive
+marks the serial Crystal scan and buffered RowBinary took 3.513 / 3.898 ms
+p50/p95. The direct flat reader took 2.933 / 3.167 ms. ClickHouse 26.12.1.1441
+took 1.291 / 1.592 ms with one reader and 0.999 / 1.289 ms with four, including
+its SQL pipeline. The earlier four-mark fixture demonstrated a 15.2%
+allocation reduction from coalesced windows. The newer [dense replay and
+guards](COMPACT_JSON_SCAN_BENCHMARK.md#dense-compact-mrk4-event-replay-on-clickhouse-261211441)
+uses distinct native part bytes and includes a fresh four-mark control.
 
-| Candidate | Probe when this lane reopens |
+| Candidate | Probe |
 | --- | --- |
-| Share checked frame geometry and a read-only mapping for the event and key lanes. The [event window](../src/crystal_click/compact_part_physical_context.cr#L671) borrows the frame index, then each mark visit validates current headers. | Time mapping, header checks and partial-frame copies separately. Reuse them only within the admitted source lifetime and keep every touched-frame checksum, the transport charges and callback visibility checks. Exercise same-size header changes and late payload corruption. |
+| Share the read-only mapping for the event and key lanes after opening the current file. The [path-probe trial](COMPACT_JSON_SCAN_BENCHMARK.md#replacing-per-range-opens-with-a-path-probe) exposed the cost of opening and mapping, with an ACL gap. | Time mapping and header checks separately. Keep every touched-frame checksum, the transport charges and callback visibility checks. Exercise same-size header changes, byte-identical file replacement, permission changes and late payload corruption. |
+| Share frame geometry across mark reads. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
 | Deliver flat event offsets and leaf slices to consumers that can borrow them. The [typed carrier](../src/crystal_click/compact_array_tuple_uint64_string_mark.cr#L454) materializes nested arrays and Strings. | Compare an ordered borrowed callback with the current owned typed result and the same buffered RowBinary. Check nested scans, early exit, detached snapshots and lifetime through the final callback. |
-| Measure parallel event delivery on a larger, many-mark fixture. The current comparison uses four marks and serial Crystal. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
+| Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 
 The earlier [grouped-traversal experiment](COMPACT_JSON_SCAN_BENCHMARK.md#grouped-traversal-accounting-for-id-events)
 did not improve typed p95 across seeds. Reopen that route only when a new

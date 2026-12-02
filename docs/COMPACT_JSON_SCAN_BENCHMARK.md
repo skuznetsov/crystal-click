@@ -3975,6 +3975,146 @@ budget exhaustion, changed frame geometry, and late checksum rejection.
 | `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
 | Index-only, first, and repeat raw samples | `df73cded599a6504561fdd93eaf700930eb821fe229a9cf83a33392e2c82c07a`, `1346a60c02f2494b525dda2ba9351b732b8e2663d90aea52673d0c0e92f5007c`, `15063e5faaf29cea507a7e54561cd00ab81797cf59c96438a7007bdda843d356` |
 
+### Dense Compact MRK4 event replay on ClickHouse 26.12.1.1441
+
+The `ea27ceb` reader was replayed on the Apple M2 Max with Crystal 1.22.3,
+LLVM 23.1.6 and ClickHouse 26.12.1.1441 (`178f6b693c6d1fbd3d50f1453925b35f9e163fc1`).
+Use `DDL` and `fixture_row(0..8191)` from
+[`scripts/compact_json_scan_fixture.py`](../scripts/compact_json_scan_fixture.py).
+Set `index_granularity` to 2048 or 256, create with
+`merge_tree_use_v1_object_and_dynamic_serialization=0` and `flatten_nested=0`,
+and insert one `JSONEachRow` block into each table. The DDL retains plain
+MRK4 marks, a 4 KiB maximum LZ4 block size, and the separate String size
+stream. Each layout has one part with 8,192 rows and 19,115 events. The four-mark part has 28
+LZ4 frames and the 32-mark part has 128. ClickHouse and Crystal
+used byte-identical part files. `CHECK TABLE` passed and all 13 part files
+kept their hashes across the replay. Both layouts produced the same
+436,913-byte `id, events` RowBinary oracle.
+
+Crystal ran with `--release --no-debug -Dpreview_mt -Dexecution_context` and
+Boehm enabled. It timed serial `scan_typed(batch_rows: 2048)` through
+writing RowBinary into a pre-sized buffer. Admission, the explicit Boehm collection,
+allocation of the output buffer and the byte comparison were outside the
+scan timer. A separate diagnostic used the direct flat mark reader with
+`string_bytes_at` instead of building nested arrays and individual Strings.
+It has its own admission and copies bytes into flat output buffers.
+
+ClickHouse timed buffered `SELECT id, events FROM table ORDER BY id FORMAT
+RowBinary` using the server's `elapsed_ns`. The settings enabled checksums
+and in-order reading, disabled the query, query-condition, uncompressed and
+deserialization prefix caches, and set both concurrent-read thresholds to
+zero. Minimum tasks were one mark on the four-mark part and four marks on
+the 32-mark part. The response buffer was 4 MiB. Separate logged witnesses
+before and after sampling confirmed exactly 4 or 32 selected marks and
+reader row counts `[8192]` and `[2048, 2048, 2048, 2048]`. These timings
+include the SQL pipeline. The nested `readRows` harness has not been run.
+
+The two seeds `8429` and `8430` used 20 warmups per arm and fixture and six
+balanced blocks of 25 measured observations per arm. All 2,720 outputs
+matched the oracle before recording a sample. The table pools 300 measured
+samples per cell using nearest-rank p50/p95.
+
+| Positive marks | Route | Readers | Scan or query p50 / p95, ms | Crystal admission + scan p50 / p95, ms | Median Boehm bytes |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | Crystal typed | 1 | 1.919 / 2.365 | 2.625 / 3.172 | 2,085,160 |
+| 4 | Crystal direct flat | 1 | 1.197 / 1.626 | 1.945 / 2.367 | 1,252,880 |
+| 4 | ClickHouse SQL | 1 | 1.138 / 1.374 | | |
+| 4 | ClickHouse SQL | 4 | 0.914 / 1.095 | | |
+| 32 | Crystal typed | 1 | 3.513 / 3.898 | 4.201 / 4.761 | 2,773,984 |
+| 32 | Crystal direct flat | 1 | 2.933 / 3.167 | 3.510 / 3.861 | 1,817,608 |
+| 32 | ClickHouse SQL | 1 | 1.291 / 1.592 | | |
+| 32 | ClickHouse SQL | 4 | 0.999 / 1.289 | | |
+
+At 32 marks the flat diagnostic still took 2.27x the one-reader ClickHouse
+p50. The public owned route took 2.72x. The four-mark files and ClickHouse
+settings differ from the historical `26.12.1.1020-testing` replay above.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable | `71dbbfbeec0aa4725f55ee98729b2edfe2fc8735fe3ae04ffed7a1fdffa5d62a` |
+| Four-mark `data.bin` and `data.mrk4` | `305106d38582ed51f455ebf5e77828bd1248a06d579f2a531878d1e06b61ca14`, `9d87d4a10b2b762f3d43805a5e23132fb1dac0cd7db2e3d37916a7a81f4289be` |
+| 32-mark `data.bin` and `data.mrk4` | `6a87432aac25790f89f13c86500db7856edb559dfa607b2951521b334e6aecee`, `20453336e069311e37941ee087aa1602ac638b634547aa2763f5289b1e76a88a` |
+| `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Seed 8429 and 8430 samples | `71982c7df3f3587e6f0be74045e7b72b60c3a7a841762378110c043f3204abac`, `aaa3f9e8a74b8b9b38d6f41145bd5cc1692960cf5435bd3b570ae30dd4789b56` |
+
+#### Cost of per-mark transport
+
+A separate instrumented serial replay measured 60 scans after 10 warmups
+per layout. Each output matched the same oracle. The scan timer starts
+after admission. The diagnostic operation counts and times include
+admission.
+
+| Operation | Four marks | 32 marks |
+| --- | ---: | ---: |
+| Scan and buffered RowBinary | 1.275 ms | 3.690 ms |
+| File open | 0.122 ms | 0.656 ms |
+| Descriptor stat and close | 0.010 ms | 0.053 ms |
+| Map and unmap | 0.047 ms (12 maps) | 0.227 ms (68 maps) |
+| Fresh frame index | 0.057 ms (168 headers) | 0.425 ms (4,352 headers) |
+| Retained index live geometry | 0.034 ms (112 headers) | 0.306 ms (4,096 headers) |
+| LZ4 decode | 0.234 ms (12 calls) | 0.244 ms (64 calls) |
+
+Admission maps four files or views in either layout. The scan opens and
+maps `data.bin` twice for each mark, once for `id` and once for `events`.
+The `id` range builds a fresh frame index. The `events` range compares
+every header to the admitted frame geometry. The checked transport
+verifies touched payloads on both paths. The initial checksum probe
+missed that entry point, so this profile leaves checksum cost unassigned.
+The increase in per-mark transport and header work is visible even when
+normalized for the same 8,192 rows. Median LZ4 time changed by 0.010 ms on
+this instrumented run.
+
+The four- and 32-mark profile transcripts have SHA-256
+`8479aa23444715328c7d4e9fb112dce4efdc1795b6d785aef64044e71b2727bf`
+and `3a64ef20597b177573bb829aaffa55c9020e0ec06439a65160fc4c26f3347758`.
+
+#### Replacing per-range opens with a path probe
+
+A scratch-only variant mapped `data.bin` once for the typed selection.
+On reuse it checked the current inode, size and mtime, and checked read
+access with effective credentials. It fell back to fresh opens on a source
+or permission change. Each range still ran its existing live header and
+touched-frame checks and made its existing transport reservations.
+
+| Positive marks | Readers | Crystal stock p50 / p95, ms | Scratch variant p50 / p95, ms | ClickHouse SQL p50 / p95, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1.315 / 2.001 | 1.190 / 1.886 | 1.116 / 1.297 |
+| 4 | 4 | | | 0.916 / 1.086 |
+| 32 | 1 | 3.433 / 3.811 | 2.322 / 2.754 | 1.241 / 1.422 |
+| 32 | 4 | | | 0.974 / 1.125 |
+
+The two interleaved seeds used 20 warmups and six blocks of 25 samples
+per arm and size. The table pools 300 samples per cell. The 32-mark p50
+fell 32.4%, with a win in all 12 paired blocks. Median Boehm allocation
+fell from 2,776,536 to 2,756,928 bytes at 32 marks. Admission plus scan
+p50/p95 was 4.369/4.753 ms on stock and 3.237/3.719 ms on the scratch
+variant. On four marks, admission plus scan p50 was 2.054 and 2.081 ms.
+All 2,720 scans matched the ordered RowBinary oracle. The native witness
+queries before and after both seeds reported the same selected marks and
+positive reader counts as the density replay. Both native `CHECK TABLE`
+calls returned success after the campaign, and the part file hashes held.
+
+Independent Release transcripts matched across byte-identical replacement,
+same-mtime header corruption, late payload checksum failure, symlink
+replacement, loss of read permission, nested scan and callback abort.
+The scans also matched the result prefixes and transport counters at file,
+record, decode, and result limits. The late checksum failure retained
+7,936 rows before the rejected mark, and every restored scan retried against
+the full oracle.
+
+Keep this variant as a diagnostic of per-range opening overhead. The
+Linux `faccessat` flag emulation can omit ACL checks, and real read opens
+remain the production permission boundary for this experiment.
+See [Linux `faccessat` behavior](https://man7.org/linux/man-pages/man2/faccessat2.2.html).
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock and scratch Release binaries | `ef9cc8406bee34a1ef2165c40f94c1c4510b90da7a62f126f927001e8ee68dff`, `37e1fac5e1c1d87193dc58936fb0b032f589de3456dcd400713da8059832d163` |
+| Scratch patch | `a2ca692fa22a0597e9c7b7318f55d5b978593719f235a95ccbebfffe6d6b319c` |
+| Two scored campaigns | `0507d385e8c32df0a48a8b95475768b1ad5b04816a13686fc5b01d46b438a6af`, `69ed5d11a5a8be47eaa54ed0cd99390440e5c35d46dc686d42103d7662f19323` |
+| Release guard transcript | `43958637782859966a346e445ff9065ced6c7dee8c24d2071ea3b253ff73e06e` |
+| Post-campaign integrity summary and both identical `CHECK TABLE` results | `48f50466d46af14d92bd23b4c74fa6a48cdc7434a52aed63deb182dc5739cfae`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads
