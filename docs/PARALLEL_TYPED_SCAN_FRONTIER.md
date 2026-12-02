@@ -5502,6 +5502,71 @@ A direct nested `readRows` comparison remains open.
 | Native query and thread logs | `005030bcafa83cf0efe77c037e61a8181e4fd0c5e43cdab5b8d51035f2755dbf` |
 | Corrupt last-frame control | `d014830e5cd46e14e87740ccda8eb9d8e41f26f8825fbac2ab7102d2860c80d8` |
 
+### Live nullable-pair accounting experiment
+
+At `1a52716`, an accounting prototype replaced the per-mark closures for
+transport and output charges with typed calls on a single mark-local owner.
+It kept both live geometry passes on the single-worker path, all touched-frame
+checksums, and the same budget and delivery rules. A focused differential
+matched the exact cap and one byte short, a mark whose peak exceeds final
+workspace, and the error order for output charges and malformed null flags.
+The focused execution-context suites passed 82 examples per arm. The
+candidate also passed 33 single-threaded and generic-path examples.
+
+The controlled replay used the same 8,192-row Compact MRK4 part and the
+same 313,856-byte ordered RowBinary as the snapshot comparison. Each Crystal
+sample opened a fresh reader, then timed `batch_rows: 2048` scanning and
+RowBinary encoding into a reused buffer with Boehm enabled. ClickHouse
+26.12.1.932 reported buffered server elapsed time for ordered SQL and
+RowBinary. It ran with frame checksums enabled and query result, condition,
+uncompressed block, and deserialization prefix caches disabled. The native
+plan disabled in-order reading to admit four positive readers. A direct
+nested `readRows` comparison remains open.
+
+Each seed used all six run orders twice per worker count, with 20 warmups
+and 25 scored runs per arm and block. The table uses nearest-rank percentiles
+and 600 pooled scores per arm and worker count.
+
+| Seed | Workers | Baseline scan p50 / p95 (ms) | Prototype scan p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `20261202` | 1 | 2.424 / 2.661 | 2.441 / 2.714 | 1.406 / 1.480 |
+| `854202691` | 1 | 2.454 / 2.814 | 2.369 / 2.681 | 1.391 / 1.509 |
+| Pooled | 1 | 2.438 / 2.766 | 2.410 / 2.706 | 1.400 / 1.497 |
+| `20261202` | 4 | 1.564 / 1.996 | 1.543 / 1.908 | 1.550 / 2.243 |
+| `854202691` | 4 | 1.564 / 1.979 | 1.638 / 2.026 | 1.860 / 2.388 |
+| Pooled | 4 | 1.564 / 1.988 | 1.574 / 1.991 | 1.588 / 2.330 |
+
+The single-worker median dropped from 855,256 to 832,376 Boehm bytes per
+scan, with 613 and 504 collections across the two arms. The prototype had
+a lower scan median in 12 of 24 paired blocks and a lower p95 in 11. At four
+workers, the median moved from 891,848 to 890,136 bytes, collections moved
+from 520 to 516, and the prototype had a lower scan median in 8 of 24 blocks.
+Open plus scan, summed per sample, moved from 3.059/3.450 to 3.002/3.320 ms
+at one worker and from 2.059/2.508 to 2.061/2.584 ms at four. The sign of the
+scan-time effect reverses across seeds at both worker counts. Keep the
+existing accounting code given the allocation effect and four-worker tail.
+
+All 3,600 scored outputs and 2,880 warmups matched the RowBinary oracle.
+All 11 part files matched the native fixture before and after replay.
+`CHECK TABLE` passed. Every native query confirmed 8,192 read rows, 256
+selected marks, 512 compressed blocks, 200,756 compressed bytes, and the
+requested number of positive reader threads. Both Crystal arms rejected
+last-frame corruption at one and four workers.
+
+A separate APFS path-lookup probe returned matching file identity and time
+fields for `lstat` and `getattrlist` with `FSOPT_NOFOLLOW` on this part.
+Across 20 paired blocks of 4,096 lookups, the medians were 1.425 and 1.492 µs
+per call, with the latter faster in two blocks. Keep `lstat` for this check.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Accounting trial patch | `30f0943b77d8e9d91a0f0595e148a3d3f171381e738174a2f8cac63ee2e3424f` |
+| Crystal timing records | `c842cfd38b88d75b22848dd9b6bc088d29d043afc61d5ca999136e7b815b310b` |
+| ClickHouse timing records | `39cc7e68f183da264c40aa698b1b9bf89671e3664dcd6020d6b33d1e3253635d` |
+| ClickHouse query log witnesses | `e9f06985e1bef058be26e6a440284e0c3e502e141e7342b8bef07c10a8e50842` |
+| ClickHouse thread log witnesses | `e0612f480dad9dba04f6daf13481fdb9f8be0ebf7512424c6ee4a97343d42068` |
+| RowBinary oracle | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
