@@ -816,26 +816,25 @@ module CrystalClick
                     @mark_index.frame_index,
                     mapping,
                   )
+                elsif image = scan_image
+                  CompressedMarkReader.read_single_range_indexed(
+                    image.data,
+                    image.frame_index,
+                    ranges[0],
+                    ranges[5],
+                    budget,
+                    decode_workspace,
+                  )
                 else
                   range = [{ranges[0], ranges[5]}]
-                  payloads = if image = scan_image
-                               CompressedMarkReader.read_ranges_indexed(
-                                 image.data,
-                                 image.frame_index,
-                                 range,
-                                 budget,
-                                 workspace: decode_workspace,
-                               )
-                             else
-                               CompressedMarkReader.read_ranges(
-                                 @data_input.data_path,
-                                 @data_input.data_size,
-                                 range,
-                                 budget,
-                                 expected_frame_index: @mark_index.frame_index,
-                                 reuse_expected_frame_index: true,
-                               )
-                             end
+                  payloads = CompressedMarkReader.read_ranges(
+                    @data_input.data_path,
+                    @data_input.data_size,
+                    range,
+                    budget,
+                    expected_frame_index: @mark_index.frame_index,
+                    reuse_expected_frame_index: true,
+                  )
                   unless payloads.size == 1
                     raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
                   end

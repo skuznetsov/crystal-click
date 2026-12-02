@@ -5567,6 +5567,65 @@ per call, with the latter faster in two blocks. Keep `lstat` for this check.
 | ClickHouse thread log witnesses | `e0612f480dad9dba04f6daf13481fdb9f8be0ebf7512424c6ee4a97343d42068` |
 | RowBinary oracle | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
 
+### Scalar indexed read for coalesced nullable lanes
+
+The coalesced `Array(Nullable(UInt64))` lane reader uses a scalar interval
+when it borrows an admitted Compact scan image. It calls the existing
+checked single-interval decoder and keeps the detached payload backing all
+three lanes. This removes the range array and the result array per mark.
+The ordinary one-worker live scan uses the retained-mapping overload. The
+indexed path also serves the explicit snapshot API.
+
+The Release comparison used `1a52716` and the scalar change with
+`-Dpreview_mt -Dexecution_context`, Boehm enabled, and the same 8,192-row,
+256-mark part and ordered RowBinary. Crystal opens a fresh reader each
+sample. The scan timer covers the public `scan_typed_parallel` callback
+and RowBinary encoding. Buffered ClickHouse 26.12.1.932 server time covers
+ordered SQL and RowBinary with the same cache and checksum settings as the
+accounting experiment, with `optimize_read_in_order=1` and
+`query_plan_read_in_order=1`. `EXPLAIN PIPELINE` confirmed `ReadPoolInOrder`.
+The two seeds `20261202` and `854202691` used all six arm orders twice
+each per worker count, with 20 warmups and 25 scored samples per arm and
+block. The table pools 600 scores per cell and uses nearest rank.
+
+| Workers | Baseline scan p50 / p95 (ms) | Scalar scan p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) | Median Boehm bytes, baseline → scalar |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.580 / 2.888 | 2.584 / 2.875 | 1.486 / 1.769 | 856,920 → 856,184 |
+| 4 | 1.600 / 1.977 | 1.607 / 1.958 | 0.965 / 1.098 | 892,336 → 859,264 |
+
+The scalar path saves 33,072 Boehm bytes per four-worker scan (3.7%).
+The two seed medians each save about 33,000 bytes. Four-worker collections
+moved from 475 to 444 in 600 scored scans. Four-worker open plus scan moved
+from 2.117/2.551 to 2.127/2.501 ms, summed per sample. The candidate scan
+p50 wins in 11 of 24 paired blocks and p95 wins in 13. The seed medians
+drift in opposite directions. Retain the allocation improvement and treat
+the timing differences as variation on this host. Against the in-order
+ClickHouse SQL timer, the scalar path takes 74.0%/62.5% more scan time at
+one worker and 66.6%/78.3% more at four. Snapshot timing was outside this
+campaign. A direct nested `readRows` comparison remains open.
+
+All 3,600 scored outputs and 2,880 warmups matched the ordered oracle.
+Native query and thread logs showed 8,192 rows, 256 selected marks, 512
+compressed frames, 200,756 compressed bytes, and the requested positive
+reader counts. All 11 part files were unchanged. `CHECK TABLE` passed.
+Both Crystal arms rejected malformed geometry and a damaged final frame at
+both worker counts. A separate singleton-vector differential passed six
+examples per arm, covering LZ4, ZSTD, MULTIPLE, charge and error precedence,
+workspace reuse, and retention of the typed lane after scan-image close.
+The execution-context transport, physical reader, typed scan, and snapshot
+suites passed 76 examples, including the exact singleton record limit.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Scalar source patch | `81988d4085c6985a3a1bfc840cb502fa5eb5a547f26d8a05fae092a0a526fc0a` |
+| Crystal timing records | `118153a4de0a5a6cfd443149f16176799acda23e05a4543e6046ffce89a3fd52` |
+| ClickHouse timing records | `5c7f58d5b6cb35fe2f2b1cba72fde82a8b27c62ab4365bfe0418459bd580d7d9` |
+| ClickHouse query log witnesses | `6e5f302128fa20a221a4972778fbd1d32a529c6b01673a67c54120f501b49d95` |
+| ClickHouse thread log witnesses | `123d343c5d76b9d062d1aa09d8d856f3ec1161cce9f1cdc530059e335087750f` |
+| Baseline and scalar corruption controls | `16cccaf83ffc5333d722778d2a4c85682689315979a20821ac03dc1f6fa5c982` |
+| In-order plan | `db67c6d8a13db5c29e010b7d4c6a0b8c9e3b9b7ad2cd0d7a78ccf979e249f42d` |
+| Singleton-vector differential source | `a039a12e3204f061698c9166f1744877a39852ebebe84d8cb42216c5a2727da4` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

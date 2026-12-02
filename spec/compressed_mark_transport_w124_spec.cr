@@ -176,6 +176,25 @@ describe "CompressedMarkReader retained scalar range" do
 end
 
 describe "CompressedMarkReader caller-owned ranges" do
+  it "charges an indexed singleton before validating its coordinates" do
+    data = w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8])
+    limits = CrystalClick::CompressedStreamLimits.new(max_records: 1, max_decoded_bytes: 4, max_result_bytes: 2)
+    scalar_budget = w124_oracle_read_budget(limits)
+    vector_budget = w124_oracle_read_budget(limits)
+    index = CrystalClick::CompressedFrameIndex.new(data, limits, w124_oracle_read_budget(limits))
+
+    scalar = CrystalClick::CompressedMarkReader.read_single_range_indexed(data, index, 1_i64, 3_i64, scalar_budget)
+    vector = CrystalClick::CompressedMarkReader.read_ranges_indexed(data, index, [{1_i64, 3_i64}], vector_budget)
+    scalar.should eq(Bytes[2_u8, 3_u8])
+    scalar.should eq(vector[0])
+    scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+
+    expect_raises(CrystalClick::CorruptPartError, "compressed stream header-record limit exceeded") do
+      CrystalClick::CompressedMarkReader.read_single_range_indexed(data, index, -1_i64, 3_i64, scalar_budget)
+    end
+    scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+  end
+
   it "reads the full enclosing interval when a later range is nested inside it" do
     first = Bytes[1_u8, 2_u8, 3_u8, 4_u8]
     second = Bytes[5_u8, 6_u8, 7_u8, 8_u8]

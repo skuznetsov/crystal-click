@@ -358,11 +358,7 @@ module CrystalClick
       authenticated_frames : Array(CompressedFrameFingerprint)? = nil,
       workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : Array(Bytes)
-      budget.ensure_direction(false)
-      if data.empty? || data.size.to_i64 != index.data_size ||
-         data.size.to_i64 > budget.limits.max_file_bytes || data.size > Int32::MAX
-        raise CorruptPartError.new("compressed scan image differs from its admitted frame index")
-      end
+      ensure_indexed_scan_image!(data, index, budget)
       if ranges.size > Int32::MAX
         raise CorruptPartError.new("logical range count exceeds supported in-memory domain")
       end
@@ -384,6 +380,48 @@ module CrystalClick
       end
       spans.try &.sort_by! { |span| {span.start, span.finish, span.output_index} }
       read_ranges_payload_from_index(data, index, ranges, spans, budget, authenticated_frames, workspace, total_result_size)
+    end
+
+    private def self.ensure_indexed_scan_image!(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      budget : CompressedStreamBudget,
+    ) : Nil
+      budget.ensure_direction(false)
+      if data.empty? || data.size.to_i64 != index.data_size ||
+         data.size.to_i64 > budget.limits.max_file_bytes || data.size > Int32::MAX
+        raise CorruptPartError.new("compressed scan image differs from its admitted frame index")
+      end
+      nil
+    end
+
+    # :nodoc:
+    # Detached one-range variant for the exact coalesced Compact lane reader.
+    # Its validation and transport charge order matches a singleton
+    # `read_ranges_indexed` call with no authenticated-frame list, while it
+    # avoids the caller's range array and the one-element result array.
+    def self.read_single_range_indexed(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      workspace : CompressedBlock::DecodeWorkspace? = nil,
+    ) : Bytes
+      ensure_indexed_scan_image!(data, index, budget)
+
+      # The singleton range record is charged before the vector path validates
+      # its range coordinates. Keep that precedence for the scalar caller.
+      budget.reserve_records(1_i64)
+      if start < 0 || finish < start
+        raise ArgumentError.new("logical range must be nonnegative and ordered")
+      end
+      size = finish - start
+      if finish > index.logical_size || size > Int32::MAX
+        raise CorruptPartError.new("logical range result exceeds its admitted stream or in-memory domain")
+      end
+
+      read_single_range_payload_from_index(data, index, start, finish, budget, workspace)
     end
 
     private def self.read_ranges_from_bytes(
