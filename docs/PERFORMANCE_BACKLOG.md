@@ -21,11 +21,16 @@ went from 3.660 / 4.032 ms to 2.658 / 2.925 ms. Native one-reader buffered
 SQL took 1.346 / 1.545 ms. The key still builds a fresh frame index and the
 event lane still checks all live frame headers for each selected mark.
 
+The [exact-match key index trial](COMPACT_JSON_SCAN_BENCHMARK.md#exact-match-frame-index-reuse-trial-for-the-event-key)
+saved 6.2% of Boehm bytes at 32 marks. Pooled p50 moved from 2.871 to
+2.844 ms, with pooled p95 rising from 3.198 to 3.609 ms. Keep the existing
+fresh index while measuring the remaining event materialization and delivery.
+
 | Candidate | Probe |
 | --- | --- |
-| Share frame geometry across mark reads. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
 | Deliver flat event offsets and leaf slices to consumers that can borrow them. The [typed carrier](../src/crystal_click/compact_array_tuple_uint64_string_mark.cr#L454) materializes nested arrays and Strings. | Compare an ordered borrowed callback with the current owned typed result and the same buffered RowBinary. Check nested scans, early exit, detached snapshots and lifetime through the final callback. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
+| Share frame geometry across mark reads if a new profile isolates that work. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
 
 The earlier [grouped-traversal experiment](COMPACT_JSON_SCAN_BENCHMARK.md#grouped-traversal-accounting-for-id-events)
 did not improve typed p95 across seeds. Reopen that route only when a new

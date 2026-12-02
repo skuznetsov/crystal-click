@@ -4168,6 +4168,56 @@ hashes held after the comparison.
 | Concatenated process-level transcripts, sorted by filename | `d7d4602a1af098936805bdc277e6779df921544d0bbd0b574bf480d0ee3c4a62` |
 | Post-campaign integrity summary and both identical `CHECK TABLE` results | `0d7b60462a43cc53dd01b3b5f6b1daa92d9e9eb98b8f10f99dd37c6c1e3a88b9`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
 
+#### Exact-match frame-index reuse trial for the event key
+
+The scratch candidate used the admitted `data.bin` frame descriptors for the
+ordinary `UInt64` key after checking every current header and charging the
+exact frame-record count. Header mismatches and insufficient record credits
+used the existing fresh parser, preserving its error and charge order. The
+event reader kept its own charged geometry validation. Both lanes kept real
+descriptor opens and checked the checksum of every touched frame.
+
+The comparison used `62ab97d` as stock and the same native parts, ordered
+RowBinary, Release flags and Boehm configuration as the shared-map comparison.
+Two randomized seeds used 20 warmups and six blocks of 25 scored samples per
+arm and part. All 2,720 reads matched the 8,192-row oracle. Native witnesses
+before and after each seed verified 4 or 32 selected marks and positive reader
+row counts of `[8192]` and `[2048, 2048, 2048, 2048]` for one and four readers.
+
+| Positive marks | Readers | Crystal stock p50 / p95, ms | Crystal index reuse p50 / p95, ms | ClickHouse 26.12.1.1441 SQL p50 / p95, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1.587 / 2.173 | 1.403 / 2.122 | 1.333 / 1.608 |
+| 4 | 4 | | | 1.038 / 1.324 |
+| 32 | 1 | 2.871 / 3.198 | 2.844 / 3.609 | 1.545 / 1.814 |
+| 32 | 4 | | | 1.174 / 1.425 |
+
+At 32 marks the candidate saved 171,880 Boehm bytes per scan (6.2%). Pooled
+scan p50 fell 0.95% and p95 rose 12.8%. The two seeds moved p95 in opposite
+directions, from 3.322 to 3.099 ms and from 3.130 to 3.696 ms. With Crystal
+admission included, pooled p50/p95 moved from 3.996/4.326 to 3.713/4.710 ms.
+The four-mark p50 was flat in the first seed and lower in the second. The
+candidate stays out of the reader. Reopen if a profile isolates frame-index
+construction after measuring the remaining event ownership and delivery work.
+
+The Release key differential checked exact output, errors and charges for 14
+cases, including valid same-stamp header changes, malformed sizes and codec,
+damaged descriptor arrays, exact and insufficient credits, and a touched-frame
+checksum error. The integrated Release differential covered source replacement,
+permission failure, geometry corruption, delivered row prefixes, nested scans,
+and transport limits. Hostile review found a fallthrough that charged strict
+reuse twice in the first scratch build. The scored build returns the strict
+index immediately and tests its identity, charges, and precedence over the
+optional hint. Native `CHECK TABLE` passed. Both fixture manifests, data
+files, marks files and RowBinary oracles kept their hashes.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Stock and candidate Release binaries | `f8bfc4bfd7d7acaf566d22eb4d90cb8f3410fb96dad9672e40e2643cb849bd0c`, `031677741490691eb16312d06762b2744c83ad0d29829a49f6ad4e8f9944de29` |
+| Candidate changed-file digest over ordered paths and bytes | `283e898343292a7ef0b953e24ab725de81035152e7599156b3f506d234926094` |
+| Two scored campaigns | `581ab4a0b9ec4c60b554bc5f08bb3a7a38da8fdb84f647a98c5be7c2eb4ad074`, `f9b8f1d59dd5a1f94c9d2c956121f8b7c8cd2dcccba19afea21ad78891d44b90` |
+| Key and integrated Release guard transcripts | `a76aff2cbe782a5942bf6b77fcd8f250b3b8c028c848e24b8e659c4b177c86d8`, `43958637782859966a346e445ff9065ced6c7dee8c24d2071ea3b253ff73e06e` |
+| Post-campaign integrity summary and both identical `CHECK TABLE` results | `f44fd5f9a4518b5b39017a08c5d19bc842c819e52dc9acb1fdb5615fca962ff8`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads
