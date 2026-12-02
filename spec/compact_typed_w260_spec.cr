@@ -1641,6 +1641,88 @@ describe "Compact direct Array(Tuple(UInt64, String)) typed marks" do
     end
   end
 
+  it "falls back after a byte-identical replacement and retains event Strings through retry" do
+    root = File.tempname("crystal-click-w260-array-tuple-replacement-")
+    part_path = File.join(root, "original", "all_1_1_0")
+    replacement_path = File.join(root, "replacement", "all_1_1_0")
+    data_path = File.join(part_path, "data.bin")
+    replacement_data_path = File.join(replacement_path, "data.bin")
+    rows = [
+      [{11_u64, Bytes[0x00_u8, 0xff_u8, 0x61_u8]}],
+      [{22_u64, Bytes[0x62_u8, 0x63_u8]}],
+      [{33_u64, Bytes[0x64_u8]}],
+    ] of Array(Tuple(UInt64, Bytes))
+
+    begin
+      Dir.mkdir(root)
+      FileUtils.mkdir_p(File.dirname(part_path))
+      FileUtils.mkdir_p(File.dirname(replacement_path))
+      w260_write_array_tuple_part(
+        part_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+      w260_write_array_tuple_part(
+        replacement_path,
+        CrystalClick::CompactMarkFormat::Mrk4,
+        rows,
+        rows_per_mark: 1,
+        profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+      File.read(data_path).should eq(File.read(replacement_data_path))
+      table = CrystalClick::CompactPartTable.open_selected_typed([part_path], ["payload", "pk"])
+      retained_first = nil.as(String?)
+      retained_second = nil.as(String?)
+      first_attempt = [] of Tuple(UInt64, Array(UInt8))
+      callbacks = 0
+
+      expect_raises(IO::Error, /intentional callback abort/) do
+        table.scan_typed(batch_rows: 1) do |batch|
+          callbacks += 1
+          batch.values_for("pk", UInt64).to_a.should eq([batch.source_row_offset + 1_u64])
+          row = batch.array_tuple_uint64_string_for("payload")[0]
+          number, value = row[0]
+          first_attempt << {number, value.to_slice.to_a}
+          if batch.source_row_offset == 0_u64
+            retained_first = value
+            File.rename(replacement_data_path, data_path)
+          elsif batch.source_row_offset == 1_u64
+            retained_second = value
+            raise IO::Error.new("intentional callback abort")
+          end
+        end
+      end
+      callbacks.should eq(2)
+      first_attempt.should eq([
+        {11_u64, [0x00_u8, 0xff_u8, 0x61_u8]},
+        {22_u64, [0x62_u8, 0x63_u8]},
+      ])
+      retained_first.try(&.to_slice.to_a).should eq([0x00_u8, 0xff_u8, 0x61_u8])
+      retained_second.try(&.to_slice.to_a).should eq([0x62_u8, 0x63_u8])
+      GC.collect
+      retained_first.try(&.to_slice.to_a).should eq([0x00_u8, 0xff_u8, 0x61_u8])
+      retained_second.try(&.to_slice.to_a).should eq([0x62_u8, 0x63_u8])
+
+      retried = [] of Tuple(UInt64, Array(UInt8))
+      table.scan_typed(batch_rows: 1) do |batch|
+        row = batch.array_tuple_uint64_string_for("payload")[0]
+        retried << {row[0][0], row[0][1].to_slice.to_a}
+      end
+      retried.should eq([
+        {11_u64, [0x00_u8, 0xff_u8, 0x61_u8]},
+        {22_u64, [0x62_u8, 0x63_u8]},
+        {33_u64, [0x64_u8]},
+      ])
+      GC.collect
+      retained_first.try(&.to_slice.to_a).should eq([0x00_u8, 0xff_u8, 0x61_u8])
+      retained_second.try(&.to_slice.to_a).should eq([0x62_u8, 0x63_u8])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "coalesces adjacent MRK4 event lanes into one read-only owner" do
     root = File.tempname("crystal-click-w260-array-tuple-coalesced-")
     Dir.mkdir(root)

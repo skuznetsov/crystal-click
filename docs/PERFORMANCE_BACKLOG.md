@@ -15,9 +15,14 @@ allocation reduction from coalesced windows. The newer [dense replay and
 guards](COMPACT_JSON_SCAN_BENCHMARK.md#dense-compact-mrk4-event-replay-on-clickhouse-261211441)
 uses distinct native part bytes and includes a fresh four-mark control.
 
+The serial route now [shares a read-only mapping](COMPACT_JSON_SCAN_BENCHMARK.md#reusing-the-mapping-after-opening-the-current-descriptor)
+after each real descriptor open. In the paired 32-mark comparison, p50/p95
+went from 3.660 / 4.032 ms to 2.658 / 2.925 ms. Native one-reader buffered
+SQL took 1.346 / 1.545 ms. The key still builds a fresh frame index and the
+event lane still checks all live frame headers for each selected mark.
+
 | Candidate | Probe |
 | --- | --- |
-| Share the read-only mapping for the event and key lanes after opening the current file. The [path-probe trial](COMPACT_JSON_SCAN_BENCHMARK.md#replacing-per-range-opens-with-a-path-probe) exposed the cost of opening and mapping, with an ACL gap. | Time mapping and header checks separately. Keep every touched-frame checksum, the transport charges and callback visibility checks. Exercise same-size header changes, byte-identical file replacement, permission changes and late payload corruption. |
 | Share frame geometry across mark reads. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
 | Deliver flat event offsets and leaf slices to consumers that can borrow them. The [typed carrier](../src/crystal_click/compact_array_tuple_uint64_string_mark.cr#L454) materializes nested arrays and Strings. | Compare an ordered borrowed callback with the current owned typed result and the same buffered RowBinary. Check nested scans, early exit, detached snapshots and lifetime through the final callback. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |

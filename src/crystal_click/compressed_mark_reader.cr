@@ -253,6 +253,7 @@ module CrystalClick
       workspace : CompressedBlock::DecodeWorkspace? = nil,
       reuse_expected_frame_index : Bool = false,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : Array(Bytes)
       validate_range_file_request!(expected_data_size, budget)
       if ranges.size > Int32::MAX
@@ -279,6 +280,8 @@ module CrystalClick
       spans.try &.sort_by! { |span| {span.start, span.finish, span.output_index} }
 
       mapped_data = if mapping = retained_mapping
+                      # Existing explicit retained mappings keep their original
+                      # strict source binding.
                       mapping.checked_data(data_path, expected_data_size)
                     else
                       preflight_regular_file(data_path, expected_data_size, "data file")
@@ -290,7 +293,12 @@ module CrystalClick
         results = read_ranges_from_bytes(data, ranges, spans, budget, authenticated_frames, expected_frame_index,
           workspace, reuse_expected_frame_index, total_result_size)
       else
-        MMapDataSource.with_file(data_path, expected_data_size, budget.limits.max_file_bytes) do |data|
+        MMapDataSource.with_file(
+          data_path,
+          expected_data_size,
+          budget.limits.max_file_bytes,
+          retained_mapping_cache: retained_mapping_cache,
+        ) do |data|
           results = read_ranges_from_bytes(data, ranges, spans, budget, authenticated_frames, expected_frame_index,
             workspace, reuse_expected_frame_index, total_result_size)
         end

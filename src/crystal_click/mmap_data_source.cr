@@ -126,17 +126,62 @@ module CrystalClick
         end
       end
 
-      def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes ->) : Nil
-        with_file_using_backend(path, expected_size, max_size, NativeBackend.new) do |bytes|
+      def self.with_file(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+        & : Bytes ->
+      ) : Nil
+        with_file_using_backend(path, expected_size, max_size, NativeBackend.new, retained_mapping_cache) do |bytes|
           yield bytes
         end
       end
 
+      # Map the exact already-opened read descriptor as shared pages. The caller
+      # owns the returned mapping and the File remains open until its normal
+      # with_file ensure closes it.
+      # :nodoc:
+      def self.map_shared_file(file : File, expected_size : Int64) : MappedFile?
+        if expected_size <= 0 || expected_size > Int32::MAX
+          raise CorruptPartError.new("data file exceeds supported in-memory domain")
+        end
+        size = expected_size.to_u64
+        {% if flag?(:read_rows_profile) %}
+          map_started = Time.instant
+        {% end %}
+        pointer = LibC.mmap(nil, size, LibC::PROT_READ, LibC::MAP_SHARED, file.fd, 0_i64)
+        {% if flag?(:read_rows_profile) %}
+          map_finished = Time.instant
+          ReadRowsProfile.current_worker?.try &.add_mapping(
+            ReadRowsProfile.elapsed_ns_between(map_started, map_finished),
+            size,
+            pointer != LibC::MAP_FAILED,
+          )
+        {% end %}
+        return nil if pointer == LibC::MAP_FAILED
+        MappedFile.new(pointer, size)
+      end
+
       # Internal/test-only backend injection. Mapped bytes remain callback-scoped.
-      private def self.with_file_using_backend(path : String, expected_size : Int64, max_size : Int64, backend, & : Bytes ->) : Nil
-        file, _opened_info = open_regular_file(path, expected_size, max_size)
+      private def self.with_file_using_backend(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        backend,
+        retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+        & : Bytes ->
+      ) : Nil
+        file, opened_info = open_regular_file(path, expected_size, max_size)
 
         begin
+          if cache = retained_mapping_cache
+            if cached = cache.checked_or_create(path, expected_size, file, opened_info)
+              yield cached
+              return nil
+            end
+          end
+
           size = expected_size.to_u64
           pointer = backend.map(file, size, 0_i64)
           raise CorruptPartError.new("cannot map data file") if pointer == LibC::MAP_FAILED
@@ -237,8 +282,19 @@ module CrystalClick
         raise UnsupportedFormatError.new("mmap data source is unsupported on this platform")
       end
 
-      def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes ->) : Nil
+      def self.with_file(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+        & : Bytes ->
+      ) : Nil
         raise UnsupportedFormatError.new("mmap data source is unsupported on this platform")
+      end
+
+      # :nodoc:
+      def self.map_shared_file(file : File, expected_size : Int64) : MappedFile?
+        nil
       end
     {% end %}
   end

@@ -722,6 +722,7 @@ module CrystalClick
       retained_mapping : CompactRetainedDataMapping? = nil,
       scan_image : CompactUInt64ScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : CompactPartPhysicalWindow
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
@@ -749,6 +750,7 @@ module CrystalClick
         coalesce_adjacent_event_lane_count: coalesce_adjacent_lane_count,
         scan_image: scan_image,
         decode_workspace: decode_workspace,
+        retained_mapping_cache: retained_mapping_cache,
       )
     end
 
@@ -894,6 +896,7 @@ module CrystalClick
       coalesce_adjacent_event_lane_count : Int32? = nil,
       scan_image : CompactUInt64ScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : CompactPartPhysicalWindow
       raise ArgumentError.new("first mark must be nonnegative") if first_mark < 0
       raise ArgumentError.new("mark count must be nonnegative") if mark_count < 0
@@ -970,6 +973,7 @@ module CrystalClick
                           expected_frame_index: expected_frame_index,
                           reuse_expected_frame_index: !expected_frame_index.nil?,
                           retained_mapping: retained_mapping,
+                          retained_mapping_cache: retained_mapping_cache,
                         )
                       end
       if coalesced_range
@@ -1461,6 +1465,7 @@ module CrystalClick
       expected_stream_name : String?,
       scan_image : CompactUInt64ScanImage? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : Bytes
       budget = scan_image.try(&.transport_budget) || @budget
       start, finish, expected_bytes = validated_uint64_mark_range(
@@ -1512,6 +1517,7 @@ module CrystalClick
         @data_input.data_size,
         ranges,
         budget,
+        retained_mapping_cache: retained_mapping_cache,
       )
       unless authenticated.size == 1 && authenticated[0].size.to_u64 == expected_bytes
         raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")

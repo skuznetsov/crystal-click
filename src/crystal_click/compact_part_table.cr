@@ -949,6 +949,12 @@ module CrystalClick
                                      low_cardinality_string_scan_cache_candidate(advanced_json_plan)
                                    end
       pair_retained_mapping = nil.as(CompactRetainedDataMapping?)
+      event_mapping_cache = nil.as(CompactRetainedDataMappingCache?)
+      event_mapping_context = if retained_mapping_provider.nil? && scan_image.nil? &&
+                                 low_cardinality_plan.nil? && @array_nullable_uint64_pair_scan_context.nil? &&
+                                 @columns.size == 2 && @direct_uint64_readers.count { |direct| direct } == 1
+                                authenticated_array_tuple_event_scan_context
+                              end
       loop_error = nil.as(Exception?)
       @mark_row_counts.each_with_index do |mark_rows, mark_index|
         if mark_rows > UInt64::MAX - part_row_offset
@@ -992,6 +998,12 @@ module CrystalClick
               @transport_budget,
             )
           end
+          if context = event_mapping_context
+            event_mapping_cache ||= CompactRetainedDataMappingCache.new(
+              context.data_path,
+              context.data_size,
+            )
+          end
         end
 
         values_by_column, json_carriers, path_values, retained_charge = materialize_mark(
@@ -1006,6 +1018,7 @@ module CrystalClick
           low_cardinality_transport_budget,
           retained_mapping_provider,
           pair_retained_mapping,
+          event_mapping_cache,
         )
         cursor = row_start
         while cursor < row_end
@@ -1055,6 +1068,16 @@ module CrystalClick
       if mapping = pair_retained_mapping
         begin
           mapping.close
+        rescue cleanup_error : Error
+          if original = loop_error
+            raise MMapCleanupError.new(original, cleanup_error)
+          end
+          raise cleanup_error
+        end
+      end
+      if mapping_cache = event_mapping_cache
+        begin
+          mapping_cache.close
         rescue cleanup_error : Error
           if original = loop_error
             raise MMapCleanupError.new(original, cleanup_error)
@@ -1201,6 +1224,7 @@ module CrystalClick
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       pair_retained_mapping : CompactRetainedDataMapping? = nil,
+      event_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1462,7 +1486,12 @@ module CrystalClick
           bytes = if plan = advanced_json_plan
                     plan.uint64_mark_bytes(entry[0], mark_index)
                   else
-                    reader.read_ordinary_uint64_mark(mark_index, active_scan_image, pair_retained_mapping)
+                    reader.read_ordinary_uint64_mark(
+                      mark_index,
+                      active_scan_image,
+                      pair_retained_mapping,
+                      event_mapping_cache,
+                    )
                   end
           unless bytes.size.to_u64 == direct_bytes
             raise CorruptPartError.new("Compact direct UInt64 reader returned an invalid mark width")
@@ -1487,7 +1516,13 @@ module CrystalClick
         if entry[1] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
           reader = entry[3].as?(CompactBinaryBulkColumnReader) ||
                    raise(CorruptPartError.new("Compact direct Array(Tuple) selection has a non-BinaryBulk reader"))
-          values, owner_bytes = materialize_array_tuple_mark(reader, mark_index, rows, remaining_bytes)
+          values, owner_bytes = materialize_array_tuple_mark(
+            reader,
+            mark_index,
+            rows,
+            remaining_bytes,
+            event_mapping_cache,
+          )
           remaining_bytes -= owner_bytes
           retained_total = checked_add(retained_total, owner_bytes)
           values_by_column << values
@@ -1862,11 +1897,23 @@ module CrystalClick
       descriptor ? !descriptor.count? : false
     end
 
+    private def authenticated_array_tuple_event_scan_context : CompactPartPhysicalContext?
+      @readers.each do |entry|
+        next unless entry[1] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+        reader = entry[3].as?(CompactBinaryBulkColumnReader) || next
+        if context = reader.authenticated_array_tuple_event_scan_context
+          return context
+        end
+      end
+      nil
+    end
+
     private def materialize_array_tuple_mark(
       reader : CompactBinaryBulkColumnReader,
       mark_index : Int32,
       rows : UInt64,
       remaining_bytes : UInt64,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : {Array(Array(Tuple(UInt64, String))), UInt64}
       outer_bytes = CompactArrayTupleUInt64StringMark.nested_rows_outer_workspace_bytes(rows)
       if outer_bytes > remaining_bytes
@@ -1885,6 +1932,7 @@ module CrystalClick
         mark_index,
         workspace_fits,
         workspace_observer,
+        retained_mapping_cache,
       )
       nested_rows = if flat_mark = carrier.as?(CompactArrayTupleUInt64StringMark)
                       unless flat_mark.row_count.to_u64 == rows

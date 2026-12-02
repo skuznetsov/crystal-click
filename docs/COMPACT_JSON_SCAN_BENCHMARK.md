@@ -4102,7 +4102,7 @@ record, decode, and result limits. The late checksum failure retained
 7,936 rows before the rejected mark, and every restored scan retried against
 the full oracle.
 
-Keep this variant as a diagnostic of per-range opening overhead. The
+Keep this variant as a diagnostic of per-range transport overhead. The
 Linux `faccessat` flag emulation can omit ACL checks, and real read opens
 remain the production permission boundary for this experiment.
 See [Linux `faccessat` behavior](https://man7.org/linux/man-pages/man2/faccessat2.2.html).
@@ -4114,6 +4114,59 @@ See [Linux `faccessat` behavior](https://man7.org/linux/man-pages/man2/faccessat
 | Two scored campaigns | `0507d385e8c32df0a48a8b95475768b1ad5b04816a13686fc5b01d46b438a6af`, `69ed5d11a5a8be47eaa54ed0cd99390440e5c35d46dc686d42103d7662f19323` |
 | Release guard transcript | `43958637782859966a346e445ff9065ced6c7dee8c24d2071ea3b253ff73e06e` |
 | Post-campaign integrity summary and both identical `CHECK TABLE` results | `48f50466d46af14d92bd23b4c74fa6a48cdc7434a52aed63deb182dc5739cfae`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
+
+#### Reusing the mapping after opening the current descriptor
+
+The exact serial two-column MRK4 route shares one read-only mapping for the
+ordinary `UInt64` key and the admitted typed event reader. The cache is local
+to one part scan. Every range makes the usual preflight, file open, descriptor
+stat and transport reservations. The cache checks the opened inode, size
+and modification time. On a mismatch, the range maps the same opened
+descriptor through the ordinary path and the rest of the scan maps afresh.
+The key still builds its frame index, and the event lane still validates all
+current headers. Both verify checksums on each touched frame.
+
+Each benchmark seed used 20 warmups and six balanced blocks of 25 samples per
+arm and part. All 2,720 scans matched the ordered RowBinary oracle. Native
+reader, selected mark and cache settings match the preceding campaign. The
+table pools 300 measured samples per cell.
+
+| Positive marks | Readers | Crystal stock p50 / p95, ms | Crystal shared map p50 / p95, ms | ClickHouse SQL p50 / p95, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1.364 / 2.002 | 1.267 / 1.878 | 1.191 / 1.562 |
+| 4 | 4 | | | 0.957 / 1.286 |
+| 32 | 1 | 3.660 / 4.032 | 2.658 / 2.925 | 1.346 / 1.545 |
+| 32 | 4 | | | 1.048 / 1.267 |
+
+The 32-mark scan took 27.4% less time at p50 and 27.5% less at p95, winning
+all 12 paired blocks at both percentiles. Including Crystal admission, it
+went from 4.634/5.061 ms to 3.637/3.893 ms. Median Boehm allocation at 32
+marks was 2,774,144 and 2,775,728 bytes. On four marks the scan p50 improved
+7.1%, with mixed p95 across seeds. Admission plus scan p50 was 2.053 and
+2.163 ms. The 32-mark Crystal p50 remains 1.98x the one-reader native SQL
+p50, which includes the server pipeline.
+
+An independent process-level probe used `/usr/bin/time -l`, four pairs of
+80 serial scans per layout, and exact RowBinary for every scan. The median
+32-mark total page reclaims fell from 117,344 to 6,459 across each process
+run, including admission and the benchmark driver. This corroborates the
+cost of touching new mappings repeatedly. It is separate from the latency
+campaign.
+
+The independent Release guard produced the same transcript as stock for
+replacement, permission failure, same-stamp geometry corruption, late-frame
+checksum rejection, abort/reentry, retained row lifetime, and budget limits.
+Both native `CHECK TABLE` calls passed and the part geometries and oracle
+hashes held after the comparison.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Shared-map Release binary | `f8bfc4bfd7d7acaf566d22eb4d90cb8f3410fb96dad9672e40e2643cb849bd0c` |
+| Shared-map patch against stock | `b9e070e30681f9dc1fe2693448147b5d5051a9ed74823d5265d62c411436fb0b` |
+| Two scored campaigns | `e44bcfd5037b5266864ed8c35105dba98231b316f4b1a5cf819dc6f4ec33b422`, `1db71ce0d77e2bf8814bdeca086e5fb93c3fdcafec6babbd564b2b85f2c61ed4` |
+| Release guard transcript | `43958637782859966a346e445ff9065ced6c7dee8c24d2071ea3b253ff73e06e` |
+| Concatenated process-level transcripts, sorted by filename | `d7d4602a1af098936805bdc277e6779df921544d0bbd0b574bf480d0ee3c4a62` |
+| Post-campaign integrity summary and both identical `CHECK TABLE` results | `0d7b60462a43cc53dd01b3b5f6b1daa92d9e9eb98b8f10f99dd37c6c1e3a88b9`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
 
 ### Small metadata fingerprints in filtered Compact JSON
 
