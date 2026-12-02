@@ -315,6 +315,19 @@
   Refresh the [allocation comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#bulk-role-rosters-and-dynamic-ranks-in-compact-json-mark-decoding)
   after changes to either role roster, schedule ownership, or Boehm.
 
+## LowCardinality(String) keys in typed JSON Maps — W303
+
+- Compact JSON static typed lanes use granule-local LowCardinality
+  dictionaries in the index records. Wide keeps part-wide dictionaries.
+  A native `CHECK TABLE` can succeed before a Compact query rejects a
+  wrongly encoded index stream. Compare ordered RowBinary after attach.
+- Wide and one-bucket Compact MAP with MRK3/MRK4 match ClickHouse
+  26.11.1.2919 for `Map(LowCardinality(String), UInt64)` in a direct typed
+  JSON path. MRK3 derives key and value extents from the sum of Map sizes
+  and rejects a mismatched index row count before yielding. Refresh the
+  [native and corruption checks](docs/OBJECT_DECLARED_LOW_CARDINALITY_FRONTIER.md#w303-qualification)
+  after changing the callback schedule, mark geometry or dictionary policy.
+
 ## Parent row offsets in ordered projections — W302
 
 - A virtual `_part_offset` in `SELECT key, _part_offset ORDER BY key`

@@ -38,6 +38,7 @@ module CrystalClick
       json_object_writer : BinaryDynamicBulkJsonObjectWriter? = nil,
       json_leaf_key : BinaryDynamicJsonLeafKey? = nil,
       shared_value_depth_origin : Int = 1,
+      low_cardinality_policy : BinaryLowCardinalityStoragePolicy = BinaryLowCardinalityStoragePolicy::PartGlobalDictionary,
     ) : BinaryBulkStreams
       if type.geometry_storage_variant?
         raise UnsupportedFormatError.new("Geometry's fixed-order storage Variant cannot be encoded independently")
@@ -50,6 +51,7 @@ module CrystalClick
         json_object_writer: json_object_writer,
         json_leaf_key: json_leaf_key,
         shared_value_depth_origin: shared_value_depth_origin,
+        low_cardinality_policy: low_cardinality_policy,
       )
     end
 

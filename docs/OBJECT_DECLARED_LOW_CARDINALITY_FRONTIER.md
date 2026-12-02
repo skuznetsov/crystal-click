@@ -1,5 +1,65 @@
 # Object declared LowCardinality frontier (W146)
 
+## Typed JSON Map keys backed by LowCardinality (W303)
+
+The qualified shape is `JSON(payload Map(LowCardinality(String), UInt64))`
+on Wide, Compact MRK3 and Compact MRK4. Text and descriptor admission
+account for the LowCardinality wrapper as an additional node and child
+edge. Map values follow the existing recursive Object admission rules.
+The physical MRK3 extension covers the direct typed Map with UInt64 values.
+
+The Map sizes lane supplies the flattened occurrence count for the key
+indexes and the UInt64 values. The common bulk codecs preserve repeated
+keys and entry order. Wide uses a part-wide dictionary. Compact writes
+each static typed lane with a granule-local dictionary inside the index
+record. Its separate dictionary callback contains the version prefix
+followed by an empty body. A granule with zero entries omits the index
+record entirely. MRK3 uses the Map sizes and the bounded index grammar to
+recover the exact body extents from the shared positional tape.
+
+The Compact fixtures use `map` for both SharedData serialization settings.
+ClickHouse 26.11.1.2919 defaults to `map_with_buckets` with eight buckets
+when it writes a zero-level Compact part. The current reader rejects that
+profile at its SharedData bucket guard, before typed Map decoding.
+
+### W303 qualification
+
+The native oracle is ClickHouse 26.11.1.2919, SHA-256
+`f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514`.
+The fresh shallow source reference is
+`64df5691d12c8031af9ef7f2b210eed6aab7791e`.
+
+The regression gate uses
+`spec/object_typed_map_low_cardinality_spec.cr` and the adjacent recursive
+Object and Compact writer specs. It exercises empty first and interior
+granules, a part with all empty Maps, duplicate and empty keys, NUL
+and UTF-8 strings, UInt64 at its upper bound, selected windows, an invalid
+index in unselected dictionary history, and the Compact MRK4 dictionary
+policy at the physical lanes. All 72 selected examples pass in both the
+default and `--release` builds. The change can be reverted as one commit.
+
+The native-created parts each have five two-row granules. The public
+Crystal typed reader matches ordered native `SELECT id, j.payload` RowBinary
+for all ten rows and the window at offset 2 with six rows. For Wide the
+outputs are 241 and 167 bytes. For each one-bucket Compact layout they
+are 213 and 177 bytes. Each part also passes the native `CHECK TABLE`.
+
+ClickHouse attaches each Crystal-written part and returns
+`all_1_1_0\t1\t` from `CHECK TABLE`. Each part has nine rows with data-mark
+counts `[2, 2, 2, 2, 1]` and a terminal mark. Ordered RowBinary matches
+the independently serialized rows for the full part, a six-row middle
+window, a two-row suffix and EOF. The comparisons cover 162, 121, 62
+and 0 bytes respectively for each layout.
+
+The hostile checks rebuild the MRK3 frame and part checksums around
+two independent corruptions. An index count of four for three Map
+entries in an unselected mark rejects a later window before delivery.
+An invalid LowCardinality version in that mark also rejects an EOF scan.
+Refresh the native checks if the compact callback schedule, mark offsets,
+map occurrence accounting or dictionary policy changes.
+
+## W146 baseline
+
 Document status: implemented and verified within the bounded profile and
 executed gates below. The overall type/layout and MV/projection objective
 remains open.

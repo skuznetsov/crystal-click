@@ -241,7 +241,6 @@ module CrystalClick
         return nil if value_first >= body_after
         totals.child_edge(limits)
         key_size = scan_type(bytes, body_first, comma, recursive_child_depth(depth, profile), limits, totals, false, profile) || return nil
-        return nil if profile == ObjectRecursiveDeclaration::AdmissionProfile::ObjectJson && key_size != "String".bytesize
         totals.child_edge(limits)
         value_size = scan_type(bytes, value_first, body_after, recursive_child_depth(depth, profile), limits, totals, allow_declared_dynamic, profile) || return nil
         prefix_size = ObjectRecursiveDeclaration.checked_add("Map(".bytesize.to_u64, key_size)
@@ -341,7 +340,8 @@ module CrystalClick
       profile : ObjectRecursiveDeclaration::AdmissionProfile,
     ) : Bool
       if profile == ObjectRecursiveDeclaration::AdmissionProfile::ObjectJson
-        return slice_equals?(bytes, first, after, "String")
+        return slice_equals?(bytes, first, after, "String") ||
+          slice_equals?(bytes, first, after, "LowCardinality(String)")
       end
 
       tag = tag_for_slice(bytes, first, after) || return false

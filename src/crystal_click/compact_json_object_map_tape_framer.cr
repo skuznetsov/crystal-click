@@ -21,6 +21,7 @@ module CrystalClick
     @string_totals : Hash(String, UInt64)
     @dynamic_arm_counts : Hash(String, Array(UInt64))
     @typed_dynamic_grammars : Hash(String, CompactJsonTypedDynamicTapeGrammar)
+    @typed_map_state : Hash(String, Tuple(UInt64, Bool, Bool))?
     @child_framers : Hash(String, CompactJsonObjectMapTapeFramer(T))
     @map_counts : Array(UInt64)?
     @map_entry_count : UInt64?
@@ -57,6 +58,7 @@ module CrystalClick
       @typed_dynamic_grammars = Hash(String, CompactJsonTypedDynamicTapeGrammar).new(
         initial_capacity: typed_dynamic_owners.to_i,
       )
+      @typed_map_state = nil
       @child_framers = Hash(String, CompactJsonObjectMapTapeFramer(T)).new
       @map_counts = nil
       @map_entry_count = nil
@@ -238,7 +240,7 @@ module CrystalClick
       _canonical_name, owner_kind, owner_path, role = binding
       case owner_kind
       when :typed
-        parse_typed!(owner_path, role, context)
+        parse_typed!(owner_path, role, context, borrowed_tape)
       when :root_dynamic
         parse_root_dynamic!(owner_path, role, context, borrowed_tape)
       when :typed_dynamic
@@ -293,12 +295,136 @@ module CrystalClick
       raise CorruptPartError.new("Compact JSON typed-Dynamic callback has no prepared owner: #{ex.message}")
     end
 
-    private def parse_typed!(owner_path : String, role : String, context : BinaryCodecContext) : Nil
+    private def parse_typed!(
+      owner_path : String,
+      role : String,
+      context : BinaryCodecContext,
+      borrowed_tape : Bytes,
+    ) : Nil
       type = @prefix.plan.typed_type_for(owner_path)
-      count = @row_count
-      parse_scalar_role!(type, "typed:#{owner_path}", role, count, context)
+      if typed_map_lc_string_uint64?(type)
+        parse_typed_map_lc_string_uint64!(owner_path, role, type.child_at(0).child_at(0), context, borrowed_tape)
+      else
+        parse_scalar_role!(type, "typed:#{owner_path}", role, @row_count, context)
+      end
     rescue ex : KeyError
       raise CorruptPartError.new("Compact MRK3 typed body role has no parsed descriptor: #{ex.message}")
+    end
+
+    private def typed_map_lc_string_uint64?(type : BinaryDataType) : Bool
+      return false unless type.tag == BinaryDataType::TAG_MAP && type.child_count == 2
+
+      key = type.child_at(0)
+      value = type.child_at(1)
+      key.tag == BinaryDataType::TAG_LOW_CARDINALITY && key.child_count == 1 &&
+        key.child_at(0).tag == BinaryDataType::TAG_STRING && key.child_at(0).child_count == 0 &&
+        value.tag == BinaryDataType::TAG_UINT64 && value.child_count == 0
+    end
+
+    # MRK3 has no named child extents, so mirror the existing static Bulk
+    # serializer DFS exactly for this one admitted Map descriptor. The Map
+    # sizes lane supplies flattened pair rows to both the LC index grammar and
+    # UInt64 values; the LC dictionary body is empty after its state prefix.
+    private def parse_typed_map_lc_string_uint64!(
+      owner_path : String,
+      role : String,
+      key_type : BinaryDataType,
+      context : BinaryCodecContext,
+      borrowed_tape : Bytes,
+    ) : Nil
+      case role
+      when "root.sizes"
+        parse_typed_map_sizes!(owner_path, context)
+      when "root.elements.field.0.dictionary"
+        total, dictionary_seen, _indexes_seen = typed_map_state!(owner_path)
+        if dictionary_seen
+          raise CorruptPartError.new("Compact MRK3 typed Map LowCardinality dictionary role is duplicated")
+        end
+        # The inline body materializer validates the separate version prefix.
+        typed_map_state_table![owner_path] = {total, true, false}
+      when "root.elements.field.0.indexes"
+        total, dictionary_seen, indexes_seen = typed_map_state!(owner_path)
+        unless dictionary_seen && !indexes_seen
+          raise CorruptPartError.new("Compact MRK3 typed Map LowCardinality index role is out of order")
+        end
+        consumed = BinaryLowCardinalityAdditionalIndexGrammar.parse_extent(
+          key_type,
+          total,
+          borrowed_tape,
+          @limits,
+        )
+        context.read_slice(consumed.to_u64)
+        typed_map_state_table![owner_path] = {total, true, true}
+      when "root.elements.field.1.data"
+        total, _dictionary_seen, indexes_seen = typed_map_state!(owner_path)
+        unless indexes_seen
+          raise CorruptPartError.new("Compact MRK3 typed Map values precede its LowCardinality index role")
+        end
+        fixed_bytes!(context, total, 8_u64)
+      else
+        raise UnsupportedFormatError.new("Compact MRK3 typed Map LowCardinality(String), UInt64 role is outside its static Bulk grammar")
+      end
+      nil
+    end
+
+    private def parse_typed_map_sizes!(owner_path : String, context : BinaryCodecContext) : Nil
+      if @typed_map_state.try(&.has_key?(owner_path)) || false
+        raise CorruptPartError.new("Compact MRK3 typed Map sizes role is duplicated")
+      end
+      rows = @row_count
+      if rows > UInt64::MAX // 8_u64
+        raise CorruptPartError.new("Compact MRK3 typed Map size lane length overflows UInt64")
+      end
+      if rows > Int32::MAX.to_u64
+        raise UnsupportedFormatError.new("Compact MRK3 typed Map row count exceeds the parser domain")
+      end
+      @budget.ensure_future_nodes(rows)
+      @budget.ensure_future_elements(rows)
+      context.ensure_remaining_input_bytes(rows * 8_u64)
+
+      total = 0_u64
+      rows.times do
+        count = read_u64_le(context.read_slice(8_u64))
+        if count > Int32::MAX.to_u64 || count > UInt64::MAX - total
+          raise CorruptPartError.new("Compact MRK3 typed Map pair count exceeds its supported domain")
+        end
+        total += count
+      end
+      if total > (UInt64::MAX - rows) // 3_u64
+        raise CorruptPartError.new("Compact MRK3 typed Map traversal work overflows UInt64")
+      end
+      minimum_nodes = rows + total * 3_u64
+      future_elements = rows + total
+      @budget.ensure_future_nodes(minimum_nodes)
+      @budget.ensure_future_elements(future_elements)
+      rows.times do
+        @budget.charge_node
+        @budget.charge_elements(1_u64)
+      end
+      total.times do
+        @budget.charge_node
+        @budget.charge_elements(1_u64)
+      end
+      @budget.preflight_children(1_u64)
+      @budget.ensure_future_elements(1_u64)
+      state_table = @typed_map_state || begin
+        created = Hash(String, Tuple(UInt64, Bool, Bool)).new
+        @typed_map_state = created
+        created
+      end
+      @budget.charge_node
+      @budget.charge_elements(1_u64)
+      state_table[owner_path] = {total, false, false}
+      nil
+    end
+
+    private def typed_map_state!(owner_path : String) : Tuple(UInt64, Bool, Bool)
+      (@typed_map_state || raise(CorruptPartError.new("Compact MRK3 typed Map child role precedes its sizes lane")))[owner_path]? ||
+        raise(CorruptPartError.new("Compact MRK3 typed Map child role precedes its sizes lane"))
+    end
+
+    private def typed_map_state_table! : Hash(String, Tuple(UInt64, Bool, Bool))
+      @typed_map_state || raise(CorruptPartError.new("Compact MRK3 typed Map state table is missing"))
     end
 
     private def parse_root_dynamic!(

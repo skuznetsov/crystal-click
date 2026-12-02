@@ -347,7 +347,13 @@ module CrystalClick
       when BinaryDataType::TAG_MAP
         return nil unless type.child_count == 2
         key = type.child_at(0)
-        return nil unless key.tag == BinaryDataType::TAG_STRING
+        # Object typed Maps admit the default String key and the native
+        # LowCardinality(String) key wrapper. Keep every other LC child and
+        # the intentionally narrower non-String key policy closed here.
+        return nil unless key.tag == BinaryDataType::TAG_STRING ||
+                          (key.tag == BinaryDataType::TAG_LOW_CARDINALITY &&
+                          low_cardinality_child_admitted?(key) &&
+                          key.child_at(0).tag == BinaryDataType::TAG_STRING)
         totals.child_edge(limits)
         key_size = measure_type(key, depth + 1, limits, totals, false) || return nil
         totals.child_edge(limits)

@@ -656,6 +656,7 @@ module CrystalClick
         BinaryBulkProfile.single_stream,
         site.descriptor_depth + 1,
         site.descriptor_depth + 1,
+        typed_low_cardinality_policy: BinaryLowCardinalityStoragePolicy::AdditionalKeysOnly,
       )
       nested = ObjectSharedNestedSerializationContext.for_write(
         binding.object_plan.structures.object.shared_data_version,

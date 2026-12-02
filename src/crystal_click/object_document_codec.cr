@@ -76,6 +76,7 @@ module CrystalClick
       shared_profile : BinaryBulkProfile = BinaryBulkProfile.single_stream,
       typed_descriptor_root_depth : Int32 = 2,
       inferred_actual_root_depth : Int32? = nil,
+      typed_low_cardinality_policy : BinaryLowCardinalityStoragePolicy = BinaryLowCardinalityStoragePolicy::PartGlobalDictionary,
     ) : ObjectDocumentStreams
       encode_core_with_budget(
         plan,
@@ -87,6 +88,7 @@ module CrystalClick
         grid,
         typed_descriptor_root_depth,
         inferred_actual_root_depth || plan.inferred_actual_root_depth,
+        typed_low_cardinality_policy,
       )
     end
 
@@ -135,6 +137,7 @@ module CrystalClick
       occurrence_grid : StorageOccurrenceGrid?,
       typed_descriptor_root_depth : Int32,
       inferred_actual_root_depth : Int32,
+      typed_low_cardinality_policy : BinaryLowCardinalityStoragePolicy = BinaryLowCardinalityStoragePolicy::PartGlobalDictionary,
     ) : ObjectDocumentStreams
       unless budget.writing?
         raise ArgumentError.new("Object document encode requires a writing budget")
@@ -326,7 +329,13 @@ module CrystalClick
             typed_dynamic_statistics_offsets[path] = dynamic_plan.statistics_offset_for("root")
           end
         else
-          typed_lanes[path] = BinaryBulkCodec.encode_with_budget(type, lane_granules, budget, profile: profile)
+          typed_lanes[path] = BinaryBulkCodec.encode_with_budget(
+            type,
+            lane_granules,
+            budget,
+            profile: profile,
+            low_cardinality_policy: typed_low_cardinality_policy,
+          )
         end
       end
 

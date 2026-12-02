@@ -10,6 +10,15 @@ including marks within a single part. Callbacks keep the serial scan's part
 order, row order, and offsets. This path covers direct primitive numeric
 columns. See the [parallel scan profile and comparison](PARALLEL_TYPED_SCAN_FRONTIER.md).
 
+### W303 LowCardinality(String) keys in typed JSON Maps
+
+Reads and writes `JSON(payload Map(LowCardinality(String), UInt64))` on
+Wide and on Compact MRK3/MRK4 with one-bucket SharedData MAP. The Map keeps
+duplicate keys in order and supports empty granules. ClickHouse
+26.11.1.2919 and Crystal agree on ordered RowBinary in both directions.
+The default eight-bucket Compact SharedData layout remains outside this
+profile. See the [typed JSON Map profile](OBJECT_DECLARED_LOW_CARDINALITY_FRONTIER.md#typed-json-map-keys-backed-by-lowcardinality-w303).
+
 ### W302 Ordered projections with parent row offsets
 
 Caller-run MV transforms bind `SELECT key, _part_offset ORDER BY key`
