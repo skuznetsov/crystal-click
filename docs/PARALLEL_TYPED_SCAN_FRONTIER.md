@@ -5381,6 +5381,69 @@ The timing stream SHA-256 values in table order are
 `c72337ef7efac17aa3d3933c108eda26a674d6798bb2915aee98c6b83db2a02a`,
 and `63092ffebcf2f3b181d5dd37b276f3e92cc7f28115c33ef03b5d708efac90e25`.
 
+### Wire-order header comparison experiment
+
+A follow-up at `fe0e2db` compared the first eight header bytes directly
+against the retained descriptor and checked the ninth byte separately.
+All geometry passes, per-header charges, and touched-frame checksums
+remained in place. The first direct comparison sent tight caller limits
+through the scalar validator and doubled the isolated geometry median.
+The final trial checked tight limits inline when a prefix matched.
+
+The 256-mark part and RowBinary oracle are the same as above. Each Crystal
+sample freshly opens the typed reader and then times the public scan and
+ordered RowBinary into a reused buffer with Boehm enabled. The ClickHouse
+26.12.1.932 arm uses buffered server elapsed time for ordered SQL and
+RowBinary with `checksum_on_read=1`, caches disabled for decompressed
+blocks and query results, and query and thread logging enabled. The
+storage-only `readRows` measurement for this schema remains open. Both
+seeds run 12 blocks per worker count, with all six arm orders twice,
+20 warmups, and 25 scored samples per arm and block. Percentiles use the
+nearest rank. Open and scan are added per sample before computing their
+combined percentiles.
+
+| Seed | Workers | Baseline scan p50/p95 (ms) | Wire prefix scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `20261202` | 1 | 2.557 / 2.829 | 2.456 / 4.727 | 1.568 / 2.014 |
+| `724160332` | 1 | 2.613 / 2.985 | 2.493 / 2.883 | 1.598 / 2.047 |
+| `20261202` | 4 | 1.653 / 2.039 | 1.634 / 2.112 | 1.055 / 1.338 |
+| `724160332` | 4 | 1.634 / 2.088 | 1.649 / 2.095 | 1.061 / 1.397 |
+| Pooled | 1 | 2.587 / 2.896 | 2.474 / 2.945 | 1.586 / 2.046 |
+| Pooled | 4 | 1.651 / 2.069 | 1.638 / 2.102 | 1.056 / 1.367 |
+
+With one worker, the candidate improved pooled p50 by 4.4% and had
+lower medians in 20 of 24 blocks. Pooled p95 rose 1.7%. The first seed's
+17 candidate samples over 4 ms came from two blocks. Open plus scan moved
+from 3.201/3.631 to 3.079/3.662 ms at one worker and from 2.209/2.662 to
+2.251/2.756 ms at four. Median allocation stayed within 384 bytes of
+baseline at both worker counts. Collections increased from 613 to 663 at
+one worker and from 437 to 487 at four over 600 scans per arm. Candidate
+scan p50 took 56% and 55% longer than the respective ClickHouse medians.
+
+The isolated 262,144-header probe went from 0.418/0.444 to 0.344/0.360 ms
+on the native file and from 0.421/0.458 to 0.419/0.445 ms with 4 KiB frame
+limits. An independent synthetic geometry control kept the same offsets and
+compressed sizes and raised decoded sizes beyond the 24-bit prefix. Its
+p50/p95 went from 0.421/0.455 to 0.760/0.810 ms, with a slower candidate
+median in all 16 paired blocks. This exercises large, admissible frame
+headers without decoding the synthetic payload. Keep the packed validator
+given the large-frame regression and the full-scan tail measurements.
+
+All 3,600 timed outputs matched the 313,856-byte oracle. All 11 source
+files matched across the replay and attached parts. Native checks
+confirmed 256 selected marks, 512 LZ4 frames, and the requested positive
+reading threads. Both Crystal arms detected the final-frame checksum
+error at each worker count. The exact baseline differential matched
+53,762 lines covering altered geometry, caller limits, error precedence,
+and charges. The 34 Release transport cases and 47 typed scan and snapshot
+cases passed.
+
+The trial production diff SHA-256 is
+`7ceb634177706e717b69ec24d66833e589a23aae1b291c2f6bfddd8c2622a287`.
+The timing streams for the two seeds are
+`661a412e6b95d0e6b9b0e88863440213b2a1644b4d09fafede98b6273e715070`
+and `ec8a7539cd6acf5693e7dd2c7f2a332b5d8f40d6f2ebf08c339f296253d778be`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
