@@ -112,6 +112,44 @@ timings. No GC or RSS conclusion is carried into this backlog.
 P0 is a measurement gate, not an acceleration candidate. P1–P4 are proposed
 experiments only; this backlog does not authorize implementing them.
 
+### Wide Delta+ZSTD decoder context reuse
+
+ClickHouse pools a decompression context. Crystal's `ZSTD.decode_into`
+validates that the compressed payload contains exactly one ZSTD frame, then
+calls `ZSTD_decompress` for each frame. The stage probe compared that call
+with `ZSTD_decompressDCtx` using one context across the selected frame set.
+[ClickHouse decoder at `64df569`](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Compression/CompressionCodecZSTD.cpp#L180-L202)
+
+ClickHouse 26.12.1.932 produced both Wide parts with `value UInt64
+CODEC(Delta(8), ZSTD(1))`. Preflight validated every outer frame checksum,
+used `WidePart.open` with `verify_data_checksums: true` to match the native
+ordered RowBinary, and compared both candidate nested outputs byte for byte.
+The timed W1 probe used Crystal Release and libzstd 1.6.0 with the same
+prewarmed destination buffers in both arms. It included the single-frame
+and decoded-length checks. Outer checksums, Delta reconstruction, and
+full output comparisons ran outside the timing interval. Each arm ran
+16 samples with balanced order and about 64 MiB decoded per sample.
+The table uses nearest-rank percentiles.
+
+| Part rows | Data marks | Nested frames × decoded size | Stateless p50 / p95 per pass (ms) | Reused context p50 / p95 per pass (ms) | Median paired time saved |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 131,072 | 512 | 128 × 8,203 B | 0.617 / 0.653 | 0.607 / 0.633 | 0.011 ms |
+| 4,194,304 | 512 | 512 × 65,547 B | 11.819 / 12.046 | 11.602 / 11.959 | 0.097 ms |
+
+Each context reported 95,984 native bytes before and after decoding. The
+median paired reductions were 1.68% and 0.85% of this decoder stage. Context
+reuse remains deferred. A larger end-to-end opportunity would need to show
+up in the checked scan stages, including reconstruction and copying. The
+probe establishes only the Crystal decoder-stage effect at one worker.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Release probe | `f5c24d02baebdd7ff697fb7f46bceaf95d587a74a77a3decefd6ed6e407f1630` |
+| 131,072-row RowBinary | `37d87dc41bf52ee140206652a903c8cbddc2ece7cb7ad6233b682d77835e4e46` |
+| 4,194,304-row RowBinary | `6ef3d669772f125a8bd8ec0608eecc234f97d9a4171572b3368789508ff321eb` |
+| 131,072-row timing samples | `6b87e08d3f0eae7479d90e9a5798c8f503720cc9e329ca33e5b905f47dc8f12d` |
+| 4,194,304-row timing samples | `deb6843c67229912b16b46fb4790d47ea803c52ed9fc7aa7114c83b767f13cfe` |
+
 ## Deferred Tuple ownership findings from W96
 
 These are source observations, not measured bottlenecks or W96 regressions.
