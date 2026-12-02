@@ -99,6 +99,20 @@ module CrystalClick
       {% end %}
     end
 
+    protected def nullable_pair_snapshot_storage_bytes : UInt64
+      context = parallel_nullable_pair_scan_context ||
+                raise(UnsupportedFormatError.new("Compact part is outside the exact nullable-pair snapshot profile"))
+      CompactNullablePairSnapshotImage.storage_bytes(context.data_size)
+    end
+
+    protected def capture_nullable_pair_snapshot : CompactNullablePairSnapshotImage
+      context = parallel_nullable_pair_scan_context ||
+                raise(UnsupportedFormatError.new("Compact part is outside the exact nullable-pair snapshot profile"))
+      charges = @nullable_pair_scan_admission_charges ||
+                raise(CorruptPartError.new("Compact nullable-pair snapshot lacks its admission charges"))
+      CompactNullablePairSnapshotImage.capture(context, charges)
+    end
+
     # :nodoc:
     # Retained selected readers and table-owned metadata shared by all workers
     # for this part. Repeated shared-context estimates are intentional and
@@ -280,7 +294,7 @@ module CrystalClick
       indexes = nullable_pair_reader_indexes ||
                 raise(CorruptPartError.new("Compact nullable-pair table lost its selected readers"))
       scan_image.validate_context!(context)
-      unless scan_image.transport_budget.same?(@transport_budget)
+      unless scan_image.belongs_to_budget?(@transport_budget)
         raise(CorruptPartError.new("Compact nullable-pair image has a different transport budget"))
       end
       previous = -1_i32

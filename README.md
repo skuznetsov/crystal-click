@@ -230,6 +230,10 @@ Selecting one ordinary `UInt64` and one `Array(Nullable(UInt64))` also
 supports parallel scans of Compact MRK4 parts on little-endian Unix hosts.
 Workers share one read-only mapping per part. See the
 [Compact nullable-array scan profile](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#parallel-compact-uint64-and-nullable-array-scans).
+For repeated scans of this pair, `TypedPartTable#with_compact_nullable_pair_snapshot`
+captures a checked copy of the compressed part and delivers up to four marks
+per group. See the
+[snapshot API and buffer lifetimes](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-pair-snapshot-and-grouped-batches).
 
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call

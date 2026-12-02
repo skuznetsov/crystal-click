@@ -5091,6 +5091,145 @@ crystal spec --no-debug --single-module --threads 4 -Dwithout_mt \
   spec/typed_part_table_parallel_scan_spec.cr
 ```
 
+## Compact nullable-pair snapshot and grouped batches
+
+The opt-in `TypedPartTable#with_compact_nullable_pair_snapshot` scope prepares
+an owned compressed image for each selected ordinary MRK4 Compact part whose
+columns form the exact `UInt64` and `Array(Nullable(UInt64))` pair. The caller
+opens the table from a quiescent part. Capture reads bounded file bytes into
+private storage, verifies the admitted `data.bin` file hash, and checks the
+owned frame geometry against the detached mark grid. Each scan uses a fresh
+budget derived from the charged preparation, and every touched frame still
+passes its checksum before decoding. The snapshot reads its own bytes after
+capture. A whole-file hash mismatch rejects the session before its first
+callback. The mutable-source scan reads the live file and emits mark-local
+callbacks.
+
+The scoped scan may group up to four consecutive marks from one part and
+keeps `batch_rows` as a hard limit. The key slice borrows the worker slab for
+the callback. An individual typed payload row retains its detached mark owner
+and can outlive the callback. The session yields validated rows in part and
+mark order, including any completed group prefix before raising a later decode
+error. The 64 MiB workspace limit accounts for owned compressed bytes, shared
+readers, and worker workspace. Out-of-scope or unbounded preparation fails
+before publishing rows.
+
+```crystal
+table = CrystalClick::TypedPartTable.open_selected_typed(parts, ["id", "payload"])
+table.with_compact_nullable_pair_snapshot do |session|
+  session.scan(workers: 4, batch_rows: 4096) do |batch|
+    batch.each do |id, payload_row|
+      consume(id, payload_row)
+    end
+  end
+end
+```
+
+The linked execution-context suite passed 80 examples and the `-Dwithout_mt`
+suite passed 45. The snapshot tests count one geometry pass per capture and
+exercise cross-mark delivery, source coordinates, retained rows, truncation
+after capture, same-size replacement before capture, and the healthy prefix
+before a frame checksum failure. They also check callback abort and retry,
+fiber ownership, and closure. The threaded command uses a 32 MiB main stack
+for the existing Wide regression.
+
+```sh
+ulimit -s 32768
+crystal spec --no-debug --single-module --threads 4 -Dpreview_mt -Dexecution_context \
+  spec/compact_nullable_pair_snapshot_spec.cr \
+  spec/compact_nullable_pair_snapshot_integrity_spec.cr \
+  spec/compact_nullable_pair_parallel_scan_spec.cr \
+  spec/compact_array_nullable_uint64_mark_spec.cr \
+  spec/typed_part_table_parallel_scan_spec.cr \
+  spec/compact_physical_context_w259_adversary_spec.cr \
+  spec/compressed_mark_transport_w124_spec.cr
+crystal spec --no-debug --single-module --threads 4 -Dwithout_mt \
+  spec/compact_nullable_pair_snapshot_spec.cr \
+  spec/compact_nullable_pair_snapshot_integrity_spec.cr \
+  spec/compact_array_nullable_uint64_mark_spec.cr \
+  spec/typed_part_table_parallel_scan_spec.cr \
+  spec/compressed_mark_transport_w124_spec.cr
+```
+
+### Native snapshot replay
+
+The two Compact MRK4 parts hold the same 8,192 rows. Their 4 and 256 marks
+cover 8 and 512 LZ4 frames and 137,690 and 200,756 compressed bytes.
+The [fixed-row diagnostic](#compact-nullable-array-scaling-by-mark-count)
+records the workload and the expected work per physical layout.
+
+The baseline is `0854b5c23a2e73cd0eee2c868e3d235dcf3f824a`. Both Crystal
+arms use 1.22.3 in Release with execution contexts and Boehm enabled on
+the Apple M2 Max. Both time scanning and ordered RowBinary encoding into
+a reusable output buffer with `batch_rows: 2048`. The baseline admits a
+fresh table outside each scan timer. The snapshot runner measures table
+admission, capture, and the first scan once per block. Its timed samples
+then reuse the captured image after warmup.
+
+ClickHouse 26.11.1.2919 reports server elapsed time for
+`SELECT id, payload FROM ... ORDER BY id FORMAT RowBinary` with
+`checksum_on_read=1`. A scored query in each cell and run confirms one
+or four positive `ReadPoolInOrder` readers, the physical mark count,
+and the frame and compressed byte counts. Both parts passed `CHECK TABLE`
+before and after the comparison, and all 22 part-file SHA-256 digests
+matched between the server parts and the Crystal copies. A storage-only
+`readRows` comparison for this schema remains open. All three arms verify
+the full 313,856-byte RowBinary sequence outside the scan timer. Its SHA-256 is
+`bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`.
+
+Seeds `854202691` and `854202692` reorder the three arms across eight
+blocks per part and worker count in each run. Per run and cell,
+nearest-rank percentiles pool 200 samples per Crystal arm and 80 ClickHouse
+samples. The 3,840 timed samples exclude warmups. Crystal allocation and
+collection counters cover the timed scan and encoding.
+
+| Seed | Marks | Workers | Live Crystal p50 / p95 (ms) | Snapshot p50 / p95 (ms) | ClickHouse p50 / p95 (ms) |
+|---|---:|---:|---:|---:|---:|
+| `854202691` | 4 | 1 | 0.636 / 0.776 | 0.580 / 0.660 | 0.908 / 1.056 |
+| `854202691` | 4 | 4 | 0.480 / 0.617 | 0.463 / 0.552 | 0.795 / 0.932 |
+| `854202691` | 256 | 1 | 2.168 / 2.473 | 0.878 / 1.024 | 1.551 / 1.768 |
+| `854202691` | 256 | 4 | 1.286 / 1.545 | 1.058 / 1.373 | 1.003 / 1.202 |
+| `854202692` | 4 | 1 | 0.656 / 0.796 | 0.580 / 0.662 | 0.919 / 1.175 |
+| `854202692` | 4 | 4 | 0.473 / 0.638 | 0.456 / 0.545 | 0.781 / 0.903 |
+| `854202692` | 256 | 1 | 2.161 / 2.458 | 0.886 / 0.991 | 1.506 / 1.956 |
+| `854202692` | 256 | 4 | 1.275 / 1.712 | 1.083 / 1.297 | 0.979 / 1.456 |
+
+On 256 marks the snapshot reduces callbacks from 256 to 64 and warmed
+Crystal p50 by 59–60% with one worker and 15–18% with four. Median Boehm
+bytes fall from 859 to 827 kB with one worker and from 890–892 to
+837–838 kB with four. Four-worker collection counts per 200 timed samples
+rise from 142–148 to 261–264. The snapshot's four-worker p50 exceeds its
+one-worker p50 by 21–22%. These counters leave the contribution of GC
+waits and the ordered worker handoff open. Against ClickHouse server
+elapsed time on 256 marks, the one-worker snapshot p50 is 41–44% lower,
+and the four-worker snapshot p50 is 5–11% higher. The four-worker p95
+difference changes sign across seeds.
+
+| Marks | Workers | Capture p50 across seeds (ms) | Snapshot open + capture + first scan p50 (ms) | Live open + scan p50 (ms) |
+|---|---:|---:|---:|---:|
+| 4 | 1 | 0.060–0.062 | 1.747–1.767 | 1.180–1.200 |
+| 4 | 4 | 0.058–0.065 | 1.714–1.751 | 1.013–1.056 |
+| 256 | 1 | 0.119–0.127 | 2.173–2.179 | 2.862–2.868 |
+| 256 | 4 | 0.122–0.125 | 2.721–2.743 | 1.839–1.840 |
+
+The snapshot totals are medians of the first process-local scan and its
+setup in each block. The filesystem cache is warm. The four-mark part
+still produces four callbacks at the tested row cap.
+
+On a disposable copy of the 256-mark part, a one-byte change in the last
+frame checksum with the outer file hash recomputed passes capture and
+fails the frame check during scan. Both worker counts emit the same
+8,160-row prefix in 64 callbacks. The final callback emits 96 rows
+starting at row 8,064 from the three healthy marks in the last group.
+The 312,630-byte prefix matches the full oracle's first 8,160 rows with
+SHA-256 `46c605f423d97f763d2c7291a1576a592ed02191bc9bb907fc96623028a25ea1`.
+
+The native oracle binary SHA-256 is
+`f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514`.
+The sample stream digests in seed order are
+`96dc78cc5c6e1c9b68d4911c3cfa4625721cbe30394dfd5145bacd9e34f1caf3`
+and `1a299aed93ad084aaec7d4bc71c52ecd3be11746422dfa24b78740d6e4ddca91`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

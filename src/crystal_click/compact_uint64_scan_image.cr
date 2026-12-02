@@ -1,9 +1,9 @@
 require "./compact_scan_source_stamp"
 
 module CrystalClick
-  # One scan-local view of the currently mapped Compact data.bin. It borrows
-  # the frame descriptors validated with the admitted mark grid, then checks
-  # that the mapped file still has the same frame geometry before any decode.
+  # One scan-local view of Compact data.bin, with frame descriptors bound to
+  # the admitted mark grid. Live mappings check their geometry at open.
+  # Snapshot scans borrow bytes whose geometry was checked at capture.
   class CompactUInt64ScanImage
     getter data : Bytes
     getter frame_index : CompressedFrameIndex
@@ -16,6 +16,7 @@ module CrystalClick
     @data_size : Int64
     @source_info : File::Info
     @source_stamp : CompactScanSourceStamp?
+    @owned_snapshot : Bool
     @closed : Bool
 
     def initialize(
@@ -31,6 +32,7 @@ module CrystalClick
       @transport_budget = budget
       @frame_index = context.frame_index
       @closed = false
+      @owned_snapshot = false
       @retained_mapping = retained_mapping
       stamp = CompactScanSourceStamp.read(@data_path) if guard_source_changes
       @source_stamp = stamp
@@ -68,6 +70,30 @@ module CrystalClick
       end
     end
 
+    private def initialize(snapshot : CompactNullablePairSnapshotImage, @transport_budget : CompressedStreamBudget)
+      @context = snapshot.context
+      @data_path = @context.data_path
+      @data_size = @context.data_size
+      @frame_index = @context.frame_index
+      @source_info = snapshot.source_info
+      @data = snapshot.data
+      @closed = false
+      @owned_snapshot = true
+    end
+
+    protected def self.from_nullable_pair_snapshot(
+      snapshot : CompactNullablePairSnapshotImage,
+      budget : CompressedStreamBudget,
+    ) : self
+      new(snapshot, budget)
+    end
+
+    # Only a verified owned image may use a fresh budget in place of the
+    # admitted reader's existing cumulative budget.
+    protected def belongs_to_budget?(admitted : CompressedStreamBudget) : Bool
+      @transport_budget.same?(admitted) || (@owned_snapshot && @context.transport_budget.same?(admitted))
+    end
+
     def self.supports_source_change_guard? : Bool
       {{ flag?(:unix) }}
     end
@@ -77,13 +103,15 @@ module CrystalClick
     # are still authenticated by the decoder.
     def validate_unchanged_source! : Nil
       raise CorruptPartError.new("Compact scan image is closed") if @closed
-      validate_source_stamp!
+      validate_source_stamp! unless @owned_snapshot
+      nil
     end
 
     # Revalidates both the LC-plan identity and the current path before a
     # callback or any later indexed read can touch this mapping.
     def validate_source_info!(expected_info : File::Info) : Nil
       raise CorruptPartError.new("Compact scan image is closed") if @closed
+      raise ArgumentError.new("owned Compact snapshot image has no live source identity") if @owned_snapshot
       @retained_mapping.try(&.validate_expected_source_info!(expected_info))
       current_info = data_file_info
       unless same_source?(@source_info, expected_info) && same_source?(@source_info, current_info)

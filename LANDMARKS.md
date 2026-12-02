@@ -10,7 +10,7 @@
   record mapping, borrowed output, and larger-part parallel experiments.
 
 - The Compact mark index stores cumulative row boundaries. On dense MRK4
-  UInt64 and nullable-array scans, the serial reader still checks every
+  UInt64 and nullable-array scans over live files, the serial reader checks every
   live frame header twice per selected mark. The parallel reader checks
   geometry once and checks the source stamp per decoded mark and emitted
   batch. Refresh the [fixed-row diagnostic](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-array-scaling-by-mark-count)
@@ -23,6 +23,15 @@
 
 ## Ordered parallel typed part scans
 
+- The exact Compact MRK4 UInt64 and nullable-array snapshot hashes its owned
+  compressed bytes against the admitted manifest, checks frame geometry at
+  capture, and verifies the checksum of each touched frame on every scan.
+  Snapshot callbacks may span four marks. Workers keep the key slab through
+  the last callback, and a retained payload row keeps its owner. On the
+  repeated 256-mark replay, the one-worker snapshot p50 was 0.878–0.886 ms
+  and the four-worker p50 was 1.058–1.083 ms. Refresh the
+  [snapshot integrity and replay checks](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-pair-snapshot-and-grouped-batches)
+  after changes to capture, transport budgets, or group buffer lifetimes.
 - The typed part reader and offline catalog assign ordinary Wide and Compact
   marks to isolated workers. The caller sees the serial order and coordinates.
   Workers wait for acknowledgements before reusing borrowed buffers.

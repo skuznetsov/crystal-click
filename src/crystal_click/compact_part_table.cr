@@ -37,6 +37,7 @@ module CrystalClick
     @mark_row_counts : Array(UInt64)
     @transport_budget : CompressedStreamBudget
     @low_cardinality_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
+    @nullable_pair_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @direct_uint64_scan_context : CompactPartPhysicalContext?
     @array_nullable_uint64_pair_scan_context : CompactPartPhysicalContext?
     @nullable_pair_reader_indexes : {Int32, Int32}?
@@ -367,6 +368,9 @@ module CrystalClick
         @low_cardinality_scan_admission_charges = @transport_budget.charge_snapshot
       end
       @nullable_pair_reader_indexes = compute_nullable_pair_reader_indexes
+      @nullable_pair_scan_admission_charges = if shared_transport_budget.nil? && @nullable_pair_reader_indexes
+                                                @transport_budget.charge_snapshot
+                                              end
       @batch_column_types = if @nullable_pair_reader_indexes
                               Array(String).new(@column_types.size) { |index| @column_types[index][1] }
                             end

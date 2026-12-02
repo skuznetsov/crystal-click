@@ -20,6 +20,7 @@ module CrystalClick
       @columns_substreams : CompactColumnsSubstreams,
       @mark_index : CompactMarkIndex,
       @data_input : PartPhysicalInput,
+      @data_file_hash : {UInt64, UInt64},
       @budget : CompressedStreamBudget,
       @compressed_primary_index_signal : Bool,
     )
@@ -61,9 +62,11 @@ module CrystalClick
                end
 
       input = source.physical_input("data.bin", mark_file.marks_name)
+      data_entry = source.checksum_entry("data.bin") ||
+                   raise(CorruptPartError.new("Compact data checksum entry disappeared during admission"))
       canonical_marks = mark_file.read_canonical_marks(input, budget)
       index = CompactMarkIndex.read(input, roster, row_count, budget, canonical_marks)
-      new(mode, row_count, roster, index, input, budget, compressed_index_signal)
+      new(mode, row_count, roster, index, input, data_entry.file_hash, budget, compressed_index_signal)
     end
 
     def columns : Array({String, String})
@@ -91,6 +94,10 @@ module CrystalClick
 
     def data_size : Int64
       @data_input.data_size
+    end
+
+    protected def data_file_hash : {UInt64, UInt64}
+      @data_file_hash
     end
 
     def frame_index : CompressedFrameIndex
@@ -722,11 +729,13 @@ module CrystalClick
       unless coalesce_adjacent_lane_count == 3 || coalesce_adjacent_lane_count == 4
         raise ArgumentError.new("authenticated Compact event window requires an exact three- or four-lane roster")
       end
+      budget = @budget
       if scan_image
-        unless retained_mapping.nil? && decode_workspace && scan_image.transport_budget.same?(@budget)
+        unless retained_mapping.nil? && decode_workspace && scan_image.belongs_to_budget?(@budget)
           raise ArgumentError.new("indexed Compact event reads require the admitted image budget and a private decoder workspace")
         end
         scan_image.validate_context!(self)
+        budget = scan_image.transport_budget
       elsif decode_workspace
         raise ArgumentError.new("Compact event decoder workspace requires a scan image")
       end
@@ -734,7 +743,7 @@ module CrystalClick
         column_name,
         mark_index,
         1,
-        @budget,
+        budget,
         @mark_index.frame_index,
         retained_mapping,
         coalesce_adjacent_event_lane_count: coalesce_adjacent_lane_count,
@@ -761,7 +770,7 @@ module CrystalClick
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
       end
       if scan_image
-        unless retained_mapping.nil? && decode_workspace && scan_image.transport_budget.same?(@budget)
+        unless retained_mapping.nil? && decode_workspace && scan_image.belongs_to_budget?(@budget)
           raise ArgumentError.new("indexed Compact event reads require the admitted image budget and a private decoder workspace")
         end
         scan_image.validate_context!(self)
@@ -792,7 +801,7 @@ module CrystalClick
       # charged 7 descriptor records, prepaid the two discarded lane ranges,
       # and let the transport charge its one combined range.
       descriptor_charge = 7_i64
-      budget = @budget
+      budget = scan_image.try(&.transport_budget) || @budget
       budget.preflight_records(descriptor_charge + 3_i64)
       budget.reserve_records(descriptor_charge)
       budget.reserve_records(2_i64)
@@ -810,9 +819,6 @@ module CrystalClick
                 else
                   range = [{ranges[0], ranges[5]}]
                   payloads = if image = scan_image
-                               unless image.transport_budget.same?(budget)
-                                 raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
-                               end
                                CompressedMarkReader.read_ranges_indexed(
                                  image.data,
                                  image.frame_index,
