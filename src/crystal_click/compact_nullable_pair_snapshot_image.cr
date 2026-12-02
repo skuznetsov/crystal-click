@@ -6,12 +6,14 @@ module CrystalClick
     protected getter context : CompactPartPhysicalContext
     protected getter data : Bytes
     protected getter source_info : File::Info
+    protected getter? worker_local_budget_safe : Bool
 
     private def initialize(
       @context : CompactPartPhysicalContext,
       @data : Bytes,
       @source_info : File::Info,
       @prepared_charges : CompressedStreamBudget::ChargeSnapshot,
+      @worker_local_budget_safe : Bool,
     )
     end
 
@@ -52,7 +54,14 @@ module CrystalClick
         raise CorruptPartError.new("Compact snapshot data file hash differs from the admitted checksums.txt")
       end
       context.frame_index.validate_data_geometry!(bytes, budget.limits, budget)
-      new(context, Bytes.new(bytes.to_unsafe, bytes.size, read_only: true), info, budget.charge_snapshot)
+      charges = budget.charge_snapshot
+      new(
+        context,
+        Bytes.new(bytes.to_unsafe, bytes.size, read_only: true),
+        info,
+        charges,
+        worker_local_budget_safe?(context, budget.limits, charges),
+      )
     rescue ex : IO::Error
       raise CorruptPartError.new(ex.message || "cannot capture Compact snapshot data")
     end
@@ -61,6 +70,38 @@ module CrystalClick
       budget = CompressedStreamBudget.with_initial_charges(@context.transport_budget.limits, @prepared_charges)
       budget.enable_synchronization! if parallel
       CompactUInt64ScanImage.from_nullable_pair_snapshot(self, budget)
+    end
+
+    # Prove that a fresh private budget on any subset of this exact snapshot's
+    # scan remains within the same limits as one shared whole-part budget.
+    # The captured MRK4 geometry and exact key/nullable slot profile establish
+    # disjoint indexed ranges across marks and streams, so selected result bytes
+    # sum to at most the logical stream size. Each mark may touch at most four
+    # indexed ranges, each with two partial edge frames; direct LZ4/ZSTD codecs
+    # have no nested decode charge. MULTIPLE and other methods therefore stay
+    # on the shared-budget route.
+    private def self.worker_local_budget_safe?(
+      context : CompactPartPhysicalContext,
+      limits : CompressedStreamLimits,
+      prepared : CompressedStreamBudget::ChargeSnapshot,
+    ) : Bool
+      index = context.frame_index
+      marks = context.granule_count.to_i128
+      # Each mark charges two key records and ten array records, including the
+      # generic three-lane nullable fallback. The checked mark index and exact
+      # slot profile certify that the selected intervals do not overlap.
+      return false if marks * 12 > limits.max_records - prepared.records
+      return false if index.logical_size > limits.max_result_bytes - prepared.result_bytes
+
+      frame_peak = 0_i64
+      index.frames.each do |frame|
+        # A nested codec can charge additional decoded bytes outside the range.
+        return false unless frame.method == CompressedBlock::METHOD_LZ4 || frame.method == CompressedBlock::METHOD_ZSTD
+        frame_peak = frame.decompressed_size if frame.decompressed_size > frame_peak
+      end
+      # Each of at most four ranges per mark may reread two bounding frames.
+      decoded_bound = index.logical_size.to_i128 + marks * 8 * frame_peak
+      decoded_bound <= limits.max_decoded_bytes - prepared.decoded_bytes
     end
   end
 end

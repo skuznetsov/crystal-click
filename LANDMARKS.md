@@ -32,11 +32,17 @@
   and the four-worker p50 was 1.058–1.083 ms. Refresh the
   [snapshot integrity and replay checks](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-pair-snapshot-and-grouped-batches)
   after changes to capture, transport budgets, or group buffer lifetimes.
+- The exact snapshot can use private worker budgets once its captured MRK4
+  grid proves the whole scan fits the shared transport limits and workspace.
+  On 256 marks with four workers, p50 fell by 11% in two balanced runs.
+  Sending two groups per acknowledgement raised p50 in its own experiment.
+  Refresh the [transport accounting replay](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#worker-local-transport-accounting-experiment)
+  after changes to charged calls, the slot profile, or codecs.
 - The typed part reader and offline catalog assign ordinary Wide and Compact
   marks to isolated workers. The caller sees the serial order and coordinates.
   Workers wait for acknowledgements before reusing borrowed buffers.
   The exact Compact UInt64 and nullable-array pair acknowledges a bounded
-  group after its last callback. Compact workers share one transport budget
+  group after its last callback. Live Compact workers share one transport budget
   per part. Refresh the [grouped handoff checks and measurements](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#grouped-compact-nullable-array-handoffs)
   after changing group width, workspace limits, or callback ownership.
 - The same exact Compact pair delivers its key slice and retained nullable

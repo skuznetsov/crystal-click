@@ -5230,6 +5230,97 @@ The sample stream digests in seed order are
 `96dc78cc5c6e1c9b68d4911c3cfa4625721cbe30394dfd5145bacd9e34f1caf3`
 and `1a299aed93ad084aaec7d4bc71c52ecd3be11746422dfa24b78740d6e4ddca91`.
 
+### Two-group handoff experiment
+
+A Release comparison against `258521f` tested sending two existing groups
+per worker in a single packet and acknowledging it after both sets of
+callbacks. Separate key slabs protected the two borrowed slices. The
+256-mark scan with four workers reduced publications and acknowledgements
+from 64 to 32 while keeping 64 ordered callbacks. The candidate delivered
+the healthy prefix before a later frame checksum error and recovered after
+a callback raised in the first group.
+
+Seed `2585212026` used 12 order-balanced blocks and 300 timed samples per
+arm. The candidate measured 1.007 / 1.116 ms p50/p95, the one-group
+baseline 0.972 / 1.193 ms, and ClickHouse server 1.051 / 1.277 ms. The
+candidate improved the median in 2 of 12 blocks and p95 in 4 of 12 blocks.
+Median Boehm allocation rose from 837,408 to 842,800 bytes per scan. The
+median regression keeps the one-group handoff in use.
+
+The input, timer boundaries, checksum and RowBinary checks are the same
+as in the native snapshot replay. The alternative production diff SHA-256
+is `09db578ea2b69941e9633687476717fbe5438c3c6967d9514f9abe65d8636a26`.
+The timed sample stream with warmups and plan has SHA-256
+`45d0b8556d01c2e8a8d7026d47ff77995770d17c722365eac4d4c916e4aeb8d7`.
+
+### Worker-local transport accounting experiment
+
+An indexed key read and coalesced nullable-array read acquire the shared
+transport budget eleven times per mark. The candidate uses the monotone
+mark grid and exact column slots to bound the work over a captured part.
+Capture reserves the file and header work first. The remaining whole scan
+charges at most 12 additional records per mark and at most the logical
+stream size in result bytes. With direct LZ4 or ZSTD, at most four ranges
+per mark can each expand into two partial boundary frames. The decoded
+work bound is the logical stream size plus eight peak frame sizes per
+mark. The corresponding bound on both native replay parts is 3,848,704
+decoded bytes before adding prepared charges.
+
+When all three bounds fit, a worker can reuse a private scan image and
+budget across its groups in the same part. Each transport reservation and
+frame checksum still runs. Other codecs and parts with insufficient
+headroom use the synchronized budget. Every private image and its budget
+must also fit the same 64 MiB logical workspace admission. The mutable
+reader uses the shared budget.
+
+The linked suites passed 83 examples with execution contexts and 48 with
+`without_mt`. The guard admitted exactly enough remaining headroom and
+rejected one unit less on each of the three checked limits. The isolated
+corrupt frame at mark 17 preserved the preceding 34 rows with either
+worker count.
+Callback offsets, hard batch caps, retained payload rows, and restarting
+the same session after a callback exception passed the integrity checks.
+
+The baseline is `258521f`. Both Crystal 1.22.3 Release arms time repeated
+ordered scans and RowBinary into a reused buffer with Boehm active on the
+Apple M2 Max. Table admission and snapshot capture are recorded separately.
+The ClickHouse 26.11.1.2919 server timer and RowBinary oracle are the ones
+described in the snapshot replay. Every measured server query reported the
+matching marks, frames, compressed bytes, and actual reading threads.
+All 1,980 timed results matched the oracle, both parts passed `CHECK TABLE`,
+and the part-file hashes stayed stable. All six arm permutations run once
+for a 90-sample campaign and twice for the 300-sample campaign. The
+percentiles use the nearest rank.
+
+| Seed | Marks | Workers | Samples per arm | Shared budget p50 / p95 (ms) | Private budget build p50 / p95 (ms) | ClickHouse p50 / p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `2585212027` | 256 | 4 | 90 | 0.963 / 1.274 | 0.855 / 1.033 | 1.154 / 1.477 |
+| `2585212028` | 256 | 4 | 300 | 1.152 / 1.337 | 1.024 / 1.211 | 1.271 / 1.523 |
+| `2585212029` | 256 | 1 | 90 | 0.992 / 1.202 | 0.998 / 1.194 | 1.569 / 1.863 |
+| `2585212030` | 4 | 1 | 90 | 0.629 / 0.680 | 0.618 / 0.669 | 0.908 / 1.244 |
+| `2585212031` | 4 | 4 | 90 | 0.489 / 0.556 | 0.488 / 0.544 | 0.820 / 0.980 |
+
+The four-worker median improved by 11% in both runs, with 5 of 6 and 12
+of 12 block wins. The confirmatory p95 fell 9.4%, with 11 of 12 block
+wins. The candidate was 19.4% lower at p50 and 20.5% lower at p95 than
+ClickHouse server elapsed time in that run. Median Boehm allocation rose
+from 837,760 to 841,312 bytes, and collections increased from 276 to 296
+over 300 timed scans. Median capture was 0.139 ms with the shared-budget
+build and 0.147 ms with the private-budget build. The control medians
+moved by at most 1.8%, with three median block wins out of six in each
+cell. Keep worker-local transport accounting for admitted snapshots.
+Recheck the bound after changes to the slot profile, reservation sites, or
+codec traversal.
+
+The worker-local production diff SHA-256 is
+`86ca04e58a19111fcfae2b01ab5ee873529ac5d4ade714db66ec9af76d1c8217`.
+The timed sample stream digests with warmups and plan in seed order are
+`d5403fa86aaf05a4cf852cf524c85cff0bbe13c43756d34c729750b2da66d160`,
+`7611d30f206bb90825ca3da3ffcd61ddbd0e8577f337d5a945720ceaba1ee68f`,
+`3e86b391d25c503d545c80a76a4a43e176dbd09b3a5351911cafb4373eb7d22a`,
+`70c576419fe98fc6499fbe0960afa0a8013312b1c287e5351f686fca0f3c4609`,
+and `9adb0522a9b87e6a3b41bf1de0338031467bbfc366d3475f4ad749b5d0d14058`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

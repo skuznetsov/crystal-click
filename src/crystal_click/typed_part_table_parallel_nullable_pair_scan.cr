@@ -305,6 +305,7 @@ module CrystalClick
         shared_bytes : UInt64,
         output : Channel(CompactNullablePairGroupResult),
         acknowledgement : Channel(Nil),
+        worker_snapshot_owners : Array(CompactNullablePairSnapshotImage)? = nil,
       ) : Fiber::ExecutionContext::Isolated
         Fiber::ExecutionContext::Isolated.new("crystal-click nullable-pair group worker #{worker_index}") do
           run_parallel_nullable_pair_worker(
@@ -316,6 +317,7 @@ module CrystalClick
             shared_bytes,
             output,
             acknowledgement,
+            worker_snapshot_owners,
           )
         end
       end
@@ -329,18 +331,26 @@ module CrystalClick
         shared_bytes : UInt64,
         output : Channel(CompactNullablePairGroupResult),
         acknowledgement : Channel(Nil),
+        worker_snapshot_owners : Array(CompactNullablePairSnapshotImage)? = nil,
       ) : Nil
         workspace = nil.as(CompactUInt64ScanWorkspace?)
+        worker_snapshot_image = nil.as(CompactUInt64ScanImage?)
         active_part_index = -1_i32
         begin
           worker_groups[worker_index].each do |task|
             if active_part_index != task.part_index
+              worker_snapshot_image.try(&.close)
+              worker_snapshot_image = nil
               workspace.try(&.release_slab!)
               workspace = CompactUInt64ScanWorkspace.new
               active_part_index = task.part_index
+              if owners = worker_snapshot_owners
+                owner = owners[task.part_index]
+                worker_snapshot_image = owner.new_scan_image(false) if owner.worker_local_budget_safe?
+              end
             end
             reader = @entries[task.part_index].reader.as(CompactPartTable)
-            image = images[task.part_index] ||
+            image = worker_snapshot_image || images[task.part_index] ||
                     raise(CorruptPartError.new("parallel Compact nullable-pair worker lost its scan image"))
             bounds = part_bounds[task.part_index]
             max_decode_bytes = nullable_pair_bound_decode_bytes(bounds.decoder_bytes)
@@ -367,6 +377,7 @@ module CrystalClick
         rescue ex : Channel::ClosedError
           # Closing the acknowledgement channel cancels an outstanding group.
         ensure
+          worker_snapshot_image.try(&.close)
           workspace.try(&.release_slab!)
           output.close
         end
@@ -395,6 +406,7 @@ module CrystalClick
         batch_rows : Int,
         shared_bytes : UInt64,
         worker_count : Int,
+        worker_snapshot_owners : Array(CompactNullablePairSnapshotImage)? = nil,
         & : CompactNullablePairGroupTask, CompactNullablePairGroupResult -> Nil
       ) : Nil
         outputs = Array(Channel(CompactNullablePairGroupResult)).new(worker_count) do
@@ -415,6 +427,7 @@ module CrystalClick
               shared_bytes,
               outputs[worker_index],
               acknowledgements[worker_index],
+              worker_snapshot_owners,
             )
           end
 
@@ -505,6 +518,18 @@ module CrystalClick
       UInt64::MAX
     end
 
+    private def nullable_pair_snapshot_worker_local_image_workspace_bytes(worker_count : Int) : UInt64
+      # Follow the existing logical workspace census: object sizes and held
+      # references, without allocator-capacity or RSS estimates.
+      per_worker = instance_sizeof(CompactUInt64ScanImage).to_u64
+      per_worker = parallel_nullable_pair_plan_add(per_worker, instance_sizeof(CompressedStreamBudget).to_u64)
+      per_worker = parallel_nullable_pair_plan_add(per_worker, sizeof(Pointer(CompactUInt64ScanImage)).to_u64)
+      per_worker = parallel_nullable_pair_plan_add(per_worker, sizeof(Pointer(CompactNullablePairSnapshotImage)).to_u64)
+      parallel_nullable_pair_plan_multiply(worker_count.to_u64, per_worker)
+    rescue ex : Error
+      UInt64::MAX
+    end
+
     # Scan the captured owners without reopening any source pathname. Bounds
     # are cached by the lexical session; worker-dependent workspace is fully
     # admitted here before scan images, workers, or callbacks are created.
@@ -562,6 +587,7 @@ module CrystalClick
       )
       target_group_width = MAX_NULLABLE_PAIR_GROUP_MARKS
       admitted_width = nil.as(Int32?)
+      admitted_total_bytes = UInt64::MAX
       while target_group_width >= 1
         group_width = target_group_width < positive_mark_count ? target_group_width : positive_mark_count
         group_count = parallel_nullable_pair_group_count(part_bounds, group_width)
@@ -584,6 +610,7 @@ module CrystalClick
           )
           if total_bytes <= workspace_limit
             admitted_width = group_width
+            admitted_total_bytes = total_bytes
             break
           end
         end
@@ -592,6 +619,13 @@ module CrystalClick
 
       width = admitted_width ||
               raise(BoundsError.new("Compact nullable-pair snapshot and grouped scan exceed their workspace limit"))
+      worker_local_budget_images = false
+      if effective_workers > 1 && snapshot_owners.any?(&.worker_local_budget_safe?)
+        extra_image_bytes = nullable_pair_snapshot_worker_local_image_workspace_bytes(effective_workers)
+        if extra_image_bytes <= workspace_limit - admitted_total_bytes
+          worker_local_budget_images = true
+        end
+      end
       group_count = parallel_nullable_pair_group_count(part_bounds, width)
       schedule, worker_groups = parallel_nullable_pair_group_plan(
         effective_workers,
@@ -640,6 +674,7 @@ module CrystalClick
               persistent_bytes,
               part_starts,
               effective_workers,
+              worker_local_budget_images ? snapshot_owners : nil,
             ) { |batch| yield batch }
           {% end %}
         end
@@ -811,6 +846,7 @@ module CrystalClick
         shared_bytes : UInt64,
         part_starts : Array(UInt64),
         worker_count : Int,
+        worker_snapshot_owners : Array(CompactNullablePairSnapshotImage)? = nil,
         & : CompactNullablePairBatch -> Nil
       ) : Nil
         each_parallel_nullable_pair_group(
@@ -821,6 +857,7 @@ module CrystalClick
           batch_rows,
           shared_bytes,
           worker_count,
+          worker_snapshot_owners,
         ) do |task, result|
           validate_nullable_pair_group!(task, result.marks, result.error)
           image = images[task.part_index] ||
