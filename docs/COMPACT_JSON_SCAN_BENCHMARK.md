@@ -4043,3 +4043,172 @@ ClickHouse and 16.5%/11.3% less time than four-worker ClickHouse.
 | Crystal candidate executable | `780da2d16f21c97c00e6fe3184a113d958b72c837710f3683efce16c265be52b` |
 | Timing samples, seeds `1701`, `3817` | `6e3e105b0c8760cbe4debacbf4f383afb762a0aa12c59e79b7ebc7d39278d2f4`, `80b3d0e68564dafdfa2e43ba9f0efcbed9987e35379cd2e7fc4ccbb0eca5dd98` |
 | Baseline stage profile | `3a0fe9b65672e55dcfc76d3ea498e26786c370067a73290383e5df7a9f55b132` |
+
+### Full Compact JSON scan without SharedData overflow
+
+The 2026-12-02 replay on the Apple M2 Max used Crystal `fe0e2db`
+and the official full ClickHouse 26.12.1.932 build above. The part was
+generated with [`compact_json_scan_fixture.py`](../scripts/compact_json_scan_fixture.py)
+using `--parts 1`, a version guard for 26.12.1.932, and an isolated table
+name. It has 8,192 rows in four 2,048-row MRK4 marks plus an empty
+terminal mark. Both the sum and maximum of `JSONSharedDataPaths(doc)`
+were zero. All 13 source and active part files matched before and after
+the run, and both `CHECK TABLE` runs passed.
+
+The Crystal probe opened the typed table before timing, used
+`scan_compact_json_filtered` with an always-true predicate and
+`verify_copy_data: false`, and measured scan and buffered RowBinary
+together. Crystal 1.22.3 used `--release -Dpreview_mt -Dexecution_context
+-Dcompact_json_scan_copy_workspace`. The fresh arm created its writer
+and output buffer per scan.
+The retained arm reused both. The decode-only control checked mark
+boundaries and row counts. The emitting arms matched 848,918 bytes of
+ordered RowBinary on every run. Boehm was enabled. The ClickHouse
+comparison timed buffered `SELECT id, toJSONString(doc) ... ORDER BY id
+FORMAT RowBinary` using server elapsed time and `checksum_on_read=1`.
+Separate logged probes with the same read settings confirmed positive
+reads on one thread and four threads, four selected marks, and 12
+compressed read-buffer blocks in each case.
+
+The randomized diagnostic used three blocks per worker count with two
+warmups and eight timed samples per arm in each block. The order was
+sampled per cycle. Each cell below uses 24 timed samples with
+nearest-rank quantiles.
+
+| Path | Workers | p50 / p95 (ms) | Median Boehm bytes |
+| --- | ---: | ---: | ---: |
+| Crystal, retained writer | 1 | 4.503 / 5.288 | 4,831,272 |
+| Crystal, fresh writer | 1 | 4.951 / 5.444 | 6,930,200 |
+| Crystal, decode-only control | 1 | 3.143 / 3.673 | 4,827,008 |
+| ClickHouse, ordered SQL and RowBinary | 1 | 7.077 / 7.638 | |
+| Crystal, retained writer | 4 | 4.572 / 5.403 | 7,839,720 |
+| Crystal, fresh writer | 4 | 5.339 / 6.218 | 9,939,256 |
+| Crystal, decode-only control | 4 | 3.162 / 3.701 | 7,832,608 |
+| ClickHouse, ordered SQL and RowBinary | 4 | 7.369 / 8.120 | |
+
+The retained path took 36.4%/30.8% less time at p50/p95 with one worker
+and 38.0%/33.5% less with four. Its allocation was about 2.1 MB lower per
+scan than the fresh writer at both worker counts. The four-worker decode
+control did not improve over the one-worker control on this part. This
+diagnostic keeps full no-overflow JSON out of the laggard queue for the
+measured buffered workload.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Compact `data.bin` | `97a87a4451127e5c2132b61204afcb2e34549ec34c219045571739135c4f0d38` |
+| Compact `data.mrk4` | `ccc4fbee4c0f11b3e53a6ed340f0f723dc897756b715d44f151418b078bcfeb5` |
+| `id, doc` RowBinary | `23445f53dadbd87868504708018238132053838a0e0277a27254dac4c71a76b0` |
+| Crystal probe | `dedf7813cd922b778c47626316454363fd2835036f041b40c082b9fc697d5259` |
+| Timing samples | `9d9e95c0775657c54233490bacb3e67325d0afaa50b5b0fb7050804bcad90e41` |
+| Logged native verification | `c5005ab346e4d3c0fc0241f78aae2672c38af6cdae002fa7e8168948c8eee867` |
+
+### Spread filter on Compact JSON with SharedData overflow
+
+The 2026-12-02 replay generated a single Compact part with
+`compact_json_scan_fixture.py --shared-overflow --parts 1` and the pinned
+ClickHouse 26.12.1.932 build. It has 8,192 rows in four 2,048-row marks
+plus the terminal mark. The sum and maximum of `JSONSharedDataPaths(doc)`
+were 24,576 and three. The filter `id % 4 = 0` selects 512 rows in every
+mark, for 2,048 rows and 482,839 bytes of ordered `id, doc` RowBinary.
+This part has different physical bytes from the preceding metadata replay
+and produces the same logical filtered output.
+
+Crystal runs the public `scan_compact_json_filtered_rows` with lazy Copy
+and reuses its RowBinary writer and buffer. The timed scan includes
+serialization, mark-order and source-offset assertions, and ID checks.
+The reader opens and the exact output comparison runs outside that
+timer. Crystal 1.22.3 builds use `--release --no-debug -Dpreview_mt
+-Dexecution_context -Dcompact_json_scan_copy_workspace` with Boehm
+enabled. ClickHouse reports buffered server elapsed time for
+`SELECT id, toJSONString(doc) ... PREWHERE id % 4 = 0 ORDER BY id
+FORMAT RowBinary` with `checksum_on_read=1` and caches for query results,
+query conditions, uncompressed blocks, and deserialization prefixes
+disabled. This arm includes the SQL pipeline. The logged native queries
+each read 8,192 rows across four marks and 24 compressed buffer blocks.
+`CompressedReadBufferBytes` counted 1,557,142 decoded bytes per query.
+The query thread log recorded exactly one or four positive-read threads.
+
+The initial selection ran twelve interleaved cycles at each worker count.
+Borrowing authenticated filter key slices alone moved the median of
+paired changes to +1.6% with one worker and -1.5% with four. Staging an
+ID, length prefix, and JSON body for a single RowBinary write moved the
+paired medians to +0.6% and +1.2%. Header staging adds reserve and
+backfill work to each row.
+
+A separate instrumented writer replay collected 14,336 string inputs
+from this same result. All 137,216 input bytes used the ASCII fast path.
+In a replay of those exact inputs, the escape predicate took about 0.10 ms
+per complete corpus. Eliminating that work would cover about one quarter
+of the measured 0.42 ms one-worker median gap. That ceiling falls below
+the 0.15 ms probe threshold. Lazy and strict scans from the diagnostic
+binary and its uninstrumented control both produced the exact RowBinary
+output.
+
+A retained table on this part uses a cumulative 64 MiB decoded-byte
+budget. In a separate diagnostic, both builds at both worker counts
+returned the exact oracle for 43 consecutive scans and rejected scan 44
+with `compressed stream decoded-byte limit exceeded`. The timing blocks
+open fresh tables before warmup and use the default budgets.
+
+The accepted change transfers fresh dense range outputs into authenticated
+shards, granules, and windows. The predicate and companion plan assembly
+borrow read-only key slices from the dense capture. The completed plan
+still owns a copy of its key data. Public snapshots remain detached, and
+source fingerprints, touched-frame checksums, and budget charges follow
+the original paths. On this part, the change removes five 64 KiB payload
+copies across the four marks.
+
+The confirmation used 12 blocks per seed and worker count, two warmups
+per arm per block, and all six arm permutations for the six scored
+cycles in each block. Each cell has 144 scored samples across seeds
+739 and 911. The timing percentiles use nearest rank. The Boehm counters
+cover the timed scan and serialization. Both builds also passed untimed
+lazy and strict Copy/Data scans at both worker counts.
+
+| Path | Workers | p50 / p95 (ms) | Median Boehm bytes | GC collections across scored scans |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal baseline `8f98be3` | 1 | 7.079 / 7.655 | 7,156,128 | 453 |
+| Crystal with owned range output and borrowed keys | 1 | 6.660 / 7.242 | 6,828,224 | 310 |
+| ClickHouse ordered SQL and RowBinary | 1 | 6.238 / 6.867 | | |
+| Crystal baseline `8f98be3` | 4 | 5.185 / 6.006 | 8,391,760 | 173 |
+| Crystal with owned range output and borrowed keys | 4 | 5.175 / 6.041 | 8,064,512 | 171 |
+| ClickHouse ordered SQL and RowBinary | 4 | 5.901 / 6.462 | | |
+
+With one worker, the new Crystal path reduced p50/p95 time by 5.9%/5.4%
+and won 124 of 144 pairs against baseline. The median paired changes were
+-5.8% and -6.4% in the two seeds. At four workers, p50 changed by -0.2%,
+p95 by +0.6%, and the median paired change was +0.1%. The middle 95% of
+2,500 block-resampled p95 changes spans -7.3% to -2.3% at one worker and
+-3.9% to +4.4% at four. Boehm allocated less in every pair at both
+worker counts. Against ClickHouse, the new path uses 6.8%/5.5% more time
+at one worker and 12.3%/6.5% less at four.
+These deltas cover buffered output. A direct `readRows` comparison for
+this shape remains open.
+
+All scored and warmup outputs matched the ordered oracle. The Crystal
+source-offset and mark-order checks passed on every scan. Every scored
+ClickHouse query used the requested positive readers. At one worker,
+one thread read 8,192 rows. At four workers, four threads read 2,048 rows
+each. All 13 active native part files matched the source manifest at
+both ends of the run, and both `CHECK TABLE` runs passed.
+
+The five targeted Crystal spec files for physical window capture, the
+Advanced JSON plan and columnar reader, the W259 physical context, and
+W124 mark transport passed 87 examples with zero failures, errors, or
+pending examples. This run used the two native fixtures, `-O 0 --no-debug`,
+and the same execution-context and Copy-workspace flags as the Release
+timing build. The tests include poisoning a reused decode workspace,
+mutating detached public snapshots, and retaining a filtered plan across
+a second capture and garbage collection.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Compact `data.bin` | `542ce512d5502980106790f1ac071429a352c9a7a0ed1e0c2053b7ca0fe6818b` |
+| Compact `data.mrk4` | `8c7f99179767ff653262c9fadb81865304d56b1778a6cdb70211327ce67ff046` |
+| Filtered RowBinary | `527ac21142b66b1a4c51095218c19eab1061fdc365e978f79f9354386aa74dbb` |
+| Initial selection | `a35272697d70572c5f9a18456128035566961f872ab6b40d05ab271abe64ed5b` |
+| Writer diagnostic output transcript | `6252e3fa3b270fee53a0434317dbeefbc27de1d207526e62f8925354ce673cca` |
+| Repeated-scan budget diagnostic | `b882f16fc1adbde808bbf1505a08470bae94cc71a8de4fcd9a79e588db39e6ad` |
+| Crystal baseline executable | `49e692344f209521f710f20ae7e2409acdbb8d63ea0243c8d9f6f1f859d8ac4b` |
+| Crystal candidate executable | `fad42287e50eb06c7f5c4b930e9a73dd670554e14c5d6bc229621a446cde99e7` |
+| Block-scoped timing and native reader witnesses | `3989b6af856d9251371a82b3cf835d4b180c89528cb81935e164abfb68782ff3` |

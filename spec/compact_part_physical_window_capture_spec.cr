@@ -3,6 +3,17 @@ require "file_utils"
 require "../scripts/support/compact_physical_context_w259_fixture"
 require "./support/compact_part_writer_w278_fixture"
 
+private class CompactWindowCaptureWorkspaceBridge < CrystalClick::CompactPartPhysicalWindowCapture
+  def self.capture(
+    physical : CrystalClick::CompactPartPhysicalContext,
+    root_column_name : String,
+    companion_column_names : Array(String),
+    workspace : CrystalClick::CompressedBlock::DecodeWorkspace,
+  ) : CrystalClick::CompactPartPhysicalWindowCapture
+    read_complete_columns_for_reader(physical, root_column_name, companion_column_names, workspace)
+  end
+end
+
 private def compact_window_capture_write(part_path : String) : Nil
   fixture = CompactPartWriterW278Fixture
   CrystalClick::CompactPartWriter.write_uint64_columns(
@@ -87,6 +98,44 @@ private def compact_window_capture_framer(
 end
 
 describe "Compact physical window source capture" do
+  it "retains dense capture outputs across workspace reuse and detaches public snapshots" do
+    parent = File.tempname("crystal-click-dense-window-workspace-")
+    part_path = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      compact_window_capture_write_part(part_path)
+
+      physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new
+      capture = CompactWindowCaptureWorkspaceBridge.capture(
+        physical,
+        CompactPartWriterW278Fixture::KEY_NAME,
+        [] of String,
+        workspace,
+      )
+      capture.granules.size.should eq(CompactPartWriterW278Fixture::MARK_COUNT)
+      workspace.buffer_capacity.should be > 0
+
+      expected = [] of Array(Bytes)
+      capture.granules.each do |granule|
+        expected << granule.shards.map { |shard| shard.bytes }
+      end
+      workspace.buffer_for(workspace.buffer_capacity).fill(0xff_u8)
+
+      capture.granules.each_with_index do |granule, mark_index|
+        granule.shards.map { |shard| shard.bytes }.should eq(expected[mark_index])
+      end
+
+      outward = capture.granules.first.shards
+      payload_index = (0...outward.size).find { |index| !outward[index].bytes.empty? }.not_nil!
+      outward_bytes = outward[payload_index].bytes
+      outward_bytes[0] ^= 0x01_u8
+      capture.granules.first.shards.map { |shard| shard.bytes }.should eq(expected.first)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   it "reuses only a full authenticated snapshot and keeps public shard checks fresh" do
     parent = File.tempname("crystal-click-physical-window-capture-")
     part_path = File.join(parent, "all_1_1_0")

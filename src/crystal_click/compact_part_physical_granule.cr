@@ -31,8 +31,8 @@ module CrystalClick
       @shards = take_ownership ? shards : shards.map(&.detached_copy)
     end
 
-    # The private sparse capture transfers its fresh shard roster here. Public
-    # construction keeps the established deep-detach behavior.
+    # A physical capture transfers its fresh shard roster here. Public
+    # construction deep-copies the supplied roster.
     protected def self.from_owned_shards(
       mark : Int32,
       row_offset : UInt64,

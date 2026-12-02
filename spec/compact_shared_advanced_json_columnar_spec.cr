@@ -2145,6 +2145,48 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
+  it "detaches filtered plan key bytes across a later capture and garbage collection" do
+    parent = File.tempname("compact-json-filtered-key-owner-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part)
+      table = CrystalClick::CompactPartTable.open_selected_typed(
+        [part],
+        [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
+      )
+      predicate = ->(key : UInt64) { key == 3_u64 || key == 8_u64 }
+
+      first = table.prepare_filtered_advanced_json_scan(CompactJsonColumnarGuardFixture::KEY, predicate)
+      first.mark_indices.should eq([1_i32, 3_i32])
+      first_plan = first.json_plan.not_nil!
+      first_key_snapshot = first_plan.uint64_mark_bytes(CompactJsonColumnarGuardFixture::KEY, 1)
+      first_key_snapshot.size.should eq(2 * sizeof(UInt64))
+      first_key_values = (0...2).map do |row|
+        IO::ByteFormat::LittleEndian.decode(UInt64, first_key_snapshot[row * sizeof(UInt64), sizeof(UInt64)])
+      end
+      first_key_values.should eq([3_u64, 4_u64])
+      expected = first_key_snapshot.dup
+
+      # Public plan snapshots remain detached even though filtered capture
+      # construction now borrows the authenticated key shard internally.
+      first_key_snapshot[0] ^= 0x01_u8
+      first_plan.uint64_mark_bytes(CompactJsonColumnarGuardFixture::KEY, 1).should eq(expected)
+
+      # A later capture/retry must not replace or retain the first plan's
+      # borrowed construction buffer. Drop the later result before collecting.
+      later = table.prepare_filtered_advanced_json_scan(CompactJsonColumnarGuardFixture::KEY, predicate)
+      later.mark_indices.should eq([1_i32, 3_i32])
+      later = nil
+      GC.collect
+
+      first_plan.uint64_mark_bytes(CompactJsonColumnarGuardFixture::KEY, 1).should eq(expected)
+      first.validate_source!
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   [2_u64, 3_u64].each do |shared_version|
     it "packs only matching rows with physical offsets under SharedData v#{shared_version}" do
       parent = File.tempname("compact-json-filtered-packed-rows-")

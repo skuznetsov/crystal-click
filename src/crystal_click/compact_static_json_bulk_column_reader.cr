@@ -298,7 +298,7 @@ module CrystalClick
         unless filter_capture.root_mark_shard_count_at(mark) == 1
           raise CorruptPartError.new("Compact UInt64 filter capture has more than one physical slot")
         end
-        key_bytes = filter_capture.root_mark_shard_bytes_at(mark, 0)
+        key_bytes = filter_capture.root_mark_shard_bytes_for_reader(mark, 0)
         expected_bytes = checked_multiply(rows, sizeof(UInt64).to_u64)
         unless key_bytes.size.to_u64 == expected_bytes
           raise CorruptPartError.new("Compact UInt64 filter mark width differs from its row grid")
@@ -1350,8 +1350,9 @@ module CrystalClick
       bytes = checked_add(bytes, string_owner_bytes(filter_column))
       bytes = checked_add(bytes, instance_sizeof(Array(Bytes)).to_u64)
       bytes = checked_add(bytes, checked_multiply(selected_mark_count, sizeof(Bytes).to_u64))
-      # The companion stores all rows in each selected mark and the plan
-      # detaches those bytes from its temporary construction input.
+      # Conservatively retain the temporary companion-copy charge even though
+      # authenticated filtered construction now borrows from the charged capture;
+      # the plan still detaches each selected mark into its retained owner.
       bytes = checked_add(bytes, checked_multiply(selected_mark_rows, (2 * sizeof(UInt64)).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Hash(String, Array(Bytes))).to_u64)
       bytes = checked_add(bytes, instance_sizeof(Array(Bytes)).to_u64)

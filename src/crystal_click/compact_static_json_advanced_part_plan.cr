@@ -525,7 +525,7 @@ module CrystalClick
                     if filter.root_mark_shard_count_at(mark) != 1
                       raise CorruptPartError.new("Compact Advanced filter receipt has more than one physical slot")
                     end
-                    filter.root_mark_shard_bytes_at(mark, 0)
+                    filter.root_mark_shard_bytes_for_reader(mark, 0)
                   else
                     capture.companion_uint64_mark_bytes(name, mark)
                   end

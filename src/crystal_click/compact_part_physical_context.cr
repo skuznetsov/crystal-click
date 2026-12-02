@@ -1114,8 +1114,8 @@ module CrystalClick
       read_complete_windows_with_fingerprints_for_capture(column_names, nil)
     end
 
-    # Reuses a reader-owned decoder workspace for sequential authenticated
-    # captures. Public full-window reads keep the original detached path.
+    # Transfers fresh read_ranges output owners into this authenticated capture.
+    # Public window and shard accessors continue to return detached snapshots.
     protected def read_complete_windows_with_fingerprints_for_capture(
       column_names : Array(String),
       workspace : CompressedBlock::DecodeWorkspace?,
@@ -1201,10 +1201,16 @@ module CrystalClick
           shards = Array(CompactPartPhysicalShard).new(slots.size)
           slots.each do |slot|
             start, finish = ranges[range_index]
-            shards << CompactPartPhysicalShard.new(slot.index, slot.stream_name, start, finish, shard_bytes[range_index])
+            shards << CompactPartPhysicalShard.from_owned_bytes(
+              slot.index,
+              slot.stream_name,
+              start,
+              finish,
+              shard_bytes[range_index],
+            )
             range_index += 1
           end
-          granules << CompactPartPhysicalGranule.new(mark.to_i32, row_offset, rows, shards)
+          granules << CompactPartPhysicalGranule.from_owned_shards(mark.to_i32, row_offset, rows, shards)
           if rows > UInt64::MAX - row_offset
             raise CorruptPartError.new("Compact shared source plan row offset overflows")
           end
@@ -1213,7 +1219,7 @@ module CrystalClick
         unless row_offset == @row_count
           raise CorruptPartError.new("Compact shared source plan row grid differs from the part row count")
         end
-        windows[String.new(name.to_slice)] = CompactPartPhysicalWindow.new(
+        windows[String.new(name.to_slice)] = CompactPartPhysicalWindow.from_owned_granules(
           @mode,
           name,
           0,

@@ -32,8 +32,7 @@ module CrystalClick
       @granules = take_ownership ? granules : granules.map(&.detached_copy)
     end
 
-    # Takes ownership of the private roster assembled by a checked
-    # contiguous-window read.
+    # Takes ownership of the private roster assembled by a checked window read.
     protected def self.from_owned_granules(
       mode : CompactMarkFormat,
       column : String,
@@ -151,6 +150,12 @@ module CrystalClick
 
     def shard_bytes_at(mark : Int, slot_index : Int) : Bytes
       retained_granule_at(mark).shard_bytes_at(slot_index)
+    end
+
+    # Internal readers may borrow authenticated payload bytes while retaining
+    # this window. Public shard_bytes_at continues to return a detached copy.
+    protected def shard_bytes_for_authenticated_reader(mark : Int, slot_index : Int) : Bytes
+      retained_granule_at(mark).shard_view_for_authenticated_reader[slot_index].bytes_for_authenticated_reader
     end
 
     def row_offset_at(mark : Int) : UInt64

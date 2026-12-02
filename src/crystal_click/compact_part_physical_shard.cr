@@ -45,8 +45,8 @@ module CrystalClick
       end
     end
 
-    # The selected-range reader transfers a fresh read_ranges result into its
-    # private authenticated sparse capture. Public construction always copies.
+    # The physical reader transfers a fresh read_ranges result into the shard.
+    # Public construction copies the supplied payload.
     protected def self.from_owned_bytes(
       slot_index : Int32,
       stream_name : String?,
@@ -81,8 +81,8 @@ module CrystalClick
       (@bytes || raise(CorruptPartError.new("Compact shard payload was not read or authenticated"))).dup
     end
 
-    # Borrowed only by the internal framer/cursor path after sparse-capture
-    # authentication. Do not return this slice from a public API.
+    # Borrowed by internal readers after capture authentication. Do not return
+    # this slice from a public API.
     protected def bytes_for_authenticated_reader : Bytes
       @bytes || raise(CorruptPartError.new("Compact shard payload was not read or authenticated"))
     end

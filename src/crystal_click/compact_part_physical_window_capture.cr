@@ -231,6 +231,15 @@ module CrystalClick
       granule_at(mark_index).shard_bytes_at(shard_index)
     end
 
+    # :nodoc:
+    # Internal filtered readers borrow a read-only view only from the dense
+    # authenticated capture and retain this capture through consumption.
+    protected def root_mark_shard_bytes_for_reader(mark_index : Int, shard_index : Int) : Bytes
+      window = @window || raise(CorruptPartError.new("Compact filtered reader requires a dense authenticated capture"))
+      bytes = window.shard_bytes_for_authenticated_reader(mark_index, shard_index)
+      Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
+    end
+
     def root_mark_row_offset(mark_index : Int) : UInt64
       if window = @window
         return window.row_offset_at(mark_index)
