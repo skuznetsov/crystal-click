@@ -5444,6 +5444,64 @@ The timing streams for the two seeds are
 `661a412e6b95d0e6b9b0e88863440213b2a1644b4d09fafede98b6273e715070`
 and `ec8a7539cd6acf5693e7dd2c7f2a332b5d8f40d6f2ebf08c339f296253d778be`.
 
+### Repeated nullable-pair snapshot against ClickHouse 26.12
+
+The replay at `8f98be3` used the same 8,192 rows across 256 Compact MRK4
+marks and 512 compressed frames. Both Crystal paths ran with Boehm enabled
+and `batch_rows: 2048`. They used the same ordered serializer and reused a
+313,856-byte RowBinary buffer. The live path emitted 256 callbacks. The
+lexical snapshot grouped them into 64 callbacks and owned a detached copy
+of the compressed bytes for the lifetime of each block. The open, capture,
+and first scan were measured separately from repeated scans. Each live
+sample opened a fresh table to stay within the reader's cumulative
+transport budget.
+
+ClickHouse 26.12.1.932 reports elapsed time for buffered ordered SQL and
+RowBinary with frame checksums enabled and query-result and uncompressed
+caches disabled. Each seed and worker count runs six blocks with all six
+arm orders. Each arm runs two warmups and six scored scans per block for 72
+scores per cell across both seeds. Percentiles use nearest rank.
+
+| Path | Workers | Scan p50 / p95 (ms) | Median Boehm bytes | GC collections across scored scans |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal live | 1 | 2.654 / 3.045 | 857,072 | 51 |
+| Crystal snapshot, repeated | 1 | 1.198 / 1.462 | 827,344 | 85 |
+| ClickHouse SQL and RowBinary | 1 | 1.573 / 1.828 | | |
+| Crystal live | 4 | 1.643 / 2.029 | 892,560 | 49 |
+| Crystal snapshot, repeated | 4 | 1.011 / 1.186 | 839,776 | 115 |
+| ClickHouse SQL and RowBinary | 4 | 1.007 / 1.254 | | |
+
+The repeated snapshot uses 23.8%/20.0% less time at one worker and
+0.4% more p50 time with 5.5% less p95 time at four. Live scan time is
+68.7%/66.5% above ClickHouse at one worker and 63.2%/61.7% above it at
+four. The snapshot open and capture medians were 1.025 and 0.162 ms at
+one worker and 0.986 and 0.157 ms at four. The combined first-scan
+p50/p95, including open and capture in the same sample, was 2.481/2.828 ms
+at one and 2.612/3.138 ms at four. Allocation in this table is measured
+inside the scan. GC counts also reflect the different object lifetimes
+of a fresh live table and a retained snapshot session.
+
+All 432 scored outputs, 144 warmups, and 48 Crystal first scans matched
+the RowBinary oracle. `CHECK TABLE` passed. The 192 native query finishes
+each reported 8,192 read and result rows, 256 selected marks, 512 compressed
+blocks, and 200,756 compressed bytes. The positive-row thread log entries
+matched the requested worker count and covered all 8,192 rows per query.
+A disposable copy with a flipped payload byte in its last frame used an
+updated outer `data.bin` hash. Live and snapshot
+rejected the frame checksum at both worker counts. The ordered prefix
+guard is also exercised by `spec/compact_nullable_pair_snapshot_integrity_spec.cr`.
+The result applies to repeated queries over the admitted compressed bytes.
+A direct nested `readRows` comparison remains open.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| RowBinary oracle | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
+| Crystal runner | `0cd8135cc32ec52bbcb2a847c1c59b12efc6a78e5a635d9b71ca84b6cefee902` |
+| Seed `202612031` timing records | `3dd1192efa29c47a980809869557f1a7e1615aa9ebadb33cc945af2ba04a5f23` |
+| Seed `202612032` timing records | `adff5389433b6f1dc3791f3628a1de43f1b6c015047246c52a0a96b7e5b823d7` |
+| Native query and thread logs | `005030bcafa83cf0efe77c037e61a8181e4fd0c5e43cdab5b8d51035f2755dbf` |
+| Corrupt last-frame control | `d014830e5cd46e14e87740ccda8eb9d8e41f26f8825fbac2ab7102d2860c80d8` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
