@@ -30,6 +30,8 @@ worker model, result ownership, or integrity checks change.
 Scope: one generated 10,000,000-row Wide `UInt64` Delta+ZSTD part, measured at
 baseline revision `8e59ec6` before the table-reader change. These observations
 do not describe arbitrary parts, other hosts, or a general ClickHouse workload.
+The [checked two-column replay](#checked-wide-deltazstd-stage-profile) below
+uses a smaller native part and enables frame checksums.
 
 ## Pinned baseline measurement
 
@@ -72,9 +74,9 @@ before attributing a performance effect to the new table reader.
   them; whether fusing these steps helps is unmeasured.
 - `ZSTD.decode_into` checks that the payload is exactly one ZSTD frame with
   `ZSTD_findFrameCompressedSize` before decompression
-  ([zstd.cr](../src/crystal_click/zstd.cr#L23)). Crystal currently skips the
-  16-byte ClickHouse compressed-block checksum, and the part metadata check is
-  size-only ([compressed_block.cr](../src/crystal_click/compressed_block.cr#L80),
+  ([zstd.cr](../src/crystal_click/zstd.cr#L23)). The historical 10M Crystal
+  run skipped the 16-byte ClickHouse compressed-block checksum and used a
+  size-only part metadata check ([compressed_block.cr](../src/crystal_click/compressed_block.cr#L80),
   [part_checksums.cr](../src/crystal_click/part_checksums.cr#L50)). The pinned
   ClickHouse source enables compressed-block checksum verification by default
   ([CompressedReadBufferBase.h](https://github.com/ClickHouse/ClickHouse/blob/066ea77cf4221959f9f8dc615f6ce776521b52ff/src/Compression/CompressedReadBufferBase.h#L25-L33),
@@ -149,6 +151,160 @@ probe establishes only the Crystal decoder-stage effect at one worker.
 | 4,194,304-row RowBinary | `6ef3d669772f125a8bd8ec0608eecc234f97d9a4171572b3368789508ff321eb` |
 | 131,072-row timing samples | `6b87e08d3f0eae7479d90e9a5798c8f503720cc9e329ca33e5b905f47dc8f12d` |
 | 4,194,304-row timing samples | `deb6843c67229912b16b46fb4790d47ea803c52ed9fc7aa7114c83b767f13cfe` |
+
+### Checked Wide Delta+ZSTD stage profile
+
+The checked direct runner at `227a77e` reads one native Wide part written by
+ClickHouse 26.12.1.932. Insert `pk=value=0..524287` into `MergeTree ORDER BY pk`
+with `pk UInt64 CODEC(LZ4)`, `value UInt64 CODEC(Delta(8), ZSTD(1))`,
+`index_granularity=8192`, both `min_*_for_wide_part` settings at zero,
+`min_compress_block_size=0`, `max_compress_block_size=131072`,
+`compress_marks=0`, and `compress_primary_key=0`. The fixture has 64 positive
+marks and one terminal record. Each mark starts at a frame boundary in both
+columns. The 64 LZ4 frames occupy 2,099,704 bytes and the 64 `MULTIPLE`
+frames occupy 203,086 bytes. Each frame decodes to 65,536 bytes. Ordered
+`pk, value` RowBinary is 8,388,608 bytes.
+
+The Crystal 1.22.3 Release runner uses `-Dpreview_mt -Dexecution_context`,
+Boehm, and libzstd 1.6.0 on an Apple M2 Max. It retains the metadata,
+two mappings, and one decode workspace per worker across scans. Timers
+cover the scan and worker join. Exact comparison of both result columns
+with the RowBinary-derived oracle follows each sample. All 128 compressed
+checksums are verified in each timed scan. This setup exercises the checked
+`benchmarks/read_rows_scan.cr` path.
+
+The separately instrumented binary ran 20 warmups and 40 measurements per
+worker count. At four workers, each sample uses the stage durations of the
+last worker to finish. Stage p50 is the median and p95 is nearest rank.
+Stages are measured within the running worker and have their own percentiles.
+
+| Stage | One worker p50 / p95 (ms) | Four workers p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Full timed scan | 6.820 / 7.036 | 1.804 / 1.824 |
+| Nested ZSTD with frame-size validation | 3.612 / 3.660 | 0.947 / 0.964 |
+| LZ4 decompression | 1.904 / 1.942 | 0.493 / 0.497 |
+| Frame checksums | 0.355 / 0.374 | 0.092 / 0.113 |
+| Typed scratch copy | 0.479 / 0.523 | 0.134 / 0.150 |
+| Final result copy | 0.154 / 0.184 | 0.040 / 0.043 |
+| Delta reconstruction | 0.287 / 0.297 | 0.074 / 0.076 |
+
+ZSTD covers about 53% of median scan time at both worker counts. Delta
+reconstruction covers about 4%. The timed W4 worker start from the caller
+was 0.008/0.010 ms. This fixture is useful for identifying the nested
+codec cost even when the output is warm and workers are retained.
+
+#### Checked result-copy probe
+
+A benchmark-only variant passed exact contiguous destination slices to
+the checked Wide mark-range reader. It removed the final result copy and
+reduced its callbacks from one per mark to one per contiguous run. It kept
+the same source streams, assignment, scratch workspace, frame checksums,
+and result comparison. The public typed reader already exposes its
+per-column scratch directly to the batch callback.
+
+Twenty-four scored repetitions used all six arm orders equally. The native
+comparison used ClickHouse `ReadPoolInOrder` with `checksum_on_read=1`,
+read-result and decompression caches disabled, and buffered ordered
+RowBinary. The native timer is server query elapsed through `SELECT` and
+serialization. The Crystal timer covers the checked reader through the
+worker join and materializes two UInt64 result columns. The query logs
+and fixture checks establish matching input and output for these distinct
+timer boundaries.
+
+| Workers | Checked Crystal p50 / p95 (ms) | Scratch direct-destination p50 / p95 (ms) | ClickHouse 26.12.1.932 query p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.786 / 7.113 | 6.168 / 6.431 | 14.494 / 16.165 |
+| 4 | 1.865 / 1.903 | 1.670 / 1.726 | 15.110 / 16.131 |
+
+The direct-destination variant won all 24 pairs at each worker count.
+Median time fell 9.1% at one worker and 10.4% at four. It stays a scratch
+diagnostic because the extra copy belongs to this benchmark. An independent
+replay checked the exact sparse mark sequence with both Crystal arms and
+both worker counts. Damaging a selected late frame and changing one oracle
+byte failed before an accepted scan result. The native logs confirm one
+part, 64 selected marks, 524,288 rows, and the requested positive reader
+count on all 48 scored queries. Both native audit responses matched every
+RowBinary byte. `CHECK TABLE` passed and all 13 part files stayed unchanged.
+Use a matching native `readRows` run before claiming a storage-layer
+difference.
+
+#### Nested ZSTD context probe
+
+A Release C harness linked to the same libzstd 1.6.0 decoded the 64 nested
+frames with `ZSTD_decompress` and with one `ZSTD_decompressDCtx` context per
+worker. Nested ZSTD payloads total 200,718 bytes and each frame expands to
+65,547 bytes including the Delta header. Both arms kept the single-frame
+and decoded-length checks. They verified the decoded Delta bytes and
+reconstructed RowBinary values in preflight. The scored interval uses the
+longest worker time and excludes thread startup and context setup. Thirty-one
+alternating pairs ran eight complete fixture passes per sample. Percentiles
+are per fixture pass.
+
+| Workers | One-shot p50 / p95 (ms) | Reused context p50 / p95 (ms) | Median paired change |
+| ---: | ---: | ---: | ---: |
+| 1 | 3.733 / 3.803 | 3.743 / 3.859 | +0.79% |
+| 4 | 0.969 / 1.090 | 0.970 / 0.989 | +0.25% |
+
+Context reuse won 13 of 31 pairs at one worker and 12 at four. A separate
+warm validation-only loop measured a 0.516 µs median incremental cost
+for `ZSTD_findFrameCompressedSize` across all 64 frames. Keep the existing
+decoder and validation for this shape. Outer checksums, Delta reconstruction,
+result copies, and joins were outside these decoder-stage scores.
+
+#### Delta carry kernel probe
+
+ClickHouse HEAD computes the within-block prefix before extending the running
+sum. A Crystal kernel using this shape for pairs of UInt64 values produced
+the same output as the existing scalar route on all 64 raw frames. It also
+passed odd lengths, wraparound, unaligned pointers, and overlapping slices.
+The public right-overlap case kept the backward route.
+[ClickHouse Delta decoder at `64df569`](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Compression/CompressionCodecDelta.cpp#L143-L168)
+
+On 12 balanced blocks with 96 warm fixture passes per sample, the scalar
+kernel took 22.942 ms at p50. Pairs took 14.409 ms and groups of four took
+14.150 ms. Pairs beat scalar in all 12 blocks and reduced the median paired
+time by 37.2%. The four-word variant shortened kernel time a further 1.7%.
+The timed interval starts with the decoded Delta words. The profiled Delta
+share predicts about a 1.6% full-scan gain at this frame size.
+
+The full checked Wide runner compared the original scalar loop with the
+pair loop and scalar odd tail. The two seeds `1337` and `20261202` each
+used four fresh-process blocks of 24 balanced pairs per worker count. Four
+warmup pairs preceded each block. The timer includes the scan and checksum
+through the join. Exact ordered result comparison follows every scan.
+
+| Workers | Baseline p50 / p95 (ms) | Delta pairs p50 / p95 (ms) | Pooled p50 change |
+| ---: | ---: | ---: | ---: |
+| 1 | 7.102 / 7.468 | 6.979 / 7.272 | −1.7% |
+| 4 | 1.915 / 2.228 | 1.893 / 2.105 | −1.2% |
+
+Delta pairs lowered p50 in all eight blocks at each worker count. Both
+seed-level p95s fell at both worker counts. The p95 fell in eight of eight
+blocks at one worker and four of eight at four workers. The largest
+four-worker block p95 increase was 58 µs (2.8%). All 768 scored scans
+compared both result columns with the native oracle after the timer. The
+matched builds used Release, Boehm, `-Dpreview_mt`, and `-Dexecution_context`.
+An independent replay passed exact sparse output, a selected late-frame
+checksum failure, and a changed-oracle control on both builds at 1 and 4
+workers. The source part retained all 13 file hashes. The scalar fallback
+for odd counts and the backward overlap path retain wrapping arithmetic
+and existing bounds. The focused Delta, compressed-block, and compressed
+mark transport suites passed all 65 examples with both execution flags.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Native RowBinary oracle | `cbdb8b27f267f2c878bb315996fa9adca0180eaa9ff720c9f673202d0632bce2` |
+| Native part manifest | `9946e39cfb609e55adf2bf35e51e52d53733b6277a0653e20fa350a9130a62a7` |
+| Checked stage profile | `abfe10563fd1b334cafa74e882236acf03124ca74e4e29557f3b382ef453ef68` |
+| Result-copy timing samples | `fc6ffba5c349237d66f1cd4cc430a6550509ba38429a3aaae51a823c5636f615` |
+| Native query and thread log audit | `dad6322ef2ba1b9e17ad58ba20fd8a27ea04c5b9ef0087d43c68cd3b93461d92` |
+| Sparse marks and late failure controls | `1d3a1b92bbb6a5853e3420e411b53141334cda4a2b3f9e0ae3f0604b03ad0b37` |
+| Nested ZSTD stage samples | `9076fd6f5a4d163caefb0ddcf523a17077145a97413b632bfc66a56fe9597b9f` |
+| Delta kernel samples | `273ea9a97e18894fa613a4553e347b7cca80e6b3d6510ba38a190ce7c97ab588` |
+| Delta checked full-scan samples | `cf515bb3392f5fa6fe75c5082b4010323c25eb5b2a6a06d26921b6cc429fdfef` |
+| Delta sparse marks and late failure controls | `106fda93c6b90f15c10a362f3dbb84d202865e335aa18f3a50f09a6f89168fe5` |
+
+Refresh after changes to the codec, frame sizes, runtime, or result layout.
 
 ## Deferred Tuple ownership findings from W96
 

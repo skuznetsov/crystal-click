@@ -393,12 +393,22 @@ module CrystalClick
       accumulator : UInt64,
     ) : UInt64
       remaining = count
-      while remaining > 0
+      while remaining >= 2
+        delta0 = IO::ByteFormat::LittleEndian.decode(UInt64, input_pointer.to_slice(8))
+        delta1 = IO::ByteFormat::LittleEndian.decode(UInt64, (input_pointer + 8).to_slice(8))
+        carry = delta0 &+ delta1
+        value0 = accumulator &+ delta0
+        value1 = accumulator &+ carry
+        IO::ByteFormat::LittleEndian.encode(value0, destination_pointer.to_slice(8))
+        IO::ByteFormat::LittleEndian.encode(value1, (destination_pointer + 8).to_slice(8))
+        accumulator = value1
+        input_pointer += 16
+        destination_pointer += 16
+        remaining -= 2
+      end
+      if remaining > 0
         accumulator = accumulator &+ IO::ByteFormat::LittleEndian.decode(UInt64, input_pointer.to_slice(8))
         IO::ByteFormat::LittleEndian.encode(accumulator, destination_pointer.to_slice(8))
-        input_pointer += 8
-        destination_pointer += 8
-        remaining -= 1
       end
       accumulator
     end
