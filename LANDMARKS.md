@@ -9,11 +9,13 @@
   scan shapes. The [deferred probes](docs/PERFORMANCE_BACKLOG.md#deferred-compact-event-scan-work)
   record mapping, borrowed output, and larger-part parallel experiments.
 
-- The Compact mark index stores cumulative row boundaries. A fixed-row
-  replay of the ordinary MRK4 UInt64 and nullable-array pair found that
-  repeated full frame-header validation still limits dense mark grids.
-  Refresh the [mark-grid comparison and mutation guard](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-cumulative-row-boundaries)
-  after changing frame validation, transport budgets, or the fixture.
+- The Compact mark index stores cumulative row boundaries. On dense MRK4
+  UInt64 and nullable-array scans, the serial reader still checks every
+  live frame header twice per selected mark. The parallel reader checks
+  geometry once and checks the source stamp per decoded mark and emitted
+  batch. Refresh the [fixed-row diagnostic](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-array-scaling-by-mark-count)
+  after changing source lifetime, frame validation, transport budgets,
+  or batch delivery.
 - A shared APFS mapping changed a live frame header without changing the
   observed file identity, size, mtime, or ctime. See the
   [retained frame validation checks](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#precomputed-method-validation-for-retained-frame-descriptors)

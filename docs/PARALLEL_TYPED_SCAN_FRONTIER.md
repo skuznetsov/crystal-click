@@ -4812,6 +4812,107 @@ The scored timing log and the separate A/B control have SHA-256 digests
 `e8f9624906a66760e492df461463d5ddf3e7a9adcc7cd3faf89e47c298259d48`
 and `9b3b4513b97bfd6506a885a1efb99d02ab98d7ad0eaa71910fd74943c17ec2e6`.
 
+#### Compact nullable-array scaling by mark count
+
+The serial scan at `c032c08` retains one `data.bin` mapping per part.
+Each key interval and each nullable-array interval checks the source path
+and walks the full retained frame index against the live headers. For `M`
+selected marks and `F` frames in the file, this visits `2 * M * F` headers
+in the scan. The four-worker route checks all headers once when it opens
+the scan image and checks the source stamp before each decoded mark and
+emitted batch. The observed APFS same-page mutation in the method-validation
+experiment still applies to any proposal to replace a live header pass
+with a timestamp check. A drop-in transport replacement also needs to
+preserve charged records, error precedence, and the prefix delivered
+before failure.
+
+The fixed-row diagnostic used three native Compact MRK4 parts with 8,192
+rows and 485,888 uncompressed data bytes each. It used the nullable
+RowBinary generator and compression settings in the
+[cumulative row boundaries replay](#compact-cumulative-row-boundaries),
+with 2,048, 128, or 32 rows per mark. The Crystal probe counts live
+header checks inside the scan, after reader admission. Both worker counts
+authenticate and decompress each data frame once. On ClickHouse
+26.11.1.2919, `SelectedMarks`, `CompressedReadBufferBlocks`, and
+`ReadCompressedBytes` matched the physical parts at both worker counts.
+The ordered query logs reported 8,192 rows and one or four positive
+readers. All results matched the 313,856-byte RowBinary oracle with
+SHA-256 `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c`.
+
+| Data marks | LZ4 frames | Compressed bytes | Serial geometry header visits | Four-worker geometry header visits |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 8 | 137,690 | 64 | 8 |
+| 64 | 128 | 153,786 | 16,384 | 128 |
+| 256 | 512 | 200,756 | 262,144 | 512 |
+
+The Crystal 1.22.3 Release timer includes the typed scan and ordered
+serialization to a reused buffer with Boehm enabled. The ClickHouse
+server timer includes the ordered SQL query and RowBinary serialization
+with `checksum_on_read=1`. The diagnostic ran separate timing series
+with 300 Crystal samples and 75 ClickHouse samples per cell. Each
+series varied the order of its cells. The timed Crystal runner disabled
+its diagnostic counters.
+
+| Data marks | Readers | Crystal scan p50/p95 (ms) | Crystal admission + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.650/0.766 | 1.207/1.490 | 0.990/1.196 |
+| 4 | 4 | 0.535/0.650 | 1.084/1.414 | 0.829/1.091 |
+| 64 | 1 | 1.002/1.181 | 1.577/1.945 | 1.146/1.306 |
+| 64 | 4 | 0.512/0.791 | 1.288/1.437 | 0.902/1.034 |
+| 256 | 1 | 2.682/3.006 | 3.396/3.850 | 1.632/1.815 |
+| 256 | 4 | 1.440/1.840 | 2.065/2.595 | 1.066/1.330 |
+
+On 256 marks with one worker, a paired diagnostic on the same Release
+binary kept one live geometry pass after reader admission and skipped
+the next 511 passes. It kept 512 mapping identity checks and 512 frame
+checksums and decodes. Scan p50/p95 fell from 2.747/3.140 to 2.102/2.474
+ms across 300 samples per arm, with lower medians in all 12 paired
+blocks. The full-validation profile measured 0.632 ms median in
+geometry, 0.905 ms in mapping identity checks, and 0.304 ms in LZ4.
+Both original scan routes and the diagnostic rejected a corrupted
+frame checksum on a disposable copy. The diagnostic omitted the
+header record charges of skipped passes and relaxes the offline
+reader's mutation checks.
+
+On the same four-mark part, reducing `batch_rows` from 2048 to 32
+increased callbacks from four to 256. In the four-worker scan it raised
+the number of hot source-stamp checks from eight to 260. The eight LZ4
+frames, eight geometry header visits, and four group handoffs stayed
+constant. The serial scan retained its eight source checks and 64
+geometry header visits at either batch size.
+
+In Release with Boehm enabled, the same-file control raised scan p50/p95
+from 0.650/0.766 to 0.675/0.810 ms with one worker and from 0.535/0.650
+to 0.954/1.116 ms with four. The four-worker median allocation changed
+from 530,064 to 530,568 bytes, with 197 and 200 collections over 300
+timed scans. All 12 paired four-worker block medians rose. The control
+includes construction, validation, and serialization of the additional
+batches. A 30-sample-per-arm profile put the median summed source-stamp
+time at 0.034 and 0.450 ms, with callback serialization at 0.112 and
+0.113 ms. Source-stamp times include worker and caller work and can
+overlap. The additional checks in this control all run on the caller
+before delivery.
+
+All three parts passed `CHECK TABLE` before and after the diagnostics.
+Their 33 part-file hashes matched. A storage-only ClickHouse `readRows`
+timing for this schema is still open.
+
+At ClickHouse `master` commit `64df5691d12c8031af9ef7f2b210eed6aab7791e`,
+the Compact reader opens one stream per reader, seeks by mark offsets,
+and reuses the decompressed buffer when a mark points within it. With
+`checksum_on_read` enabled, it verifies each frame as it reads it. The
+ordinary `readRows` path appends multiple granules to the same output
+columns up to its row limit. MergeTree mutations publish a replacement
+part, and loaded readers retain a shared reference to their part.
+Refresh this comparison when either reader's source lifetime, frame
+validation, or callback boundary changes.
+[Compact stream initialization](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/MergeTree/MergeTreeReaderCompactSingleBuffer.cpp#L142-L158),
+[buffer seek](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Compression/CompressedReadBufferFromFile.cpp#L81-L114),
+[checksum](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Compression/CompressedReadBufferBase.cpp#L197-L270),
+[multi-granule output](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/MergeTree/MergeTreeReaderCompact.cpp#L640-L652),
+[part replacement](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/StorageReplicatedMergeTree.cpp#L9235-L9239),
+[reader part reference](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h#L120-L125).
+
 ## Reproduce the comparison
 
 Run from the repository root with Python 3, Crystal, and the pinned
