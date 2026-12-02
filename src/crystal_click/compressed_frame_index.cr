@@ -200,32 +200,24 @@ module CrystalClick
       decompressed_size_limit : Int64,
       data_size : Int64,
     ) : Bool
-      # offset <= Int32::MAX - FRAME_HEADER_SIZE and compressed_size is UInt32,
-      # so this physical endpoint is below 2^33 and safely representable in
-      # Int64; wrapping addition avoids redundant checked-add branches.
-      frame_end = (offset &+ CompressedBlock::CHECKSUM_SIZE.to_i64) &+ compressed_size
-      logical_end = logical_offset &+ decompressed_size
-
-      # Each valid size contributes a nonnegative difference. OR-ing those
-      # differences keeps all range checks on one signed high-bit test. These
-      # subtractions are bounded by the UInt32 header sizes and Int64 limits.
-      size_range =
-        (compressed_size &- CompressedBlock::HEADER_SIZE.to_i64) |
-          (compressed_size_limit &- compressed_size) |
-          (decompressed_size &- 1_i64) |
-          (decompressed_size_limit &- decompressed_size) |
-          (data_size &- frame_end)
-
-      # Exact fields collapse into one mismatch value. Keep logical monotonicity
-      # separate because the expected logical end uses wrapping addition.
-      frame_mismatch =
+      # A representable retained descriptor has positive, Int128-checked
+      # compressed and logical deltas. Exact starts plus the packed size/method
+      # comparison therefore imply both ends and logical monotonicity.
+      starts_mismatch =
         (frame.compressed_offset ^ offset) |
-          (frame.logical_start ^ logical_offset) |
-          (frame.logical_end ^ logical_end) |
-          frame.live_method_mismatch(method) |
-          (frame.end_offset ^ frame_end)
+          (frame.logical_start ^ logical_offset)
+      packed_mismatch = frame.live_frame_word_mismatch(method, compressed_size, decompressed_size)
 
-      (size_range >= 0) & (frame_mismatch == 0) & (frame.logical_end > logical_offset)
+      # The stored size word proves the minimum sizes. Caller-specific upper
+      # limits and the live file boundary remain checked on every pass. These
+      # wrapping differences are safe even for a malformed replacement; its
+      # unrepresentable packed word will still force the cold validator.
+      size_range =
+        (compressed_size_limit &- compressed_size) |
+          (decompressed_size_limit &- decompressed_size) |
+          (data_size &- frame.end_offset)
+
+      (size_range >= 0) & (starts_mismatch == 0) & (packed_mismatch == 0)
     end
 
     # Read-only geometry guard for a previously admitted index. It checks all

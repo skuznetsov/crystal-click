@@ -5321,6 +5321,66 @@ The timed sample stream digests with warmups and plan in seed order are
 `70c576419fe98fc6499fbe0960afa0a8013312b1c287e5351f686fca0f3c4609`,
 and `9adb0522a9b87e6a3b41bf1de0338031467bbfc366d3475f4ad749b5d0d14058`.
 
+## Packed geometry checks for live Compact nullable scans
+
+The live serial scan still visits 262,144 headers on the 256-mark part.
+Each descriptor now stores the compressed size, decoded size, and method
+in its existing eight-byte slot. Exact starts and sizes imply both ends.
+Each pass still checks the current file boundary and caller limits, and
+charges every visited header. Out-of-range values or mismatches use the
+ordered validator. The live guard still detects changes with a matching
+source stamp, and touched frame checksums still run before decode.
+
+The comparison starts at `f1075dcb` and uses the
+[same 8,192 rows and 256 positive marks](#compact-nullable-array-scaling-by-mark-count),
+512 LZ4 frames, and 313,856-byte RowBinary. Both Crystal 1.22.3 Release
+builds use Boehm and time the public typed scan, ordered callbacks, and
+RowBinary into a reused buffer. Reader admission is timed separately for
+each sample. The official full ClickHouse 26.12.1.932 build reports
+buffered server elapsed time for ordered SQL and RowBinary with
+`checksum_on_read=1`. Its SHA-256 is
+`c2ea48747fe5161e17e946a70466bf168e5e5b91975f060d58bf2c3543c63314`.
+The open + scan column combines both Crystal intervals per sample.
+
+Each seed and worker count runs all six arm orders twice, with 200 timed
+samples per Crystal arm and 80 for ClickHouse. Percentiles use nearest rank.
+
+| Seed | Workers | Baseline p50/p95 (ms) | Packed p50/p95 (ms) | Packed open + scan p50/p95 (ms) | ClickHouse p50/p95 (ms) |
+|---|---:|---:|---:|---:|---:|
+| `854202691` | 1 | 2.481 / 2.789 | 2.363 / 2.620 | 2.998 / 3.380 | 1.629 / 1.883 |
+| `854202692` | 1 | 2.587 / 2.787 | 2.388 / 2.663 | 3.043 / 3.394 | 1.672 / 1.953 |
+| `854202691` | 4 | 1.463 / 1.728 | 1.400 / 1.662 | 1.923 / 2.291 | 1.750 / 2.332 |
+| `854202692` | 4 | 1.369 / 1.625 | 1.305 / 1.594 | 1.805 / 2.165 | 1.654 / 2.369 |
+| Pooled | 1 | 2.539 / 2.789 | 2.370 / 2.652 | 3.022 / 3.394 | 1.650 / 1.952 |
+| Pooled | 4 | 1.407 / 1.702 | 1.362 / 1.649 | 1.870 / 2.260 | 1.715 / 2.336 |
+
+Pooled p50/p95 fell 6.7%/4.9% with one worker and 3.2%/3.1% with four.
+The packed build won 21/24 and 18/24 paired block medians respectively.
+Against ClickHouse, the packed build took 43.6%/35.9% longer with one
+worker and 20.5%/29.4% less time with four. Median Boehm bytes changed
+from 857,192 to 857,152 with one worker and stayed at 893,832 with four.
+The isolated 262,144-check probe on the same `data.bin` measured
+0.501/0.847 ms before and 0.427/0.966 ms after in 96 samples per arm.
+Its median gain applies to geometry alone. Its p95 rose on that run.
+
+All 1,920 timed outputs matched the RowBinary oracle. Native witnesses
+before and after timing confirmed 256 marks, 512 frames, 200,756 compressed
+bytes, and one or four active reading threads. `CHECK TABLE` passed and
+all 11 native and replay file hashes matched. Both builds rejected a
+damaged final frame at both worker counts. The Release transport suites
+passed 46 examples. The Release baseline differential matched 9,409
+output lines covering valid and altered geometry, custom limits, record
+charging, and error order (SHA-256
+`f7bb48099550bf2482d176465681046c7ac024147212fcc4370bd37fb837687e`).
+
+The source diff SHA-256 is
+`04ca0e30b7502421a5c1155289d64ab9b2eca5d86d63c56d1f6e500926f347cd`.
+The timing stream SHA-256 values in table order are
+`d0a0b14ac78ce7310a5772fa5ce79c107ec858d9e1623b53ecb21ca4cf35e639`,
+`d48a52f9682bfe35b485b527674a82d36cd4209fe5425793ee066417a43e7824`,
+`c72337ef7efac17aa3d3933c108eda26a674d6798bb2915aee98c6b83db2a02a`,
+and `63092ffebcf2f3b181d5dd37b276f3e92cc7f28115c33ef03b5d708efac90e25`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

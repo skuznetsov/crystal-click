@@ -84,6 +84,75 @@ private def w124_root_change_decompressed_size(data : Bytes, frame_offset : Int6
 end
 
 describe "W124 independent compressed mark transport" do
+  it "packs only representable frame geometry without size-bit aliases" do
+    frame_bytes = CrystalClick::CompressedStreamLimits::DEFAULT_MAX_FRAME_COMPRESSED_BYTES
+    packed_size_bits = 27
+    small = CrystalClick::CompressedFrameDescriptor.new(
+      0_i64,
+      CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + 9_i64,
+      0_i64,
+      1_i64,
+      CrystalClick::CompressedBlock::METHOD_LZ4,
+    )
+    small.live_frame_word_mismatch(CrystalClick::CompressedBlock::METHOD_LZ4, 9_i64, 1_i64).should eq(0_u64)
+    small.live_frame_word_mismatch(
+      CrystalClick::CompressedBlock::METHOD_LZ4,
+      (1_i64 << packed_size_bits) + 9_i64,
+      1_i64,
+    ).should_not eq(0_u64)
+
+    multiple = CrystalClick::CompressedFrameDescriptor.new(
+      0_i64,
+      CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + 9_i64,
+      0_i64,
+      1_i64,
+      CrystalClick::CompressedBlock::METHOD_MULTIPLE,
+    )
+    multiple.live_frame_word_mismatch(
+      CrystalClick::CompressedBlock::METHOD_MULTIPLE,
+      9_i64,
+      (1_i64 << packed_size_bits) + 1_i64,
+    ).should_not eq(0_u64)
+
+    maximum = CrystalClick::CompressedFrameDescriptor.new(
+      0_i64,
+      CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + frame_bytes,
+      0_i64,
+      frame_bytes,
+      CrystalClick::CompressedBlock::METHOD_ZSTD,
+    )
+    maximum.method.should eq(CrystalClick::CompressedBlock::METHOD_ZSTD)
+    maximum.live_frame_word_mismatch(CrystalClick::CompressedBlock::METHOD_ZSTD, frame_bytes, frame_bytes).should eq(0_u64)
+
+    over_maximum = CrystalClick::CompressedFrameDescriptor.new(
+      0_i64,
+      CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + frame_bytes + 1_i64,
+      0_i64,
+      frame_bytes + 1_i64,
+      CrystalClick::CompressedBlock::METHOD_LZ4,
+    )
+    over_maximum.live_frame_word_mismatch(
+      CrystalClick::CompressedBlock::METHOD_LZ4,
+      frame_bytes + 1_i64,
+      frame_bytes + 1_i64,
+    ).should_not eq(0_u64)
+
+    unsupported = CrystalClick::CompressedFrameDescriptor.new(
+      0_i64,
+      CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + 32_i64,
+      0_i64,
+      7_i64,
+      0x83_u8,
+    )
+    unsupported.live_frame_word_mismatch(0x83_u8, 32_i64, 7_i64).should_not eq(0_u64)
+
+    extreme = CrystalClick::CompressedFrameDescriptor.new(
+      Int64::MIN, Int64::MAX, Int64::MIN, Int64::MAX, CrystalClick::CompressedBlock::METHOD_LZ4,
+    )
+    extreme.live_frame_word_mismatch(CrystalClick::CompressedBlock::METHOD_LZ4, 9_i64, 1_i64).should_not eq(0_u64)
+    sizeof(CrystalClick::CompressedFrameDescriptor).should eq(40)
+  end
+
   it "does not mistake a valid plain grid for compressed marks from row-count bytes" do
     data = w124_root_frame(Bytes[0x41_u8])
     # The plain grid is 48 bytes. Its row field happens to place LZ4's method
