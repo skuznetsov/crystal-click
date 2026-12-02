@@ -5817,6 +5817,91 @@ context. The prototype accepts caller-supplied geometry fields.
 | Seed `202612163` query and thread witnesses | `c221f58e4c9cfd120e31d6a57bd58ee9e726b0759190025261b2a4f19667a54d` |
 | Seed `724160332` query and thread witnesses | `55c5c2bdee251e8b79a96e09419c5bc28c0637870b48fd35e07d4fd476dbfb1e` |
 
+### Snapshot group-plan reuse against ClickHouse 26.12.1.1441
+
+At `25ff309`, the trial caches one group schedule and its worker assignments
+in the lexical snapshot session, keyed by effective workers and admitted group
+width. It releases the previous plan before building a replacement. Each scan
+still admits workspace, constructs new scan images and transport budgets, and
+checks touched frames. A callback-abort and retry test confirms the builder
+runs once across repeated scans and batch-size changes. Effective-worker
+changes replace the plan, and a new session builds a new one.
+
+The official arm64 ClickHouse build `178f6b693c6d1fbd3d50f1453925b35f9e163fc1`
+generated both parts. They contain the same 8,192 ordered `id UInt64, payload
+Array(Nullable(UInt64))` rows and produce the same 313,856-byte RowBinary as
+the `.1439` replay above. The `.1441` parts have 4 and 256 positive MRK4 marks,
+8 and 512 LZ4 frames, and 135,410 and 193,855 compressed bytes, respectively.
+All arms read byte-identical files within the new replay.
+
+On the Apple M2 Max, Crystal 1.22.3 and LLVM 23.1.6 ran with Boehm enabled,
+`--release --no-debug -Dpreview_mt -Dexecution_context`, and
+`CRYSTAL_WORKERS=1` for the caller. The timed scan includes ordered callbacks
+and RowBinary into a reused buffer at `batch_rows: 2048`. The snapshot reports
+open, capture, and its first scan separately. The live control opens a fresh
+table for each sample. ClickHouse reports buffered server `elapsed_ns` for
+ordered SQL and RowBinary with frame checksums on. Both in-order settings are
+on, the minimum read task is one mark for the small part and four for the dense
+part, and the concurrent-read row and byte thresholds are zero. Query-result,
+condition, uncompressed-block, and deserialization-prefix caches are off.
+HTTP uses `wait_end_of_query=1` and a 4 MiB response buffer. A direct nested
+`readRows` comparison remains open.
+
+Seeds `2026120201` and `2026120202` each run 12 balanced blocks per cell
+with 20 warmups and 25 scored scans per arm per block. The table pools 600
+scored observations per arm and cell, with nearest-rank percentiles.
+
+| Marks | Workers | Baseline snapshot p50/p95 (ms) | Cached plan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) | Baseline / cached median Boehm bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 0.604 / 0.956 | 0.779 / 1.089 | 0.980 / 2.098 | 523,296 / 522,720 |
+| 4 | 4 | 0.645 / 0.752 | 0.643 / 0.758 | 0.859 / 1.080 | 532,768 / 531,392 |
+| 256 | 1 | 1.143 / 1.295 | 1.143 / 1.250 | 1.639 / 1.977 | 793,688 / 781,232 |
+| 256 | 4 | 0.960 / 1.198 | 0.962 / 1.237 | 1.183 / 1.412 | 808,912 / 796,464 |
+
+The cache saves about 12.5 kB of allocation per dense scan. Dense scan p50
+moved by less than 0.3% at either worker count in both seeds. Four-worker
+dense p95 rose in both seeds, with a pooled increase of 3.3%. The small
+one-worker p50 rose 29% and the trial won two of 24 paired block medians.
+Retain the existing schedule construction. On the dense part, the existing
+repeated snapshot takes 0.70× and 0.81× the ClickHouse SQL medians. The
+same-sample baseline open, capture, and first-scan total was 2.612 / 2.743 ms
+at one worker and 2.902 / 3.321 ms at four across 24 first scans per cell.
+
+| Marks | Workers | Live scan p50/p95 (ms) | Live open plus scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 2.422 / 2.781 | 3.170 / 3.544 | 1.615 / 1.819 |
+| 256 | 4 | 1.669 / 2.064 | 2.240 / 2.700 | 1.193 / 1.384 |
+
+The live scan p50 takes 1.50× and 1.40× the native elapsed time. The preceding
+profile measured repeated geometry and source checks in this reader route.
+A separate Release size-lane probe compared the
+existing byte assembly with `IO::ByteFormat::LittleEndian.decode(UInt64, ...)`
+on 8,192 sizes, including malformed and boundary count controls. The baseline
+medians for dense and small mark geometry were 6.967 and 6.739 μs. The trial
+took 9.199 and 8.997 μs and lost all 12 alternating blocks at each geometry.
+
+All 9,600 scored outputs and 7,680 warmups matched ordered RowBinary.
+Each seed checks all part file hashes and runs `CHECK TABLE` before and after.
+The 12 separate native witnesses confirm selected marks, compressed bytes and
+frames, and one 8,192-row reader or four 2,048-row readers. The focused trial
+passed 84 execution-context and 39 single-threaded examples. Both Release
+builds preserved the same 8,160-row ordered prefix before rejecting a damaged
+last-frame checksum twice within one snapshot at each worker count.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable | `71dbbfbeec0aa4725f55ee98729b2edfe2fc8735fe3ae04ffed7a1fdffa5d62a` |
+| Ordered RowBinary | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
+| Crystal runner | `0a992b53fafe10956df1336230f42fb60db6ee6c913a0f5b036d72d6b6cbbb74` |
+| Crystal baseline executable | `eb88ed058e03a1822d2b5d6b91647236b2390c59796cf5da03ff37b9521e78e6` |
+| Crystal trial executable | `87e17f78ccfe556cf57e13e4c753d1cb4d98b6d3755542d7f244b903cb8c3ef3` |
+| Seed `2026120201` samples | `8bea6f81eb460f1ffd491e4b4bfe03a542d3cdd63141ad062ba030ddb81674c2` |
+| Seed `2026120202` samples | `843eaae0b6a6b435a1e6f017e1d639e28808325817505c7075e1c99c81ac9e83` |
+| Seed `2026120201` schedule and native witnesses | `28a066b9975a190013ed16154d77aa7564ca980b9a295da7befe87105c057114` |
+| Seed `2026120202` schedule and native witnesses | `b765165cd4218a286e71377febed03adaac26b11bffb61c45e782369d043fae7` |
+| Size-lane differential source | `3e13361803dac6ba1aee0b028016eabb264815f202d5af5c3be9df886cfbe8df` |
+| Size-lane probe samples | `af3c6a0e85ae03de50b6e99d904fe3c75af2dc3110c1bbfea0c2206f27c9cfdc` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
