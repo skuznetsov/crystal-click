@@ -7,11 +7,12 @@ module CrystalClick
       binding: PartSchemaBinding,
       aggregate: Bool,
       aggregate_count: Bool,
+      parent_offsets: Bool,
     )
 
     @schema_by_name : Hash(String, ProjectionSchema)
 
-    private def initialize(target : OfflineTable, parent_target : String)
+    private def initialize(target : OfflineTable, parent_target : String, @parent_primary_key : String)
       projections = target.projections
       if projections.size > WidePartWriter::MAX_PROJECTIONS
         raise UnsupportedFormatError.new("transform target projection count exceeds the writer limit")
@@ -38,16 +39,18 @@ module CrystalClick
       end
     end
 
-    def self.from_target(target : OfflineTable, parent_target : String) : OfflineTransformProjectionBindings
-      new(target, parent_target)
+    def self.from_target(target : OfflineTable, parent_target : String, parent_primary_key : String) : OfflineTransformProjectionBindings
+      new(target, parent_target, parent_primary_key)
     end
 
     # Validate exact name membership and attach each declaration's schema,
     # preserving callback order for the existing writer roster.
     def bind(
-      projections : Indexable(WidePartProjection | CompactPartProjection),
-      parent_rows : UInt64,
+      output : WidePartTransformOutput | CompactPartTransformOutput,
+      parent_rows_per_mark : Int32,
     ) : Array(WidePartProjection | CompactPartProjection)
+      projections = output.projections
+      parent_rows = output.row_count
       unless projections.size == @schema_by_name.size
         raise UnsupportedFormatError.new("transform projection output roster does not match target DDL")
       end
@@ -110,6 +113,10 @@ module CrystalClick
           end
         end
 
+        if schema[:parent_offsets]
+          OfflineProjectionParentOffsets.validate!(projection, output, binding.key_name, @parent_primary_key, parent_rows_per_mark)
+        end
+
         retained << projection.with_schema_binding(binding)
       end
       retained
@@ -122,6 +129,7 @@ module CrystalClick
           binding:         binding,
           aggregate:       true,
           aggregate_count: aggregate_count,
+          parent_offsets:  false,
         }
       end
 
@@ -130,6 +138,33 @@ module CrystalClick
         raise UnsupportedFormatError.new("transform projection must be a simple ordered SELECT or an admitted aggregate GROUP BY")
       end
       selected = plain[1].split(',')
+
+      # `_part_offset` is virtual only when it is not a real target column.
+      # ClickHouse persists that virtual value as `_parent_part_offset` in the
+      # projection child. Keep real physical `_part_offset` columns ordinary.
+      if selected.size == 2 && parse_identifier(selected[1].strip) == "_part_offset" &&
+         !target_columns.any? { |column| column.name == "_part_offset" }
+        key = plain_target_column(selected[0], target_columns)
+        unless key.type == "UInt64"
+          raise UnsupportedFormatError.new("transform parent-offset projection requires a plain UInt64 key")
+        end
+        order_key = parse_identifier(plain[2].strip.sub(/\s+ASC\z/i, ""))
+        unless order_key == key.name
+          raise UnsupportedFormatError.new("transform parent-offset projection ORDER BY must match its first selected UInt64 key")
+        end
+        offset_column = OfflineProjectionParentOffsets::STORED_COLUMN
+        if target_columns.any? { |column| column.name == offset_column || column.name == "_part_index" }
+          raise UnsupportedFormatError.new("transform parent-offset projection conflicts with a reserved target column")
+        end
+        columns = [{key.name, key.type}, {offset_column, "UInt64"}]
+        return {
+          binding:         PartSchemaBinding.new(key.name, columns, "projection"),
+          aggregate:       false,
+          aggregate_count: false,
+          parent_offsets:  true,
+        }
+      end
+
       if selected.size < 2
         raise UnsupportedFormatError.new("transform projection SELECT must list the target UInt64 key followed by value columns")
       end
@@ -148,6 +183,7 @@ module CrystalClick
         binding:         PartSchemaBinding.new(key.name, columns, "projection"),
         aggregate:       false,
         aggregate_count: false,
+        parent_offsets:  false,
       }
     end
 

@@ -315,6 +315,19 @@
   Refresh the [allocation comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#bulk-role-rosters-and-dynamic-ranks-in-compact-json-mark-decoding)
   after changes to either role roster, schedule ownership, or Boehm.
 
+## Parent row offsets in ordered projections — W302
+
+- A virtual `_part_offset` in `SELECT key, _part_offset ORDER BY key`
+  is written as `_parent_part_offset UInt64` in the child. Validate it
+  against the transformed parent's row order and the child key before
+  staging. Equal keys can have different offset tie orders. A physical
+  `_part_offset` column retains its ordinary behavior.
+- ClickHouse 26.11.1.2919 attached and checked all four parent/child
+  layouts. The covering query read the child and the parent-only payload
+  query used the projection during its parent read. Refresh the
+  [native witnesses](docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#w302-qualification)
+  after changes to offset semantics, schemas, or mark grids.
+
 ## Compressed Compact aggregate projection indexes — W301
 
 - Compact MRK4 aggregate callbacks opt into `primary.cidx` through

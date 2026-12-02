@@ -23,6 +23,11 @@ module CrystalClick
       @keys.dup
     end
 
+    # :nodoc:
+    def transform_key_at(row : Int32) : UInt64
+      @keys[row]
+    end
+
     def empty? : Bool
       @keys.empty?
     end

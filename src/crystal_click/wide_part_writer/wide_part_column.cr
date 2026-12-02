@@ -4,9 +4,13 @@ module CrystalClick
   # public construction path.
   class WidePartColumn
     @prepare : Proc(WidePartWriter::WidePartOperationContext, WidePartWriter::WidePartPreparedColumn)
+    @uint64_name : String?
+    @uint64_granules : Array(Array(BinaryValue))?
 
     private def initialize(
       @prepare : Proc(WidePartWriter::WidePartOperationContext, WidePartWriter::WidePartPreparedColumn),
+      @uint64_name : String? = nil,
+      @uint64_granules : Array(Array(BinaryValue))? = nil,
     )
     end
 
@@ -17,9 +21,27 @@ module CrystalClick
     ) : WidePartColumn
       retained_name = String.new(name.to_slice)
       retained_granules = detach_binary_granules(granules)
-      new(->(context : WidePartWriter::WidePartOperationContext) {
+      prepare = ->(context : WidePartWriter::WidePartOperationContext) {
         WidePartWriter.prepare_static_wide_part_column(retained_name, type, retained_granules, context)
-      })
+      }
+      if type.tag == BinaryDataType::TAG_UINT64
+        new(prepare, retained_name, retained_granules)
+      else
+        new(prepare)
+      end
+    end
+
+    # :nodoc:
+    # Read-only schema/value probes for the transform's virtual parent-offset
+    # binding. No retained arrays escape this owner.
+    def transform_uint64_column?(name : String) : Bool
+      @uint64_name == name
+    end
+
+    # :nodoc:
+    def transform_uint64_value_at(row : UInt64, row_count : UInt64, rows_per_mark : Int32) : UInt64?
+      granules = @uint64_granules || return nil
+      OfflineProjectionParentOffsets.value_at(granules, row, row_count, rows_per_mark)
     end
 
     def self.dynamic_bulk(

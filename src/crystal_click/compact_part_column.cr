@@ -36,6 +36,20 @@ module CrystalClick
       new(owned_name, type, owned_granules, nil)
     end
 
+    # :nodoc:
+    def transform_uint64_column?(name : String) : Bool
+      @name == name && @type.tag == BinaryDataType::TAG_UINT64 &&
+        @dynamic_context.nil? && @json_context.nil? && @recursive_dynamic_context.nil?
+    end
+
+    # :nodoc:
+    # Returns nil unless this is a plain UInt64 BinaryBulk cell on the supplied
+    # row and mark grid. Writers remain responsible for full staged validation.
+    def transform_uint64_value_at(row : UInt64, row_count : UInt64, rows_per_mark : Int32) : UInt64?
+      return nil if @dynamic_context || @json_context || @recursive_dynamic_context
+      OfflineProjectionParentOffsets.value_at(@granules, row, row_count, rows_per_mark)
+    end
+
     # Explicitly binds the detached Dynamic site roster required to serialize
     # first-prefix statistics and freeze later callback structure.
     def self.dynamic_bulk(

@@ -1,5 +1,67 @@
 # Caller-run materialized-view transform frontier
 
+## Parent row offsets in ordered projections (W302)
+
+The target declaration `PROJECTION p (SELECT k, _part_offset ORDER BY k)`
+uses a plain UInt64 target column as the ascending key. The callback supplies
+a regular Wide or Compact projection with the physical columns `k` and
+`_parent_part_offset UInt64`. The offset is the zero-based position in the
+published parent part after the transform. The projection key may be the
+parent's primary key or a plain UInt64 value column. Each child row must
+refer to a parent row with the same key, and the offsets must cover the
+parent exactly once. Rows with equal projection keys may appear in any
+order. Parent and child keep independent mark grids.
+
+The binder checks the physical offset column and uses each column's own
+row grid before the writers stage any files. It reads scalars from the
+detached key and column owners and uses one bit per row to detect
+duplicates. A physical column named `_part_offset` follows the ordinary
+projection path.
+The virtual path reserves `_parent_part_offset` and `_part_index` in the
+target schema. Revert the feature commit to roll back this admission.
+
+Run `crystal spec spec/offline_materialized_view_offset_projection_w302_spec.cr`
+to check both key sources, cross-mark readback and misbound offsets. Native
+qualification compares the stock and Crystal key-offset pairs and verifies
+selective queries in two modes. A covering query forces the projection to
+serve both columns. A query for a parent-only payload uses projection index
+filtering during the parent read. Compare its ordered RowBinary with both
+projection-disabled execution and a join on the physical offset lane.
+
+### W302 qualification
+
+Debug and Release each passed 45 examples across the transform and
+projection suites. The offset tests reject a same-key duplicate, an
+out-of-range offset, a permutation that pairs different keys, and an
+overlong final granule before publication. They also exercise different
+parent and child mark grids and a stored `_part_offset` column.
+
+ClickHouse 26.11.1.2919 (`54516`) passed `ATTACH PART` and `CHECK TABLE`
+for Wide/Wide, Wide/Compact, Compact/Wide and Compact/Compact parent/child
+pairs. The seven-row case used four data granules plus a terminal mark
+per part, with plain marks and indexes and MRK4 for each Compact part.
+The fixture has repeated projection keys and String payloads containing
+empty, UTF-8 and NUL values. Each attached child matched the stock child
+and literal key-offset pairs. Crystal reopened both for a five-row window
+across three marks.
+
+The ClickHouse binary SHA-256 was
+`f997931c73eba6b8af5e2215b0d58655f0c990efe6da551ed359bf3599ea6514`.
+
+For `value = 2`, the covering query returned offsets 1 and 4 and used
+two of four child granules. The parent-only `id, label` query showed
+`by_value` applied during reading in `EXPLAIN projections=1`, with two
+projection marks. Its ordered 20-byte RowBinary output matched the
+projection-disabled query, an explicit join on the physical offsets,
+and the literal rows in every pair. The output SHA-256 was
+`3209f0c4fb34dca19a4eb16a53bca79475d8dc74040af983cce441a7e0ca840b`.
+
+The offline target DDL copy omitted the native `compress_marks`,
+`compress_primary_key` and `write_marks_for_substreams_in_compact_parts`
+table settings. The ClickHouse targets kept those settings throughout.
+Refresh this comparison after changing projection metadata, child mark
+layout, or offset-to-parent row semantics.
+
 ## Ordered UInt64 group keys in aggregate projections (W298)
 
 The projection declaration and callback bind an ordered list of distinct,

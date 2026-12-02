@@ -10,6 +10,16 @@ including marks within a single part. Callbacks keep the serial scan's part
 order, row order, and offsets. This path covers direct primitive numeric
 columns. See the [parallel scan profile and comparison](PARALLEL_TYPED_SCAN_FRONTIER.md).
 
+### W302 Ordered projections with parent row offsets
+
+Caller-run MV transforms bind `SELECT key, _part_offset ORDER BY key`
+to a Wide or Compact child with a physical `_parent_part_offset UInt64`
+column. The binder checks each offset against the corresponding parent
+row before publication. ClickHouse 26.11.1.2919 attached and checked all
+four parent/child layout combinations, used the child for a covering
+query, and used its index during a parent-only payload query. See the
+[parent offset profile](MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#parent-row-offsets-in-ordered-projections-w302).
+
 ### W301 Compressed Compact aggregate projection indexes
 
 Compact MRK4 aggregate children use `primary.cidx` when the callback
@@ -253,8 +263,9 @@ S0/S1 and V3 statistics matrix. See the
 5. **Memory and throughput.** Extend the [parallel scan comparison](PARALLEL_TYPED_SCAN_FRONTIER.md)
    across larger parts, codecs, types, and cache regimes. After type, MV, and
    projection compatibility, measure allocation and peak memory alongside
-   throughput on representative workloads. Use that matrix to evaluate the
-   10% slowdown target. See the [performance backlog](PERFORMANCE_BACKLOG.md).
+   throughput on representative workloads. Use matched measurements to
+   evaluate the 10% speed advantage target over ClickHouse. See the
+   [performance backlog](PERFORMANCE_BACKLOG.md).
 
 ## Previous qualification
 

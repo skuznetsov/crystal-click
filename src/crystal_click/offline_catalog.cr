@@ -428,7 +428,7 @@ module CrystalClick
       )
       transform_validate_frame_bytes!(frame_bytes, transport_limits, false)
       output = operation.execute { |transform_input| yield transform_input }
-      projections = projection_bindings.bind(output.projections, output.row_count)
+      projections = projection_bindings.bind(output, rows_per_mark)
 
       keys = output.keys
       columns = output.columns
@@ -487,7 +487,7 @@ module CrystalClick
       )
       transform_validate_frame_bytes!(frame_bytes, transport_limits, true)
       output = operation.execute { |transform_input| yield transform_input }
-      projections = projection_bindings.bind(output.projections, output.row_count)
+      projections = projection_bindings.bind(output, rows_per_mark)
 
       keys = output.keys
       columns = output.columns
@@ -565,7 +565,7 @@ module CrystalClick
         target, rows_per_mark, compact_output, limits
       )
       destination, output_info = transform_validate_destination!(target, output_part_name)
-      projection_bindings = OfflineTransformProjectionBindings.from_target(target, destination)
+      projection_bindings = OfflineTransformProjectionBindings.from_target(target, destination, schema_binding.key_name)
       target.resolved_scan_parts
       target.part_candidates.each do |candidate|
         if candidate.info.overlaps?(output_info)

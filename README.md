@@ -329,6 +329,13 @@ own mark grid. The transform binds the returned children to the target DDL
 and publishes them with the parent in `detached`. See the
 [transform projection profile](docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#projection-publication-from-a-transform-w290).
 
+For `PROJECTION p (SELECT key, _part_offset ORDER BY key)`, capture the
+zero-based positions of the transformed rows in the parent part, then sort
+the `(key, position)` pairs by the UInt64 projection key. Pass the positions
+as the `_parent_part_offset UInt64` value column of the precomputed child.
+The transform checks that the offsets cover the parent once and match its
+key values. See the [parent offset profile](docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#parent-row-offsets-in-ordered-projections-w302).
+
 For `PROJECTION by_group (SELECT group_key, count() GROUP BY group_key)`,
 `group_keys` below contains the UInt64 group key of every transformed parent
 row. Count them in the callback and pass the child through the same
