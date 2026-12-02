@@ -13,9 +13,11 @@
   UInt64 and nullable-array scans over live files, the serial reader checks every
   live frame header twice per selected mark. The parallel reader checks
   geometry once and checks the source stamp per decoded mark and emitted
-  batch. Refresh the [fixed-row diagnostic](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-array-scaling-by-mark-count)
-  after changing source lifetime, frame validation, transport budgets,
-  or batch delivery.
+  batch. In the [26.12.1.1439 fixed-row replay](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#live-nullable-pair-replay-on-clickhouse-26121439),
+  source checks and whole-index passes took 0.91 ms and 0.49 ms at
+  one worker on 256 marks. The four-worker geometry cache prototype
+  increased allocation and latency on that part. Refresh after changing
+  source lifetime, frame validation, transport budgets, or batch delivery.
 - A shared APFS mapping changed a live frame header without changing the
   observed file identity, size, mtime, or ctime. See the
   [retained frame validation checks](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#precomputed-method-validation-for-retained-frame-descriptors)

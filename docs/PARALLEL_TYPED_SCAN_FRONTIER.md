@@ -5626,6 +5626,197 @@ suites passed 76 examples, including the exact singleton record limit.
 | In-order plan | `db67c6d8a13db5c29e010b7d4c6a0b8c9e3b9b7ad2cd0d7a78ccf979e249f42d` |
 | Singleton-vector differential source | `a039a12e3204f061698c9166f1744877a39852ebebe84d8cb42216c5a2727da4` |
 
+### Live nullable-pair replay on ClickHouse 26.12.1.1439
+
+The baseline is `21519be`. ClickHouse created two LZ4 Compact MRK4 parts
+from the same 8,192 ordered `id UInt64, payload Array(Nullable(UInt64))`
+rows. The 256-mark part has 512 frames and 193,855 compressed bytes. The
+four-mark part has eight frames and 135,410 compressed bytes. Both export
+the same 313,856-byte ordered RowBinary. The native binary was the full
+Apple arm64 master build at `7f1927bc7b4dcf655b367641e1246c2ba26c2743`.
+
+Crystal 1.22.3 Release uses `-Dpreview_mt -Dexecution_context` and Boehm
+on an Apple M2 Max. Each sample opens a fresh typed reader. The scan timer
+covers `scan_typed_parallel`, ordered callbacks (`batch_rows: 2048`), and
+RowBinary into a reused buffer. Reader open is measured separately. The
+ClickHouse timer covers buffered server execution of ordered SQL and
+RowBinary. `ReadPoolInOrder` uses a minimum read task size of one mark on
+the four-mark part and four on the 256-mark part. Frame checksum validation
+runs in both engines. The query result, condition, uncompressed block,
+and deserialization prefix caches are disabled. A direct nested `readRows`
+comparison remains open.
+
+An instrumented baseline used 30 scored scans per shape and worker count.
+Stage times are medians of the accumulated calls within each scan. Calls
+can overlap across workers and the nullable reader includes transport time.
+
+| Marks | Workers | Source checks (calls / ms) | Whole-index header passes (calls / ms) | Frame checksums (ms) | LZ4 (ms) | Nullable reader (ms) | RowBinary encode (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 514 / 0.911 | 512 / 0.489 | 0.040 | 0.300 | 1.188 | 0.191 |
+| 256 | 4 | 515 / 1.510 | 1 / 0.007 | 0.046 | 0.339 | 0.911 | 0.216 |
+| 4 | 1 | 10 / 0.020 | 8 / 0.003 | 0.025 | 0.226 | 0.275 | 0.173 |
+| 4 | 4 | 11 / 0.035 | 1 / 0.002 | 0.030 | 0.239 | 0.623 | 0.181 |
+
+The serial route checks the source and all frame headers for both lane
+reads at each mark. The parallel route checks full geometry at image
+open, then checks the source before mark decode and callback delivery.
+An earlier same-stamp APFS write changed an admitted live header, so
+matching path metadata alone cannot justify skipping serial geometry.
+
+#### LZ4 distance-one fill before the disjoint branch
+
+The trial fills an already bounded exact match with the preceding byte
+when its distance is one. That byte is initialized by the existing distance
+check. The fill writes the same match interval as periodic copy and the
+padded decoder uses the same fallback. The frame checksum and all input,
+output, and partial-copy bounds still run.
+
+Seeds `202612144` and `854202692` use all six arm orders twice per cell,
+20 warmups, then 25 scored scans per arm and block. The table pools 600
+scored samples per arm and cell and uses nearest-rank percentiles. Open
+plus scan is summed per sample before calculating percentiles.
+
+| Marks | Workers | Baseline scan p50/p95 (ms) | Fill scan p50/p95 (ms) | Baseline open + scan p50/p95 (ms) | Fill open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 3.054 / 3.454 | 2.855 / 3.381 | 3.723 / 4.240 | 3.642 / 4.397 | 1.775 / 2.153 |
+| 256 | 4 | 1.972 / 2.464 | 1.980 / 2.507 | 2.707 / 3.295 | 2.714 / 3.305 | 1.325 / 1.714 |
+| 4 | 1 | 0.950 / 1.110 | 0.895 / 1.068 | 1.687 / 2.084 | 1.649 / 2.046 | 1.301 / 1.805 |
+| 4 | 4 | 0.629 / 0.756 | 0.611 / 0.763 | 1.250 / 1.591 | 1.240 / 1.591 | 0.880 / 1.012 |
+
+The serial small-part p50 fell 5.8%, with 21 of 24 block wins. The serial
+dense-part p50 fell 6.5%, with 16 block wins, while open plus scan p95 rose
+3.7%. Four-worker effects were smaller and seed-dependent. Median Boehm
+allocation moved by at most 2,176 bytes across the four cells. The
+dense-part baseline still took 1.72× and 1.49× the respective ClickHouse
+server medians at one and four workers.
+
+All 7,200 scored scans and 5,760 warmups matched ordered RowBinary.
+The 4,320 native queries also reported the expected row, mark, frame,
+compressed-byte and positive-reader counts. Both parts passed `CHECK
+TABLE` and their 11 files remained byte-identical. Both Crystal builds
+emitted the same 8,160-row prefix before rejecting the damaged final
+frame at one and four workers. The 27 Release LZ4 and compressed-block
+examples passed with the fill.
+
+An isolated Release A/B repeated 45,725 eight-byte matches per decode,
+with six alternating arm-order blocks of 50 decodes each. The median
+paired candidate/baseline ratios for distance-one matches were 0.387
+with exact output and 0.407 with padded output. All six blocks improved
+in both cases. Disjoint matches at distance eight had ratios of 1.054
+and 1.004. Exact output was slower in all six disjoint blocks. Reject this
+branch order for the shared decoder.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse binary | `e2aa27c1f852731e71520186be7e956c36399f06ec05fcf59153d9aff54137fb` |
+| Ordered RowBinary | `bc646630ec21398917b69a7e8fd3e68661dea924b6533c0b55fe2180c8b2a67c` |
+| Crystal runner | `5d8316a16ebbccd06d731706084aaf6066107fe1dddc4bd354e8ea11dc9458eb` |
+| Instrumented baseline samples | `ad88c75a55280ece7cf5131459662e888f88b24cbcf8adcb0f13bcf7e0bc2f4f` |
+| Fill variant patch | `20d261eb7ba85709e60f69cf638dedd4d68bd3af902742d28ad9aad7893d6b1c` |
+| Seed `202612144` samples | `d32ab74d607821989554476bd91b6f4eed69800b18f424751dcfa90420d59111` |
+| Seed `854202692` samples | `67b5d7ef15d50e1410ef027395c5fb33e8d28ffb9e8b12897ff7745220286adc` |
+| Seed `202612144` query and thread witnesses | `80e416558a40a26c581db04a0858c8fcc54a432c8874187945cb91dcdd118c44` |
+| Seed `854202692` query and thread witnesses | `7fecd4a37361e3ed04564fbd15a2157808b9d694698f4f5098ed431e08800624` |
+
+#### LZ4 distance-one fill after the disjoint branch
+
+This version checks distance one only after dispatching disjoint
+matches. The padded decoder continues to use its eight-byte disjoint
+copy when eligible. A distance-one match always overlaps, since a match
+has at least four bytes. The validated source points to the preceding
+initialized byte and `Pointer(UInt8)#fill` writes the bounded match
+interval. Other overlapping distances keep the periodic copy loop.
+
+The isolated Release replay used 12 paired blocks with 50 decodes per
+arm and the same distance-one and disjoint controls. The median paired
+ratios for distance one were 0.382 with exact output and 0.401 with padded
+output, with 12 of 12 block wins for both. The disjoint ratios were 0.998
+and 0.991, with eight and seven block wins. Exact-sized frame decoding
+matched the uncompressed output of the official ClickHouse binary for
+both native parts.
+
+The independent Release differential matched 1,404 valid and 7,020
+rejected exact and padded cases to the baseline. It also checked expected
+periodic bytes, destination guards, partial writes, and error messages.
+The 27 focused LZ4 and compressed-block examples passed.
+
+The full replay used the same two seeds and scoring as the preceding
+experiment. All 7,200 scored scans and 5,760 warmups matched ordered
+RowBinary. All 4,320 native queries matched row, mark, frame, byte, and
+active-reader counts. Both fixtures passed `CHECK TABLE`, all 11 files
+per part remained byte-identical, and both Crystal builds preserved the
+8,160-row prefix before reporting the final-frame checksum error.
+
+| Marks | Workers | Baseline scan p50/p95 (ms) | Fill scan p50/p95 (ms) | Baseline open + scan p50/p95 (ms) | Fill open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 2.243 / 2.784 | 2.388 / 2.670 | 3.047 / 3.594 | 3.001 / 3.432 | 1.491 / 1.690 |
+| 256 | 4 | 1.416 / 1.834 | 1.429 / 1.867 | 1.934 / 2.380 | 1.951 / 2.441 | 0.928 / 1.081 |
+| 4 | 1 | 0.697 / 0.818 | 0.663 / 0.768 | 1.211 / 1.527 | 1.148 / 1.466 | 0.878 / 0.972 |
+| 4 | 4 | 0.576 / 0.681 | 0.530 / 0.660 | 1.083 / 1.428 | 1.058 / 1.384 | 0.729 / 0.800 |
+
+The four-mark p50 fell 4.9% and 8.1%, with 22 and 19 of 24 block wins.
+At 256 marks, one-worker scan p50 changed by −1.0% in the first seed and
++9.4% in the second. Four-worker p50 rose 0.9% and 1.7%. Median Boehm
+allocation changed by less than 1 KiB in each pooled cell, and collection
+counts shifted between builds. The dense baseline still took 1.50× and
+1.53× the respective ClickHouse SQL medians. Including reader open, the
+baseline took 2.04× and 2.08× those medians.
+
+A separate Release control fed 45,725 nine-byte matches per decode with
+offset two or a cycle of offsets two through seven. It compared full
+output and guard bytes across 12 alternating pairs of 50 decodes. The
+exact-output medians rose 2.9% and 2.6%, with one of 12 and zero of 12
+block wins. Padded-output ratios were 0.999 and 1.000. Keep the existing
+shared decoder given the dense results and the exact-output regression.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Full-build trial patch | `d5285bc388c3d19f5352d3a487e77a56e4eaaaa7323756ecfdd75eb03602a178` |
+| Full-build trial binary | `ac36840c8929849a235fdc07ed257c8861d866d116c60d86e094f8a8e6f8c8eb` |
+| Distance-one and disjoint control samples | `beea84b297fe6e1a8f1a45c5f400e80652aee4272931bef78aff7782bf1bf7e2` |
+| Other overlapping distance control samples | `fcd9e08b9a3b609e0c5cb0e55903ec283329a4550a52194777b4c88e5cd83559` |
+| Independent exact and padded differential source | `8ff81e4a07784274d644112f2ca08c1d0eeb52d61be3f006c8c19aafa4efd4e0` |
+| Seed `202612144` samples | `5d3172c88acb5a34d4dfe68430395681ea2f5b44b6948fe90672bf424ce76915` |
+| Seed `854202692` samples | `4b09ef42633f826f6abab5e37cbcc55e7213cad16173fb070158468a4859d6ac` |
+| Seed `202612144` query and thread witnesses | `37efd87adeec42fcae7dec9152f064e0dbb7b019dd7eb779ace2d2c659d43c43` |
+| Seed `854202692` query and thread witnesses | `811c32ef6429ebb0c2a7eb1c9863397ba9f86d3c86cde20754216556296fbea0` |
+
+#### Precomputed live four-worker mark geometry experiment
+
+After workspace admission, the trial stores the admitted nullable lane
+coordinates and logical sizes in a per-part geometry array. The workers
+can use it for bounds, logical bytes, and coalesced ranges. The scan image,
+source checks, ordered callbacks, and touched-frame checksums remain active.
+
+Seeds `202612163` and `724160332` use the same two parts, timers, warmups,
+and balanced orders as the LZ4 trial. The table pools 600 timed scans per
+arm and part. All 3,600 scored scans and 2,880 warmups matched ordered
+RowBinary. All 2,160 native queries reported the expected work and four
+active readers. Both fixtures passed `CHECK TABLE` and their files were
+unchanged. The trial rejected the damaged final frame after the same
+8,160-row prefix with both worker counts. In an untimed dense scan,
+the sampler observed all four Crystal isolated worker threads.
+
+| Marks | Baseline scan p50/p95 (ms) | Geometry scan p50/p95 (ms) | Baseline open + scan p50/p95 (ms) | Geometry open + scan p50/p95 (ms) | ClickHouse SQL p50/p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1.528 / 2.138 | 1.599 / 2.244 | 2.102 / 2.774 | 2.148 / 2.933 | 1.036 / 1.396 |
+| 4 | 0.576 / 0.715 | 0.554 / 0.706 | 1.104 / 1.438 | 1.063 / 1.410 | 0.746 / 0.950 |
+
+The 256-mark median rose in both seeds, and the trial won only eight of
+24 paired block medians. Median Boehm allocation rose 33,072 bytes to
+891,536. The four-mark median fell 3.8%, with 16 block wins. Keep the
+existing worker calculation for the dense scan. A future cached descriptor
+would also need to derive its ranges and byte charges from the admitted
+context. The prototype accepts caller-supplied geometry fields.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Geometry trial patch | `5dc6d19ddaadc49c3d97768230d55396e7856777ed7fe3b1ffe8cd8c291ed4f0` |
+| Seed `202612163` samples | `3c910336d7d3f54e86e028ad5eec5aa79d62a1b09b55a5a26c5fad414e8e2a31` |
+| Seed `724160332` samples | `9619db1452415bdb37b61a93ec41aab570c6e56cfb11ce3f9eaec7de6e8d8ec0` |
+| Seed `202612163` query and thread witnesses | `c221f58e4c9cfd120e31d6a57bd58ee9e726b0759190025261b2a4f19667a54d` |
+| Seed `724160332` query and thread witnesses | `55c5c2bdee251e8b79a96e09419c5bc28c0637870b48fd35e07d4fd476dbfb1e` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
