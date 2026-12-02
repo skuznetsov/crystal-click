@@ -2922,6 +2922,43 @@ describe "Compact shared Advanced root JSON columnar batches" do
     end
   end
 
+  it "rejects a same-size metadata edit before delivering the next filtered batch" do
+    parent = File.tempname("compact-json-filtered-metadata-")
+    part = File.join(parent, "all_1_1_0")
+    begin
+      Dir.mkdir(parent)
+      CompactJsonColumnarGuardFixture.write_part(part)
+      table = CrystalClick::TypedPartTable.open_selected_typed(
+        [part],
+        [CompactJsonColumnarGuardFixture::KEY, CompactJsonColumnarGuardFixture::COLUMN],
+      )
+      count_path = File.join(part, "count.txt")
+      original_count = File.read(count_path)
+      changed_count = original_count.to_slice.dup
+      changed_count[0] ^= 1_u8
+      predicate = ->(key : UInt64) { key == 3_u64 || key == 8_u64 }
+      observed_keys = [] of UInt64
+
+      expect_raises(CrystalClick::CorruptPartError, "Compact Advanced plan source metadata changed after preparation") do
+        table.scan_compact_json_filtered_rows(CompactJsonColumnarGuardFixture::KEY, predicate) do |batch, _rows|
+          observed_keys.concat(batch.uint64_column(CompactJsonColumnarGuardFixture::KEY))
+          File.write(count_path, changed_count)
+        end
+      end
+      observed_keys.should eq([3_u64])
+      File.size(count_path).should eq(original_count.bytesize)
+
+      File.write(count_path, original_count)
+      observed_keys.clear
+      table.scan_compact_json_filtered_rows(CompactJsonColumnarGuardFixture::KEY, predicate) do |batch, _rows|
+        observed_keys.concat(batch.uint64_column(CompactJsonColumnarGuardFixture::KEY))
+      end
+      observed_keys.should eq([3_u64, 8_u64])
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   it "cleans up parallel callbacks after a callback error with multiple selected marks" do
     parent = File.tempname("compact-json-filtered-callback-error-")
     part = File.join(parent, "all_1_1_0")

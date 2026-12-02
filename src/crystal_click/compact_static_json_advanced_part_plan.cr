@@ -15,6 +15,14 @@ module CrystalClick
   # fingerprints metadata captured at reader admission and authenticated
   # compressed frames captured with the source spans used by this plan.
   class CompactStaticJsonAdvancedPartPlan
+    # Keep common metadata fingerprints off mmap while bounding stack use.
+    SMALL_FINGERPRINT_STACK_BYTES = 4 * 1024
+    {% if flag?(:unix) %}
+      SMALL_FINGERPRINT_READ_SUPPORTED = true
+    {% else %}
+      SMALL_FINGERPRINT_READ_SUPPORTED = false
+    {% end %}
+
     @reader : CompactStaticJsonBulkColumnReader
     @part_path : String
     @data_path : String
@@ -629,13 +637,15 @@ module CrystalClick
       optional : Bool = false,
     ) : CompactStaticJsonPartFileFingerprint
       path = File.join(part_path, name)
-      raise CorruptPartError.new("Compact source metadata must not be a symbolic link") if File.symlink?(path)
       info = File.info?(path, follow_symlinks: false)
       unless info
         if optional
           return CompactStaticJsonPartFileFingerprint.new(String.new(name.to_slice), false, -1_i64, CityHashV1.file_hash(Bytes.new(0)))
         end
         raise CorruptPartError.new("Compact source metadata is missing")
+      end
+      if info.symlink?
+        raise CorruptPartError.new("Compact source metadata must not be a symbolic link")
       end
       unless info.type.file?
         raise CorruptPartError.new("Compact source metadata is not a regular file")
@@ -646,6 +656,8 @@ module CrystalClick
       end
       digest = if size == 0
                  CityHashV1.file_hash(Bytes.new(0))
+               elsif SMALL_FINGERPRINT_READ_SUPPORTED && size <= SMALL_FINGERPRINT_STACK_BYTES
+                 fingerprint_small_file(path, size)
                else
                  result = nil.as({UInt64, UInt64}?)
                  MMapDataSource.with_file(path, size, maximum_bytes) do |bytes|
@@ -656,6 +668,26 @@ module CrystalClick
       CompactStaticJsonPartFileFingerprint.new(String.new(name.to_slice), true, size, digest)
     rescue ex : IO::Error
       raise CorruptPartError.new(ex.message || "cannot fingerprint Compact source metadata")
+    end
+
+    private def self.fingerprint_small_file(path : String, size : Int64) : {UInt64, UInt64}
+      buffer = StaticArray(UInt8, SMALL_FINGERPRINT_STACK_BYTES).new(0_u8)
+      file = File.open(path, "rb")
+      begin
+        opened_info = file.info
+        unless opened_info.file?
+          raise CorruptPartError.new("data file is not a regular file")
+        end
+        unless opened_info.size == size
+          raise CorruptPartError.new("data file size changed")
+        end
+        file.read_buffering = false
+        bytes = Bytes.new(buffer.to_unsafe, size.to_i)
+        file.read_fully(bytes)
+        CityHashV1.file_hash(bytes)
+      ensure
+        file.close unless file.closed?
+      end
     end
 
     private def string_owner_bytes(value : String) : UInt64

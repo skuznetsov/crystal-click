@@ -3974,3 +3974,72 @@ budget exhaustion, changed frame geometry, and late checksum rejection.
 | Compact `data.mrk4` | `8c7f99179767ff653262c9fadb81865304d56b1778a6cdb70211327ce67ff046` |
 | `id, events` RowBinary | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
 | Index-only, first, and repeat raw samples | `df73cded599a6504561fdd93eaf700930eb821fe229a9cf83a33392e2c82c07a`, `1346a60c02f2494b525dda2ba9351b732b8e2663d90aea52673d0c0e92f5007c`, `15063e5faaf29cea507a7e54561cd00ab81797cf59c96438a7007bdda843d356` |
+
+### Small metadata fingerprints in filtered Compact JSON
+
+An instrumented `79c145c` replay made 49 metadata file fingerprint reads
+per scan across preparation and ordered batch delivery. At one and four
+workers, these took about 1.03 and 1.04 ms at the median. The metadata
+checks accounted for about 74% of the recorded delivery validation time.
+
+On Unix, the Advanced JSON plan now reads regular metadata files of 1–4,096
+bytes into a bounded stack buffer. A single no-follow path lookup rejects
+symlinks, and an open-descriptor check confirms the file type and size.
+Each check still reads the current file and computes its full CityHash.
+Larger files use the bounded mmap path. Revalidation runs at the same
+preparation and delivery boundaries. The callback regression edits
+`count.txt` without changing its length, observes the first healthy
+batch, and requires failure before the next batch. Restoring the source
+allows an exact retry.
+
+On 2026-12-02, the Apple M2 Max replayed the same
+[overflow part and spread predicate](#refreshed-comparison-with-clickhouse-2611-and-2612).
+All 13 fixture files retained their hashes after attach and across the
+campaign. The official full ClickHouse 26.12.1.932 binary comes from build
+commit `617bfef0160a16f36d197f9e7b7d225aa7d6f802`, with its own hash below.
+Logging probes before and after confirmed `checksum_on_read=1`, four
+selected marks, 12 compressed blocks, and positive reader row counts of
+`[8192]` and `[2048, 2048, 2048, 2048]`. Both `CHECK TABLE` runs passed.
+
+Crystal 1.22.3 used `--release --no-debug -Dpreview_mt -Dexecution_context
+-Dcompact_json_scan_copy_workspace` with Boehm enabled. Its timer includes
+filter preparation, decoding, validation before delivery, and buffered
+RowBinary. The ClickHouse server timer includes SQL filtering, ordering,
+and buffered RowBinary. The Crystal processes are admitted outside the
+timer and reused for one block at a time. The timer comparison covers
+the filtered output on the same part. The two pipelines have different
+preparation and validation work.
+
+Each of seeds `1701` and `3817` ran 12 blocks per worker count with two
+warmup and six timed triples per block. Each block used all six arm
+orders. All 864 timed observations and 288 warmups matched the ordered
+482,839-byte RowBinary oracle. The timed Crystal scans used lazy Copy
+and also matched the selected source offsets. Separate controls at one
+and four workers rejected a bad frame checksum in lazy mode and a
+Copy/Data mismatch with valid frame checksums in strict mode.
+The focused Crystal spec suite passed 50 examples with execution
+contexts and the Copy workspace enabled.
+
+| Filtered scan and RowBinary | Workers | p50 / p95 (ms) | Median Boehm read bytes |
+| --- | ---: | ---: | ---: |
+| Crystal `79c145c` | 1 | 6.678 / 7.762 | 6,592,488 |
+| Crystal small metadata reads | 1 | 6.532 / 7.328 | 6,592,656 |
+| ClickHouse 26.12.1.932 | 1 | 6.130 / 7.140 | |
+| Crystal `79c145c` | 4 | 5.038 / 5.791 | 6,600,232 |
+| Crystal small metadata reads | 4 | 4.858 / 5.532 | 6,599,113 |
+| ClickHouse 26.12.1.932 | 4 | 5.820 / 6.234 | |
+
+The table pools 144 timed observations per cell with nearest-rank
+quantiles. Against `79c145c`, p50 fell 2.2% and 3.6% at one and four
+workers. Pooled p95 fell 5.6% and 4.5%, with a 1.1% increase in the
+four-worker p95 in seed `3817`. Median read allocations changed by
+less than 0.02%. The candidate took 6.6%/2.6% longer than one-worker
+ClickHouse and 16.5%/11.3% less time than four-worker ClickHouse.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse full executable | `c2ea48747fe5161e17e946a70466bf168e5e5b91975f060d58bf2c3543c63314` |
+| Crystal baseline executable | `065e6bf189c2dd28728f89da9458426ed290ae85340b2989bfac24f00da6575e` |
+| Crystal candidate executable | `780da2d16f21c97c00e6fe3184a113d958b72c837710f3683efce16c265be52b` |
+| Timing samples, seeds `1701`, `3817` | `6e3e105b0c8760cbe4debacbf4f383afb762a0aa12c59e79b7ebc7d39278d2f4`, `80b3d0e68564dafdfa2e43ba9f0efcbed9987e35379cd2e7fc4ccbb0eca5dd98` |
+| Baseline stage profile | `3a0fe9b65672e55dcfc76d3ea498e26786c370067a73290383e5df7a9f55b132` |
