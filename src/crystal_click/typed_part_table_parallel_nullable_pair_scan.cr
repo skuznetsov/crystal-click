@@ -619,13 +619,36 @@ module CrystalClick
 
       width = admitted_width ||
               raise(BoundsError.new("Compact nullable-pair snapshot and grouped scan exceed their workspace limit"))
+
       worker_local_budget_images = false
       if effective_workers > 1 && snapshot_owners.any?(&.worker_local_budget_safe?)
         extra_image_bytes = nullable_pair_snapshot_worker_local_image_workspace_bytes(effective_workers)
         if extra_image_bytes <= workspace_limit - admitted_total_bytes
           worker_local_budget_images = true
+          admitted_total_bytes = parallel_nullable_pair_plan_add(admitted_total_bytes, extra_image_bytes)
         end
       end
+
+      # The cache is optional and may consume only workspace left after the
+      # unchanged normal scan plan has been admitted. Its full slot/entry and
+      # maximum decoded-payload bound are reserved before any cache is created.
+      cache_reservation_bytes = 0_u64
+      snapshot_owners.each do |owner|
+        part_cache_bytes = owner.nullable_lane_cache_reservation_bytes
+        if part_cache_bytes == UInt64::MAX || part_cache_bytes > UInt64::MAX - cache_reservation_bytes
+          cache_reservation_bytes = UInt64::MAX
+          break
+        end
+        cache_reservation_bytes += part_cache_bytes
+      end
+      if cache_reservation_bytes != UInt64::MAX &&
+         cache_reservation_bytes <= workspace_limit - admitted_total_bytes
+        snapshot_owners.each(&.enable_nullable_lane_cache!)
+        persistent_bytes = parallel_nullable_pair_plan_add(persistent_bytes, cache_reservation_bytes)
+      else
+        snapshot_owners.each(&.disable_nullable_lane_cache!)
+      end
+
       group_count = parallel_nullable_pair_group_count(part_bounds, width)
       schedule, worker_groups = parallel_nullable_pair_group_plan(
         effective_workers,

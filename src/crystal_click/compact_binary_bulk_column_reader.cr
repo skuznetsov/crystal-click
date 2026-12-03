@@ -698,6 +698,12 @@ module CrystalClick
       workspace_observer.call(physical_workspace)
       slot_indexes = @nullable_uint64_array_mark_slot_indexes ||
                      raise(CorruptPartError.new("Compact nullable UInt64 reader lost its admitted mark slots"))
+      lane_cache = scan_image.try(&.nullable_lane_cache)
+      cache_fingerprint = nil.as(CompressedFrameFingerprint?)
+      cache_fingerprint_output = nil.as(Pointer(CompressedFrameFingerprint?)?)
+      if lane_cache
+        cache_fingerprint_output = pointerof(cache_fingerprint)
+      end
       source = @context.read_authenticated_nullable_uint64_lanes(
         @column_name,
         mark_index,
@@ -706,6 +712,7 @@ module CrystalClick
         retained_mapping: retained_mapping,
         scan_image: scan_image,
         decode_workspace: decode_workspace,
+        fingerprint_output: cache_fingerprint_output,
       ) || @context.read_authenticated_single_mark_event_window(
         @column_name,
         mark_index,
@@ -726,13 +733,21 @@ module CrystalClick
       unless authenticated[:row_count] == @mark_row_counts[mark_index]
         raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
       end
-      CompactArrayNullableUInt64Mark.materialize_authenticated_typed(
+      nullable_mark = CompactArrayNullableUInt64Mark.materialize_authenticated_typed(
         @type,
         authenticated,
         codec_budget,
         legacy_owner_charge,
         typed_output_preflight,
       )
+      if lane_cache
+        if cached_lanes = source.as?(CompactArrayNullableUInt64Lanes)
+          if fingerprint = cache_fingerprint
+            lane_cache.store(mark_index, cached_lanes, fingerprint)
+          end
+        end
+      end
+      nullable_mark
     end
 
     # Read one exact Array(Tuple(a UInt64, b String)) mark into owned flat

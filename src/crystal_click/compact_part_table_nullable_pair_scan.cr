@@ -110,7 +110,10 @@ module CrystalClick
                 raise(UnsupportedFormatError.new("Compact part is outside the exact nullable-pair snapshot profile"))
       charges = @nullable_pair_scan_admission_charges ||
                 raise(CorruptPartError.new("Compact nullable-pair snapshot lacks its admission charges"))
-      CompactNullablePairSnapshotImage.capture(context, charges)
+      indexes = nullable_pair_reader_indexes ||
+                raise(CorruptPartError.new("Compact nullable-pair snapshot lost its reader binding"))
+      nullable_column_name_bytes = @readers[indexes[1]][0].bytesize.to_i32
+      CompactNullablePairSnapshotImage.capture(context, charges, nullable_column_name_bytes)
     end
 
     # :nodoc:

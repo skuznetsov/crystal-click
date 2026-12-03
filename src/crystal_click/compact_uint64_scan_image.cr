@@ -17,6 +17,7 @@ module CrystalClick
     @source_info : File::Info
     @source_stamp : CompactScanSourceStamp?
     @owned_snapshot : Bool
+    @nullable_lane_cache : CompactArrayNullableUInt64LaneCache?
     @closed : Bool
 
     def initialize(
@@ -33,6 +34,7 @@ module CrystalClick
       @frame_index = context.frame_index
       @closed = false
       @owned_snapshot = false
+      @nullable_lane_cache = nil
       @retained_mapping = retained_mapping
       stamp = CompactScanSourceStamp.read(@data_path) if guard_source_changes
       @source_stamp = stamp
@@ -70,7 +72,11 @@ module CrystalClick
       end
     end
 
-    private def initialize(snapshot : CompactAuthenticatedDataSnapshot, @transport_budget : CompressedStreamBudget)
+    private def initialize(
+      snapshot : CompactAuthenticatedDataSnapshot,
+      @transport_budget : CompressedStreamBudget,
+      @nullable_lane_cache : CompactArrayNullableUInt64LaneCache?,
+    )
       @context = snapshot.context
       @data_path = @context.data_path
       @data_size = @context.data_size
@@ -84,8 +90,15 @@ module CrystalClick
     protected def self.from_authenticated_snapshot(
       snapshot : CompactAuthenticatedDataSnapshot,
       budget : CompressedStreamBudget,
+      nullable_lane_cache : CompactArrayNullableUInt64LaneCache? = nil,
     ) : self
-      new(snapshot, budget)
+      new(snapshot, budget, nullable_lane_cache)
+    end
+
+    # The private snapshot's exact nullable-pair cache remains owned by the
+    # lexical session and is shared by its disjoint mark workers.
+    protected def nullable_lane_cache : CompactArrayNullableUInt64LaneCache?
+      @nullable_lane_cache
     end
 
     # Only a verified owned image may use a fresh budget in place of the
@@ -139,6 +152,7 @@ module CrystalClick
         @mapping.try(&.close)
       ensure
         @data = Bytes.empty if @owned_snapshot
+        @nullable_lane_cache = nil
       end
       nil
     end

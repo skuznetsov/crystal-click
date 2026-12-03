@@ -462,6 +462,7 @@ module CrystalClick
       finish : Int64,
       budget : CompressedStreamBudget,
       workspace : CompressedBlock::DecodeWorkspace? = nil,
+      fingerprint_output : Pointer(CompressedFrameFingerprint?)? = nil,
     ) : Bytes
       ensure_indexed_scan_image!(data, index, budget)
 
@@ -476,7 +477,67 @@ module CrystalClick
         raise CorruptPartError.new("logical range result exceeds its admitted stream or in-memory domain")
       end
 
-      read_single_range_payload_from_index(data, index, start, finish, budget, workspace)
+      read_single_range_payload_from_index(data, index, start, finish, budget, workspace, fingerprint_output)
+    end
+
+    # Snapshot cache hit path for one complete supported frame. It repeats the
+    # stock range/decoded/result reservations and current checksum validation,
+    # then also requires the checksum fingerprint captured on the first full
+    # decode. A false result means a validly resealed frame has drifted.
+    def self.verify_single_range_cached(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      expected : CompressedFrameFingerprint,
+    ) : Bool
+      ensure_indexed_scan_image!(data, index, budget)
+      budget.reserve_records(1_i64)
+      if start < 0 || finish < start
+        raise ArgumentError.new("logical range must be nonnegative and ordered")
+      end
+      size = finish - start
+      if finish > index.logical_size || size > Int32::MAX
+        raise CorruptPartError.new("logical range result exceeds its admitted stream or in-memory domain")
+      end
+
+      bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
+      reserve_indexed_decode_work!(data, index, bounds, size, budget)
+      return false unless bounds[1] - bounds[0] == 1
+
+      frame = index.frames[bounds[0]]
+      return false unless cacheable_complete_frame?(frame, start, finish) && fingerprint_matches_frame?(expected, frame)
+
+      verify_frame_checksum!(data, frame) == expected.checksum
+    end
+
+    # A lookup predicate with no budget effects. The cache is intentionally
+    # limited to one complete LZ4/ZSTD frame per coalesced mark interval.
+    def self.cacheable_single_frame_range?(
+      index : CompressedFrameIndex,
+      start : Int64,
+      finish : Int64,
+    ) : Bool
+      return false if start < 0 || finish <= start || finish > index.logical_size
+      bounds = index.touched_frame_bounds(start, finish)
+      return false unless bounds[1] - bounds[0] == 1
+      cacheable_complete_frame?(index.frames[bounds[0]], start, finish)
+    end
+
+    private def self.cacheable_complete_frame?(frame : CompressedFrameDescriptor, start : Int64, finish : Int64) : Bool
+      frame.logical_start == start && frame.logical_end == finish && supports_frame_destination?(frame)
+    end
+
+    private def self.fingerprint_matches_frame?(
+      fingerprint : CompressedFrameFingerprint,
+      frame : CompressedFrameDescriptor,
+    ) : Bool
+      fingerprint.compressed_offset == frame.compressed_offset &&
+        fingerprint.end_offset == frame.end_offset &&
+        fingerprint.logical_start == frame.logical_start &&
+        fingerprint.logical_end == frame.logical_end &&
+        fingerprint.method == frame.method
     end
 
     private def self.read_ranges_from_bytes(
@@ -593,6 +654,7 @@ module CrystalClick
       finish : Int64,
       budget : CompressedStreamBudget,
       workspace : CompressedBlock::DecodeWorkspace?,
+      fingerprint_output : Pointer(CompressedFrameFingerprint?)? = nil,
     ) : Bytes
       result_size = finish - start
       bounds = start == finish ? {0_i32, 0_i32} : index.touched_frame_bounds(start, finish)
@@ -607,6 +669,7 @@ module CrystalClick
         output,
         workspace,
         budget,
+        fingerprint_output,
       )
       output
     end
@@ -825,6 +888,7 @@ module CrystalClick
       destination : Bytes,
       workspace : CompressedBlock::DecodeWorkspace?,
       budget : CompressedStreamBudget,
+      fingerprint_output : Pointer(CompressedFrameFingerprint?)? = nil,
     ) : Nil
       # Both variants are charged in the shared preflight above; the detached
       # variant allocates its result only after that reservation returns.
@@ -834,7 +898,10 @@ module CrystalClick
         frame = index.frames[frame_index]
         # A failed call's caller-owned destination must be discarded. Each
         # individual frame is authenticated before its output slice is used.
-        verify_frame_checksum!(data, frame)
+        checksum = verify_frame_checksum!(data, frame)
+        if fingerprint = fingerprint_output
+          fingerprint.value = CompressedFrameFingerprint.from_authenticated_frame(frame, checksum)
+        end
         whole_frame = frame.logical_start >= start && frame.logical_end <= finish
         if whole_frame && supports_frame_destination?(frame)
           destination_offset = (frame.logical_start - start).to_i

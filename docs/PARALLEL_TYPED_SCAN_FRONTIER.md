@@ -6312,6 +6312,105 @@ also leave other workload mixes open.
 | Exact reentry Crystal source | `25f9243894856e89bb5a4d09e57b1ceb5eb8374e003c60dcbfa8b1f41bb99b49` |
 | Crystal scan driver | `f3133da37e3b10f757ce377a4a6079eaf7332b9c30ff8808ce47d58e6e7160bb` |
 
+#### Reusing authenticated nullable lanes
+
+The exact MRK4 nullable-pair snapshot now retains the detached read-only
+array lanes when the coalesced mark interval spans one complete LZ4 or
+ZSTD frame. An entry is published after normalization and typed
+materialization have accepted the mark. Partial, shared, and multi-frame
+intervals use the existing reader. Each entry retains its own lane owner.
+A row copied from a callback keeps only its own mark alive.
+
+On a hit the reader checks the indexed range, charges the normal record,
+decoded-byte, and result-byte budgets, and verifies the current frame
+checksum against both the stored header and the original authenticated
+fingerprint. A resealed changed frame fails on subsequent attempts too.
+The normalizer and typed materializer still apply their budgets, and
+each scan creates its own mutable legacy representation on demand.
+The cache can use only the part of the 64 MiB logical workspace left after
+the usual scan and any worker-local budgets are admitted. The reservation
+covers all potential entries and bounds their payload by the logical
+size of the part stream. If the full reservation exceeds the remaining
+workspace, the scan falls back at the originally admitted group width.
+The cache belongs to the snapshot scope.
+
+Independent transport counters held at 3,072 records, 1,457,231 decoded
+and result bytes, and 512 checksums per 256-mark scan. Cold decode count
+was 512. Subsequent scans used 256 decodes with either worker count. A
+32-mark part with the same rows and different compression boundaries
+kept 64 checksums and went from 64 to 32 decodes. An additional native
+256-mark part uses an explicit ZSTD codec on the array column and the
+LZ4 table default. All 256 LZ4 and 256 ZSTD frames are checked on every
+pass, the warm pass decodes 256 frames, and both worker counts produce
+the same RowBinary as the LZ4 fixture. The 32-part workspace control
+would retain 26,256,832 compressed bytes and reserve up to
+46,631,392 decoded bytes before entry and worker overhead. Repeated scans
+fell back to 16,384 decodes with the same checksums and charges.
+
+Changing the final captured frame's LZ4 literal and recomputing its
+checksum produces a valid different value under the stock reader. Once
+the frame was cached, the damaged and resealed cases each stopped after
+the same 8,160 healthy rows with one and four workers. A second attempt
+at the resealed frame failed too. Restoring the original bytes recovered
+all 8,192 rows. An escaped row kept its original payload after the
+snapshot closed and the collector ran.
+
+The paired Release campaign compares `57a3e96` with the lane-cache build
+on the pinned 26.12.1.1519 server. Both fixtures have 8,192 ordered rows.
+Each of two seeds uses six blocks with each worker count first. There
+are 600 scored scans per warm cell after eight warmups per block. All
+samples match every RowBinary byte. `CHECK TABLE` and all eleven file
+hashes pass before and after each campaign. Crystal uses the default
+Boehm heap. The ClickHouse SQL timer covers execution through buffered
+RowBinary. With its decoded cache enabled, all selected frames hit the
+cache after warmup and ClickHouse skips rehashing them on a hit. Crystal
+retains all touched-frame checksum checks in both cases.
+
+| Marks | Workers | Crystal before p50 / p95 (ms) | Crystal warm cache (ms) | ClickHouse SQL (ms) | ClickHouse SQL, warm decoded cache (ms) | Crystal allocation before / after (bytes per scan) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 2.765 / 3.007 | 1.453 / 1.772 | 2.432 / 2.810 | 1.913 / 2.211 | 1,663,808 / 252,464 |
+| 256 | 4 | 1.803 / 2.046 | 1.335 / 1.620 | 1.174 / 1.580 | 1.092 / 1.460 | 1,678,656 / 268,688 |
+| 32 | 1 | 2.572 / 2.753 | 1.269 / 1.368 | 1.925 / 2.176 | 1.407 / 1.626 | 1,472,208 / 79,376 |
+| 32 | 4 | 1.676 / 1.840 | 1.178 / 1.430 | 1.024 / 1.229 | 0.898 / 1.107 | 1,507,304 / 114,504 |
+
+Crystal warm-cache p50 wins all 24 paired blocks in every cell. On 256
+marks the timed collection count goes from 965 to 120 at one worker and
+from 1,296 to 144 at four. On 32 marks it goes from 1,200 to 24 and from
+1,019 to 48. Compared with cached ClickHouse SQL, Crystal p50 is 24.0%
+lower at one worker and 22.3% higher at four on the 256-mark part. It is
+9.8% lower and 31.2% higher on the 32-mark part, respectively.
+
+Capture plus the first scan in a new process takes 4.330/4.549 ms before
+and 4.392/4.704 ms after at one worker. Four workers take 3.320/3.730 ms
+before and 3.276/3.736 ms after. Each cell has 48 observations with zero
+prior snapshot scans. Median allocation in the first scan grows by 46–48
+kB. Warm live-path allocation stays within 368 bytes per scan of the
+baseline. Live p50 is 3.969 to 3.876 ms at one worker and 2.360 to 2.369
+ms at four. The second live seed raises p95 across the arms, so the live
+tail is inconclusive.
+
+The separate callback-timing binary, with 160 checked scans per worker
+count on the 256-mark part, measures a 1.083 ms callback median within a
+1.514 ms scan at one worker and 1.237 ms within 1.327 ms at four. The
+median within-scan callback share is 72.3% and 93.5%, respectively. This
+includes reading each typed value and writing RowBinary in the ordering
+fiber. Elapsed time outside that callback at four workers is 0.090 ms p50
+and 0.229 ms p95. Worker progress overlaps the callback. A nested
+`readRows` replay with the same materialization and checksum work is
+still open.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| 256-mark warm samples | `c1a79d4130cf63cecb396ed0984cf3a2994b5b6fc90dd866dddc803d5465d4d2` |
+| 32-mark warm samples | `ade39d1cebd46e26fd92ff79b5a17253c3a1e09a40c578cca79fbbf2b4bcdb67` |
+| 256-mark first-scan samples | `71650a801aa90a399f64d5c17e491432b24a156ceba16eb90d72077c16a34dd8` |
+| Callback timing at one and four workers | `fc3393d4d5f20310cd9e15ab6b5fff4c9533208b0ca2d28591f1b122aaaf9921` / `b390a92f78098758af719fe39015a2032fdf42346bde28a8a7d52b31ad9bb9a0` |
+| Dense transport | `19a1b4490e80b41cff45b199dbc8c7de123345b05765adf8a8e75f1ecb0a773a` |
+| 32-mark transport | `9e5f717df447e3b9f3399f6c78e53866a285545b6c5c4f44b74dabae41c97011` |
+| Mixed LZ4 and ZSTD `data.bin` | `fd72a254275f3f27b2577ad29cbf469ff94b70299364cda7aa4dbd80b64c4b3b` |
+| 32-part workspace fallback | `254b65739e87d62e05d7365488f9485c201b13c4c2b8bfd3d8dc67534a3900ae` |
+| Resealed frame and retry | `bc14901efbbf9b06c44911dd8f056daf686c81c4bb16848652bc80e4225720fd` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

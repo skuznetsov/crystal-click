@@ -9,7 +9,38 @@ module CrystalClick
     private def initialize(
       @snapshot : CompactAuthenticatedDataSnapshot,
       @worker_local_budget_safe : Bool,
+      @cache_mark_count : Int32,
+      @cache_payload_bound : Int64,
+      @cache_column_name_bytes : Int32,
     )
+      @nullable_lane_cache = nil.as(CompactArrayNullableUInt64LaneCache?)
+    end
+
+    @nullable_lane_cache : CompactArrayNullableUInt64LaneCache?
+
+    protected def nullable_lane_cache_reservation_bytes : UInt64
+      CompactArrayNullableUInt64LaneCache.prospective_bytes(
+        @cache_mark_count,
+        @cache_payload_bound,
+        @cache_column_name_bytes,
+      )
+    end
+
+    protected def enable_nullable_lane_cache! : Nil
+      @nullable_lane_cache ||= CompactArrayNullableUInt64LaneCache.new(
+        @cache_mark_count,
+        @cache_payload_bound.to_u64,
+      )
+      nil
+    end
+
+    protected def disable_nullable_lane_cache! : Nil
+      @nullable_lane_cache = nil
+      nil
+    end
+
+    protected def nullable_lane_cache_enabled? : Bool
+      !@nullable_lane_cache.nil?
     end
 
     protected def self.storage_bytes(data_size : Int64) : UInt64
@@ -21,15 +52,22 @@ module CrystalClick
     protected def self.capture(
       context : CompactPartPhysicalContext,
       admission_charges : CompressedStreamBudget::ChargeSnapshot,
+      nullable_column_name_bytes : Int32,
     ) : self
       snapshot = CompactAuthenticatedDataSnapshot.capture(context, admission_charges)
-      new(snapshot, worker_local_budget_safe?(context, context.transport_budget.limits, snapshot.prepared_charges))
+      new(
+        snapshot,
+        worker_local_budget_safe?(context, context.transport_budget.limits, snapshot.prepared_charges),
+        context.granule_count.to_i32,
+        context.frame_index.logical_size,
+        nullable_column_name_bytes,
+      )
     end
 
     protected def new_scan_image(parallel : Bool) : CompactUInt64ScanImage
       budget = @snapshot.new_scan_budget
       budget.enable_synchronization! if parallel
-      CompactUInt64ScanImage.from_authenticated_snapshot(@snapshot, budget)
+      CompactUInt64ScanImage.from_authenticated_snapshot(@snapshot, budget, @nullable_lane_cache)
     end
 
     # Prove that a fresh private budget on any subset of this exact snapshot's

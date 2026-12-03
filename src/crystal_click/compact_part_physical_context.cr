@@ -863,6 +863,7 @@ module CrystalClick
       retained_mapping : CompactRetainedDataMapping? = nil,
       scan_image : CompactUInt64ScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      fingerprint_output : Pointer(CompressedFrameFingerprint?)? = nil,
     ) : CompactArrayNullableUInt64Lanes?
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("authenticated Compact event window requires MRK4 marks")
@@ -904,6 +905,43 @@ module CrystalClick
       budget.reserve_records(descriptor_charge)
       budget.reserve_records(2_i64)
 
+      lane_cache = scan_image.try(&.nullable_lane_cache)
+      if cache = lane_cache
+        if entry = cache.lookup(mark_index)
+          unless entry.start == ranges[0] && entry.finish == ranges[5] &&
+                 entry.lanes.column == column_name && entry.lanes.mark_index == mark_index
+            raise CorruptPartError.new("Compact nullable lane cache identity differs from the validated mark grid")
+          end
+          unless CompressedMarkReader.verify_single_range_cached(
+                   scan_image.not_nil!.data,
+                   scan_image.not_nil!.frame_index,
+                   ranges[0],
+                   ranges[5],
+                   budget,
+                   entry.fingerprint,
+                 )
+            raise CorruptPartError.new("compressed frame checksum mismatch")
+          end
+
+          @mark_index.row_offset_at(mark_index)
+          unless entry.lanes.row_count == @mark_index.row_count_at(mark_index)
+            raise CorruptPartError.new("Compact cached nullable lanes differ from the validated mark grid")
+          end
+          return entry.lanes
+        end
+      end
+
+      cache_fingerprint_output = if lane_cache && scan_image && fingerprint_output &&
+                                    CompressedMarkReader.cacheable_single_frame_range?(
+                                      scan_image.frame_index,
+                                      ranges[0],
+                                      ranges[5],
+                                    )
+                                   fingerprint_output
+                                 else
+                                   nil
+                                 end
+
       payload = if mapping = retained_mapping
                   CompressedMarkReader.read_retained_range(
                     @data_input.data_path,
@@ -922,6 +960,7 @@ module CrystalClick
                     ranges[5],
                     budget,
                     decode_workspace,
+                    cache_fingerprint_output,
                   )
                 else
                   range = [{ranges[0], ranges[5]}]

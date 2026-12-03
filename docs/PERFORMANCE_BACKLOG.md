@@ -92,8 +92,8 @@ The [live profile and LZ4 controls](PARALLEL_TYPED_SCAN_FRONTIER.md#live-phases-
 put LZ4, source checks, and geometry at about 0.98, 0.83, and 0.54 ms.
 An exact eight-byte Crystal pair specialization regressed on the same 512
 frames. The instrumented snapshot pilot measured about 7 µs in four-worker
-delivery outside the callback. First-use timing and a matching nested
-`readRows` run still need controlled campaigns.
+delivery outside the callback. Single-geometry-pass proposals must preserve
+same-stamp header checks at both live lane boundaries.
 
 The [collector control](PARALLEL_TYPED_SCAN_FRONTIER.md#short-token-reentry-and-collector-control)
 uses the same four-worker snapshot binary with a 128 MiB initial Boehm
@@ -101,13 +101,20 @@ heap. It changes p50/p95 from 1.873/2.113 to 1.518/1.596 ms and records zero
 timed collections across 500 scans. Per-scan allocation stays at about
 1.68 MB. Keep the stock heap for production performance comparisons.
 
-The direct nullable reader allocates one detached payload per mark. A
-borrowed row can keep that mark alive after the callback, so grouping
-several marks under one owner increases what a single row can retain.
-Test a bounded lazy cache of immutable decoded payloads inside the existing
-snapshot session. Check touched frame checksums and charge each scan's
-existing budgets before using a cached range. Test cold fill, warm scans,
-callback abort and retry, and the healthy prefix at a corrupt later mark.
+The [bounded nullable lane cache](PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-authenticated-nullable-lanes)
+keeps one detached immutable payload per eligible mark inside the existing
+snapshot session. It removes half the warm decodes for the 256- and 32-mark
+fixtures and preserves touched-frame checksum checks, scan-local budget
+charges, and the healthy prefix before a malformed or resealed frame. Cold
+capture and scan show no repeatable speedup.
+
+The 256-mark warm four-worker callback occupies 93.5% of the scan in a
+separate profile, including typed iteration and RowBinary encoding. Isolate
+native nested `readRows` and equivalent result consumption before treating
+the remaining SQL gap as a storage gap. In the live reader, source checks
+and geometry are still measurable targets. Keep both live validation
+boundaries and use the same-stamp corruption controls when comparing any
+lower-cost validator.
 
 ## Deferred Wide Delta+ZSTD campaign
 
