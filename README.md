@@ -240,6 +240,10 @@ For a Compact MRK4 `UInt64` key and `Array(Tuple(a UInt64, b String))` pair,
 reuse a checked compressed image with `with_compact_event_snapshot`. See the
 [event view API](docs/COMPACT_TYPED_READER_FRONTIER.md#callback-scoped-event-views).
 
+For one ordinary Compact MRK4 column, `read_columnar_mark` exposes retained
+array ranges, tuple fields, NULL flags, and read-only leaf slices. See the
+[recursive columnar mark profile](docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-columnar-marks).
+
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
 `scan_typed_parallel` on it again. It reuses the admitted metadata and mark

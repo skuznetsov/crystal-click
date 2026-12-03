@@ -1,0 +1,325 @@
+# Matched Compact MRK4 read/serialization comparison. Build with
+# `crystal build --release`; pass a live part and its independently produced
+# ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
+# preparation are outside each paired timer.
+#
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES]
+#
+# Both routes use the same explicit `columnar: true` open admission so this
+# held-out type is accepted and its descriptor is prepared before timing.
+# Every pair gets fresh legacy and columnar readers to reset cumulative
+# transport budgets. Both routes read every positive mark with one-mark calls,
+# retain all mark results until serialization, and write to equal-capacity
+# buffered sinks. The wider logical codec limits are identical on both routes
+# so a large-mark-count control and an equal-row four-mark case are admissible.
+require "../src/crystal_click"
+
+module CompactColumnarMarkProbe
+  extend self
+
+  TYPE_DECLARATION = "Array(Tuple(x UInt32, y Nullable(Int32)))"
+  DEFAULT_SAMPLES  =       200
+  WARMUP_PAIRS     =         6
+  MAX_NODES        = 1_000_000
+  MAX_ELEMENTS     = 1_000_000
+  MAX_BYTES        = 64 * 1024 * 1024
+  RELEASE_BUILD    = {{ flag?(:release) }}
+
+  struct Sample
+    getter read_ms : Float64
+    getter write_ms : Float64
+    getter total_ms : Float64
+    getter read_gc_bytes : UInt64
+    getter total_gc_bytes : UInt64
+    getter output_bytes : Int32
+
+    def initialize(@read_ms : Float64, @write_ms : Float64, @total_ms : Float64,
+                   @read_gc_bytes : UInt64, @total_gc_bytes : UInt64, @output_bytes : Int32)
+    end
+  end
+
+  private def write_varuint(io : IO, value : UInt64) : Nil
+    remaining = value
+    while remaining >= 0x80_u64
+      io.write_byte(((remaining & 0x7f_u64) | 0x80_u64).to_u8)
+      remaining >>= 7
+    end
+    io.write_byte(remaining.to_u8)
+  end
+
+  # Re-serialize legacy BinaryValues into the same ClickHouse RowBinary shape
+  # emitted directly by CompactColumnarMark#write_row_binary.
+  private def write_legacy_element(io : IO, tuple : CrystalClick::BinaryValue) : Nil
+    x = tuple.child_at(0)
+    y = tuple.child_at(1)
+    packed = uninitialized UInt8[9]
+    packed_bytes = 0
+    4.times do |index|
+      packed[packed_bytes] = x.byte_at(index)
+      packed_bytes += 1
+    end
+    if y.is_null?
+      packed[packed_bytes] = 1_u8
+      packed_bytes += 1
+    else
+      packed[packed_bytes] = 0_u8
+      packed_bytes += 1
+      value = y.child_at(0)
+      4.times do |index|
+        packed[packed_bytes] = value.byte_at(index)
+        packed_bytes += 1
+      end
+    end
+    io.write(Bytes.new(packed.to_unsafe, packed_bytes, read_only: true))
+  end
+
+  private def write_legacy_mark(io : IO, values : Array(CrystalClick::BinaryValue)) : Nil
+    values.each do |row|
+      write_varuint(io, row.element_count.to_u64)
+      row.element_count.times do |element|
+        write_legacy_element(io, row.element_at(element))
+      end
+    end
+  end
+
+  private def open_reader(
+    part_path : String,
+    column_name : String,
+    type : CrystalClick::BinaryDataType,
+    limits : CrystalClick::BinaryCodecLimits,
+  ) : CrystalClick::CompactBinaryBulkColumnReader
+    CrystalClick::CompactBinaryBulkColumnReader.open(part_path, column_name, type, limits, columnar: true)
+  end
+
+  private def read_legacy(reader : CrystalClick::CompactBinaryBulkColumnReader) : Array(Array(CrystalClick::BinaryValue))
+    Array(Array(CrystalClick::BinaryValue)).new(reader.mark_count) do |mark|
+      # Keep the baseline call shape under comparison: exactly one mark per call.
+      reader.read_marks(mark, 1).first
+    end
+  end
+
+  private def read_columnar(reader : CrystalClick::CompactBinaryBulkColumnReader)
+    Array.new(reader.mark_count) do |mark|
+      reader.read_columnar_mark(mark)
+    end
+  end
+
+  private def legacy_row_count(marks : Array(Array(CrystalClick::BinaryValue))) : Int64
+    marks.sum(&.size.to_i64)
+  end
+
+  private def columnar_row_count(marks) : Int64
+    marks.sum(&.row_count.to_i64)
+  end
+
+  private def serialize_legacy(marks : Array(Array(CrystalClick::BinaryValue)), output : IO) : Nil
+    marks.each { |values| write_legacy_mark(output, values) }
+    nil
+  end
+
+  private def serialize_columnar(marks, output : IO) : Nil
+    marks.each { |mark| mark.write_row_binary(output) }
+    nil
+  end
+
+  private def timed_legacy(
+    reader : CrystalClick::CompactBinaryBulkColumnReader,
+    oracle : Bytes,
+  ) : Sample
+    GC.collect
+    allocation_start = GC.stats.total_bytes
+    scan_started = Time.instant
+    marks = read_legacy(reader)
+    read_ms = (Time.instant - scan_started).total_milliseconds
+    read_gc_bytes = GC.stats.total_bytes - allocation_start
+    unless legacy_row_count(marks) == reader.row_count.to_i64
+      raise CrystalClick::CorruptPartError.new("legacy scan row count differs from the selected part")
+    end
+
+    output = IO::Memory.new(oracle.size)
+    write_started = Time.instant
+    serialize_legacy(marks, output)
+    write_ms = (Time.instant - write_started).total_milliseconds
+    total_gc_bytes = GC.stats.total_bytes - allocation_start
+    result = output.to_slice
+    unless result.size == oracle.size && result == oracle
+      raise CrystalClick::CorruptPartError.new("legacy Compact RowBinary output differs from the independent oracle")
+    end
+    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, total_gc_bytes, result.size)
+  end
+
+  private def timed_columnar(
+    reader : CrystalClick::CompactBinaryBulkColumnReader,
+    oracle : Bytes,
+  ) : Sample
+    GC.collect
+    allocation_start = GC.stats.total_bytes
+    scan_started = Time.instant
+    marks = read_columnar(reader)
+    read_ms = (Time.instant - scan_started).total_milliseconds
+    read_gc_bytes = GC.stats.total_bytes - allocation_start
+    unless columnar_row_count(marks) == reader.row_count.to_i64
+      raise CrystalClick::CorruptPartError.new("columnar scan row count differs from the selected part")
+    end
+
+    output = IO::Memory.new(oracle.size)
+    write_started = Time.instant
+    serialize_columnar(marks, output)
+    write_ms = (Time.instant - write_started).total_milliseconds
+    total_gc_bytes = GC.stats.total_bytes - allocation_start
+    result = output.to_slice
+    unless result.size == oracle.size && result == oracle
+      raise CrystalClick::CorruptPartError.new("columnar Compact RowBinary output differs from the independent oracle")
+    end
+    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, total_gc_bytes, result.size)
+  end
+
+  private def percentile(values : Array(Float64), percent : Float64) : Float64
+    ordered = values.sort
+    percent_hundredths = (percent * 100.0).to_i32
+    rank = ((ordered.size * percent_hundredths + 99) // 100 - 1).clamp(0, ordered.size - 1)
+    ordered[rank]
+  end
+
+  private def median(values : Array(Float64)) : Float64
+    ordered = values.sort
+    middle = ordered.size // 2
+    if ordered.size.odd?
+      ordered[middle]
+    else
+      (ordered[middle - 1] + ordered[middle]) / 2.0
+    end
+  end
+
+  private def median(values : Array(UInt64)) : UInt64
+    ordered = values.sort
+    middle = ordered.size // 2
+    if ordered.size.odd?
+      ordered[middle]
+    else
+      ((ordered[middle - 1].to_u128 + ordered[middle].to_u128) // 2_u128).to_u64
+    end
+  end
+
+  private def print_summary(route : String, samples : Array(Sample)) : Nil
+    puts [
+      "summary",
+      route,
+      median(samples.map(&.read_ms)).to_s,
+      percentile(samples.map(&.read_ms), 0.95).to_s,
+      median(samples.map(&.write_ms)).to_s,
+      percentile(samples.map(&.write_ms), 0.95).to_s,
+      median(samples.map(&.total_ms)).to_s,
+      percentile(samples.map(&.total_ms), 0.95).to_s,
+      median(samples.map(&.read_gc_bytes)).to_s,
+      median(samples.map(&.total_gc_bytes)).to_s,
+    ].join(',')
+    nil
+  end
+
+  private def run(part_path : String, column_name : String, oracle_path : String, sample_count : Int32) : Nil
+    unless sample_count >= 20 && sample_count <= 10_000
+      raise ArgumentError.new("sample count must be between 20 and 10000")
+    end
+    oracle_text = File.read(oracle_path)
+    oracle = oracle_text.to_slice
+    raise ArgumentError.new("RowBinary oracle is empty") if oracle.empty?
+    type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse(TYPE_DECLARATION) ||
+           raise CrystalClick::UnsupportedFormatError.new("probe type is not admitted")
+    physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+    unless physical.mode == CrystalClick::CompactMarkFormat::Mrk4
+      raise CrystalClick::UnsupportedFormatError.new("probe accepts only Compact MRK4 parts")
+    end
+    unless physical.row_count > 0_u64 && physical.granule_count > 0
+      raise CrystalClick::CorruptPartError.new("probe part must contain positive rows and marks")
+    end
+
+    # Equal explicit limits let both readers handle the four-mark equal-row
+    # case, where one mark has more than the production default 4096 node cap.
+    limits = CrystalClick::BinaryCodecLimits.new(
+      max_depth: CrystalClick::BinaryCodecLimits::DEFAULT_MAX_DEPTH,
+      max_nodes: MAX_NODES,
+      max_elements: MAX_ELEMENTS,
+      max_bytes: MAX_BYTES,
+    )
+
+    puts "crystal_version=#{Crystal::VERSION}"
+    puts "release_build=#{RELEASE_BUILD}"
+    puts "gc=default Boehm via GC.stats.total_bytes"
+    puts "part_path=#{part_path}"
+    puts "column=#{column_name}"
+    puts "type=#{TYPE_DECLARATION}"
+    puts "mark_format=MRK4"
+    puts "rows=#{physical.row_count}"
+    puts "positive_marks=#{physical.granule_count}"
+    puts "oracle_bytes=#{oracle.size}"
+    puts "limits=max_depth:#{limits.max_depth},max_nodes:#{limits.max_nodes},max_elements:#{limits.max_elements},max_bytes:#{limits.max_bytes}"
+    puts "measured_pairs=#{sample_count} warmup_pairs=#{WARMUP_PAIRS}"
+    puts "reader_open_scope=two_fresh_readers_per_pair_outside_timers,columnar:true_for_both,descriptor_preparation_excluded"
+    puts "read_scope=all_one_mark_calls_and_materialized_mark_results"
+    puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
+    puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
+    puts "order=alternating_reader_open_and_scan_order"
+    puts "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes"
+
+    legacy_samples = [] of Sample
+    columnar_samples = [] of Sample
+    total_pairs = WARMUP_PAIRS + sample_count
+    total_pairs.times do |pair|
+      # Each route gets the same open boundary and a fresh transport budget.
+      if pair.even?
+        legacy_reader = open_reader(part_path, column_name, type, limits)
+        columnar_reader = open_reader(part_path, column_name, type, limits)
+      else
+        columnar_reader = open_reader(part_path, column_name, type, limits)
+        legacy_reader = open_reader(part_path, column_name, type, limits)
+      end
+      unless legacy_reader.mark_count == physical.granule_count && columnar_reader.mark_count == physical.granule_count &&
+             legacy_reader.row_count == physical.row_count && columnar_reader.row_count == physical.row_count &&
+             legacy_reader.ordinary_profile == columnar_reader.ordinary_profile
+        raise CrystalClick::CorruptPartError.new("paired readers disagree with the admitted part row/mark grid or stream profile")
+      end
+      if pair == 0
+        profile_name = legacy_reader.ordinary_profile.with_size_stream? ? "with_size_stream" : "single_stream"
+        puts "ordinary_profile=#{profile_name}"
+      end
+
+      if pair.even?
+        legacy = timed_legacy(legacy_reader, oracle)
+        columnar = timed_columnar(columnar_reader, oracle)
+      else
+        columnar = timed_columnar(columnar_reader, oracle)
+        legacy = timed_legacy(legacy_reader, oracle)
+      end
+
+      if pair >= WARMUP_PAIRS
+        sample = pair - WARMUP_PAIRS
+        legacy_samples << legacy
+        columnar_samples << columnar
+        puts [sample, "legacy", legacy.read_ms, legacy.write_ms, legacy.total_ms,
+              legacy.read_gc_bytes, legacy.total_gc_bytes, legacy.output_bytes].join(',')
+        puts [sample, "columnar", columnar.read_ms, columnar.write_ms, columnar.total_ms,
+              columnar.read_gc_bytes, columnar.total_gc_bytes, columnar.output_bytes].join(',')
+      end
+    end
+
+    puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,median_read_gc_bytes,median_total_gc_bytes"
+    print_summary("legacy", legacy_samples)
+    print_summary("columnar", columnar_samples)
+    nil
+  end
+
+  def main : Nil
+    unless ARGV.size >= 3 && ARGV.size <= 4
+      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES]"
+      exit(2)
+    end
+    part_path = ARGV[0]
+    column_name = ARGV[1]
+    oracle_path = ARGV[2]
+    sample_count = ARGV.size == 4 ? ARGV[3].to_i32 : DEFAULT_SAMPLES
+    run(part_path, column_name, oracle_path, sample_count)
+  end
+end
+
+CompactColumnarMarkProbe.main

@@ -1,5 +1,21 @@
 # Crystal Click landmarks
 
+## Recursive Compact columnar marks
+
+- `CompactBinaryBulkColumnReader.open(..., columnar: true)` prepares a
+  schema-bound plan for ordinary Compact MRK4 and offers a read-only mark
+  view over checked, detached lanes. Array ranges, Tuple children, and
+  Nullable compose over fixed-width numeric leaves and WithSizeStream
+  String. Validate physical children even under NULL and enforce logical
+  limits before returning a mark. The
+  [matched probe](docs/COMPACT_TYPED_READER_FRONTIER.md#matched-crystal-probe-on-native-parts)
+  covers both 4- and 64-mark layouts, with separate native controls for
+  nested String and all numeric widths. Refresh the results after changes
+  to lane binding, buffer ownership, budgets, or scan timing boundaries.
+  Direct checked lane binding is the next implementation step. Establish
+  the matching nested ClickHouse `readRows` baseline before widening the
+  performance claim.
+
 ## Compact event scan follow-ups
 
 - An explicit Compact event snapshot shares one admitted MRK4 context and

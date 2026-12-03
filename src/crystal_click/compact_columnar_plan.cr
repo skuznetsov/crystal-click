@@ -1,0 +1,277 @@
+module CrystalClick
+  enum CompactColumnarNodeKind
+    Array
+    Tuple
+    Nullable
+    Numeric
+    String
+  end
+
+  # Bound role layout for one deliberately narrow recursive Compact columnar
+  # profile. Nodes and role indexes are built once and are immutable after
+  # construction; per-mark decode never renders child paths or builds a role
+  # hash.
+  struct CompactColumnarPlanNode
+    getter kind : CompactColumnarNodeKind
+    getter child_start : Int32
+    getter child_count : Int32
+    getter data_slot : Int32
+    getter sizes_slot : Int32
+    getter string_sizes_slot : Int32
+    getter nulls_slot : Int32
+    getter width : Int32
+
+    def initialize(
+      @kind : CompactColumnarNodeKind,
+      @child_start : Int32,
+      @child_count : Int32,
+      @data_slot : Int32,
+      @sizes_slot : Int32,
+      @string_sizes_slot : Int32,
+      @nulls_slot : Int32,
+      @width : Int32,
+    )
+    end
+  end
+
+  class CompactColumnarPlan
+    getter type : BinaryDataType
+    getter limits : BinaryCodecLimits
+
+    @nodes : Array(CompactColumnarPlanNode)
+    @children : Array(Int32)
+    @roles : Array(String)
+    @minimum_nodes_per_row : UInt64
+    @minimum_edges_per_row : UInt64
+
+    def initialize(
+      @type : BinaryDataType,
+      profile : BinaryBulkProfile,
+      @limits : BinaryCodecLimits,
+    )
+      validate_type_tree!
+      admit_type!(@type, profile)
+      minimum_cost = BinaryBulkDefaultValue.measure_excluding_low_cardinality(@type, profile)
+      @minimum_nodes_per_row = minimum_cost.nodes
+      @minimum_edges_per_row = minimum_cost.edges
+
+      role_plan = BinaryBulkTypePlan.new(@type, profile, nil, @limits, false)
+      @roles = role_plan.roles
+      raise UnsupportedFormatError.new("Compact columnar type has no physical lanes") if @roles.empty?
+
+      role_slots = Hash(String, Int32).new(initial_capacity: @roles.size)
+      @roles.each_with_index do |role, index|
+        if role_slots.has_key?(role)
+          raise UnsupportedFormatError.new("Compact columnar type produces duplicate physical roles")
+        end
+        role_slots[role] = index.to_i32
+      end
+      bound_roles = Array(Bool).new(@roles.size, false)
+      @nodes = [] of CompactColumnarPlanNode
+      @children = [] of Int32
+      append_node(@type, "root", role_slots, bound_roles)
+      unless bound_roles.all?
+        raise UnsupportedFormatError.new("Compact columnar descriptor does not bind every planned role")
+      end
+    end
+
+    def node_count : Int32
+      @nodes.size
+    end
+
+    def role_count : Int32
+      @roles.size
+    end
+
+    # :nodoc:
+    protected def minimum_nodes_per_row : UInt64
+      @minimum_nodes_per_row
+    end
+
+    # :nodoc:
+    protected def minimum_edges_per_row : UInt64
+      @minimum_edges_per_row
+    end
+
+    # :nodoc:
+    # Retained plan census excludes the shared schema/profile/limits owners.
+    protected def retained_workspace_bytes : UInt64
+      bytes = instance_sizeof(CompactColumnarPlan).to_u64
+      bytes = checked_add(bytes, instance_sizeof(Array(CompactColumnarPlanNode)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(@nodes.size.to_u64, sizeof(CompactColumnarPlanNode).to_u64))
+      bytes = checked_add(bytes, instance_sizeof(Array(Int32)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(@children.size.to_u64, sizeof(Int32).to_u64))
+      bytes = checked_add(bytes, instance_sizeof(Array(String)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(@roles.size.to_u64, sizeof(Pointer(String)).to_u64))
+      @roles.each do |role|
+        bytes = checked_add(bytes, instance_sizeof(String).to_u64)
+        bytes = checked_add(bytes, role.bytesize.to_u64 + 1_u64)
+      end
+      bytes
+    end
+
+    # :nodoc:
+    # Small immutable records are returned by value to the mark/view owner.
+    protected def node_at(index : Int) : CompactColumnarPlanNode
+      @nodes[index]
+    end
+
+    # :nodoc:
+    protected def child_at(node_index : Int, child_index : Int) : Int32
+      node = @nodes[node_index]
+      @children[node.child_start + child_index]
+    end
+
+    # :nodoc:
+    protected def role_at(index : Int) : String
+      @roles[index]
+    end
+
+    protected def decode_mark(
+      streams : BinaryBulkStreams,
+      row_count : UInt64,
+      budget : BinaryCodecBudget,
+    ) : CompactColumnarMark
+      CompactColumnarMark.new(self, streams, row_count, budget)
+    end
+
+    private def validate_type_tree! : Nil
+      budget = BinaryCodecBudget.new(@limits)
+      context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
+      context.validate_type_tree(@type)
+      nil
+    end
+
+    private def admit_type!(type : BinaryDataType, profile : BinaryBulkProfile) : Nil
+      case type.tag
+      when BinaryDataType::TAG_ARRAY
+        unless type.child_count == 1
+          raise UnsupportedFormatError.new("Compact columnar Array must have exactly one child")
+        end
+        admit_type!(type.child_at(0), profile)
+      when BinaryDataType::TAG_UNNAMED_TUPLE, BinaryDataType::TAG_NAMED_TUPLE
+        if type.child_count == 0
+          raise UnsupportedFormatError.new("Compact columnar Tuple must be non-empty")
+        end
+        type.child_count.times do |index|
+          admit_type!(type.child_at(index), profile)
+        end
+      when BinaryDataType::TAG_NULLABLE
+        unless type.child_count == 1
+          raise UnsupportedFormatError.new("Compact columnar Nullable must have exactly one child")
+        end
+        child = type.child_at(0)
+        if child.tag == BinaryDataType::TAG_ARRAY || child.tag == BinaryDataType::TAG_NULLABLE
+          raise UnsupportedFormatError.new("Compact columnar Nullable child is not a valid direct Nullable child")
+        end
+        admit_type!(child, profile)
+      when BinaryDataType::TAG_STRING
+        unless type.child_count == 0
+          raise UnsupportedFormatError.new("Compact columnar String must be a leaf")
+        end
+        unless profile.with_size_stream?
+          raise UnsupportedFormatError.new("Compact columnar String requires the WithSizeStream profile")
+        end
+      when BinaryDataType::TAG_UINT8, BinaryDataType::TAG_UINT16,
+           BinaryDataType::TAG_UINT32, BinaryDataType::TAG_UINT64,
+           BinaryDataType::TAG_INT8, BinaryDataType::TAG_INT16,
+           BinaryDataType::TAG_INT32, BinaryDataType::TAG_INT64,
+           BinaryDataType::TAG_FLOAT32, BinaryDataType::TAG_FLOAT64
+        unless type.child_count == 0 && type.fixed_width
+          raise UnsupportedFormatError.new("Compact columnar numeric leaf has an invalid descriptor")
+        end
+      else
+        raise UnsupportedFormatError.new("DataType is outside the Compact columnar profile")
+      end
+      nil
+    end
+
+    private def append_node(
+      type : BinaryDataType,
+      path : String,
+      role_slots : Hash(String, Int32),
+      bound_roles : Array(Bool),
+    ) : Int32
+      node_index = @nodes.size.to_i32
+      @nodes << CompactColumnarPlanNode.new(
+        CompactColumnarNodeKind::Numeric,
+        0_i32,
+        0_i32,
+        -1_i32,
+        -1_i32,
+        -1_i32,
+        -1_i32,
+        0_i32,
+      )
+
+      kind = CompactColumnarNodeKind::Numeric
+      data_slot = -1_i32
+      sizes_slot = -1_i32
+      string_sizes_slot = -1_i32
+      nulls_slot = -1_i32
+      width = 0_i32
+      child_indexes = [] of Int32
+
+      case type.tag
+      when BinaryDataType::TAG_ARRAY
+        kind = CompactColumnarNodeKind::Array
+        sizes_slot = bind_role("#{path}.sizes", role_slots, bound_roles)
+        child_indexes << append_node(type.child_at(0), "#{path}.elements", role_slots, bound_roles)
+      when BinaryDataType::TAG_UNNAMED_TUPLE, BinaryDataType::TAG_NAMED_TUPLE
+        kind = CompactColumnarNodeKind::Tuple
+        type.child_count.times do |index|
+          child_indexes << append_node(type.child_at(index), "#{path}.field.#{index}", role_slots, bound_roles)
+        end
+      when BinaryDataType::TAG_NULLABLE
+        kind = CompactColumnarNodeKind::Nullable
+        nulls_slot = bind_role("#{path}.nulls", role_slots, bound_roles)
+        child_indexes << append_node(type.child_at(0), "#{path}.nested", role_slots, bound_roles)
+      when BinaryDataType::TAG_STRING
+        kind = CompactColumnarNodeKind::String
+        data_slot = bind_role("#{path}.data", role_slots, bound_roles)
+        string_sizes_slot = bind_role("#{path}.string_sizes", role_slots, bound_roles)
+      else
+        kind = CompactColumnarNodeKind::Numeric
+        width = type.fixed_width || raise(UnsupportedFormatError.new("Compact columnar numeric leaf has no fixed width"))
+        data_slot = bind_role("#{path}.data", role_slots, bound_roles)
+      end
+
+      child_start = @children.size.to_i32
+      child_indexes.each { |child_index| @children << child_index }
+      @nodes[node_index] = CompactColumnarPlanNode.new(
+        kind,
+        child_start,
+        child_indexes.size.to_i32,
+        data_slot,
+        sizes_slot,
+        string_sizes_slot,
+        nulls_slot,
+        width,
+      )
+      node_index
+    end
+
+    private def bind_role(role : String, role_slots : Hash(String, Int32), bound_roles : Array(Bool)) : Int32
+      slot = role_slots[role]? || raise(UnsupportedFormatError.new("Compact columnar role is not in the canonical lane plan"))
+      if bound_roles[slot]
+        raise UnsupportedFormatError.new("Compact columnar role is bound more than once")
+      end
+      bound_roles[slot] = true
+      slot
+    end
+
+    private def checked_add(left : UInt64, right : UInt64) : UInt64
+      if left > UInt64::MAX - right
+        raise CorruptPartError.new("Compact columnar retained plan size overflows UInt64")
+      end
+      left + right
+    end
+
+    private def checked_multiply(left : UInt64, right : UInt64) : UInt64
+      if right != 0_u64 && left > UInt64::MAX // right
+        raise CorruptPartError.new("Compact columnar retained plan size overflows UInt64")
+      end
+      left * right
+    end
+  end
+end

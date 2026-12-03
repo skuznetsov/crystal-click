@@ -229,6 +229,125 @@ as it moves between marks. The limit measures logical storage. Allocator
 capacity and resident memory have separate accounting. See the
 [benchmark methodology](COMPACT_JSON_SCAN_BENCHMARK.md).
 
+## Recursive columnar marks
+
+Open `CompactBinaryBulkColumnReader` with `columnar: true` to prepare a schema
+plan for an ordinary MRK4 column. `read_columnar_mark` binds its normalized lanes
+to plan slots and validates the column tree in bulk. Arrays record element
+ranges, tuples bind their children by field index, and a nullable lane validates
+its null bytes and physical child even under NULL. A mark and its views retain
+the storage behind their read-only leaf slices across later mark reads.
+
+The first slice admits recursive `Array`, nonempty `Tuple`, and `Nullable`
+over `Int8` through `Int64`, `UInt8` through `UInt64`, `Float32`, `Float64`,
+and `String` with `WithSizeStream`. The existing reader supplies checked
+physical frames and normalized lanes. The opt-in open validates the recursive
+profile and callback roster. The default open applies its established
+typed-carrier admission. A corrupt selected mark raises before any of its
+values are returned. Each mark pays the existing logical node, edge, and byte
+limits, so large marks can require explicit `BinaryCodecLimits`.
+
+```crystal
+type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse(
+  "Array(Tuple(x UInt32, y Nullable(Int32)))",
+).not_nil!
+reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, columnar: true)
+mark = reader.read_columnar_mark(0)
+xs = mark.root.array_values(0).tuple_child(0)
+xs.count.times do |i|
+  puts IO::ByteFormat::LittleEndian.decode(UInt32, xs.leaf_bytes(i))
+end
+```
+
+Qualification uses `crystal spec spec/compact_columnar_mark_spec.cr` with real
+MRK4 data, nested compositions, exact ordered RowBinary, a retained view, and
+bad-input controls. The key falsifier is a nested mark with valid checksums
+but an invalid physical lane or a failed logical limit. A successful view in
+either case would invalidate the boundary. Removing the opt-in reader method
+and its decoder rolls back the slice independently of the existing paths.
+
+Measure a checked single-reader scan with buffered RowBinary against
+`read_marks` over the same marks. Both routes open with `columnar: true` to
+admit the same shape and prepare the schema outside the scan timer.
+Direct physical-lane binding, worker-local slabs, and parallel delivery remain
+future slices. A storage-engine comparison with ClickHouse requires a matched
+nested `readRows` run. The existing nested SQL measurements include the SQL
+pipeline.
+
+### Matched Crystal probe on native parts
+
+Generate an 8,192-row part with `clickhouse local --path "$store" --multiquery`
+using the statements below. Repeat in a separate store with `index_granularity`
+set to 2048 for the four-mark layout. The 128-row layout has 64 positive marks.
+Export `SELECT items FROM native_items ORDER BY pk FORMAT RowBinary` as the
+oracle and get the active part path from `system.parts`. Both layouts produce
+176,096 oracle bytes with SHA-256
+`96f428fe80fe2e843924fc8c4733b45d4d61d4d889a0c27b1a9095d96e0b3ca5`.
+
+<details>
+<summary>ClickHouse fixture SQL</summary>
+
+```sql
+CREATE TABLE native_items (pk UInt64, items Array(Tuple(x UInt32, y Nullable(Int32))))
+ENGINE = MergeTree ORDER BY pk
+SETTINGS index_granularity = 128, index_granularity_bytes = 10485760,
+  enable_mixed_granularity_parts = 1, min_rows_for_wide_part = 1000000,
+  min_bytes_for_wide_part = 104857600, min_level_for_wide_part = 0,
+  compress_marks = 0, compress_primary_key = 0, write_final_mark = 1,
+  write_marks_for_substreams_in_compact_parts = 1, min_compress_block_size = 0,
+  max_compress_block_size = 4096, ratio_of_defaults_for_sparse_serialization = 1.0,
+  default_compression_codec = 'LZ4', serialization_info_version = 'with_types',
+  propagate_types_serialization_versions_to_nested_types = true,
+  nullable_serialization_version = 'basic';
+
+INSERT INTO native_items
+SELECT number, CAST(arrayMap(i -> (
+    toUInt32(number + i),
+    if((number + i) % 5 = 0, CAST(NULL AS Nullable(Int32)),
+       toNullable(toInt32(i) - toInt32(number)))
+  ), range(toUInt32(number % 6))) AS Array(Tuple(x UInt32, y Nullable(Int32))))
+FROM numbers(8192) SETTINGS max_threads = 1, max_insert_threads = 1;
+
+CHECK TABLE native_items;
+SELECT path FROM system.parts WHERE database = 'default' AND table = 'native_items' AND active;
+```
+
+</details>
+
+```sh
+crystal build --release benchmarks/compact_columnar_mark_probe.cr -o "$run/probe"
+"$run/probe" "$part" items "$oracle" 200
+```
+
+The probe ran on Apple M2 Max with Crystal 1.22.3 `--release`, one reader,
+and Boehm enabled, on an interactive host without CPU isolation. Each layout
+used six warmup pairs and 200 measured pairs with alternating order. Both
+arms used the same one-million node and element caps and the same 64 MiB
+byte cap. Each arm opened a fresh reader outside its
+timers, read one mark at a time, and retained the marks until writing to an
+equal-capacity memory sink. A forced GC before each arm and the final oracle
+comparison were outside the timers. Combined latency is the sum of read
+and write time. Boehm totals also include the allocation of the output sink.
+
+| Marks | Reader | Read p50 / p95 (ms) | Read + RowBinary p50 / p95 (ms) | Median Boehm read bytes | Median Boehm total bytes |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | `read_marks` | 21.680 / 24.899 | 23.178 / 27.145 | 48,085,736 | 48,262,264 |
+| 4 | `read_columnar_mark` | 0.457 / 0.552 | 1.173 / 1.292 | 1,145,296 | 1,321,408 |
+| 64 | `read_marks` | 24.468 / 28.308 | 26.148 / 30.125 | 49,515,760 | 49,691,872 |
+| 64 | `read_columnar_mark` | 2.895 / 3.216 | 3.678 / 3.989 | 2,469,304 | 2,645,680 |
+
+Every sample matched the same 176,096 bytes. The probe rejected a same-size
+oracle with one modified byte. These timings compare the two Crystal paths
+on the same native parts. A matched ClickHouse 26.12 storage timing remains
+open for this schema.
+
+The pinned fixture writer and RowBinary oracle were ClickHouse 26.11.1.2919.
+Both Crystal routes also matched native output for `Tuple(strings
+Array(Nullable(String)))` and for an `Array(Array(Tuple(...)))` of all ten
+admitted numeric types. The string control contained NULLs, empty arrays and
+strings, and embedded NUL and `0xff` bytes. `CHECK TABLE` passed for all four
+parts and every part file matched its pre-run SHA-256.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

@@ -1,0 +1,435 @@
+module CrystalClick
+  # Validated borrowed view of one complete normalized Compact mark. The mark
+  # retains the normalized stream owner so its read-only slices remain live
+  # across later scans and garbage collections.
+  class CompactColumnarMark
+    getter row_count : Int32
+
+    @plan : CompactColumnarPlan
+    @streams : BinaryBulkStreams
+    @lanes : Array(Bytes)
+    @node_counts : Array(Int32)
+    @array_offset_starts : Array(Int32)
+    @array_offsets : Array(Int32)
+    @string_offset_starts : Array(Int32)
+    @string_offsets : Array(Int32)
+
+    protected def initialize(
+      @plan : CompactColumnarPlan,
+      @streams : BinaryBulkStreams,
+      row_count : UInt64,
+      budget : BinaryCodecBudget,
+    )
+      if budget.writing?
+        raise ArgumentError.new("Compact columnar decode requires a read-direction budget")
+      end
+      unless limits_match?(budget.limits, @plan.limits)
+        raise ArgumentError.new("Compact columnar plan and budget limits differ")
+      end
+      if row_count > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact columnar parent row count exceeds its supported domain")
+      end
+      @row_count = row_count.to_i32
+
+      # Preserve the generic decoder's descriptor-node and descriptor-edge
+      # accounting, including named Tuple field-name metadata. Its recursive
+      # walk also validates every possible value depth; the admitted type is
+      # immutable, so a stored per-occurrence depth is redundant.
+      traversal = BinaryCodecContext.new(@plan.limits, nil, false, budget, false, false)
+      traversal.validate_type_tree(@plan.type)
+
+      # One mark has two coordinate records per ordinary role plus the root
+      # mark-row record. All admitted roles are ordinary (there are no
+      # LowCardinality side lanes in this plan).
+      role_records = checked_multiply(@plan.role_count.to_u64, 2_u64)
+      metadata_records = checked_add(role_records, 1_u64)
+      traversal.preflight_children(metadata_records)
+      metadata_records.times { budget.charge_node }
+
+      unless @streams.mark_count == 1 && @streams.role_count == @plan.role_count
+        raise CorruptPartError.new("Compact columnar normalized role grid is not one complete mark")
+      end
+
+      @lanes = Array(Bytes).new(@plan.role_count)
+      total_wire_bytes = 0_u64
+      @plan.role_count.times do |slot|
+        role = @plan.role_at(slot)
+        unless @streams.has_role?(role)
+          raise CorruptPartError.new("Compact columnar normalized role set is incomplete")
+        end
+        stream = @streams.stream(role)
+        unless stream.mark_count == 1 && stream.offset_count == 2 &&
+               stream.offset_at(0) == 0_u64 && stream.offset_at(1) == stream.byte_size.to_u64
+          raise CorruptPartError.new("Compact columnar normalized lane does not have the exact [0,size] grid")
+        end
+        raw = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
+        # Stream owners are retained above. Rewrap each view as read-only so
+        # callers cannot mutate bytes through this mark's public leaf access.
+        lane = if raw.empty?
+                 Bytes.new(0, read_only: true)
+               else
+                 Bytes.new(raw.to_unsafe, raw.size, read_only: true)
+               end
+        @lanes << lane
+        total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
+      end
+
+      budget.ensure_wire_bytes(total_wire_bytes)
+      budget.charge_wire_bytes(total_wire_bytes)
+
+      # Match the generic decoder's per-root lower-bound preflight before
+      # scanning variable Array/String size lanes. Arrays contribute only
+      # their own row nodes here because their child count may be zero.
+      minimum_nodes = checked_multiply(row_count, @plan.minimum_nodes_per_row)
+      minimum_edges = checked_multiply(row_count, @plan.minimum_edges_per_row)
+      budget.ensure_future_nodes(minimum_nodes)
+      budget.ensure_future_elements(minimum_edges)
+
+      @node_counts = Array(Int32).new(@plan.node_count, 0_i32)
+      @array_offset_starts = Array(Int32).new(@plan.node_count, -1_i32)
+      @string_offset_starts = Array(Int32).new(@plan.node_count, -1_i32)
+      @array_offsets = [] of Int32
+      @string_offsets = [] of Int32
+      @logical_value_nodes = 0_u64
+      @logical_child_edges = 0_u64
+      @array_offset_entry_count = 0_u64
+      @string_offset_entry_count = 0_u64
+
+      # First walk validates every lane extent and counts the exact generic
+      # value nodes/child edges. It allocates no row or element objects.
+      measure_node(0_i32, row_count)
+      unless budget.try_charge_traversal(@logical_value_nodes, @logical_child_edges)
+        # Preserve the established node-before-element guard messages when a
+        # bulk reservation cannot fit. A successful reservation is atomic.
+        budget.ensure_future_nodes(@logical_value_nodes)
+        budget.ensure_future_elements(@logical_child_edges)
+        raise CorruptPartError.new("binary codec traversal limit exceeded")
+      end
+
+      # Prefix offsets are bounded by the validated per-mark logical counts
+      # and are the only per-element metadata retained by this borrowed view.
+      @array_offsets = Array(Int32).new(@array_offset_entry_count.to_i)
+      @string_offsets = Array(Int32).new(@string_offset_entry_count.to_i)
+      build_offsets!
+    end
+
+    # The root is a small value view. It holds this mark as owner, not copied
+    # row values or String objects.
+    def root : CompactColumnarView
+      CompactColumnarView.new(self, 0_i32, 0_i32, @row_count)
+    end
+
+    # :nodoc:
+    protected def view_validate_span!(node_index : Int32, first_occurrence : Int32, count : Int32) : Nil
+      unless node_index >= 0 && node_index < @node_counts.size
+        raise IndexError.new("Compact columnar view node is outside its schema")
+      end
+      total = @node_counts[node_index]
+      if first_occurrence < 0 || count < 0 || first_occurrence > total || count > total - first_occurrence
+        raise IndexError.new("Compact columnar view occurrence span is outside its lane")
+      end
+      nil
+    end
+
+    # :nodoc:
+    protected def view_kind(node_index : Int32) : CompactColumnarNodeKind
+      @plan.node_at(node_index).kind
+    end
+
+    # :nodoc:
+    protected def view_child_node(node_index : Int32, child_index : Int) : Int32
+      node = @plan.node_at(node_index)
+      unless node.kind.tuple?
+        raise ArgumentError.new("tuple_child requires a Tuple columnar view")
+      end
+      unless child_index >= 0 && child_index < node.child_count
+        raise IndexError.new("Compact columnar Tuple child is outside its schema")
+      end
+      @plan.child_at(node_index, child_index)
+    end
+
+    # :nodoc:
+    protected def view_array_range(node_index : Int32, occurrence_index : Int32) : Range(Int32, Int32)
+      node = @plan.node_at(node_index)
+      unless node.kind.array?
+        raise ArgumentError.new("array_range requires an Array columnar view")
+      end
+      check_occurrence!(node_index, occurrence_index)
+      start_index = @array_offset_starts[node_index]
+      if start_index < 0
+        raise CorruptPartError.new("Compact columnar Array view lost its offsets")
+      end
+      first = @array_offsets[start_index + occurrence_index]
+      finish = @array_offsets[start_index + occurrence_index + 1]
+      Range.new(first, finish, true)
+    end
+
+    # :nodoc:
+    protected def view_nullable_null?(node_index : Int32, occurrence_index : Int32) : Bool
+      node = @plan.node_at(node_index)
+      unless node.kind.nullable?
+        raise ArgumentError.new("nullable_null? requires a Nullable columnar view")
+      end
+      check_occurrence!(node_index, occurrence_index)
+      @lanes[node.nulls_slot][occurrence_index] == 1_u8
+    end
+
+    # :nodoc:
+    protected def view_leaf_bytes(node_index : Int32, occurrence_index : Int32) : Bytes
+      node = @plan.node_at(node_index)
+      unless node.kind.numeric? || node.kind.string?
+        raise ArgumentError.new("leaf_bytes requires a primitive columnar view")
+      end
+      check_occurrence!(node_index, occurrence_index)
+
+      if node.kind.string?
+        start_index = @string_offset_starts[node_index]
+        if start_index < 0
+          raise CorruptPartError.new("Compact columnar String view lost its offsets")
+        end
+        start = @string_offsets[start_index + occurrence_index]
+        finish = @string_offsets[start_index + occurrence_index + 1]
+        return readonly_slice(@lanes[node.data_slot], start, finish - start)
+      end
+
+      offset = occurrence_index.to_i64 * node.width
+      readonly_slice(@lanes[node.data_slot], offset.to_i32, node.width)
+    end
+
+    # :nodoc:
+    protected def view_array_child(node_index : Int32) : Int32
+      node = @plan.node_at(node_index)
+      unless node.kind.array?
+        raise ArgumentError.new("array_values requires an Array columnar view")
+      end
+      @plan.child_at(node_index, 0)
+    end
+
+    # :nodoc:
+    protected def view_nullable_child(node_index : Int32) : Int32
+      node = @plan.node_at(node_index)
+      unless node.kind.nullable?
+        raise ArgumentError.new("nullable_child requires a Nullable columnar view")
+      end
+      @plan.child_at(node_index, 0)
+    end
+
+    # Stream RowBinary rows directly from the borrowed normalized lanes. The
+    # recursive emitter writes array/String lengths and omits the wrapped
+    # child of a NULL Nullable while validation above has still consumed and
+    # checked every corresponding physical child lane.
+    def write_row_binary(io : IO) : Nil
+      @row_count.times do |row|
+        write_node_binary(0_i32, row.to_i32, io)
+      end
+      nil
+    end
+
+    private def measure_node(node_index : Int32, occurrences : UInt64) : Nil
+      if occurrences > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact columnar occurrence count exceeds its supported domain")
+      end
+      @node_counts[node_index] = occurrences.to_i32
+      @logical_value_nodes = checked_add(@logical_value_nodes, occurrences)
+
+      node = @plan.node_at(node_index)
+
+      case node.kind
+      when .array?
+        size_bytes = checked_multiply(occurrences, sizeof(UInt64).to_u64)
+        lane = @lanes[node.sizes_slot]
+        unless lane.size.to_u64 == size_bytes
+          raise CorruptPartError.new("Compact columnar Array size lane extent differs from its occurrence grid")
+        end
+        child_occurrences = 0_u64
+        occurrences.to_i.times do |index|
+          count = read_u64_le(lane, index * sizeof(UInt64))
+          if count > Int32::MAX.to_u64
+            raise CorruptPartError.new("Array element count exceeds its supported in-memory domain")
+          end
+          child_occurrences = checked_add(child_occurrences, count)
+          if child_occurrences > Int32::MAX.to_u64
+            raise CorruptPartError.new("Compact columnar flattened Array count exceeds Int32")
+          end
+        end
+        @logical_child_edges = checked_add(@logical_child_edges, child_occurrences)
+        @array_offset_entry_count = checked_offset_entry_count(@array_offset_entry_count, occurrences)
+        measure_node(@plan.child_at(node_index, 0), child_occurrences)
+      when .tuple?
+        edge_count = checked_multiply(occurrences, node.child_count.to_u64)
+        @logical_child_edges = checked_add(@logical_child_edges, edge_count)
+        node.child_count.times do |index|
+          measure_node(@plan.child_at(node_index, index), occurrences)
+        end
+      when .nullable?
+        lane = @lanes[node.nulls_slot]
+        unless lane.size.to_u64 == occurrences
+          raise CorruptPartError.new("Compact columnar Nullable lane extent differs from its occurrence grid")
+        end
+        occurrences.to_i.times do |index|
+          flag = lane[index]
+          unless flag == 0_u8 || flag == 1_u8
+            raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
+          end
+        end
+        @logical_child_edges = checked_add(@logical_child_edges, occurrences)
+        measure_node(@plan.child_at(node_index, 0), occurrences)
+      when .numeric?
+        expected = checked_multiply(occurrences, node.width.to_u64)
+        unless @lanes[node.data_slot].size.to_u64 == expected
+          raise CorruptPartError.new("Compact columnar numeric lane extent differs from its occurrence grid")
+        end
+      when .string?
+        size_bytes = checked_multiply(occurrences, sizeof(UInt64).to_u64)
+        size_lane = @lanes[node.string_sizes_slot]
+        unless size_lane.size.to_u64 == size_bytes
+          raise CorruptPartError.new("Compact columnar String size lane extent differs from its occurrence grid")
+        end
+        byte_count = 0_u64
+        occurrences.to_i.times do |index|
+          byte_count = checked_add(byte_count, read_u64_le(size_lane, index * sizeof(UInt64)))
+          if byte_count > Int32::MAX.to_u64
+            raise CorruptPartError.new("Compact columnar String payload exceeds its supported in-memory domain")
+          end
+        end
+        unless @lanes[node.data_slot].size.to_u64 == byte_count
+          raise CorruptPartError.new("Compact columnar String payload extent differs from its size lane")
+        end
+        @string_offset_entry_count = checked_offset_entry_count(@string_offset_entry_count, occurrences)
+      end
+      nil
+    end
+
+    private def build_offsets! : Nil
+      @plan.node_count.times do |node_index|
+        node = @plan.node_at(node_index)
+        case node.kind
+        when .array?
+          @array_offset_starts[node_index] = @array_offsets.size
+          @array_offsets << 0_i32
+          lane = @lanes[node.sizes_slot]
+          cumulative = 0_u64
+          @node_counts[node_index].times do |index|
+            cumulative = checked_add(cumulative, read_u64_le(lane, index * sizeof(UInt64)))
+            if cumulative > Int32::MAX.to_u64
+              raise CorruptPartError.new("Compact columnar Array offset exceeds Int32")
+            end
+            @array_offsets << cumulative.to_i32
+          end
+        when .string?
+          @string_offset_starts[node_index] = @string_offsets.size
+          @string_offsets << 0_i32
+          lane = @lanes[node.string_sizes_slot]
+          cumulative = 0_u64
+          @node_counts[node_index].times do |index|
+            cumulative = checked_add(cumulative, read_u64_le(lane, index * sizeof(UInt64)))
+            if cumulative > Int32::MAX.to_u64
+              raise CorruptPartError.new("Compact columnar String offset exceeds Int32")
+            end
+            @string_offsets << cumulative.to_i32
+          end
+        else
+          nil
+        end
+      end
+      unless @array_offsets.size.to_u64 == @array_offset_entry_count &&
+             @string_offsets.size.to_u64 == @string_offset_entry_count
+        raise CorruptPartError.new("Compact columnar offset owner differs from its validated extent")
+      end
+      nil
+    end
+
+    private def write_node_binary(node_index : Int32, occurrence_index : Int32, io : IO) : Nil
+      node = @plan.node_at(node_index)
+      case node.kind
+      when .array?
+        range = view_array_range(node_index, occurrence_index)
+        write_var_uint(io, (range.end - range.begin).to_u64)
+        child_index = @plan.child_at(node_index, 0)
+        range.each do |child_occurrence|
+          write_node_binary(child_index, child_occurrence, io)
+        end
+      when .tuple?
+        node.child_count.times do |index|
+          write_node_binary(@plan.child_at(node_index, index), occurrence_index, io)
+        end
+      when .nullable?
+        if @lanes[node.nulls_slot][occurrence_index] == 1_u8
+          io.write_byte(1_u8)
+        else
+          io.write_byte(0_u8)
+          write_node_binary(@plan.child_at(node_index, 0), occurrence_index, io)
+        end
+      when .string?
+        raw = view_leaf_bytes(node_index, occurrence_index)
+        write_var_uint(io, raw.size.to_u64)
+        io.write(raw)
+      when .numeric?
+        io.write(view_leaf_bytes(node_index, occurrence_index))
+      end
+      nil
+    end
+
+    private def check_occurrence!(node_index : Int32, occurrence_index : Int32) : Nil
+      if occurrence_index < 0 || occurrence_index >= @node_counts[node_index]
+        raise IndexError.new("Compact columnar occurrence is outside its view")
+      end
+      nil
+    end
+
+    private def readonly_slice(bytes : Bytes, start : Int32, size : Int32) : Bytes
+      if start < 0 || size < 0 || start > bytes.size || size > bytes.size - start
+        raise CorruptPartError.new("Compact columnar borrowed leaf is outside its normalized lane")
+      end
+      if size == 0
+        Bytes.new(0, read_only: true)
+      else
+        Bytes.new(bytes.to_unsafe + start, size, read_only: true)
+      end
+    end
+
+    private def checked_offset_entry_count(current : UInt64, occurrences : UInt64) : UInt64
+      entries = checked_add(occurrences, 1_u64)
+      total = checked_add(current, entries)
+      if total > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact columnar offset owner exceeds Int32")
+      end
+      total
+    end
+
+    private def read_u64_le(bytes : Bytes, offset : Int32) : UInt64
+      if offset < 0 || offset > bytes.size || sizeof(UInt64) > bytes.size - offset
+        raise CorruptPartError.new("Compact columnar size lane is truncated")
+      end
+      IO::ByteFormat::LittleEndian.decode(UInt64, bytes[offset, sizeof(UInt64)])
+    end
+
+    private def write_var_uint(io : IO, value : UInt64) : Nil
+      remaining = value
+      while remaining >= 0x80_u64
+        io.write_byte(((remaining & 0x7f_u64).to_u8) | 0x80_u8)
+        remaining >>= 7
+      end
+      io.write_byte(remaining.to_u8)
+    end
+
+    private def checked_add(left : UInt64, right : UInt64) : UInt64
+      if left > UInt64::MAX - right
+        raise CorruptPartError.new("Compact columnar size arithmetic overflows UInt64")
+      end
+      left + right
+    end
+
+    private def checked_multiply(left : UInt64, right : UInt64) : UInt64
+      if right != 0_u64 && left > UInt64::MAX // right
+        raise CorruptPartError.new("Compact columnar size arithmetic overflows UInt64")
+      end
+      left * right
+    end
+
+    private def limits_match?(left : BinaryCodecLimits, right : BinaryCodecLimits) : Bool
+      left.max_depth == right.max_depth && left.max_nodes == right.max_nodes &&
+        left.max_elements == right.max_elements && left.max_bytes == right.max_bytes
+    end
+  end
+end

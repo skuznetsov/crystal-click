@@ -1,7 +1,6 @@
 module CrystalClick
-  # Binds one selected Compact physical column to the existing recursive
-  # BinaryBulk decoder. Compact callback windows are normalized per granule;
-  # the codec remains the sole owner of typed value semantics.
+  # Binds one selected Compact physical column to normalized BinaryBulk lanes.
+  # A caller can read owned values or an admitted columnar mark.
   class CompactBinaryBulkColumnReader
     getter row_count : UInt64
     getter mark_count : Int32
@@ -27,6 +26,7 @@ module CrystalClick
     @ordinary_uint64_slot_index : Int32?
     @nullable_uint64_array_mark_slot_indexes : {Int32, Int32, Int32}?
     @array_tuple_uint64_string_mark_slot_indexes : {Int32, Int32, Int32, Int32}?
+    @columnar_plan : CompactColumnarPlan?
 
     def self.open(
       part_path : String,
@@ -37,6 +37,8 @@ module CrystalClick
       codec_budget : BinaryCodecBudget? = nil,
       transport_budget : CompressedStreamBudget? = nil,
       context : CompactPartPhysicalContext? = nil,
+      *,
+      columnar : Bool = false,
     ) : CompactBinaryBulkColumnReader
       if shared_context = context
         effective_budget = transport_budget || shared_context.transport_budget
@@ -57,6 +59,7 @@ module CrystalClick
         transport_budget,
         nil,
         context,
+        columnar: columnar,
       )
     end
 
@@ -203,6 +206,7 @@ module CrystalClick
       @projection_aggregate_descriptor : WidePartProjectionAggregateDescriptor? = nil,
       context : CompactPartPhysicalContext? = nil,
       admission_session : CompactProjectionAggregateReaderAdmissionSession? = nil,
+      columnar : Bool = false,
     )
       StorageReadBudgetValidator.validate!(
         codec_budget,
@@ -258,7 +262,7 @@ module CrystalClick
           raise CorruptPartError.new("Compact selected declaration differs from its canonical descriptor")
         end
       end
-      unless !@projection_aggregate_descriptor.nil? || BinaryValueTypedBatchAdapter.admitted?(@type)
+      unless columnar || @projection_aggregate_descriptor || BinaryValueTypedBatchAdapter.admitted?(@type)
         raise UnsupportedFormatError.new("Compact selected type has no established typed batch carrier")
       end
 
@@ -267,6 +271,9 @@ module CrystalClick
       @context = context || CompactPartPhysicalContext.open(@part_path, operation_transport_budget)
       if !@projection_aggregate_descriptor.nil? && @context.mode != CompactMarkFormat::Mrk4
         raise UnsupportedFormatError.new("Compact projection aggregates require MRK4 child marks")
+      end
+      if columnar && (!@context.mode.mrk4? || @projection_aggregate_descriptor)
+        raise UnsupportedFormatError.new("columnar marks require an ordinary Compact MRK4 column")
       end
       if @context.row_count == 0_u64 || @context.row_count > WidePartTable::MAX_TOTAL_ROWS
         raise CorruptPartError.new("Compact row count is outside the typed reader bound")
@@ -287,6 +294,7 @@ module CrystalClick
         operation_transport_budget,
       )
       @ordinary_profile = profile.ordinary_profile
+      @columnar_plan = CompactColumnarPlan.new(@type, @ordinary_profile, @limits) if columnar
       @normalizer = CompactBinaryBulkNormalizer.new(
         @type,
         @column_name,
@@ -543,6 +551,9 @@ module CrystalClick
       bytes = checked_add(bytes, @context.retained_workspace_bytes)
       bytes = checked_add(bytes, retained_grid_workspace_bytes)
       bytes = checked_add(bytes, @normalizer.retained_workspace_bytes)
+      if plan = @columnar_plan
+        bytes = checked_add(bytes, plan.retained_workspace_bytes)
+      end
       bytes = checked_add(bytes, string_owner_bytes(@part_path))
       bytes = checked_add(bytes, string_owner_bytes(@column_name))
       bytes = checked_add(bytes, string_owner_bytes(@schema_declaration))
@@ -672,6 +683,17 @@ module CrystalClick
         end
       end
       decoded
+    end
+
+    # Read one ordinary MRK4 mark from a reader opened with `columnar: true`.
+    # The returned views retain the normalized lanes and can outlive this reader.
+    def read_columnar_mark(mark_index : Int) : CompactColumnarMark
+      validate_selection!(mark_index, 1)
+      plan = @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
+      codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
+      no_workspace_observer = ->(_workspace_bytes : UInt64) { nil }
+      streams, rows, _ = read_normalized_window(mark_index, 1, codec_budget, no_workspace_observer)
+      plan.decode_mark(streams, rows[0], codec_budget)
     end
 
     # This fast path is deliberately limited to a single ordinary MRK4 mark
