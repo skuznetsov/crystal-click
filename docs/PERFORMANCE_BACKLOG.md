@@ -95,6 +95,20 @@ frames. The instrumented snapshot pilot measured about 7 µs in four-worker
 delivery outside the callback. First-use timing and a matching nested
 `readRows` run still need controlled campaigns.
 
+The [collector control](PARALLEL_TYPED_SCAN_FRONTIER.md#short-token-reentry-and-collector-control)
+uses the same four-worker snapshot binary with a 128 MiB initial Boehm
+heap. It changes p50/p95 from 1.873/2.113 to 1.518/1.596 ms and records zero
+timed collections across 500 scans. Per-scan allocation stays at about
+1.68 MB. Keep the stock heap for production performance comparisons.
+
+The direct nullable reader allocates one detached payload per mark. A
+borrowed row can keep that mark alive after the callback, so grouping
+several marks under one owner increases what a single row can retain.
+Test a bounded lazy cache of immutable decoded payloads inside the existing
+snapshot session. Check touched frame checksums and charge each scan's
+existing budgets before using a cached range. Test cold fill, warm scans,
+callback abort and retry, and the healthy prefix at a corrupt later mark.
+
 ## Deferred Wide Delta+ZSTD campaign
 
 Scope: one generated 10,000,000-row Wide `UInt64` Delta+ZSTD part, measured at

@@ -6123,6 +6123,195 @@ The Crystal and C++ sample tables hash to
 The extracted C++ kernel slice hashes to
 `cf7c857598cfe3df77f6a902acf89cf3184cd5a57aea3ce27046a2dc47b7fd4b`.
 
+#### Paired LZ4 trials against ClickHouse 26.12.1.1519
+
+An official macOS ARM64 build of ClickHouse 26.12.1.1519 reproduced the
+256-mark high-entropy fixture. The server and local replay matched all 11
+part files by SHA-256. The server part passed `CHECK TABLE` before and after
+timing. Native witnesses recorded 256 selected marks, 512 checksum-verified
+LZ4 frames, and 1,457,231 decoded bytes. The one-reader witness read all
+8,192 rows. The four-reader witness read 2,048 rows per reader.
+
+The decoder-only comparison uses the same source and destination addresses
+for every arm, with 64 bytes of backing padding per buffer. It checks all
+frame checksums and poisons the destination before the untimed comparison
+with liblz4. Twenty warmups precede 24 matched `ABBA` or `BAAB` blocks, with
+12 of each order per pair. The time covers 512 decode calls and excludes
+checksums, part reading, and row serialization. p50 uses the ordinary median
+and p95 uses nearest rank throughout this section.
+
+| Decoder and matched control | Trial p50 / p95 (ms) | Control p50 / p95 (ms) | Lower trial block median |
+| --- | ---: | ---: | ---: |
+| liblz4 1.11.1 vs Crystal exact | 0.594 / 0.616 | 0.972 / 0.998 | 24 / 24 |
+| ClickHouse HEAD stock vs Crystal exact | 0.475 / 0.492 | 0.967 / 0.986 | 24 / 24 |
+| ClickHouse HEAD dispatcher vs Crystal exact | 0.457 / 0.475 | 0.974 / 0.988 | 24 / 24 |
+| Index arithmetic, exact vs Crystal exact | 0.910 / 0.929 | 0.972 / 0.990 | 24 / 24 |
+| Index arithmetic, padded vs Crystal padded | 0.857 / 0.879 | 0.935 / 0.961 | 24 / 24 |
+| One-shot short-token loop, exact vs Crystal exact | 1.016 / 1.053 | 0.980 / 1.000 | 0 / 24 |
+| One-shot short-token loop, padded vs Crystal padded | 0.991 / 1.017 | 0.942 / 0.961 | 1 / 24 |
+
+LLVM inlines the decoder's length and copy helpers. The index-arithmetic
+trial uses wrapping additions exclusively for advances already bounded by
+the token loop or a preceding input or output extent check. It preserves the
+checked accumulation of extended lengths and the checked four-byte match
+minimum. The ARM64 exact and padded loops each contain five overflow branches
+after this change, down from eight. The trial matched stock output, errors,
+partially written logical bytes, and guard pages over 82,560 exact and padded
+cases, plus 21,600 exact alias placements. Two oversized extensions kept the
+stock overflow errors. Another 49,152 cases covered six integer types for
+the expected size. The same guard controls reject a deliberate overread.
+
+The separate scan campaign uses Crystal 1.22.3 Release with isolated execution
+contexts and normal Boehm scheduling. Timing includes ordered RowBinary writes
+to a reused memory buffer. Every timed result matches the full 1,231,487-byte
+oracle. The live path opens a fresh reader per sample and records open time
+separately. The snapshot arm captures once per process and reports repeated
+scans separately from capture. ClickHouse measures buffered server elapsed
+time for ordered SQL and RowBinary with `checksum_on_read=1`, read caches
+disabled, and scored query logging disabled. This comparison includes the
+SQL pipeline. The codec comparison above shares the decode-only boundary.
+
+Each of two seeds runs 12 blocks per worker count and path, with eight warmups
+and 25 scored scans per arm and block. Arm positions and worker order are
+balanced. The table pools 600 scores per cell. The ClickHouse SQL arm is
+sampled separately in the live and snapshot blocks.
+
+| Path | Workers | Crystal stock p50 / p95 (ms) | Index arithmetic (ms) | One-shot short tokens (ms) | ClickHouse SQL (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Live | 1 | 3.950 / 4.294 | 3.892 / 4.241 | 3.885 / 4.216 | 2.438 / 2.771 |
+| Live | 4 | 2.428 / 2.855 | 2.440 / 2.751 | 2.291 / 2.620 | 1.194 / 1.495 |
+| Snapshot | 1 | 2.800 / 3.001 | 2.766 / 3.026 | 2.754 / 2.930 | 2.368 / 2.565 |
+| Snapshot | 4 | 1.874 / 2.127 | 1.868 / 2.154 | 1.799 / 2.041 | 1.179 / 1.504 |
+
+The index-arithmetic trial wins 15/24 and 10/24 live block medians with one
+and four workers, and 21/24 and 13/24 snapshot block medians. Boehm allocation
+per scan stays within 432 bytes of stock for the arithmetic trial, across
+all four cells. Stock allocates about 1.66 MB per snapshot scan with one
+worker and 1.68 MB with four. It collects 963 and 1,296 times, respectively,
+over 600 scans for each worker count. Opening and scanning the live reader
+in the same sample takes 4.516/4.929 ms with one worker and 3.030/3.392 ms
+with four. Stock snapshot open and capture take 1.402/1.715 and 1.362/1.694
+ms, respectively, across 24 observations each.
+
+#### Short-token reentry and collector control
+
+The reentry trial tries the short-token path again after a slow token. On
+the fixed replay it admits 170,026 of 174,032 matches, compared with 14,848
+in the one-shot loop. Two further decoder windows reverse the candidate
+order while retaining the 24 paired blocks, shared buffers, and byte
+checks. The cells below give p50/p95 in milliseconds. Each stock cell
+comes from the trial's matched blocks.
+
+| Decoder and matched control | A trial | A stock | B trial | B stock | Lower trial block medians |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Index arithmetic, exact | 0.817 / 0.867 | 0.896 / 0.957 | 0.823 / 0.897 | 0.900 / 0.975 | 48 / 48 |
+| Index arithmetic, padded | 0.783 / 0.834 | 0.860 / 0.926 | 0.787 / 0.850 | 0.888 / 0.938 | 48 / 48 |
+| Short-token reentry, exact | 0.864 / 0.935 | 0.898 / 0.967 | 0.861 / 0.935 | 0.902 / 0.976 | 44 / 48 |
+| Short-token reentry, padded | 0.864 / 0.921 | 0.865 / 0.935 | 0.870 / 0.983 | 0.883 / 0.944 | 28 / 48 |
+| ClickHouse HEAD dispatcher vs exact | 0.417 / 0.447 | 0.931 / 0.978 | 0.426 / 0.455 | 0.955 / 0.998 | 48 / 48 |
+
+The one-shot loop loses 47 of 48 exact paired blocks. The new reentry
+trial passes 205 differential cases. A malformed padded witness returns
+the stock error and the same decoded prefix and canaries, with a different
+logical suffix. After a valid fast token and an unterminated literal
+extension, stock has `ff ff` at offsets 6–7 and the trial has `a5 a5`.
+
+The second scan campaign pools 500 scored scans per cell, with 10 blocks
+in each of two seeds and balanced arm positions. It adds the reentry
+trial and a run of the stock binary with `GC_INITIAL_HEAP_SIZE=134217728`.
+The collector remains enabled in every arm.
+
+| Path | Workers | Crystal stock (ms) | Index arithmetic (ms) | Reentry (ms) | 128 MiB initial heap (ms) | ClickHouse SQL (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Live | 1 | 3.901 / 4.516 | 3.829 / 4.164 | 3.844 / 4.158 | 3.900 / 4.362 | 2.404 / 2.560 |
+| Live | 4 | 2.446 / 2.739 | 2.432 / 2.752 | 2.367 / 2.697 | 2.178 / 2.320 | 1.194 / 1.503 |
+| Snapshot | 1 | 2.809 / 3.017 | 2.728 / 2.913 | 2.715 / 2.894 | 2.659 / 2.812 | 2.355 / 2.539 |
+| Snapshot | 4 | 1.873 / 2.113 | 1.870 / 2.140 | 1.779 / 2.058 | 1.518 / 1.596 | 1.189 / 1.488 |
+
+Index arithmetic gives a reproducible one-worker snapshot improvement.
+The four-worker result is unresolved. It lowers 13/24 and 10/20 paired
+snapshot block medians, and raises pooled p95 by about 0.03 ms in each
+campaign. Reentry lowers 17/20 live and 20/20 snapshot four-worker block
+medians. Its exact microbenchmark gain is smaller than index arithmetic's.
+Keep the two levels of measurement separate when choosing a decoder.
+
+The larger-heap stock process records zero timed collections in each cell.
+The normal-heap process records 431 and 588 in the live cells and 820 and
+1,081 in the snapshot cells. The four-worker snapshot still allocates
+about 1.68 MB per scan with either heap. Its p50 decreases 19.0% and p95
+decreases 24.5% in the heap control. Live one-worker p50 changes by 0.001
+ms. This is a short process-per-block diagnostic and measures the impact
+of heap policy on that run. Keep the default heap as the scan baseline
+when reducing allocation pressure.
+
+#### Exact-output reentry
+
+The adopted decoder tries the short-token path at each token in exact
+output mode. It requires at least 18 input bytes and 32 output bytes
+before admitting a token with two short lengths. The token, at most 14
+literal bytes, and two distance bytes consume at most 17 input bytes.
+The input margin always leaves the distance field after the literal run.
+The literal run and a match of at most 18 bytes
+fit in the output margin. Literals are copied before reading the distance,
+which preserves ordering when the input and destination alias. Extended
+lengths and insufficient margins use the existing checked loop. Padded
+output uses that loop, including its partial writes on malformed input.
+
+The Release codec, transport, and nullable snapshot specs passed with
+59 examples under isolated execution contexts and 51 codec and transport
+examples in the single-threaded build. Guard-page and differential checks
+matched stock values, errors, and output bytes for 82,560 exact and padded
+cases, 21,600 exact alias placements, two extended-length overflows, and
+49,152 cases covering six integer types for the output size. The focused
+regression exercises short tokens on both sides of an extended overlapping
+match in an exact slice with an adjacent canary on each side.
+
+The dense decoder replay drops from 0.885/0.925 to 0.823/0.841 ms
+p50/p95, with a lower median in all 24 matched blocks. Separate synthetic
+replays check the full output against liblz4 outside timing. Each row
+uses 24 matched blocks and 5,000 decodes per trial.
+
+| Synthetic control | Stock p50 / p95 (ns per decode) | Exact reentry p50 / p95 (ns per decode) | Lower reentry block medians |
+| --- | ---: | ---: | ---: |
+| 64-byte literal-only block | 5.429 / 5.475 | 5.692 / 5.733 | 0 / 24 |
+| 16 short overlapping matches at distance one | 258.683 / 357.983 | 253.508 / 353.883 | 23 / 24 |
+| Extended overlapping match at distance one | 32.767 / 40.717 | 33.567 / 41.967 | 3 / 24 |
+
+The final scan campaign follows the 600-sample design above. All
+9,600 results match the full RowBinary oracle. Both seeds lower p50 and
+p95 across the four exact reentry cells. The ClickHouse cells use the
+same part, mark coverage, and checksum setting.
+
+| Path | Workers | Crystal stock p50 / p95 (ms) | Exact reentry (ms) | ClickHouse 26.12.1.1519 SQL (ms) | Lower reentry block medians |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Live | 1 | 3.871 / 4.156 | 3.779 / 4.047 | 2.444 / 2.622 | 19 / 24 |
+| Live | 4 | 2.433 / 2.748 | 2.348 / 2.660 | 1.209 / 1.372 | 21 / 24 |
+| Snapshot | 1 | 2.771 / 2.960 | 2.658 / 2.846 | 2.374 / 2.534 | 24 / 24 |
+| Snapshot | 4 | 1.873 / 2.144 | 1.802 / 2.046 | 1.198 / 1.355 | 24 / 24 |
+
+Boehm bytes allocated per scan stay within 672 bytes of stock across
+the four cells. Live open and scan together change from 4.394/4.780 to
+4.319/4.698 ms with one worker and from 3.043/3.279 to 2.950/3.188 ms
+with four. Snapshot open and capture, measured separately in 24 samples
+per cell, change from 1.475/1.657 to 1.385/1.600 ms with one worker and
+from 1.281/1.644 to 1.510/1.690 ms with four. The four-worker result
+supports a repeated-scan improvement. Its setup measurement leaves the
+first-use result open. The small literal and extended-match regressions
+also leave other workload mixes open.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Expanded ClickHouse executable, build `346245E0420030F2A4C9B54D4123A0AD` | `ba839a1370ac7fe1b17ad4244fa99045255a3fbf273920164875d4ab8b36b632` |
+| Decoder timing table | `f2545f0c9adf8d48f8c38ef80f3e48d537f6581eb953bb19b7245de65f00fc74` |
+| Reentry decoder windows A and B | `ba2174c8a83b84855bf3248cf854eb5374bf0266ee9891b0b356d7b873061044` / `910a91c5af305d56948e71e6f99a63c8533dec7bb4a0972de99669c3d9be3014` |
+| Paired scan timing table | `2504436df0da61c9848926756630ae631a397f4e6587ab3f15b5454fe823b135` |
+| Scan replication with heap control | `77abb9a494ac01e131b3fbee4243e65a8b90141de959cac8deb768100a8529e0` |
+| Exact reentry scan samples | `72e4d5bd54702b183cc326ea255e15bffa478272555531c60f4b74f7b1480821` |
+| Exact reentry dense decoder samples | `5a1b7b107dec9d6640c4ab9adc73e0798e6b9454e163fe245b116e33169d2816` |
+| Exact reentry synthetic decoder samples | `f553b5758a4b0a23d0b4b7273e160ad6a7672a908e632c54f808a860deac3f4d` |
+| Exact reentry Crystal source | `25f9243894856e89bb5a4d09e57b1ceb5eb8374e003c60dcbfa8b1f41bb99b49` |
+| Crystal scan driver | `f3133da37e3b10f757ce377a4a6079eaf7332b9c30ff8808ce47d58e6e7160bb` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

@@ -66,6 +66,23 @@ describe CrystalClick::LZ4 do
     CrystalClick::LZ4.decode(input, 7).should eq(Bytes[0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61])
   end
 
+  it "decodes short tokens on both sides of an extended overlapping match" do
+    tail = Bytes.new(23) { |index| index.to_u8 }
+    tokens = Bytes[
+      0x20, 0x41, 0x42, 0x02, 0x00,
+      0x1f, 0x43, 0x01, 0x00, 0x00,
+      0x20, 0x44, 0x45, 0x02, 0x00,
+      0xf0, 0x08,
+    ]
+    input = tokens + tail
+    expected = "ABABAB".to_slice + Bytes.new(20, 0x43_u8) + "DEDEDE".to_slice + tail
+    output = Bytes.new(expected.size + 2, 0xa5_u8)
+
+    CrystalClick::LZ4.decode_into(input, output[1, expected.size], expected.size).should eq(expected)
+    output[0].should eq(0xa5_u8)
+    output[-1].should eq(0xa5_u8)
+  end
+
   it "decodes into padded capacity without changing short-literal or sequential-token semantics" do
     # The first three literals have at least eight bytes remaining in the exact
     # compressed range. The following match must replace any speculative tail

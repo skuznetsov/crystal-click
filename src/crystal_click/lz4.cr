@@ -1,6 +1,8 @@
 module CrystalClick
   module LZ4
-    PADDING_SIZE = 7
+    PADDING_SIZE       =  7
+    private FAST_INPUT_MARGIN  = 18
+    private FAST_OUTPUT_MARGIN = 32
 
     private struct ExactOutput
     end
@@ -43,7 +45,40 @@ module CrystalClick
         ReadRowsProfile.current_worker?.try &.add_lz4_call
         lz4_started = Time.instant
       {% end %}
+
+      # Exact-output re-entry path. Padded output keeps the stock loop below,
+      # including its wildcard partial-write behavior on malformed input.
+      {% if T == ExactOutput %}
+        input_pointer = input.to_unsafe
+        fast_input_end = input.size &- FAST_INPUT_MARGIN
+        fast_output_enabled = expected_size >= FAST_OUTPUT_MARGIN
+        fast_output_end = expected_size
+        fast_output_end = expected_size &- FAST_OUTPUT_MARGIN if fast_output_enabled
+      {% end %}
       while input_index < input.size
+        {% if T == ExactOutput %}
+          if input_index <= fast_input_end && fast_output_enabled && output_index <= fast_output_end
+            token = input_pointer[input_index]
+            literal_length = token >> 4
+            match_nibble = token & 0x0f
+            if literal_length < 15 && match_nibble < 15
+              # Keep the stock copy primitive and operation order: copy literals
+              # before reading a possibly aliased distance field.
+              copy_literals(input, input_index &+ 1, output, output_index, literal_length)
+              distance_offset = input_index &+ literal_length &+ 1
+              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
+              input_index = distance_offset &+ 2
+              output_index = output_index &+ literal_length
+              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
+
+              match_length = match_nibble.to_i32 &+ 4
+              copy_match_exact(output, output_index, distance, match_length)
+              output_index = output_index &+ match_length
+              next
+            end
+          end
+        {% end %}
+
         token = input.unsafe_fetch(input_index)
         input_index += 1
 
