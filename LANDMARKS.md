@@ -21,6 +21,18 @@
   cold and warm native controls. Refresh it after changing the codec,
   owning buffers, mark workspace accounting, or comparator cache settings.
 
+- The exact Compact MRK4 event view binds four slots at admission and
+  borrows their detached read-only slices directly. The
+  [paired replay](docs/COMPACT_JSON_SCAN_BENCHMARK.md#direct-authenticated-lanes-for-compact-event-views)
+  falls from 1.010/1.268 to 0.438/0.691 ms at 64 marks after capture.
+  A separate cache-hit control puts this route at 0.408/0.648 ms
+  against ClickHouse 26.12.1.1535 four-reader SQL at 0.723/0.827 ms.
+  Keep lane extent, admission, and charge order even when their generic
+  stream containers are absent. The physical window keeps slices valid
+  through nested scans and GC until the callback expires. Refresh the 2,008
+  differential outcomes and timing after changing lane binding, workspace
+  accounting, or ownership.
+
 - The exact Compact event batch stores its key slice and event view inline.
   Boehm allocated about 9.1% fewer bytes per 32-mark scan in both default
   replays. GC changed between campaigns and the equal-heap diagnostic had

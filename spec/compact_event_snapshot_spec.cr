@@ -135,7 +135,7 @@ private def compact_event_snapshot_reseal_manifest!(part : String, *changed_name
   CrystalClick::PartWriterInfrastructure::PartChecksumsWriter.write(part, records)
 end
 
-private def compact_event_snapshot_separate_frames!(part : String) : Nil
+private def compact_event_snapshot_separate_frames!(part : String, append_string_byte_at : Int32? = nil) : Nil
   physical = CrystalClick::CompactPartPhysicalContext.open(part)
   data = IO::Memory.new
   marks = IO::Memory.new
@@ -153,6 +153,9 @@ private def compact_event_snapshot_separate_frames!(part : String) : Nil
         marks.write_bytes(data.size.to_u64, endian)
         marks.write_bytes(raw.size.to_u64, endian)
         raw.write(shard.bytes)
+      end
+      if granule.same?(events) && index == append_string_byte_at
+        raw.write_byte(0_u8)
       end
       data.write(CrystalClick::CompressedMarkWriter.encode_all(raw.to_slice, frame_bytes: raw.size))
     end
@@ -449,6 +452,33 @@ describe "Compact exact event snapshot session" do
       expect_raises(ArgumentError, /closed/) do
         retained.not_nil!.scan { |_batch| }
       end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rejects extra String payload bytes in a correctly checksummed event frame" do
+    root = File.tempname("crystal-click-event-snapshot-string-extent-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      compact_event_snapshot_separate_frames!(part, append_string_byte_at: 1)
+
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      live_marks = [] of Int32
+      expect_raises(CrystalClick::CorruptPartError, /callback contains trailing bytes/) do
+        table.scan_typed_event_views { |batch| live_marks << batch.mark_index }
+      end
+      live_marks.should eq([0])
+
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      snapshot_marks = [] of Int32
+      table.with_compact_event_snapshot do |session|
+        expect_raises(CrystalClick::CorruptPartError, /callback contains trailing bytes/) do
+          session.scan { |batch| snapshot_marks << batch.mark_index }
+        end
+      end
+      snapshot_marks.should eq([0])
     ensure
       FileUtils.rm_rf(root)
     end

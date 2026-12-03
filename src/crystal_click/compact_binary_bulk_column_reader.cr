@@ -26,6 +26,7 @@ module CrystalClick
     @selected_checksum_names : Array(String)
     @ordinary_uint64_slot_index : Int32?
     @nullable_uint64_array_mark_slot_indexes : {Int32, Int32, Int32}?
+    @array_tuple_uint64_string_mark_slot_indexes : {Int32, Int32, Int32, Int32}?
 
     def self.open(
       part_path : String,
@@ -214,6 +215,7 @@ module CrystalClick
       @projection_aggregate_key_names = nil
       @ordinary_uint64_slot_index = nil
       @nullable_uint64_array_mark_slot_indexes = nil
+      @array_tuple_uint64_string_mark_slot_indexes = nil
       @codec_budget = codec_budget
       @transport_budget = transport_budget
 
@@ -325,6 +327,22 @@ module CrystalClick
             selected_slots[0].index,
             selected_slots[1].index,
             selected_slots[2].index,
+          }
+        end
+        if @projection_aggregate_descriptor.nil? &&
+           @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING &&
+           @ordinary_profile.with_size_stream?
+          unless selected_slots.size == 4
+            raise CorruptPartError.new("Compact Array(Tuple) has an invalid callback roster")
+          end
+          # The exact event profile's four ordered callbacks are already bound
+          # against the recursive roster above. Keep their physical slots so
+          # per-mark scans need not rebuild a physical serializer plan.
+          @array_tuple_uint64_string_mark_slot_indexes = {
+            selected_slots[0].index,
+            selected_slots[1].index,
+            selected_slots[2].index,
+            selected_slots[3].index,
           }
         end
       else
@@ -834,6 +852,17 @@ module CrystalClick
       scan_image : CompactUInt64ScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : {CompactArrayTupleUInt64StringView, UInt64}
+      if slot_indexes = @array_tuple_uint64_string_mark_slot_indexes
+        return read_array_tuple_uint64_string_direct_view_mark(
+          mark_index,
+          workspace_observer,
+          retained_mapping_cache,
+          scan_image,
+          decode_workspace,
+          slot_indexes,
+        )
+      end
+
       normalized, rows, codec_budget, physical_workspace = read_array_tuple_uint64_string_normalized_mark(
         mark_index,
         workspace_observer,
@@ -845,6 +874,55 @@ module CrystalClick
         @type,
         normalized,
         rows,
+        @ordinary_profile,
+        codec_budget,
+        physical_workspace,
+        workspace_observer,
+      )
+    end
+
+    private def read_array_tuple_uint64_string_direct_view_mark(
+      mark_index : Int,
+      workspace_observer : Proc(UInt64, Nil),
+      retained_mapping_cache : CompactRetainedDataMappingCache?,
+      scan_image : CompactUInt64ScanImage?,
+      decode_workspace : CompressedBlock::DecodeWorkspace?,
+      slot_indexes : {Int32, Int32, Int32, Int32},
+    ) : {CompactArrayTupleUInt64StringView, UInt64}
+      unless @projection_aggregate_descriptor.nil? &&
+             @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+        raise UnsupportedFormatError.new("Compact flat reader requires exact Array(Tuple(a UInt64, b String))")
+      end
+      validate_selection!(mark_index, 1)
+
+      codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
+      workspace_observer.call(@logical_read_bytes)
+      physical_workspace = physical_window_workspace_bytes(1_i32, @logical_read_bytes)
+      workspace_observer.call(physical_workspace)
+      window = @context.read_authenticated_single_mark_event_window(
+        @column_name,
+        mark_index,
+        4_i32,
+        retained_mapping_cache: retained_mapping_cache,
+        scan_image: scan_image,
+        decode_workspace: decode_workspace,
+      )
+      lanes = @normalizer.normalize_authenticated_array_tuple_uint64_string_lanes(
+        window,
+        codec_budget,
+        workspace_observer,
+        physical_workspace,
+        mark_index.to_i32,
+        @physical_stream_names,
+        slot_indexes,
+      )
+      unless lanes[:row_count] == @mark_row_counts[mark_index]
+        raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
+      end
+
+      CompactArrayTupleUInt64StringMark.borrow_authenticated_typed_view(
+        @type,
+        lanes,
         @ordinary_profile,
         codec_budget,
         physical_workspace,

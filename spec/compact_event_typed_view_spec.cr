@@ -35,6 +35,7 @@ end
 private def event_view_write_part(
   part_path : String,
   profile : CrystalClick::BinaryBulkProfile,
+  frame_bytes : Int = 32,
 ) : String
   type = event_view_type
   tuple_type = type.child_at(0)
@@ -60,10 +61,29 @@ private def event_view_write_part(
     keys,
     [column] of CrystalClick::CompactPartColumn,
     rows_per_mark: 2,
-    frame_bytes: 32,
+    frame_bytes: frame_bytes,
     mark_format: CrystalClick::CompactMarkFormat::Mrk4,
     profile: profile,
   )
+end
+
+private def event_view_range_cuts_frame?(part_path : String, mark_index : Int) : Bool
+  context = CrystalClick::CompactPartPhysicalContext.open(part_path)
+  event_stream_names = context.physical_roster
+    .select { |slot| slot.column_name == "a_events" }
+    .map { |slot| slot.stream_name.not_nil! }
+  start, finish = context.compact_snapshot_event_range("a_events", event_stream_names, mark_index)
+  budget = CrystalClick::CompressedStreamBudget.read_default
+  index = CrystalClick::CompressedFrameIndex.new(
+    writable_file_bytes(File.join(part_path, "data.bin")),
+    budget.limits,
+    budget,
+  )
+  first_frame, after_last_frame = index.touched_frame_bounds(start, finish)
+  return false if first_frame >= after_last_frame
+
+  frames = index.frames
+  start > frames[first_frame].logical_start || finish < frames[after_last_frame - 1].logical_end
 end
 
 private def event_view_collect(table : CrystalClick::TypedPartTable) : Tuple(
@@ -154,12 +174,14 @@ describe "Typed Compact ordinary MRK4 Array(Tuple) event views" do
     end
   end
 
-  it "keeps outer bytes stable across nested scans and GC, and retries after callback abort" do
+  it "keeps partial-frame bytes stable across nested scans and expires retained views" do
     root = File.tempname("crystal-click-event-view-reentry-")
     Dir.mkdir(root)
     begin
       part_path = File.join(root, "all_1_1_0")
-      event_view_write_part(part_path, CrystalClick::BinaryBulkProfile.with_size_stream)
+      event_view_write_part(part_path, CrystalClick::BinaryBulkProfile.with_size_stream, frame_bytes: 13)
+      event_view_range_cuts_frame?(part_path, 0).should be_true
+      event_view_range_cuts_frame?(part_path, 1).should be_true
       table = CrystalClick::TypedPartTable.open_selected_typed(
         [part_path],
         ["a_events", "z_row_id"],
@@ -168,11 +190,13 @@ describe "Typed Compact ordinary MRK4 Array(Tuple) event views" do
       outer_callbacks = 0
       nested_callbacks = 0
       nested = false
+      retained_view = nil.as(CrystalClick::CompactArrayTupleUInt64StringView?)
       table.scan_typed_event_views do |batch|
         outer_callbacks += 1
         next if nested
 
         view = batch.array_tuple_uint64_string_view_for("a_events")
+        retained_view = view
         captured = nil.as(Bytes?)
         view.each_row do |row_index, row|
           next unless row_index == 1
@@ -193,6 +217,10 @@ describe "Typed Compact ordinary MRK4 Array(Tuple) event views" do
       end
       outer_callbacks.should eq(2)
       nested_callbacks.should eq(2)
+      GC.collect
+      expect_raises(ArgumentError, /Compact Array\(Tuple\) view expired after its callback/) do
+        retained_view.not_nil!.each_row { |_row_index, _row| }
+      end
 
       aborted_callbacks = 0
       aborted_view = nil.as(CrystalClick::CompactArrayTupleUInt64StringView?)

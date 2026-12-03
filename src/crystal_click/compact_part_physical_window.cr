@@ -126,6 +126,73 @@ module CrystalClick
       }
     end
 
+    # Borrow the four exact Array(Tuple(UInt64, String)) callback payloads
+    # after validating the complete ordered MRK4 roster. The caller retains
+    # this window for the lifetime of every read-only lane slice.
+    protected def authenticated_array_tuple_uint64_string_lanes(
+      mark_index : Int32,
+      observed_callback_roster : Array(String),
+      slot_indexes : {Int32, Int32, Int32, Int32},
+    ) : {UInt64, Bytes, Bytes, Bytes, Bytes}
+      unless @mode.mrk4? && @granules.size == 1 && @first_mark == mark_index &&
+             observed_callback_roster.size == 4
+        raise ArgumentError.new("authenticated Array(Tuple) lanes require one admitted MRK4 mark")
+      end
+
+      granule = retained_granule_at(mark_index)
+      if granule.row_count > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
+      end
+
+      shards = granule.shard_view_for_authenticated_reader
+      # Mirror the complete-window cursor's descriptor and payload order. A
+      # present empty payload stays distinct from an omitted zero-span lane.
+      shards.each_with_index do |shard, index|
+        name = shard.stream_name ||
+               raise(CorruptPartError.new("Compact mrk4 callback has no stream name"))
+        index.times do |prior_index|
+          if shards[prior_index].stream_name == name
+            raise(CorruptPartError.new("Compact mrk4 callback roster duplicates a stream name"))
+          end
+        end
+        unless shard.payload_available?
+          raise(CorruptPartError.new("Compact shard payload was not read or authenticated"))
+        end
+      end
+
+      unless shards.size == observed_callback_roster.size
+        raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+      end
+      shards.each_with_index do |shard, index|
+        unless shard.stream_name == observed_callback_roster[index]
+          raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+        end
+      end
+      unless shards[0]?.try(&.slot_index) == slot_indexes[0] &&
+             shards[1]?.try(&.slot_index) == slot_indexes[1] &&
+             shards[2]?.try(&.slot_index) == slot_indexes[2] &&
+             shards[3]?.try(&.slot_index) == slot_indexes[3]
+        raise CorruptPartError.new("Compact physical callback slots differ from the admitted Array(Tuple) bindings")
+      end
+
+      size_shard = shards[0]? || raise(CorruptPartError.new("Compact mrk4 size callback is missing"))
+      uint64_shard = shards[1]? || raise(CorruptPartError.new("Compact mrk4 UInt64 callback is missing"))
+      string_size_shard = shards[2]? || raise(CorruptPartError.new("Compact mrk4 String size callback is missing"))
+      string_data_shard = shards[3]? || raise(CorruptPartError.new("Compact mrk4 String data callback is missing"))
+      size_bytes = size_shard.bytes_for_authenticated_reader
+      uint64_bytes = uint64_shard.bytes_for_authenticated_reader
+      string_size_bytes = string_size_shard.bytes_for_authenticated_reader
+      string_data_bytes = string_data_shard.bytes_for_authenticated_reader
+
+      {
+        granule.row_count,
+        Bytes.new(size_bytes.to_unsafe, size_bytes.size, read_only: true),
+        Bytes.new(uint64_bytes.to_unsafe, uint64_bytes.size, read_only: true),
+        Bytes.new(string_size_bytes.to_unsafe, string_size_bytes.size, read_only: true),
+        Bytes.new(string_data_bytes.to_unsafe, string_data_bytes.size, read_only: true),
+      }
+    end
+
     # Nonallocating descriptor count for workspace preflight before asking for
     # an owned granule snapshot.
     def mark_count : Int32

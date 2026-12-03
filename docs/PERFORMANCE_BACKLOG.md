@@ -95,11 +95,23 @@ four-mark snapshot lacks complete single event frames. The
 puts about half of scan time in normalization. It recorded 64 event cache
 hits, 128 checksums, and 64 key decodes each scan.
 
+The [direct authenticated lane replay](COMPACT_JSON_SCAN_BENCHMARK.md#direct-authenticated-lanes-for-compact-event-views)
+removes that generic normalization work for the exact four-lane view.
+At 64 marks, warm snapshot p50/p95 moves from 1.010 / 1.268 to
+0.438 / 0.691 ms, with 85.9% fewer allocated bytes. Live p50/p95 moves
+from 3.683 / 4.059 to 3.273 / 3.597 ms. ClickHouse 26.12.1.1535
+buffered SQL with the decoded cache off takes 1.117 / 1.307 ms with
+one reader and 0.813 / 0.978 ms with four. Against four warmed native
+readers, the repeated 64-mark snapshot still takes 43.5% less time at
+p50 and 21.6% less at p95. The live gap remains the priority. Preserve
+the per-range open and its errors, as well as the checksum, geometry,
+and first-error prefix.
+
 | Candidate | Probe |
 | --- | --- |
-| Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
-| Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
-| Borrow the four exact event lanes without rebuilding generic stream owners per mark. | Measure normalization and view preparation after the authenticated physical read. Preserve fresh codec budgets, workspace admission, malformed lane errors, and the delivered prefix after a late integrity failure. Keep the generic path for other layouts. |
+| Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on all three controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
+| Materialize only the selected descriptor when a fresh scalar key interval covers one complete frame. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Visit and charge every live header in order before decoding. Exercise a malformed late header against an earlier checksum failure, same-size valid geometry changes, and near-limit budgets. Compare against the earlier exact-index reuse trial. |
+| Reduce overhead around the fresh live descriptor opens. | Isolate the open and `fstat` wrapper from path lookup in a paired probe. Retain the kernel permission check and reject symbolic links, non-regular files, and changed lengths. A held descriptor is insufficient. |
 
 The bulk normalizer's `sum_u64_values` already lowers to one ARM64 load.
 Packing adjacent frame size loads saved about 16 µs in one instrumented

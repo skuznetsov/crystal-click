@@ -23,6 +23,8 @@ module CrystalClick
       getter string_sizes : Bytes?
       getter traversal : BinaryCodecContext
 
+      @owner : BinaryBulkStreams | CompactPartPhysicalWindow
+
       def initialize(
         @row_count : Int32,
         @element_count : Int32,
@@ -32,7 +34,7 @@ module CrystalClick
         @flat_output_workspace_bytes : UInt64,
         @nested_contents_workspace_bytes : UInt64,
         @with_size_stream : Bool,
-        @streams : BinaryBulkStreams,
+        @owner : BinaryBulkStreams | CompactPartPhysicalWindow,
         @outer_sizes : Bytes,
         @uint64_values : Bytes,
         @string_data : Bytes,
@@ -477,6 +479,121 @@ module CrystalClick
       )
     end
 
+    # Validate a single exact borrowed event view without constructing the
+    # generic BinaryBulk role plan or normalized stream owner. The authenticated
+    # normalizer has already checked the four physical lanes in serializer
+    # order; this repeats the established typed descriptor and codec preflight.
+    private def self.prepare_authenticated_event_view(
+      type : BinaryDataType,
+      lanes : CompactArrayTupleUInt64StringEventLanes,
+      profile : BinaryBulkProfile,
+      budget : BinaryCodecBudget,
+      physical_workspace_bytes : UInt64,
+    ) : PreparedMark
+      if budget.writing?
+        raise ArgumentError.new("Compact exact Array(Tuple) reader requires a read-direction budget")
+      end
+      # The reader-open admission binds this descriptor to the exact canonical
+      # declaration before the protected direct lane carrier can be created.
+      # Repeat the structural guard here without recursively rebuilding its
+      # canonical name for every borrowed mark.
+      unless type.tag == BinaryDataType::TAG_ARRAY && type.child_count == 1
+        raise UnsupportedFormatError.new("Compact flat Array(Tuple) reader requires its exact named declaration")
+      end
+      tuple_type = type.child_at(0)
+      unless tuple_type.tag == BinaryDataType::TAG_NAMED_TUPLE && tuple_type.child_count == 2 &&
+             tuple_type.field_name_at(0) == "a" && tuple_type.field_name_at(1) == "b" &&
+             tuple_type.child_at(0).tag == BinaryDataType::TAG_UINT64 &&
+             tuple_type.child_at(1).tag == BinaryDataType::TAG_STRING
+        raise CorruptPartError.new("Compact flat Array(Tuple) descriptor differs from its exact declaration")
+      end
+      unless profile.with_size_stream? && lanes[:mark_index] == lanes[:owner].first_mark
+        raise CorruptPartError.new("Compact flat Array(Tuple) reader requires exactly one normalized mark")
+      end
+
+      traversal = BinaryCodecContext.new(budget.limits, nil, false, budget, false, false)
+      traversal.validate_type_tree(type)
+
+      # Match BinaryBulkDecoder's descriptor-grid accounting for one mark and
+      # four ordinary roles, without constructing a role list or offset grids.
+      mark_count = 1_u64
+      role_count = 4_u64
+      metadata_records = checked_add(checked_multiply(role_count, checked_add(mark_count, 1_u64)), mark_count)
+      traversal.preflight_children(metadata_records)
+      metadata_records.times { budget.charge_node }
+
+      row_count = lanes[:row_count]
+      if row_count >= Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact flat Array(Tuple) row count exceeds its supported domain")
+      end
+      budget.ensure_future_nodes(row_count)
+
+      wire_bytes = checked_add(
+        checked_add(lanes[:outer_sizes].size.to_u64, lanes[:uint64_values].size.to_u64),
+        checked_add(lanes[:string_sizes].size.to_u64, lanes[:string_data].size.to_u64),
+      )
+      budget.ensure_wire_bytes(wire_bytes)
+      budget.charge_wire_bytes(wire_bytes)
+
+      outer_sizes = lanes[:outer_sizes]
+      # The direct normalizer already proved exact row/value/String-size
+      # extents and returned their bounded sums from immutable physical lanes.
+      # Reuse that census instead of re-reading the same size arrays here.
+      element_count = lanes[:element_count]
+      value_bytes = lanes[:uint64_values]
+      size_lane_bytes = lanes[:string_sizes]
+      data_bytes = lanes[:string_data]
+      string_byte_count = lanes[:string_byte_count]
+
+      tuple_edges = checked_multiply(element_count, 3_u64)
+      tuple_nodes = checked_multiply(element_count, 3_u64)
+      budget.ensure_future_elements(tuple_edges)
+      budget.ensure_future_nodes(checked_add(row_count, tuple_nodes))
+
+      result_bytes = flat_result_workspace_bytes(row_count, element_count, string_byte_count)
+      if result_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+        raise CorruptPartError.new("Compact flat Array(Tuple) mark exceeds the materialization limit")
+      end
+
+      retained_normalized = retained_event_stream_workspace_bytes(wire_bytes)
+      flat_output_workspace = flat_output_workspace_bytes(row_count, element_count, string_byte_count)
+      row_count_i32 = row_count.to_i32
+      element_count_i32 = element_count.to_i32
+      payload_size = string_byte_count.to_i32
+      nested_contents_workspace = nested_rows_contents_workspace_bytes(
+        row_count_i32,
+        element_count_i32,
+        payload_size,
+      )
+
+      PreparedMark.new(
+        row_count_i32,
+        element_count_i32,
+        payload_size,
+        physical_workspace_bytes,
+        retained_normalized,
+        flat_output_workspace,
+        nested_contents_workspace,
+        true,
+        lanes[:owner],
+        outer_sizes,
+        value_bytes,
+        data_bytes,
+        size_lane_bytes,
+        traversal,
+      )
+    end
+
+    private def self.retained_event_stream_workspace_bytes(total_input_bytes : UInt64) : UInt64
+      roles = {
+        "root.sizes",
+        "root.elements.field.0.data",
+        "root.elements.field.1.string_sizes",
+        "root.elements.field.1.data",
+      }
+      retained_stream_workspace_upper_bound(total_input_bytes, roles)
+    end
+
     # :nodoc:
     # Decode one already-normalized exact-type mark into the standalone flat
     # owner. The caller owns Compact grammar/authentication; prepare proves
@@ -589,6 +706,29 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
     ) : {View, UInt64}
       prepared = prepare(type, streams, rows_per_mark, profile, budget, physical_workspace_bytes)
+      publish_typed_view(prepared, workspace_observer)
+    end
+
+    # :nodoc:
+    # Publish a view directly from the exact authenticated four-lane event
+    # carrier. Only the reader's admitted MRK4 WithSizeStream route can create
+    # this protected input.
+    protected def self.borrow_authenticated_typed_view(
+      type : BinaryDataType,
+      lanes : CompactArrayTupleUInt64StringEventLanes,
+      profile : BinaryBulkProfile,
+      budget : BinaryCodecBudget,
+      physical_workspace_bytes : UInt64,
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {View, UInt64}
+      prepared = prepare_authenticated_event_view(type, lanes, profile, budget, physical_workspace_bytes)
+      publish_typed_view(prepared, workspace_observer)
+    end
+
+    private def self.publish_typed_view(
+      prepared : PreparedMark,
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {View, UInt64}
       workspace_observer.call(flat_decode_workspace_bytes(prepared))
       ensure_typed_shape_limits!(prepared.row_count.to_u64, prepared.element_count.to_u64, prepared.string_byte_count.to_u64)
       workspace_observer.call(flat_conversion_workspace_bytes(prepared))
@@ -737,16 +877,32 @@ module CrystalClick
     end
 
     private def self.retained_stream_workspace_upper_bound(total_input_bytes : UInt64, roles : Array(String)) : UInt64
+      role_bytes = 0_u64
+      roles.each { |role| role_bytes = checked_add(role_bytes, role.bytesize.to_u64) }
+      retained_stream_workspace_upper_bound(total_input_bytes, roles.size.to_u64, role_bytes)
+    end
+
+    private def self.retained_stream_workspace_upper_bound(total_input_bytes : UInt64, roles : Tuple) : UInt64
+      role_bytes = 0_u64
+      roles.each { |role| role_bytes = checked_add(role_bytes, role.bytesize.to_u64) }
+      retained_stream_workspace_upper_bound(total_input_bytes, roles.size.to_u64, role_bytes)
+    end
+
+    private def self.retained_stream_workspace_upper_bound(
+      total_input_bytes : UInt64,
+      role_count : UInt64,
+      role_bytes : UInt64,
+    ) : UInt64
       bytes = checked_add(instance_sizeof(BinaryBulkStreams).to_u64, instance_sizeof(Hash(String, BinaryBulkStream)).to_u64)
       bytes = checked_add(bytes, total_input_bytes)
-      bytes = checked_add(bytes, checked_multiply(checked_multiply(roles.size.to_u64, 2_u64), sizeof(UInt64).to_u64))
-      roles.each do |role|
-        bytes = checked_add(bytes, instance_sizeof(BinaryBulkStream).to_u64)
-        bytes = checked_add(bytes, checked_add(instance_sizeof(String).to_u64, role.bytesize.to_u64 + 1_u64))
-        bytes = checked_add(bytes, sizeof(Bytes).to_u64)
-        bytes = checked_add(bytes, instance_sizeof(Array(UInt64)).to_u64)
-      end
-      bytes
+      offsets = checked_multiply(checked_multiply(role_count, 2_u64), sizeof(UInt64).to_u64)
+      bytes = checked_add(bytes, offsets)
+      stream_owner = checked_add(instance_sizeof(BinaryBulkStream).to_u64, instance_sizeof(String).to_u64)
+      stream_owner = checked_add(stream_owner, sizeof(Bytes).to_u64)
+      stream_owner = checked_add(stream_owner, instance_sizeof(Array(UInt64)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(role_count, stream_owner))
+      bytes = checked_add(bytes, role_bytes)
+      checked_add(bytes, role_count)
     end
 
     # Upper bound for the three observer phases of the exact one-mark view

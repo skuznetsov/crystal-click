@@ -1,4 +1,16 @@
 module CrystalClick
+  alias CompactArrayTupleUInt64StringEventLanes = NamedTuple(
+    owner: CompactPartPhysicalWindow,
+    mark_index: Int32,
+    row_count: UInt64,
+    outer_sizes: Bytes,
+    uint64_values: Bytes,
+    string_sizes: Bytes,
+    string_data: Bytes,
+    element_count: UInt64,
+    string_byte_count: UInt64,
+  )
+
   enum CompactAuthenticatedSingleMarkEventSelection
     ArrayTupleUInt64String
     ArrayNullableUInt64
@@ -291,6 +303,162 @@ module CrystalClick
       }
     end
 
+    # Validate one exact event mark directly from its authenticated readonly
+    # physical lanes. This preserves the generic normalizer's type, grid,
+    # extent, workspace, and wire-budget order without constructing per-mark
+    # physical plans, lane builders, offset grids, or stream hashes.
+    protected def normalize_authenticated_array_tuple_uint64_string_lanes(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+      mark_index : Int32,
+      observed_callback_roster : Array(String),
+      slot_indexes : {Int32, Int32, Int32, Int32},
+    ) : CompactArrayTupleUInt64StringEventLanes
+      unless !budget.writing?
+        raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
+      end
+      unless window.column == @column
+        raise ArgumentError.new("Compact physical window does not match the selected column")
+      end
+      unless window.mode.mrk4? && @profile.with_size_stream? &&
+             exact_array_tuple_uint64_string_type? && window.mark_count == 1 &&
+             window.first_mark == mark_index
+        raise ArgumentError.new("authenticated event borrowing requires one MRK4 Array(Tuple(UInt64, String)) v1 mark")
+      end
+
+      setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
+      workspace_observer.call(checked_add(physical_workspace_bytes, setup_workspace_bytes))
+
+      type_context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
+      type_context.validate_type_tree(@type)
+
+      unless observed_callback_roster.size == 4
+        raise CorruptPartError.new("authenticated Array(Tuple(UInt64, String)) lane roster is incomplete")
+      end
+
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+        4_i32,
+      )
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+        4_i32,
+      )
+
+      # One exact mark has four callbacks and two coordinates per callback.
+      # Keep the generic normalizer's preflight/charge point before the
+      # complete-window roster and payload validation.
+      grid_records = 4_u64 * 2_u64
+      budget.preflight_children(grid_records)
+      grid_records.times { budget.charge_node }
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, 0_u64, 0_u64, false,
+        4_i32,
+      )
+
+      # The generic row-grid owner is reserved before the row-domain check and
+      # complete physical callback walk. Keep its workspace observation even
+      # though this direct path retains only the window owner.
+      observe_nullable_workspace(
+        workspace_observer,
+        physical_workspace_bytes,
+        setup_workspace_bytes,
+        0_u64,
+        sizeof(UInt64).to_u64,
+        false,
+        4_i32,
+      )
+
+      row_count, outer_sizes, uint64_values, string_sizes, string_data =
+        window.authenticated_array_tuple_uint64_string_lanes(
+          mark_index,
+          observed_callback_roster,
+          slot_indexes,
+        )
+
+      observe_nullable_workspace(
+        workspace_observer,
+        physical_workspace_bytes,
+        setup_workspace_bytes,
+        0_u64,
+        estimated_variant_mode_workspace_bytes(4),
+        false,
+        4_i32,
+      )
+
+      if row_count > Int32::MAX.to_u64 || row_count > @limits.max_elements.to_u64
+        raise CorruptPartError.new("Compact recursive occurrence count exceeds its bounded domain")
+      end
+
+      sizes_extent = multiply_checked(row_count, sizeof(UInt64).to_u64)
+      authenticated_callback_extent!(outer_sizes, sizes_extent)
+      element_count = sum_u64_values(outer_sizes, row_count, @limits.max_elements.to_u64)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, sizes_extent, sizes_extent, false,
+        4_i32,
+      )
+      budget.ensure_wire_bytes(sizes_extent)
+      budget.charge_wire_bytes(sizes_extent)
+
+      uint64_extent = multiply_checked(element_count, sizeof(UInt64).to_u64)
+      authenticated_callback_extent!(uint64_values, uint64_extent)
+      total_lane_extent = checked_add(sizes_extent, uint64_extent)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, total_lane_extent, uint64_extent, false,
+        4_i32,
+      )
+      budget.ensure_wire_bytes(uint64_extent)
+      budget.charge_wire_bytes(uint64_extent)
+
+      string_size_extent = multiply_checked(element_count, sizeof(UInt64).to_u64)
+      authenticated_callback_extent!(string_sizes, string_size_extent)
+      string_byte_count = sum_u64_values(string_sizes, element_count, @limits.max_bytes.to_u64)
+      total_lane_extent = checked_add(total_lane_extent, string_size_extent)
+      observe_nullable_workspace(
+        workspace_observer,
+        physical_workspace_bytes,
+        setup_workspace_bytes,
+        total_lane_extent,
+        string_size_extent,
+        false,
+        4_i32,
+      )
+      budget.ensure_wire_bytes(string_size_extent)
+      budget.charge_wire_bytes(string_size_extent)
+
+      authenticated_callback_extent!(string_data, string_byte_count)
+      total_lane_extent = checked_add(total_lane_extent, string_byte_count)
+      observe_nullable_workspace(
+        workspace_observer,
+        physical_workspace_bytes,
+        setup_workspace_bytes,
+        total_lane_extent,
+        string_byte_count,
+        false,
+        4_i32,
+      )
+      budget.ensure_wire_bytes(string_byte_count)
+      budget.charge_wire_bytes(string_byte_count)
+      observe_nullable_workspace(
+        workspace_observer, physical_workspace_bytes, setup_workspace_bytes, total_lane_extent, 0_u64, true,
+        4_i32,
+      )
+
+      {
+        owner:             window,
+        mark_index:        mark_index,
+        row_count:         row_count,
+        outer_sizes:       outer_sizes,
+        uint64_values:     uint64_values,
+        string_sizes:      string_sizes,
+        string_data:       string_data,
+        element_count:     element_count,
+        string_byte_count: string_byte_count,
+      }
+    end
+
     # The admitted exact Array(Nullable(UInt64)) descriptor has the same
     # three-node, two-edge visit order as BinaryCodecContext#validate_type_tree.
     private def validate_authenticated_nullable_uint64_type_tree!(budget : BinaryCodecBudget) : Nil
@@ -312,10 +480,11 @@ module CrystalClick
       lane_data_bytes : UInt64,
       temporary_bytes : UInt64,
       building_output : Bool,
+      role_count : Int32 = 3,
     ) : Nil
       workspace = normalization_workspace_bytes(
         physical_workspace_bytes,
-        3_i32,
+        role_count,
         1_i32,
         lane_data_bytes,
         temporary_bytes,

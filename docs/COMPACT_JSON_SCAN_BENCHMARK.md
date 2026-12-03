@@ -4910,6 +4910,120 @@ uninstrumented control. The remaining reader work is concentrated in
 normalization, which constructs recursive plans, lane builders, and
 stream and offset containers on every mark.
 
+##### Direct authenticated lanes for Compact event views
+
+For the ordinary Compact MRK4 `Array(Tuple(a UInt64, b String))` profile
+with a separate String size stream, the reader binds four callback slots
+at admission. The per-mark path borrows read-only slices from the detached
+physical window and validates the size, value, String size, and String
+payload extents in serializer order. It passes the bounded tuple and
+String byte counts to the shared typed view publisher. This removes the
+generic per-mark role plan, lane builders, and offset grids while keeping
+the same codec charges, logical workspace checks, and authenticated reads.
+The window owns the bytes through the callback. Owned scans and other
+physical layouts keep their existing readers.
+
+The Release differential with `b338d0d` matched 2,008 outcomes across
+live and snapshot reads in both column orders. It includes correctly
+resealed malformed frames, domain and workspace limits, observer faults,
+and a last-moment budget charge at publication. A separate test checks a
+resealed extra String byte in the second granule and requires both modes
+to deliver only the first granule. The partial-frame test retains String
+bytes through a nested scan and GC, then checks that the outer view
+expires at the end of its callback. The focused suites passed 147 Release
+examples with execution contexts and 57 with `-Dwithout_mt`.
+
+The paired replay uses Crystal 1.22.3 (LLVM 23.1.6) in Release with
+default Boehm on an Apple M2 Max. Each arm reads the same live part as
+ClickHouse 26.12.1.1535. The 4-, 32-, and 64-mark layouts reproduce the
+preceding replay's compressed data and marks byte for byte. Each has
+8,192 rows, 19,115 tuples, and a 436,913-byte ordered RowBinary oracle.
+Crystal times one serial scan plus writes to a reused, preallocated
+RowBinary buffer. It checks the result after every sample. Each live
+sample opens a fresh table before the timer so the retained reader's
+cumulative file credits start clean. A snapshot opens and captures once
+per block, then reuses that session for the first scan, warmups, and
+timed repeats. Admission and first scan have separate receipts.
+
+ClickHouse times ordered SQL and its buffered RowBinary output using
+the server's `elapsed_ns` with `wait_end_of_query=1` and a 4 MiB HTTP
+buffer. Both read-in-order settings and `checksum_on_read=1` are enabled.
+The primary replay disables the native uncompressed cache. The 32- and
+64-mark Crystal snapshots can reuse decoded event frames while checking
+their compressed checksums and fingerprints on hits. The four-mark
+layout has multi-frame event intervals and uses no decoded event cache.
+`CHECK TABLE` and part hashes agree before and after timing. Untimed
+native query and thread logs witness the exact marks, 12/64/128 frames,
+628,062 decoded bytes per layout, and one or four readers with positive
+row counts. Eight shuffled blocks over seeds 31 and 47 give 400 measured
+scans per cell after two warmups per arm per block. Percentiles use
+nearest rank.
+
+| Marks | Crystal route | Baseline p50 / p95 (ms) | Direct lanes p50 / p95 (ms) | ClickHouse W1 (ms) | ClickHouse W4 (ms) | Boehm bytes per scan | Collections across 400 scans |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | Live | 0.951 / 1.081 | 0.916 / 1.029 | 0.972 / 1.223 | 0.758 / 0.985 | 689,296 → 643,136 | 358 → 345 |
+| 4 | Warm snapshot | 0.795 / 0.882 | 0.752 / 0.849 | 0.972 / 1.223 | 0.758 / 0.985 | 637,072 → 587,552 | 400 → 398 |
+| 32 | Live | 2.169 / 2.595 | 1.917 / 2.174 | 1.075 / 1.299 | 0.806 / 0.972 | 1,181,568 → 796,864 | 541 → 429 |
+| 32 | Warm snapshot | 0.714 / 0.880 | 0.400 / 0.628 | 1.075 / 1.299 | 0.806 / 0.972 | 449,688 → 65,184 | 207 → 27 |
+| 64 | Live | 3.683 / 4.059 | 3.273 / 3.597 | 1.117 / 1.307 | 0.813 / 0.978 | 1,915,216 → 1,144,880 | 810 → 769 |
+| 64 | Warm snapshot | 1.010 / 1.268 | 0.438 / 0.691 | 1.117 / 1.307 | 0.813 / 0.978 | 894,936 → 126,032 | 554 → 88 |
+
+Both percentiles improve in all eight paired blocks for all Crystal
+routes and layouts. The 64-mark warm snapshot cuts p50 by 56.6%, p95 by
+45.5%, and median allocated bytes by 85.9%. Relative to the four-reader
+native cache-off query, its p50 and p95 are 46.1% and 29.3% lower. The
+four-mark warm snapshot is within 0.8% at pooled p50 and changes sign
+between seeds against that reference. The 64-mark live p50 is 2.93× the
+one-reader and 4.03× the four-reader native p50. It still opens and
+validates current descriptors for both the key and events on each mark.
+A matching nested storage-only `readRows` comparison remains open.
+
+| Marks | Live admission p50 / p95 (ms) | Live admission + scan p50 / p95 (ms) | Snapshot admission + capture + first scan p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.650 / 0.772 | 1.533 / 1.754 | 2.266 / 2.304 |
+| 32 | 0.674 / 0.816 | 2.576 / 2.827 | 2.345 / 2.507 |
+| 64 | 0.699 / 0.838 | 3.950 / 4.330 | 2.228 / 2.414 |
+
+The live totals sum admission and scan for each measured sample. The
+snapshot totals use eight unwarmed first scans after capture per layout.
+
+The second replay primes ClickHouse's 16 MiB uncompressed cache for
+each 32- and 64-mark block. It uses the same candidate binary and
+byte-identical native parts. Sixteen cold primes read 64 or 128 frames
+and decode 628,062 bytes each. Sixty-four native witnesses before and
+after the scored cells report 64 or 128 cache hits, zero compressed
+frames or bytes read, and one or four readers with positive row counts.
+ClickHouse keeps `checksum_on_read=1` throughout. On a cache hit it
+serves decoded bytes without reading or checksumming the compressed
+frame again. Crystal still checks the compressed checksum and the
+first-decode fingerprint before reusing a decoded event frame.
+
+| Marks | Crystal warm snapshot p50 / p95 (ms) | ClickHouse warm cache W1 (ms) | ClickHouse warm cache W4 (ms) | Crystal p50 / p95 reduction vs W4 |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.373 / 0.568 | 0.863 / 0.976 | 0.694 / 0.781 | 46.2% / 27.3% |
+| 64 | 0.408 / 0.648 | 0.927 / 1.055 | 0.723 / 0.827 | 43.5% / 21.6% |
+
+All 2,400 scored results match the exact RowBinary oracle. Both Crystal
+percentiles are lower than the corresponding native percentiles in
+all eight blocks on both layouts. The first Crystal snapshot reads
+including admission and capture take 2.305 / 2.424 ms on 32 marks and
+2.199 / 2.308 ms on 64 marks. This comparison measures buffered SQL
+with a warm native cache against repeated scans inside a Crystal
+snapshot. A cold or live scan has a different cost.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| ClickHouse 26.12.1.1535 executable, build `FCA6A84367F03A0CA1C8B03D145F1E33` | `2ced719566dcf47a4d285947db5b7a75ef5947fc57e57d908be812891e332e48` |
+| Baseline and candidate Crystal executables | `b3754ed0029db495e84fbfa9ce83cd0eeaa4b04205120c7e2974ed621941c007`, `693c9fb5c5a0e7686c06bd70f29a97754e12eabb51b079771e39f5284ddde2b8` |
+| Production diff against `b338d0d` | `d72a2302495533bf73985ce5c223430309322ff3b3545eb020bb78b6d03604fd` |
+| Candidate source tree (sorted paths, NUL, big-endian UInt64 file length, bytes) | `b0bff80c7c1f41110b1c3eb43156b96f3717f99ec2b5d5a7905fd8816813c7d6` |
+| RowBinary oracle | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Cache-off samples and paired order | `635301a8e7ffe9e3b573469685dcefbdf760caa3771a7407204237ec372f7619`, `32cddd09801a98d7a0dfd4b2e7a3da9d380ae79ed0671188c2883dd767ba16b7` |
+| Native cache-off mark and reader witnesses | `cee962963adb40b4c83c907780de729e0483c50bd9ae1f0f1199bb211a4e5b49` |
+| Warm-cache samples and paired order | `258277e6a11798689012697b02976bd2a1b2cc6f659027153b8d573b664ccb50`, `df51d7971a5d378045f52c8c0714fb48298794f359b4360261cfe1836b5935a1` |
+| Native warm-cache witnesses | `d412902ab15f045df05d74af412d625fb1a9e134fcc41a5fdbcd4ba0affed45f` |
+| Matched Release differential transcript | `35b9533bfe27c68d88a73b4ed3f2a9c06e86a7f7310d1ef5d5cc866e155b0817` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads
