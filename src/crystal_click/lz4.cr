@@ -61,7 +61,28 @@ module CrystalClick
             token = input_pointer[input_index]
             literal_length = token >> 4
             match_nibble = token & 0x0f
-            if literal_length < 15 && match_nibble < 15
+            if token == 0x22_u8
+              # Keep the stock operation order for potentially aliased input:
+              # the literal copy may overwrite the distance field.
+              copy_literals(input, input_index &+ 1, output, output_index, 2)
+              distance_offset = input_index &+ 3
+              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
+              input_index = distance_offset &+ 2
+              output_index = output_index &+ 2
+              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
+
+              if distance >= 6
+                output_pointer = output.to_unsafe
+                match_source = output_pointer + output_index - distance
+                match_destination = output_pointer + output_index
+                match_source.copy_to(match_destination, 4)
+                (match_source + 4).copy_to(match_destination + 4, 2)
+              else
+                copy_match_exact(output, output_index, distance, 6)
+              end
+              output_index = output_index &+ 6
+              next
+            elsif literal_length < 15 && match_nibble < 15
               # Keep the stock copy primitive and operation order: copy literals
               # before reading a possibly aliased distance field.
               copy_literals(input, input_index &+ 1, output, output_index, literal_length)

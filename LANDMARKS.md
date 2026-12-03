@@ -85,6 +85,14 @@
 
 ## Ordered parallel typed part scans
 
+- Exact-output LZ4 can specialize token `0x22` inside its existing fast-loop
+  bounds. Copy the two literals before reading the distance, then copy
+  exactly six disjoint bytes at distance six or more. Keep repeated-copy
+  semantics below six. The [paired live replay](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#exact-lz4-token-for-two-literals-and-a-six-byte-match)
+  cuts raw decoder p50 by 35.6% and 256-mark live p50 by 8.7% and 4.1%
+  at one and four workers. Refresh mixed-token, alias, and malformed-input
+  controls after any changes to the fast-loop bounds or copy ordering.
+
 - The exact Compact MRK4 UInt64 and nullable-array snapshot hashes its owned
   compressed bytes against the admitted manifest, checks frame geometry at
   capture, and verifies the checksum of each touched frame on every scan.

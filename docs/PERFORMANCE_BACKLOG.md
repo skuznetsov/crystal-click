@@ -203,6 +203,15 @@ improves. Warm snapshots already cache the array lanes containing these
 matches, and their p50 increases by 2–8 microseconds. Source guard cost
 and repeated geometry work remain the next live-scan targets.
 
+The [two-literal, six-byte LZ4 match replay](PARALLEL_TYPED_SCAN_FRONTIER.md#exact-lz4-token-for-two-literals-and-a-six-byte-match)
+cuts raw decoder p50 by 35.6% on the dense part. Live p50/p95 falls from
+2.973 / 3.222 to 2.715 / 2.912 ms with one worker and from 1.591 / 1.934
+to 1.525 / 1.886 ms with four. Checked ClickHouse 26.12.1.1548 SQL takes
+2.368 / 2.633 and 1.148 / 1.321 ms on the same part. The 32-mark
+serial scan beats checked SQL after table open. Its four-worker p50
+varies by seed. Keep per-boundary source checks and use the full live
+replay to measure any complementary savings in geometry or delivery.
+
 ## Deferred Wide Delta+ZSTD campaign
 
 Scope: one generated 10,000,000-row Wide `UInt64` Delta+ZSTD part, measured at

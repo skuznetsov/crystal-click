@@ -244,6 +244,102 @@ describe CrystalClick::LZ4 do
     end
   end
 
+  it "specializes token 0x22 at the exact output margin and keeps distance five overlap-safe" do
+    seed = Bytes[0x31, 0x42, 0x53, 0x64]
+    tail = Bytes.new(24) { |index| (0x70 + index).to_u8 }
+    prefix = Bytes[0x40, 0x31, 0x42, 0x53, 0x64, 0x04, 0x00]
+    final_literals = Bytes[0xf0, 0x09] + tail
+    guard_size = 16
+    guard = Bytes.new(guard_size, 0xee_u8)
+
+    {5, 6}.each do |distance|
+      input = prefix + Bytes[0x22, 0xa1, 0xb2, distance.to_u8, 0x00] + final_literals
+      expected = Bytes.new(40)
+      expected[0, 4].copy_from(seed)
+      expected[4, 4].copy_from(seed)
+      expected[8] = 0xa1_u8
+      expected[9] = 0xb2_u8
+      6.times { |index| expected[10 + index] = expected[10 + index - distance] }
+      expected[16, tail.size].copy_from(tail)
+
+      input.size.should eq(38)
+      expected.size.should eq(40) # output_index 8 equals expected_size - FAST_OUTPUT_MARGIN
+      storage = Bytes.new(expected.size + (guard_size * 2), 0xee_u8)
+      destination = storage[guard_size, expected.size]
+      CrystalClick::LZ4.decode_into(input, destination, expected.size).should eq(expected)
+      storage[0, guard_size].should eq(guard)
+      storage[guard_size + expected.size, guard_size].should eq(guard)
+
+      if distance == 6
+        short_storage = Bytes.new(guard_size + 39 + guard_size, 0xee_u8)
+        short_destination = short_storage[guard_size, 39]
+        expect_raises(CrystalClick::CorruptPartError, "LZ4 output exceeds declared size") do
+          CrystalClick::LZ4.decode_into(input, short_destination, 39)
+        end
+        short_destination[0, 16].should eq(expected[0, 16])
+        short_destination[16, 23].should eq(Bytes.new(23, 0xee_u8))
+        short_storage[0, guard_size].should eq(guard)
+        short_storage[guard_size + 39, guard_size].should eq(guard)
+      end
+    end
+  end
+
+  it "handles token 0x22 at the exact fast input margin before a truncated extension" do
+    input = Bytes[
+      0x40, 0x31, 0x42, 0x53, 0x64, 0x04, 0x00,
+      0x22, 0xa1, 0xb2, 0x06, 0x00,
+      0xf0,
+    ] + Bytes.new(12, 0xff_u8)
+    expected_prefix = Bytes[0x31, 0x42, 0x53, 0x64, 0x31, 0x42, 0x53, 0x64, 0xa1, 0xb2, 0x31, 0x42, 0x53, 0x64, 0xa1, 0xb2]
+    guard_size = 8
+    guard = Bytes.new(guard_size, 0xa5_u8)
+    storage = Bytes.new(guard_size + 64 + guard_size, 0xa5_u8)
+    destination = storage[guard_size, 64]
+
+    input.size.should eq(25) # Token 0x22 at offset 7 is exactly size - FAST_INPUT_MARGIN.
+    expect_raises(CrystalClick::CorruptPartError, "truncated LZ4 input") do
+      CrystalClick::LZ4.decode_into(input, destination, 64)
+    end
+    destination[0, 16].should eq(expected_prefix)
+    destination[16, 48].should eq(Bytes.new(48, 0xa5_u8))
+    storage[0, guard_size].should eq(guard)
+    storage[guard_size + 64, guard_size].should eq(guard)
+  end
+
+  it "preserves token 0x22 invalid-distance writes and aliased distance ordering" do
+    guard_size = 8
+    guard = Bytes.new(guard_size, 0xa5_u8)
+    input = Bytes.new(25, 0_u8)
+    input[0, 3].copy_from(Bytes[0x22, 0xa1, 0xb2])
+    invalid_storage = Bytes.new(guard_size + 64 + guard_size, 0xa5_u8)
+    invalid_output = invalid_storage[guard_size, 64]
+
+    expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+      CrystalClick::LZ4.decode_into(input, invalid_output, 64)
+    end
+    invalid_output[0, 2].should eq(Bytes[0xa1, 0xb2])
+    invalid_output[2, 62].should eq(Bytes.new(62, 0xa5_u8))
+    invalid_storage[0, guard_size].should eq(guard)
+    invalid_storage[guard_size + 64, guard_size].should eq(guard)
+
+    input_offset = 8
+    output_offset = input_offset + 3
+    aliased_storage = Bytes.new(output_offset + 32 + guard_size, 0xa5_u8)
+    aliased_input = aliased_storage[input_offset, 25]
+    aliased_input.fill(0_u8)
+    aliased_input[0, 5].copy_from(Bytes[0x22, 0x01, 0x00, 0x09, 0x00])
+    aliased_output = aliased_storage[output_offset, 32]
+    original_suffix = aliased_output[8, 24].dup
+
+    expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+      CrystalClick::LZ4.decode_into(aliased_input, aliased_output, 32)
+    end
+    aliased_output[0, 8].should eq(Bytes[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    aliased_output[8, 24].should eq(original_suffix)
+    aliased_storage[0, input_offset].should eq(guard)
+    aliased_storage[output_offset + 32, guard_size].should eq(guard)
+  end
+
   it "keeps one-byte-overlapping short matches on the overlap-safe path" do
     literals = Bytes[0x13, 0x2b, 0x47, 0x5d, 0x62, 0x7e, 0x8b, 0x91, 0xa7, 0xb3, 0xc5, 0xd9, 0xe1]
 

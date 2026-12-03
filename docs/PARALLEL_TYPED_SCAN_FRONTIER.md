@@ -6587,6 +6587,95 @@ compiler target, or timer boundary requires a fresh replay.
 | Dense LZ4 match census and raw decoder replay | `1ae24bbe5bcade82135c3b1e2192098e4ac428089627342dd6c2e0b415e47c24`, `efea64222d87e3e837789dd428e33656710ac9e5535471250450bc46da241c32` |
 | Dense and 32-mark full scan sample tables | `304fa37f4a9f9e2660370d51d4b15b7bca0facdc87dfe794b3ed10e44d020359`, `ee8b0831c421926ba74292f2cd209e97ca41d7f1e374026afacc00d0f0ae54d0` |
 
+#### Exact LZ4 token for two literals and a six-byte match
+
+On the 256-mark Compact nullable-pair fixture above, 116,789 of the
+174,032 match-bearing tokens are `0x22` with enough input and output to
+enter the existing exact-output fast loop. The match is disjoint in
+116,526 of those cases. Copy its two literals before loading the distance
+and rejecting invalid offsets. For distance at least six, copy the six
+match bytes as disjoint four- and two-byte writes. Distances one through
+five use the standard repeated-copy path. The fast-loop bounds still
+cover every read and write. Padded output and other tokens retain their
+copy paths.
+
+The raw replay times only LZ4 into preallocated buffers. All 512 dense and
+64 control frames agree byte for byte with stock and liblz4. A synthetic
+mixed-token control has 512 frames, 123,367 matches, the same decompressed
+sizes as the dense part, and zero `0x22` tokens. The two real layouts use
+24 balanced blocks and 48 observations per arm. The mixed control has 48
+blocks and 96 observations per arm.
+
+| Compressed frame set | Stock p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| 256-mark Compact | 0.709 / 0.818 | 0.457 / 0.526 |
+| 32-mark Compact | 0.595 / 0.660 | 0.363 / 0.393 |
+| Mixed tokens without `0x22` | 1.058 / 1.238 | 1.057 / 1.229 |
+
+An independent 62,685-case differential checks stock error status,
+exception type and message, complete destination and canary bytes, alias
+layouts, and scalar expected successes. It crosses both fast-loop
+margins and the distance-five/six boundary. This includes truncated
+inputs and exact/padded destination handling.
+
+The full live scan replay compares `0b00121` and this change on Apple M2 Max
+with Crystal 1.22.3 and LLVM 23.1.6. Release builds use the same driver,
+default Boehm, and isolated execution contexts. The two 8,192-row parts
+store the same values with 256 and 32 positive marks. The regenerated
+`data.bin` and `data.mrk4` match the previous fixture bytes. Both Crystal
+arms open a fresh selected table and time the ordered scan and packed
+RowBinary sink after open. Native ClickHouse 26.12.1.1548 uses an in-order
+SQL scan into buffered RowBinary with checksum verification on and the
+decoded cache off. Server-side elapsed time includes SQL planning and
+output. Every invocation compares the same 1,231,487 bytes. Two independent
+seeds permute cells and all six orders of the three arms, with 24 blocks
+and 600 observations per arm per cell.
+
+The pre- and post-run native witnesses read 8,192 rows, report 512 or 64
+decoded frames (1,457,231 bytes in either layout), and show one or four
+active readers. `CHECK TABLE` passes before and after. All 11 hashes in
+each part remain unchanged. In a disposable copy, flipping only the
+first checksum byte fails with checksum verification on and returns
+the same RowBinary with it off. The matching nested storage-only
+`readRows` timer is still open.
+
+| Marks | Workers | Crystal before p50 / p95 (ms) | Crystal after p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) | Crystal p50 / p95 latency delta vs ClickHouse |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1 | 2.973 / 3.222 | 2.715 / 2.912 | 2.368 / 2.633 | +14.6% / +10.6% |
+| 256 | 4 | 1.591 / 1.934 | 1.525 / 1.886 | 1.148 / 1.321 | +32.9% / +42.8% |
+| 32 | 1 | 1.748 / 1.925 | 1.509 / 1.679 | 1.941 / 2.201 | −22.3% / −23.7% |
+| 32 | 4 | 1.061 / 1.247 | 1.041 / 1.195 | 0.998 / 1.128 | +4.3% / +6.0% |
+
+With 256 marks, both seeds lower Crystal p50 and p95 at both worker
+counts. The candidate is lower at p50 in 24 of 24 paired blocks with one
+worker and 21 of 24 with four. The 32-mark one-worker result improves in
+all 24 blocks. On 32 marks with four workers, p50 changes in opposite
+directions by seed and improves in 11 of 24 blocks. Both seeds lower p95.
+The dense scan allocates 1,726,584 bytes at one worker and 1,727,368 bytes
+at four, within 1,168 bytes of baseline. Boehm records 615 and 819 timed
+collections over 600 scans, versus 613 and 820 before the change.
+Untimed sampling observes four isolated group worker threads.
+
+Include Crystal table open and the dense p50/p95 become 3.346 / 3.736 ms
+with one worker and 2.288 / 2.565 ms with four. The 32-mark values become
+2.054 / 2.401 ms and 1.642 / 1.927 ms, respectively. The 32-mark serial
+advantage applies to the scan-after-open interval.
+
+The focused release codec and transport suite passes 89 examples, and
+the Compact execution-context suite passes 39, including late-frame
+errors, ordered batch delivery, and invalidation after a callback changes
+the mapped file. Refresh this replay when the token mix, compiler target,
+integrity checks, or timing boundaries change.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| ClickHouse 26.12.1.1548 executable | `3987e1680d28eb26af203ba43d7e73f54b36d0bb007fdd3f212b560650b199b3` |
+| Ordered RowBinary oracle | `61e1f044c4eaf6fd67933532e9da10683651fd3ba26f58671ca6b331fd078a49` |
+| Dense and 32-mark raw samples | `850fe2bac96b690a056ce3b0c9146321b3a9f098bd9eaaa80d4d88386e410068`, `65d8c306e74ee70308f2f911de3267400a960b8a673093cb834227cb30757322` |
+| Mixed-token raw sample windows | `0cdef4e99c1555187552859368b4226ca8a410b1b01e53a407cc36c4af4fc2b4`, `eb3eeb115de12036c70595c8da1c0c12b5550f569941bae0549ad69438a9ff09` |
+| Full scan samples and native witnesses | `99249f6284e7cb940b46890e8488f18fc5e2665ecfdcd39b3ae1a36d39ec42fc`, `a78c4af7b54e720e1325735c0c12b3391f993d800a70cba1674f969a96138345` |
+| Matched Crystal driver and candidate executable | `ab3b1ced1df5a10390b7777cd264d226cebd7b8f6d5d1620de5454a067403412`, `7cc373c34f9a37d75900274fa385e5ef5678aa6608a5854d85821036b1ec4090` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
