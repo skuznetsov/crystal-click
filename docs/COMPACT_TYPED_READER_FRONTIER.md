@@ -274,6 +274,15 @@ the original lane records and bytes. In particular, an unrelated malformed
 header still rejects the read, an unrelated bad payload checksum stays lazy,
 and a retained mark remains valid through subsequent reads and collection.
 
+Single-mark columnar normalization may borrow read-only lane slices from
+that detached window. The existing recursive walk must validate and consume
+one complete callback per admitted role, including empty callbacks. The
+result retains its physical window. The same mark must consume the same
+codec budget and report malformed callbacks at the same stage as detached
+normalization. Any new admitted role must have wire bytes identical to its
+normalized lane before it can use this path. Reverting the columnar reader
+to detached normalization restores its previous allocation behavior.
+
 Measure a checked single-reader scan with buffered RowBinary against
 `read_marks` over the same marks. Both routes open with `columnar: true` to
 admit the same shape and prepare the schema outside the scan timer.
@@ -441,6 +450,54 @@ read even with the modification time restored. The two measured parts passed
 `CHECK TABLE` again afterward, and all three part manifests matched. The 89
 focused columnar, compressed transport, and physical context specs passed in
 default and release builds.
+
+### Borrowed normalized lanes
+
+The one-mark reader passes its admitted columnar plan to the existing
+normalizer. Each normalized lane can use the checked read-only callback
+slice and retain the detached physical window. The normalizer still visits
+one complete callback per role and accounts for every wire byte.
+
+ClickHouse 26.12.1.1603-testing (`0cd88db4d764b8e4fba8890a8c41baba42b64ab1`)
+wrote fresh four- and 64-mark parts with the documented fixture SQL. Both
+Crystal builds used those same parts and matched the 176,096-byte oracle in
+every sample. Each selected `items` mark occupied one complete LZ4 frame.
+The probe used one reader, Crystal 1.22.3 `--release`, and Boehm on an
+interactive Apple M2 Max. It alternated builds in blocks of 20 for 200
+measured samples per build and layout. Reader admission, forced GC before
+each sample, sink creation, and the final oracle comparison were outside
+the timed regions.
+
+ClickHouse used the same SQL settings as the coalesced-lane run, with 20
+warmups and 200 measured queries per part. Every response matched the
+independent oracle. The diagnostic query logs confirmed one reading thread
+and 8,192 rows on each part, with one compressed block per selected mark
+(four or 64).
+Its server timer includes SQL execution and RowBinary.
+A direct storage-engine comparison still requires a nested `readRows` probe.
+[Pinned server timer](https://github.com/ClickHouse/ClickHouse/blob/0cd88db4d764b8e4fba8890a8c41baba42b64ab1/src/Server/HTTP/WriteBufferFromHTTPServerResponse.cpp#L62-L67)
+
+| Marks | Crystal read p50 / p95 before → after (ms) | Crystal read + RowBinary p50 / p95 before → after (ms) | ClickHouse SQL p50 / p95 (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.370 / 0.443 → 0.333 / 0.435 | 1.023 / 1.143 → 0.972 / 1.112 | 0.601 / 0.665 | 891,912 → 335,016 |
+| 64 | 2.197 / 2.388 → 2.140 / 2.327 | 2.879 / 3.083 → 2.818 / 3.008 | 1.677 / 1.761 | 1,784,720 → 1,127,296 |
+
+Against baseline `f142f0d`, the median Boehm allocation during reading fell
+62.4% and 36.8%. The read median fell in all ten paired blocks at four marks
+and in eight of ten at 64 marks. With RowBinary included, the Crystal p50
+used 1.62× and 1.68× the time of the corresponding ClickHouse SQL run.
+
+A release build also read both parts in reverse mark order, dropped the
+reader, forced a GC, and serialized the retained marks in original order.
+The same check matched an independent 672-byte oracle for a four-mark native
+`Array(Tuple(label String, score Nullable(Float64)))` part with
+`WithSizeStream`, NULLs, empty arrays and strings, and binary strings.
+The focused spec verifies lane address and owner identity, including
+ownership of empty lanes. Both ownership assertions fail on `f142f0d`.
+A checksummed malformed String size callback still raises the same
+truncation error on the legacy and columnar readers. All 114 focused columnar,
+transport, physical-context, and marked-read specs passed in default and
+release builds.
 
 ## Target contract and composition laws
 

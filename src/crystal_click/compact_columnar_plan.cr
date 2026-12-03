@@ -38,6 +38,7 @@ module CrystalClick
     getter type : BinaryDataType
     getter limits : BinaryCodecLimits
 
+    @profile : BinaryBulkProfile
     @nodes : Array(CompactColumnarPlanNode)
     @children : Array(Int32)
     @roles : Array(String)
@@ -46,16 +47,16 @@ module CrystalClick
 
     def initialize(
       @type : BinaryDataType,
-      profile : BinaryBulkProfile,
+      @profile : BinaryBulkProfile,
       @limits : BinaryCodecLimits,
     )
       validate_type_tree!
-      admit_type!(@type, profile)
-      minimum_cost = BinaryBulkDefaultValue.measure_excluding_low_cardinality(@type, profile)
+      admit_type!(@type, @profile)
+      minimum_cost = BinaryBulkDefaultValue.measure_excluding_low_cardinality(@type, @profile)
       @minimum_nodes_per_row = minimum_cost.nodes
       @minimum_edges_per_row = minimum_cost.edges
 
-      role_plan = BinaryBulkTypePlan.new(@type, profile, nil, @limits, false)
+      role_plan = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false)
       @roles = role_plan.roles
       raise UnsupportedFormatError.new("Compact columnar type has no physical lanes") if @roles.empty?
 
@@ -81,6 +82,14 @@ module CrystalClick
 
     def role_count : Int32
       @roles.size
+    end
+
+    # :nodoc:
+    # The authenticated normalizer may borrow lane events only when it receives
+    # this exact already-admitted descriptor/profile/limit proof. Keeping the
+    # profile owner here avoids a second recursive admission walk.
+    protected def matches_normalizer?(type : BinaryDataType, profile : BinaryBulkProfile, limits : BinaryCodecLimits) : Bool
+      @type.same?(type) && @profile.same?(profile) && @limits.same?(limits)
     end
 
     # :nodoc:

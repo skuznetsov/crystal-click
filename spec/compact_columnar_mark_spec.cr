@@ -2,6 +2,24 @@ require "./spec_helper"
 require "file_utils"
 require "../scripts/support/compact_physical_context_w259_fixture"
 
+class CrystalClick::BinaryBulkStream
+  def ccm_authenticated_window_owner_for_spec : CrystalClick::CompactPartPhysicalWindow?
+    @authenticated_window_owner
+  end
+end
+
+class CrystalClick::CompactPartPhysicalWindow
+  def ccm_authenticated_shard_bytes_for_spec(mark : Int, slot_index : Int) : Bytes
+    shard_bytes_for_authenticated_reader(mark, slot_index)
+  end
+end
+
+class CrystalClick::CompactColumnarMark
+  def ccm_streams_for_spec : CrystalClick::BinaryBulkStreams
+    @streams
+  end
+end
+
 class CrystalClick::CompactColumnarPlan
   def decode_mark_for_spec(
     streams : CrystalClick::BinaryBulkStreams,
@@ -192,6 +210,7 @@ private def ccm_write_part(
   rows : Array(CrystalClick::BinaryValue),
   profile : CrystalClick::BinaryBulkProfile = CrystalClick::BinaryBulkProfile.single_stream,
   mark_format : CrystalClick::CompactMarkFormat = CrystalClick::CompactMarkFormat::Mrk4,
+  corrupt_callback_byte : Tuple(String, Int32, UInt8)? = nil,
 ) : String
   granules = rows.each_slice(2).map(&.to_a).to_a
   names = ["pk", column_name] of String
@@ -215,6 +234,19 @@ private def ccm_write_part(
     callback_names, column_shards = ccm_callback_shards(names[column_index], types[column_index], all_granules[column_index], profiles[column_index])
     callbacks << callback_names
     shards << column_shards
+  end
+
+  if corruption = corrupt_callback_byte
+    callback_name, byte_offset, replacement = corruption
+    column_index = callbacks.index { |names| names.includes?(callback_name) } ||
+                   raise "corruption callback is absent from the fixture roster: #{callback_name}"
+    callback_index = callbacks[column_index].index(callback_name) ||
+                     raise "corruption callback is absent from its fixture column: #{callback_name}"
+    lane = shards[column_index][0][callback_index]
+    unless byte_offset >= 0 && byte_offset < lane.size
+      raise "corruption offset is outside the fixture callback: #{callback_name}"
+    end
+    lane[byte_offset] = replacement
   end
 
   row_counts = granules.map { |mark_rows| mark_rows.size.to_u64 }
@@ -373,6 +405,50 @@ private def ccm_open_transport_reader(
   {reader, budget}
 end
 
+private def ccm_read_retained_root(
+  part_path : String,
+  type : CrystalClick::BinaryDataType,
+  mark_index : Int,
+) : CrystalClick::CompactColumnarView
+  reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, columnar: true)
+  reader.read_columnar_mark(mark_index).root
+end
+
+private def ccm_assert_borrowed_callback_lanes(
+  mark : CrystalClick::CompactColumnarMark,
+  type : CrystalClick::BinaryDataType,
+  column_name : String,
+  profile : CrystalClick::BinaryBulkProfile,
+  physical_names : Array(String),
+) : Nil
+  physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, column_name, profile)
+  streams = mark.ccm_streams_for_spec
+  first_role = streams.roles.first? || raise "columnar mark has no normalized lanes"
+  first_stream = streams.stream(first_role)
+  first_stream.ccm_authenticated_window_owner_for_spec.should_not be_nil
+  owner = first_stream.ccm_authenticated_window_owner_for_spec.not_nil!
+
+  streams.roles.each do |role|
+    stream = streams.stream(role)
+    stream.offset_count.should eq(2)
+    stream.offset_at(0).should eq(0_u64)
+    stream.offset_at(1).should eq(stream.byte_size.to_u64)
+    stream.ccm_authenticated_window_owner_for_spec.not_nil!.same?(owner).should be_true
+
+    physical_name = physical.stream_names[role]?
+    physical_name.should_not be_nil
+    slot_index = physical_names.index(physical_name.not_nil!)
+    slot_index.should_not be_nil
+    expected = owner.ccm_authenticated_shard_bytes_for_spec(owner.first_mark, slot_index.not_nil!)
+    borrowed = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
+    borrowed.size.should eq(expected.size)
+    if borrowed.size > 0
+      borrowed.to_unsafe.address.should eq(expected.to_unsafe.address)
+    end
+  end
+  nil
+end
+
 describe "Compact columnar MRK4 marks" do
   it "reads every row of a selected mark and writes exact RowBinary" do
     root = File.tempname("crystal-click-columnar-mark-")
@@ -396,6 +472,13 @@ describe "Compact columnar MRK4 marks" do
       end
       reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", array_type, columnar: true)
       mark = reader.read_columnar_mark(1)
+      ccm_assert_borrowed_callback_lanes(
+        mark,
+        array_type,
+        "items",
+        reader.ordinary_profile,
+        reader.physical_stream_names,
+      )
       mark.row_count.should eq(2)
 
       root_view = mark.root
@@ -454,7 +537,7 @@ describe "Compact columnar MRK4 marks" do
       }
       columnar_delta.should eq(legacy_delta)
 
-      retained_view = reader.read_columnar_mark(1).root
+      retained_view = ccm_read_retained_root(part_path, array_type, 1)
       reader.read_columnar_mark(2).row_count.should eq(2)
       GC.collect
       retained_view.array_values(0).tuple_child(0).leaf_bytes(0).to_a.should eq(Bytes[4_u8, 3_u8, 2_u8, 1_u8].to_a)
@@ -578,6 +661,51 @@ describe "Compact columnar MRK4 marks" do
     end
   end
 
+  it "rejects a malformed physical WithSizeStream payload extent" do
+    root = File.tempname("crystal-click-columnar-string-corrupt-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      string_type = CrystalClick::BinaryDataType.primitive("String")
+      nullable_string = CrystalClick::BinaryDataType.nullable(string_type)
+      array_type = CrystalClick::BinaryDataType.array(nullable_string)
+      tuple_type = CrystalClick::BinaryDataType.tuple(
+        [array_type] of CrystalClick::BinaryDataType,
+        ["items"] of String,
+      )
+      profile = CrystalClick::BinaryBulkProfile.with_size_stream
+      size_role = "root.field.0.elements.nested.string_sizes"
+      size_callback = CrystalClick::BinaryBulkPhysicalPlan.new(tuple_type, "nested", profile)
+        .stream_name_for(size_role)
+      rows = [
+        ccm_nested_tuple(tuple_type, ["a"] of String?),
+        ccm_nested_tuple(tuple_type, [] of String?),
+      ] of CrystalClick::BinaryValue
+
+      # The callback still has a valid authenticated frame/checksum and exact
+      # MRK4 extent; only its declared String byte length disagrees with data.
+      ccm_write_part(
+        part_path,
+        "nested",
+        tuple_type,
+        rows,
+        profile,
+        corrupt_callback_byte: {size_callback, 0, 2_u8},
+      )
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "nested", tuple_type, columnar: true)
+      columnar_error = expect_raises(CrystalClick::CorruptPartError, /callback tape is truncated/) do
+        reader.read_columnar_mark(0)
+      end
+      legacy_reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "nested", tuple_type)
+      legacy_error = expect_raises(CrystalClick::CorruptPartError, /callback tape is truncated/) do
+        legacy_reader.read_marks(0, 1)
+      end
+      columnar_error.message.should eq(legacy_error.message)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "honors the exact MRK4 transport record cap on columnar and legacy reads" do
     root = File.tempname("crystal-click-columnar-record-budget-")
     part_path = File.join(root, "all_1_1_0")
@@ -684,6 +812,13 @@ describe "Compact columnar MRK4 marks" do
 
       reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "nested", tuple_type, columnar: true)
       mixed = reader.read_columnar_mark(0)
+      ccm_assert_borrowed_callback_lanes(
+        mixed,
+        tuple_type,
+        "nested",
+        reader.ordinary_profile,
+        reader.physical_stream_names,
+      )
       mixed.root.count.should eq(2)
       strings = mixed.root.tuple_child(0).array_values(0)
       strings.count.should eq(3)
@@ -708,6 +843,13 @@ describe "Compact columnar MRK4 marks" do
       actual.to_slice.should eq(expected.to_slice)
 
       empty_child_mark = reader.read_columnar_mark(1)
+      ccm_assert_borrowed_callback_lanes(
+        empty_child_mark,
+        tuple_type,
+        "nested",
+        reader.ordinary_profile,
+        reader.physical_stream_names,
+      )
       empty_arrays = empty_child_mark.root.tuple_child(0)
       empty_arrays.array_range(0).should eq(0...0)
       empty_arrays.array_range(1).should eq(0...0)

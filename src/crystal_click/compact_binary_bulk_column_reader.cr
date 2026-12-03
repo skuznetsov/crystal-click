@@ -697,7 +697,7 @@ module CrystalClick
         1,
         codec_budget,
         no_workspace_observer,
-        coalesce_adjacent_single_mark_lanes: true,
+        columnar_plan: plan,
       )
       plan.decode_mark(streams, rows[0], codec_budget)
     end
@@ -1009,9 +1009,15 @@ module CrystalClick
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
       workspace_logical_read_bytes : UInt64? = nil,
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
-      coalesce_adjacent_single_mark_lanes : Bool = false,
+      columnar_plan : CompactColumnarPlan? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       selection = authenticated_event_selection
+      if columnar_plan
+        unless selection.nil? && mark_count == 1 && @context.mode.mrk4? &&
+               @projection_aggregate_descriptor.nil? && transport_budget.nil?
+          raise ArgumentError.new("authenticated Compact columnar borrowing requires one ordinary MRK4 mark")
+        end
+      end
       if selection
         unless mark_count == 1 && @context.mode.mrk4? &&
                @projection_aggregate_descriptor.nil? && transport_budget.nil?
@@ -1028,9 +1034,6 @@ module CrystalClick
             raise UnsupportedFormatError.new("Compact direct reader requires an ordinary MRK4 Array(Nullable(UInt64)) mark")
           end
         end
-      end
-      if coalesce_adjacent_single_mark_lanes && mark_count != 1
-        raise ArgumentError.new("columnar lane coalescing requires exactly one mark")
       end
       # Bound the raw window and detached shards that coexist during normalization.
       workspace_observer.call(workspace_logical_read_bytes || @logical_read_bytes)
@@ -1064,12 +1067,20 @@ module CrystalClick
                    decode_workspace: decode_workspace,
                    retained_mapping_cache: retained_mapping_cache,
                  )
-               elsif coalesce_adjacent_single_mark_lanes
+               elsif columnar_plan
                  @context.read_coalesced_single_mark_window(@column_name, first_mark)
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
-      normalized, rows = if selection
+      normalized, rows = if columnar_plan
+                           @normalizer.normalize_columnar_mark(
+                             window,
+                             codec_budget,
+                             workspace_observer,
+                             physical_workspace,
+                             columnar_plan,
+                           )
+                         elsif selection
                            case selection
                            when .array_tuple_u_int64_string?
                              @normalizer.normalize_authenticated_single_mark_events(

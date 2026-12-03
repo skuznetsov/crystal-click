@@ -139,6 +139,27 @@ module CrystalClick
       normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, nil)
     end
 
+    # Normalize one ordinary MRK4 columnar mark through the same checked walk
+    # as the detached path, while retaining the exact read-only event slices.
+    # The plan is the reader's existing admission proof; this does not widen
+    # the public normalization API or repeat recursive type admission.
+    protected def normalize_columnar_mark(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      workspace_observer : Proc(UInt64, Nil),
+      physical_workspace_bytes : UInt64,
+      columnar_plan : CompactColumnarPlan,
+    ) : Tuple(BinaryBulkStreams, Array(UInt64))
+      normalize_internal(
+        window,
+        budget,
+        workspace_observer,
+        physical_workspace_bytes,
+        nil,
+        columnar_plan,
+      )
+    end
+
     protected def normalize_authenticated_single_mark_events(
       window : CompactPartPhysicalWindow,
       budget : BinaryCodecBudget,
@@ -534,6 +555,7 @@ module CrystalClick
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
       borrowed_selection : CompactAuthenticatedSingleMarkEventSelection?,
+      columnar_plan : CompactColumnarPlan? = nil,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
       unless !budget.writing?
         raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
@@ -543,6 +565,12 @@ module CrystalClick
       end
 
       mark_count = window.mark_count
+      if columnar_plan
+        unless borrowed_selection.nil? && mark_count == 1 && window.mode.mrk4? &&
+               columnar_plan.matches_normalizer?(@type, @profile, @limits)
+          raise ArgumentError.new("authenticated Compact columnar borrowing requires one matching MRK4 columnar proof")
+        end
+      end
       if selection = borrowed_selection
         valid_selection = case selection
                           when .array_tuple_u_int64_string?
@@ -622,10 +650,11 @@ module CrystalClick
         0_u64,
       )
       lanes = Hash(String, CompactBinaryBulkLaneBuilder).new(initial_capacity: roles.size)
+      borrow_event_lanes = !borrowed_selection.nil? || !columnar_plan.nil?
       roles.each do |role|
         dictionary_header = role.ends_with?(".dictionary")
         lane = CompactBinaryBulkLaneBuilder.new(String.new(role.to_slice), dictionary_header ? 8_u64 : 0_u64)
-        lane.enable_authenticated_window_borrow(window) if borrowed_selection
+        lane.enable_authenticated_window_borrow(window) if borrow_event_lanes
         if dictionary_header
           observe_workspace(
             operation_observer,
