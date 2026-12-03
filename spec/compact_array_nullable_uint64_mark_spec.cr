@@ -68,7 +68,12 @@ class CrystalClick::CompactRetainedDataMapping
   class_property array_nullable_uint64_pair_mapping_opens = 0
   class_property array_nullable_uint64_pair_mapping_closes = 0
 
-  def initialize(data_path : String, data_size : Int64, budget : CrystalClick::CompressedStreamBudget)
+  def initialize(
+    data_path : String,
+    data_size : Int64,
+    budget : CrystalClick::CompressedStreamBudget,
+    charge_once_per_scan : Bool = false,
+  )
     if CompactRetainedDataMapping.array_nullable_uint64_pair_probe_enabled
       CompactRetainedDataMapping.array_nullable_uint64_pair_mapping_opens += 1
     end
@@ -406,6 +411,69 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
       ensure
         FileUtils.rm_rf(root)
       end
+    end
+  end
+
+  it "charges one whole-file credit across a serial nullable-pair scan mapping" do
+    root = File.tempname("crystal-click-array-nullable-uint64-pair-file-credit-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      CompactPartWriterW265Fixture.write(part_path)
+
+      # Reader admission charges are deterministic for the same part. Leave
+      # exactly one additional data-file allowance for the scan-owned mapping.
+      limits = CrystalClick::CompressedStreamLimits.new
+      admission_budget = CrystalClick::CompressedStreamBudget.new(limits)
+      CrystalClick::CompactPartTable.open_selected_typed_with_transport_budget(
+        [part_path], ["u", "arr"], admission_budget,
+      )
+      admission_file_bytes = admission_budget.file_byte_count
+      data_size = File.size(File.join(part_path, "data.bin"))
+      scan_budget = CrystalClick::CompressedStreamBudget.new(limits)
+      precharged_bytes = limits.max_file_bytes - admission_file_bytes - data_size
+      precharged_bytes.should be >= 0_i64
+      scan_budget.reserve_file_bytes(precharged_bytes)
+      table = CrystalClick::CompactPartTable.open_selected_typed_with_transport_budget(
+        [part_path], ["u", "arr"], scan_budget,
+      )
+      scan_budget.file_byte_count.should eq(precharged_bytes + admission_file_bytes)
+      scan_budget.preflight_file_bytes(data_size)
+
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls = 0
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled = true
+      callbacks = 0
+      table.scan_typed(batch_rows: 1) do |_batch|
+        callbacks += 1
+      end
+
+      callbacks.should eq(CompactPartWriterW264Fixture::ROW_COUNT)
+      scan_budget.file_byte_count.should eq(limits.max_file_bytes)
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls.should eq(
+        CompactPartWriterW264Fixture::ROW_COUNT // CompactPartWriterW264Fixture::ROWS_PER_MARK * 2,
+      )
+
+      # A new scan owns a new mapping. It cannot reuse the completed scan's
+      # one-file credit, and must fail before charging or delivering a row.
+      before_fresh_mapping = scan_budget.charge_snapshot
+      fresh_mapping_callbacks = 0
+      expect_raises(CrystalClick::CorruptPartError, /file-byte limit exceeded/) do
+        table.scan_typed(batch_rows: 1) do |_batch|
+          fresh_mapping_callbacks += 1
+        end
+      end
+      fresh_mapping_callbacks.should eq(0)
+      after_fresh_mapping = scan_budget.charge_snapshot
+      after_fresh_mapping.file_bytes.should eq(before_fresh_mapping.file_bytes)
+      after_fresh_mapping.records.should eq(before_fresh_mapping.records)
+      after_fresh_mapping.decoded_bytes.should eq(before_fresh_mapping.decoded_bytes)
+      after_fresh_mapping.result_bytes.should eq(before_fresh_mapping.result_bytes)
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_calls.should eq(
+        CompactPartWriterW264Fixture::ROW_COUNT // CompactPartWriterW264Fixture::ROWS_PER_MARK * 2,
+      )
+    ensure
+      CrystalClick::CompressedFrameIndex.array_nullable_uint64_pair_geometry_probe_enabled = false
+      FileUtils.rm_rf(root)
     end
   end
 

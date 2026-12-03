@@ -1164,6 +1164,7 @@ module CrystalClick
               context.data_path,
               context.data_size,
               @transport_budget,
+              charge_once_per_scan: true,
             )
           end
           if context = event_mapping_context

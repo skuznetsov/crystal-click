@@ -282,12 +282,14 @@ module CrystalClick
       mapped_data = if mapping = retained_mapping
                       # Existing explicit retained mappings keep their original
                       # strict source binding.
-                      mapping.checked_data(data_path, expected_data_size)
+                      data = mapping.checked_data(data_path, expected_data_size)
+                      mapping.reserve_file_bytes_for_read!(budget)
+                      data
                     else
                       preflight_regular_file(data_path, expected_data_size, "data file")
+                      budget.reserve_file_bytes(expected_data_size)
                       nil
                     end
-      budget.reserve_file_bytes(expected_data_size)
       results = nil.as(Array(Bytes)?)
       if data = mapped_data
         results = read_ranges_from_bytes(data, ranges, spans, budget, authenticated_frames, expected_frame_index,
@@ -355,7 +357,7 @@ module CrystalClick
       reserve_single_range_record!(start, finish, budget)
 
       data = retained_mapping.checked_data(data_path, expected_data_size)
-      budget.reserve_file_bytes(expected_data_size)
+      retained_mapping.reserve_file_bytes_for_read!(budget)
       index = frame_index_for_read(data, budget, expected_frame_index, true)
       read_live_single_range_payload(data, index, start, finish, budget)
     end

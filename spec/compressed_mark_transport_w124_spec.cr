@@ -57,6 +57,91 @@ private def w124_oracle_read_budget(limits : CrystalClick::CompressedStreamLimit
 end
 
 describe "CompressedMarkReader retained scalar range" do
+  it "charges an opted-in mapping once only for its exact owner budget" do
+    data = w124_oracle_frame(Bytes[0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8])
+    limits = CrystalClick::CompressedStreamLimits.new
+    index = CrystalClick::CompressedFrameIndex.new(data, limits, w124_oracle_read_budget)
+
+    w124_oracle_files(data, Bytes.empty) do |data_path, _|
+      owner_budget = w124_oracle_read_budget(limits)
+      foreign_budget = w124_oracle_read_budget(limits)
+      mapping = CrystalClick::CompactRetainedDataMapping.new(
+        data_path,
+        data.size.to_i64,
+        owner_budget,
+        charge_once_per_scan: true,
+      )
+      begin
+        scalar = CrystalClick::CompressedMarkReader.read_retained_range(
+          data_path, data.size.to_i64, 0_i64, 4_i64, owner_budget, index, mapping,
+        )
+        scalar.should eq(Bytes[0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8])
+        owner_budget.file_byte_count.should eq(data.size.to_i64)
+        owner_records_after_first = owner_budget.record_count
+
+        ranged = CrystalClick::CompressedMarkReader.read_ranges(
+          data_path,
+          data.size.to_i64,
+          [{0_i64, 4_i64}],
+          owner_budget,
+          expected_frame_index: index,
+          reuse_expected_frame_index: true,
+          retained_mapping: mapping,
+        )
+        ranged[0].should eq(scalar)
+        owner_budget.file_byte_count.should eq(data.size.to_i64)
+        (owner_budget.record_count - owner_records_after_first).should eq(2_i64)
+
+        foreign_scalar = CrystalClick::CompressedMarkReader.read_retained_range(
+          data_path, data.size.to_i64, 0_i64, 4_i64, foreign_budget, index, mapping,
+        )
+        foreign_scalar.should eq(scalar)
+        foreign_budget.file_byte_count.should eq(data.size.to_i64)
+        foreign_records_after_first = foreign_budget.record_count
+
+        foreign_ranged = CrystalClick::CompressedMarkReader.read_ranges(
+          data_path,
+          data.size.to_i64,
+          [{0_i64, 4_i64}],
+          foreign_budget,
+          expected_frame_index: index,
+          reuse_expected_frame_index: true,
+          retained_mapping: mapping,
+        )
+        foreign_ranged[0].should eq(scalar)
+        foreign_budget.file_byte_count.should eq(2_i64 * data.size.to_i64)
+        (foreign_budget.record_count - foreign_records_after_first).should eq(2_i64)
+      ensure
+        mapping.close
+      end
+
+      default_budget = w124_oracle_read_budget(limits)
+      default_mapping = CrystalClick::CompactRetainedDataMapping.new(
+        data_path,
+        data.size.to_i64,
+        default_budget,
+      )
+      begin
+        CrystalClick::CompressedMarkReader.read_retained_range(
+          data_path, data.size.to_i64, 0_i64, 4_i64, default_budget, index, default_mapping,
+        ).should eq(Bytes[0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8])
+        default_budget.file_byte_count.should eq(data.size.to_i64)
+        CrystalClick::CompressedMarkReader.read_ranges(
+          data_path,
+          data.size.to_i64,
+          [{0_i64, 4_i64}],
+          default_budget,
+          expected_frame_index: index,
+          reuse_expected_frame_index: true,
+          retained_mapping: default_mapping,
+        )[0].should eq(Bytes[0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8])
+        default_budget.file_byte_count.should eq(2_i64 * data.size.to_i64)
+      ensure
+        default_mapping.close
+      end
+    end
+  end
+
   it "matches one ranged interval's result and transport charges" do
     first = w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8])
     second = w124_oracle_frame(Bytes[5_u8, 6_u8, 7_u8, 8_u8])

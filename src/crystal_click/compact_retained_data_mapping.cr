@@ -10,11 +10,22 @@ module CrystalClick
     @data_path : String
     @data_size : Int64
     @closed : Bool
+    @scan_file_credit_budget : CompressedStreamBudget?
+    @scan_file_credit_reserved : Bool
 
-    def initialize(data_path : String, data_size : Int64, budget : CompressedStreamBudget)
+    # Opt in only when one serial scan owns this mapping. Reusable mapping
+    # sessions use the default per-read accounting.
+    def initialize(
+      data_path : String,
+      data_size : Int64,
+      budget : CompressedStreamBudget,
+      charge_once_per_scan : Bool = false,
+    )
       @data_path = String.new(data_path.to_slice)
       @data_size = data_size
       @closed = false
+      @scan_file_credit_budget = charge_once_per_scan ? budget : nil
+      @scan_file_credit_reserved = false
       budget.preflight_file_bytes(@data_size)
 
       info_before = current_source_info
@@ -55,6 +66,26 @@ module CrystalClick
       end
       @source_info = source_info
       @data = mapped_bytes
+    end
+
+    # :nodoc:
+    # Credit file bytes after checked_data has rebound the current path to
+    # this retained source. Default and foreign-budget accesses keep the
+    # normal per-read charge.
+    def reserve_file_bytes_for_read!(budget : CompressedStreamBudget) : Nil
+      if scan_budget = @scan_file_credit_budget
+        if scan_budget.same?(budget)
+          unless @scan_file_credit_reserved
+            budget.reserve_file_bytes(@data_size)
+            # Keep a failed reservation retryable; counts remain consumptive
+            # only after the budget has accepted this mapping's credit.
+            @scan_file_credit_reserved = true
+          end
+          return nil
+        end
+      end
+      budget.reserve_file_bytes(@data_size)
+      nil
     end
 
     def validate_context!(data_path : String, data_size : Int64) : Nil

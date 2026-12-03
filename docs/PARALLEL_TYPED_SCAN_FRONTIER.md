@@ -5967,6 +5967,101 @@ admitted both arms without changing the limits.
 | Byte-loop and one-write runner sources | `3e4c7a99c0f6f02cb9218d85f3e13c1c918ed9447a5538a1e592524a6ceb4c90`, `cfc022ad2f9042cd385a8e2e5db3aa8048845995e6d27e1494e395fdacd9dc8e` |
 | High-entropy `data.bin` and ordered RowBinary | `3017360177f415015d1923ae741d7773145361175fb0cdb7ceda965f321689e0`, `61e1f044c4eaf6fd67933532e9da10683651fd3ba26f58671ca6b331fd078a49` |
 
+### File-byte accounting for the live nullable pair
+
+The live serial Compact MRK4 nullable pair retains one mapping across both
+selected columns. Charge its full `data.bin` size on the first checked range
+for that scan budget. Each range still rebinds the live path to the retained
+descriptor, validates current frame geometry, verifies touched frame checksums,
+and charges its records, decoded bytes, and result bytes. A subsequent scan
+opens its own mapping and consumes a new file-byte credit. Explicit retained
+mmap sessions keep their per-read accounting.
+
+The replay uses the high-entropy part described above. Its 256 positive marks
+contain 8,192 rows, with 147,351 array elements and 21,050 NULLs. The 512 LZ4
+frames occupy 820,526 bytes and decode to 1,457,231 bytes. The fixture uses
+`ORDER BY id`, 32 rows per granule, Compact substream marks, uncompressed
+marks and primary index, basic nullable serialization, and LZ4 blocks with
+a zero minimum size and 4,096-byte cap. For row `number`, the array has
+`4 + number % 29` elements. Element `i` is
+NULL when `(number + i) % 7 = 0` and otherwise `number * 100003 + i * 257`.
+On `cbc2e86`, the one-worker live scan exhausts the default file-byte budget
+after an exact 5,216-row prefix. The scan-owned mapping credit admits all 256
+marks and returns the full 1,231,487-byte ordered RowBinary under the same limits.
+
+The repaired one-worker `CompactPartTable#scan_typed` route, including
+RowBinary encoding, measured 4.276 / 4.711 ms p50/p95 on 600 scored scans
+after 20 warmups. Each sample opened a fresh Compact reader. Open plus scan,
+summed per sample, took 4.977 / 5.519 ms. Median Boehm allocation inside the
+scan was 1,726,640 bytes. The baseline stops at the cap on this part.
+
+The exact-budget spec leaves one file credit after reader admission.
+All four marks complete, both live geometry passes per mark run, and a new
+scan fails before the next callback. The sparse-selection control also
+rejects a same-size checksum change, an unselected frame header change,
+and a source replacement after the first callback. These mutations restore
+the original modification time. The focused suites pass 56 examples with
+execution contexts and 42 with `-Dwithout_mt`.
+
+#### Repeated snapshot on the higher-entropy part
+
+The Crystal 1.22.3 Release build uses `-Dpreview_mt -Dexecution_context`,
+`CRYSTAL_WORKERS=1` for the caller, and normal Boehm scheduling. Its existing
+nullable-pair snapshot at `cbc2e86` scans with one or four readers and a
+2,048-row cap. The timer covers ordered scan and RowBinary serialization
+into a reused memory buffer. The encoder makes one little-endian write per
+`UInt64`. Every scan is compared byte for byte outside the timer. Each of two
+seeds alternates worker-count order over 12 blocks, with 20 warmups and 25
+scored scans per block and worker count.
+
+ClickHouse 26.12.1.1513 (build `C3791D296D07308DB696ABBDDBA8DCF6`) runs
+ordered SQL with `ReadPoolInOrder`, frame checksums enabled, and query-result,
+query-condition, uncompressed-block, and deserialization-prefix caches
+disabled. The timed query log is off.
+The server-side HTTP elapsed summary uses a 4 MiB buffer and waits for
+query completion. Logged witnesses confirm the requested number of active
+readers, all 256 marks and 512 frames, and 1,457,231 decoded bytes. Each
+native seed uses 300 timed queries and 20 warmups per worker count. Every
+query matches the oracle hash, and `CHECK TABLE` passes with unchanged
+part files. Crystal and ClickHouse ran in consecutive campaigns on the
+same Apple M2 Max, with unrelated host activity. The ClickHouse timer
+includes the SQL pipeline. A nested storage-only `readRows` comparison
+remains open.
+
+| Workers | Crystal snapshot p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) | Snapshot time saved p50 / p95 | Median Boehm bytes / scan |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.329 / 2.580 | 2.710 / 3.046 | 14.0% / 15.3% | 1,663,168 |
+| 4 | 1.350 / 1.640 | 1.426 / 1.717 | 5.3% / 4.5% | 1,677,848 |
+
+Each table cell pools 600 samples. p50 uses the ordinary median and p95
+uses nearest rank. Increasing from one to four workers multiplies median
+Crystal snapshot throughput by 1.73. Boehm reported 839 and 845 collections
+across the respective 600 scored scans. The four-worker seed medians are
+1.418 versus 1.344 ms and 1.235 versus 1.504 ms for Crystal and ClickHouse,
+respectively. The difference changes sign across seeds. These timings
+exclude snapshot preparation. The two first-use observations include reader
+open and capture. They took 10.752 ms in the first seed's one-worker process
+and 4.046 ms in the second seed's four-worker process.
+
+A separate instrumented pilot with three scans per worker count put the
+four-worker callback at 0.674 ms and ordered receive wait at 0.263 ms at the
+median. Delivery outside the callback accounted for about 0.007 ms. The wait
+includes time until the next required worker finishes decoding. Keep the
+existing delivery schedule at this measured cost.
+
+The raw scorer recorded a literal executable digest in its metadata. The
+native audit binds the timed server to the verified executable hash below
+and preserves the original sample files.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable, hashed at the running process path | `b9619dbd6387d8924fd6e9abdde96e625d257d6823731e96c8c3ef8d1180fd96` |
+| Live Crystal samples | `4fbd190329ac0ca8cef64428ab935decf009c5b47310cb0cdb0bf9c8e769a9fb` |
+| Crystal snapshot runner | `ed412a7137e66f379469e9209e8fda60d51fd7188662156e85f475ab5af5de88` |
+| Crystal snapshot samples by seed | `610f414c8f6220d48ea6b43796c1c4b1fb146bb837db075abc86e4a4f225e9fe`, `46786912a2b6aee09ccb740ae77088687138aa07491968a5d69883809f35998d` |
+| ClickHouse samples by seed | `9af9ecb259f77166997991384fd21b051df81b6c21dcdf3198cf881ae7400450`, `b4afb4943ca5772353e935802ab33dbaa8f13cd67957ac9d46621d1534373f22` |
+| ClickHouse worker and fixture audit, executable provenance correction | `615fc3e471e3c03404910af432d3ab73d145b0d2d73f36cdc327b4dbf9ada74a`, `7cddbc5b4a2953a976115e4dc4a59567b7573d456cc559e07213af34b947044b` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

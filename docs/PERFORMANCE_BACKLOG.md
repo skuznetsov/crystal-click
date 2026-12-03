@@ -82,12 +82,15 @@ worker model, result ownership, or integrity checks change.
 The [256-mark control](PARALLEL_TYPED_SCAN_FRONTIER.md#dense-nullable-pair-control-against-clickhouse-261211495)
 holds array lengths and NULL locations fixed across two compression profiles.
 One little-endian output write per `UInt64` removes about 2.3–2.5 ms of
-median callback work from the earlier byte-loop runner. Profile four-worker
-decode, owner handoff, and ordered output with the one-write encoder.
-The higher-entropy part also exposes repeated full-file charges on the live
-path. Test file-byte accounting on a shared live image with unchanged
-descriptor, geometry, frame-checksum, and error-prefix checks before
-changing this route.
+median callback work from the earlier byte-loop runner. The live serial
+scan now [charges its retained file once](PARALLEL_TYPED_SCAN_FRONTIER.md#file-byte-accounting-for-the-live-nullable-pair)
+per mapping, so the higher-entropy part fits the default file-byte budget.
+The live path still checks the source and scans all admitted frame headers
+on each lane access, including after callbacks. Preserve the first-error
+prefix for same-stamp header and selected-payload changes in future trials.
+Profile these checks and first-use costs next. The instrumented snapshot
+pilot measured about 7 µs in four-worker delivery outside the callback.
+A matching nested `readRows` run is needed for a storage-only comparison.
 
 ## Deferred Wide Delta+ZSTD campaign
 
