@@ -49,11 +49,17 @@ module CrystalClick::MMapDataSource
   class_property array_nullable_uint64_pair_probe_enabled = false
   class_property array_nullable_uint64_pair_transient_maps = 0
 
-  def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes -> Nil) : Nil
+  def self.with_file(
+    path : String,
+    expected_size : Int64,
+    max_size : Int64,
+    retained_mapping_cache : CrystalClick::CompactRetainedDataMappingCache? = nil,
+    & : Bytes ->
+  ) : Nil
     if MMapDataSource.array_nullable_uint64_pair_probe_enabled && File.basename(path) == "data.bin"
       MMapDataSource.array_nullable_uint64_pair_transient_maps += 1
     end
-    previous_def(path, expected_size, max_size) { |bytes| yield bytes }
+    previous_def(path, expected_size, max_size, retained_mapping_cache) { |bytes| yield bytes }
   end
 end
 

@@ -66,9 +66,15 @@ module CrystalClick::CompactLowCardinalityCompanionScanProbe
 end
 
 module CrystalClick::MMapDataSource
-  def self.with_file(path : String, expected_size : Int64, max_size : Int64, & : Bytes -> Nil) : Nil
+  def self.with_file(
+    path : String,
+    expected_size : Int64,
+    max_size : Int64,
+    retained_mapping_cache : CrystalClick::CompactRetainedDataMappingCache? = nil,
+    & : Bytes ->
+  ) : Nil
     CompactLowCardinalityCompanionScanProbe.record_transient_map(path)
-    previous_def(path, expected_size, max_size) { |bytes| yield bytes }
+    previous_def(path, expected_size, max_size, retained_mapping_cache) { |bytes| yield bytes }
   end
 
   def self.open_mapped_file(
