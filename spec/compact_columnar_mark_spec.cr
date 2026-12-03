@@ -356,6 +356,23 @@ private def ccm_assert_exact_single_mark_grid(streams : CrystalClick::BinaryBulk
   end
 end
 
+private def ccm_open_transport_reader(
+  part_path : String,
+  type : CrystalClick::BinaryDataType,
+  limits : CrystalClick::CompressedStreamLimits,
+) : Tuple(CrystalClick::CompactBinaryBulkColumnReader, CrystalClick::CompressedStreamBudget)
+  budget = CrystalClick::CompressedStreamBudget.new(limits)
+  reader = CrystalClick::CompactBinaryBulkColumnReader.open(
+    part_path,
+    "items",
+    type,
+    transport_limits: limits,
+    transport_budget: budget,
+    columnar: true,
+  )
+  {reader, budget}
+end
+
 describe "Compact columnar MRK4 marks" do
   it "reads every row of a selected mark and writes exact RowBinary" do
     root = File.tempname("crystal-click-columnar-mark-")
@@ -445,6 +462,160 @@ describe "Compact columnar MRK4 marks" do
 
       expect_raises(ArgumentError) { reader.read_columnar_mark(-1) }
       expect_raises(ArgumentError) { reader.read_columnar_mark(reader.mark_count) }
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "preserves nested Array boundaries and floating point payload bits" do
+    root = File.tempname("crystal-click-columnar-nested-array-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      float64 = CrystalClick::BinaryDataType.primitive("Float64")
+      inner_array = CrystalClick::BinaryDataType.array(float64)
+      nested_array = CrystalClick::BinaryDataType.array(inner_array)
+      positive_zero = 0_u64
+      negative_zero = 0x8000_0000_0000_0000_u64
+      nan64 = 0x7ff8_0000_0000_0042_u64
+      values_127 = [
+        CrystalClick::BinaryValue.float64_bits(positive_zero),
+        CrystalClick::BinaryValue.float64_bits(negative_zero),
+        CrystalClick::BinaryValue.float64_bits(nan64),
+      ] of CrystalClick::BinaryValue
+      124.times { values_127 << CrystalClick::BinaryValue.float64_bits(positive_zero) }
+      values_128 = (0...128).map { CrystalClick::BinaryValue.float64_bits(positive_zero) }
+      first_row = CrystalClick::BinaryValue.array(
+        nested_array,
+        [
+          CrystalClick::BinaryValue.array(inner_array, [] of CrystalClick::BinaryValue),
+          CrystalClick::BinaryValue.array(inner_array, values_127),
+          CrystalClick::BinaryValue.array(inner_array, values_128),
+        ] of CrystalClick::BinaryValue,
+      )
+      second_row = CrystalClick::BinaryValue.array(nested_array, [] of CrystalClick::BinaryValue)
+      ccm_write_part(part_path, "items", nested_array, [first_row, second_row] of CrystalClick::BinaryValue)
+
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", nested_array, columnar: true)
+      mark = reader.read_columnar_mark(0)
+      mark.root.array_range(0).should eq(0...3)
+      mark.root.array_range(1).should eq(3...3)
+      nested = mark.root.array_values(0)
+      nested.array_range(0).should eq(0...0)
+      nested.array_range(1).should eq(0...127)
+      nested.array_range(2).should eq(127...255)
+      nested.array_values(1).leaf_bytes(0).to_a.should eq(Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8].to_a)
+      nested.array_values(1).leaf_bytes(1).to_a.should eq(Bytes[0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0x80_u8].to_a)
+      nested.array_values(1).leaf_bytes(2).to_a.should eq(Bytes[0x42_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0xf8_u8, 0x7f_u8].to_a)
+
+      actual = IO::Memory.new
+      mark.write_row_binary(actual)
+      expected = IO::Memory.new
+      expected.write(CrystalClick::BinaryValueCodec.encode_value(first_row))
+      expected.write(CrystalClick::BinaryValueCodec.encode_value(second_row))
+      actual.to_slice.should eq(expected.to_slice)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "writes WithSizeStream strings across VarUInt length boundaries" do
+    root = File.tempname("crystal-click-columnar-string-boundaries-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      string_type = CrystalClick::BinaryDataType.primitive("String")
+      array_type = CrystalClick::BinaryDataType.array(string_type)
+      lengths = [127, 128, 16_383, 16_384] of Int32
+      payloads = lengths.map { |length| String.build(length) { |io| length.times { io << 's' } } }
+      first_row = CrystalClick::BinaryValue.array(
+        array_type,
+        payloads.map { |payload| CrystalClick::BinaryValue.string(string_type, payload.to_slice) },
+      )
+      second_row = CrystalClick::BinaryValue.array(array_type, [] of CrystalClick::BinaryValue)
+      ccm_write_part(
+        part_path,
+        "items",
+        array_type,
+        [first_row, second_row] of CrystalClick::BinaryValue,
+        CrystalClick::BinaryBulkProfile.with_size_stream,
+      )
+
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(
+        part_path,
+        "items",
+        array_type,
+        columnar: true,
+      )
+      mark = reader.read_columnar_mark(0)
+      strings = mark.root.array_values(0)
+      strings.count.should eq(4)
+      lengths.each_with_index do |length, index|
+        strings.leaf_bytes(index).size.should eq(length)
+        strings.leaf_bytes(index).should eq(payloads[index].to_slice)
+      end
+
+      expected = IO::Memory.new
+      expected.write_byte(4_u8)
+      expected.write_byte(0x7f_u8)
+      expected.write(payloads[0].to_slice)
+      expected.write(Bytes[0x80_u8, 0x01_u8])
+      expected.write(payloads[1].to_slice)
+      expected.write(Bytes[0xff_u8, 0x7f_u8])
+      expected.write(payloads[2].to_slice)
+      expected.write(Bytes[0x80_u8, 0x80_u8, 0x01_u8])
+      expected.write(payloads[3].to_slice)
+      expected.write_byte(0_u8)
+      actual = IO::Memory.new
+      mark.write_row_binary(actual)
+      actual.to_slice.should eq(expected.to_slice)
+      actual.to_slice.should eq(
+        CrystalClick::BinaryValueCodec.encode_value(first_row) +
+        CrystalClick::BinaryValueCodec.encode_value(second_row),
+      )
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "honors the exact MRK4 transport record cap on columnar and legacy reads" do
+    root = File.tempname("crystal-click-columnar-record-budget-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      uint64 = CrystalClick::BinaryDataType.primitive("UInt64")
+      inner_array = CrystalClick::BinaryDataType.array(uint64)
+      nested_array = CrystalClick::BinaryDataType.array(inner_array)
+      value = CrystalClick::BinaryValue.array(
+        nested_array,
+        [CrystalClick::BinaryValue.array(inner_array, [CrystalClick::BinaryValue.uint64(9_u64)] of CrystalClick::BinaryValue)] of CrystalClick::BinaryValue,
+      )
+      empty = CrystalClick::BinaryValue.array(nested_array, [] of CrystalClick::BinaryValue)
+      ccm_write_part(part_path, "items", nested_array, [value, empty] of CrystalClick::BinaryValue)
+
+      probe_reader, probe_budget = ccm_open_transport_reader(part_path, nested_array, CrystalClick::CompressedStreamLimits.new)
+      admission_records = probe_budget.record_count
+      probe_reader.read_columnar_mark(0)
+      exact_records = probe_budget.record_count
+      (exact_records > admission_records).should be_true
+
+      exact_limits = CrystalClick::CompressedStreamLimits.new(max_records: exact_records)
+      exact_columnar_reader, exact_columnar_budget = ccm_open_transport_reader(part_path, nested_array, exact_limits)
+      exact_columnar_reader.read_columnar_mark(0)
+      exact_columnar_budget.record_count.should eq(exact_records)
+
+      short_limits = CrystalClick::CompressedStreamLimits.new(max_records: exact_records - 1)
+      short_columnar_reader, short_columnar_budget = ccm_open_transport_reader(part_path, nested_array, short_limits)
+      columnar_error = expect_raises(CrystalClick::CorruptPartError, /header-record limit exceeded/) do
+        short_columnar_reader.read_columnar_mark(0)
+      end
+
+      short_legacy_reader, short_legacy_budget = ccm_open_transport_reader(part_path, nested_array, short_limits)
+      legacy_error = expect_raises(CrystalClick::CorruptPartError, /header-record limit exceeded/) do
+        short_legacy_reader.read_marks(0, 1)
+      end
+      columnar_error.message.should eq(legacy_error.message)
+      short_columnar_budget.record_count.should eq(short_legacy_budget.record_count)
     ensure
       FileUtils.rm_rf(root)
     end

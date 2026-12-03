@@ -348,6 +348,44 @@ admitted numeric types. The string control contained NULLs, empty arrays and
 strings, and embedded NUL and `0xff` bytes. `CHECK TABLE` passed for all four
 parts and every part file matched its pre-run SHA-256.
 
+### Same-part replay on ClickHouse 26.12
+
+ClickHouse 26.12.1.1590-testing (`d8d8150260a9f460d7b2b80856e27fdecd1cefd4`)
+wrote the two fixtures above. `CHECK TABLE` passed. The server and both
+Crystal readers read the same part files. Each scan returned the same 176,096
+RowBinary bytes, verified against an independent encoder. All original part
+file hashes held through the run.
+
+Each arm ran 200 measured scans in alternating blocks of 20 on an interactive
+Apple M2 Max. Crystal ran with `--release`, one reader, and Boehm enabled. Its scan
+and RowBinary timers follow the probe boundaries above. ClickHouse ran
+`SELECT items FROM native_items FORMAT RowBinary` with `max_threads=1`,
+`max_block_size` set to the rows per mark, `preferred_block_size_bytes=0`, and
+`checksum_on_read=1`. The query, query condition, uncompressed, and filesystem
+caches were disabled. Server timing came from `X-ClickHouse-Summary.elapsed_ns`
+with `wait_end_of_query=1` and a 1 MiB response buffer. It covers the SQL
+pipeline and RowBinary output. [Pinned HTTP handler](https://github.com/ClickHouse/ClickHouse/blob/d8d8150260a9f460d7b2b80856e27fdecd1cefd4/src/Server/HTTPHandler.cpp)
+
+| Positive marks | Crystal legacy read + RowBinary p50 / p95 (ms) | Crystal columnar read p50 / p95 (ms) | Crystal columnar read + RowBinary p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) | Crystal legacy / columnar median Boehm read bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 25.293 / 33.886 | 0.483 / 0.616 | 1.251 / 1.674 | 0.816 / 1.206 | 48,085,808 / 1,146,576 |
+| 64 | 27.611 / 33.381 | 2.947 / 3.566 | 3.726 / 4.537 | 2.073 / 2.865 | 49,515,056 / 2,472,152 |
+
+Separate logged queries confirmed one selected part, 8,192 rows from the
+main reader, and 4 or 64 selected marks and compressed blocks. In independent
+part copies, both Crystal read paths and ClickHouse rejected the same checksum
+byte flip in a selected frame. ClickHouse returned the exact original bytes
+with its checksum check disabled for that control. The Crystal columnar path
+also skipped a corrupted `pk` frame when it read the first `items` mark.
+
+A third native part used
+`Array(Tuple(samples Array(Nullable(Float64)), labels Array(Nullable(String))))`
+with `WithSizeStream`. Both readers matched all 5,204 RowBinary bytes across
+eight marks with signed zero, a NaN payload, NULLs, empty arrays, and binary
+strings. Retained marks and out-of-order reads also matched on all three
+fixtures. The direct C++ `readRows` comparison remains open pending a matching
+`dbms` build and a nested schema in the harness.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce
