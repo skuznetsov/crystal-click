@@ -754,12 +754,13 @@ module CrystalClick
 
     # :nodoc:
     def self.read_u64_le(bytes : Bytes, offset : Int) : UInt64
-      if offset < 0 || offset > bytes.size - 8
+      if offset < 0 || offset > bytes.size - sizeof(UInt64)
         raise CorruptPartError.new("Compact flat Array(Tuple) UInt64 lane is truncated")
       end
-      value = 0_u64
-      8.times { |index| value |= bytes[offset + index].to_u64 << (index * 8) }
-      value
+      # The lane can begin at an unaligned frame offset. ByteFormat copies
+      # the eight validated bytes without requiring pointer alignment.
+      lane = Bytes.new(bytes.to_unsafe + offset, sizeof(UInt64), read_only: true)
+      IO::ByteFormat::LittleEndian.decode(UInt64, lane)
     end
 
     private def self.checked_add(left : UInt64, right : UInt64) : UInt64

@@ -91,6 +91,21 @@ private def catu_store_u64(bytes : Bytes, offset : Int, value : UInt64) : Nil
 end
 
 describe "Compact exact Array(Tuple(UInt64, String)) mark reader" do
+  it "decodes unaligned little-endian UInt64 lanes and rejects truncated extents" do
+    expected = 0xfedc_ba98_7654_3210_u64
+    8.times do |offset|
+      bytes = Bytes.new(offset + 8, 0x55_u8)
+      catu_store_u64(bytes, offset, expected)
+      CrystalClick::CompactArrayTupleUInt64StringMark.read_u64_le(bytes, offset).should eq(expected)
+      expect_raises(CrystalClick::CorruptPartError, "UInt64 lane is truncated") do
+        CrystalClick::CompactArrayTupleUInt64StringMark.read_u64_le(bytes, offset + 1)
+      end
+    end
+    expect_raises(CrystalClick::CorruptPartError, "UInt64 lane is truncated") do
+      CrystalClick::CompactArrayTupleUInt64StringMark.read_u64_le(Bytes.new(8), -1)
+    end
+  end
+
   it "returns read-only flat values and exact raw String bytes for both String profiles" do
     {
       CrystalClick::BinaryBulkProfile.single_stream,

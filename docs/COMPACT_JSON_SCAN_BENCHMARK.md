@@ -4734,6 +4734,69 @@ The four- and 32-mark sample tables have SHA-256
 `ae94d9b68dde48cf97461bda003cd7e24eddaac9e7a93d84993927e542b78b84` and
 `eb240210bf269ab467b63bb391ba8fd24d9fa80aabd4e31182ae0a3e916ea23e`.
 
+##### Checked word loads for Compact event lanes
+
+The exact event decoder used eight individually checked byte reads to
+load each `UInt64` after an extent check. This reached the traversal and
+preflight loops for tuple counts, tuple values, and String lengths. One
+extent check followed by Crystal's little-endian decoder supports unaligned
+lanes with the existing truncation error. The Release ARM64 build emits a
+single `ldr` for the tuple value and one for the String size. The bulk
+normalizer's separate `sum_u64_values` loop already used a word load.
+
+The focused tests check every byte alignment, the last complete word of a
+lane, truncation, and negative offsets. The threaded and serial Release
+suites cover both String profiles and callback lifetimes. A separate probe
+corrupts the checksum of a late frame in a captured snapshot, observes the
+healthy prefix, restores the bytes, and retries successfully.
+
+The 26.12.1.1532 replay uses two native LZ4 parts with the same 8,192 rows
+and 19,115 event tuples at four and 32 positive marks. Each reader opens
+the native active part directory. Every sample emits the same 436,913
+RowBinary bytes, with SHA-256
+`16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769`.
+The native witness queries read 12 or 64 compressed frames, respectively,
+with 628,062 decoded bytes, `checksum_on_read=1`, and one or four readers
+with positive row counts. `CHECK TABLE` and the part manifests match
+before and after timing.
+
+The `3202e86` baseline and the word-load variant use Crystal 1.22.3
+`--release --no-debug --single-module --threads 2 -Dpreview_mt
+-Dexecution_context` with Boehm enabled and one scan reader. Both time
+the scan and buffered RowBinary. Live table open and lexical snapshot
+admission are separate. ClickHouse times buffered ordered SQL and
+RowBinary via `X-ClickHouse-Summary`, with the decoded cache off and
+parallel read ordering optimization disabled. A 4 MiB HTTP buffer holds
+the entire response in memory. Eight shuffled blocks across two seeds
+give 400 scores per cell after two warmups per arm per block.
+
+| Marks | Route | Crystal stock p50 / p95 (ms) | Word load p50 / p95 (ms) | ClickHouse W1 p50 / p95 (ms) | ClickHouse W4 p50 / p95 (ms) | Lower word-load block median |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | Live | 1.044 / 1.161 | 0.903 / 1.018 | 0.903 / 1.106 | 0.728 / 0.834 | 8 / 8 |
+| 4 | Snapshot | 0.895 / 0.983 | 0.750 / 0.848 | 0.903 / 1.106 | 0.728 / 0.834 | 8 / 8 |
+| 32 | Live | 2.168 / 2.421 | 2.087 / 2.404 | 0.987 / 1.202 | 0.848 / 1.102 | 7 / 8 |
+| 32 | Snapshot | 1.242 / 1.379 | 1.108 / 1.222 | 0.987 / 1.202 | 0.848 / 1.102 | 8 / 8 |
+
+Median Boehm bytes are effectively flat. At 32 marks they change from
+1,181,128 to 1,181,728 on live scans and from 1,012,272 to 1,012,040 on
+warm snapshots. The corresponding total collections across 400 scores
+are 525 to 545 and 753 to 754. With table open, the word-load live p50/p95
+is 1.455 / 1.716 ms at four marks and 2.690 / 3.079 ms at 32 marks. The
+32-mark stock live p95 including open is 3.049 ms. Word-load snapshot
+open and capture take 1.070 and 1.225 ms at the median of the block setups.
+The single measured first scan with open and capture takes 1.619 ms at
+four marks and 2.322 ms at 32 marks.
+
+ClickHouse reports build ID `3766CCC05DEF3883BC298EE45E16A831`.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| ClickHouse macOS ARM64 executable | `505c31cbb0e89b788150fc97d046c494a1f52a842186ae633a7fddf4837dd984` |
+| Stock and trial Crystal executables | `00dabea567f35173365eb1fb678fdb8e6db6933d966ef3d919d74ac5f329da7b`, `f5a386287150ad3d3ed8217cdb8d8a8f4c31e4a93e2b18bbe6b12b90f72a8870` |
+| Four-mark `data.bin` and `data.mrk4` | `d92029c69466d8bfc75f4f7a4300386369cb836ba594ced17f1569883ce91b82`, `021edfda6c7b576917e0bb263dc0e4c6ae6715cce69fff063b20e688b388db5a` |
+| 32-mark `data.bin` and `data.mrk4` | `ed19050d76454c30990439ecfd0ecf761e9d46bb0138c9282c8718abbdf634bc`, `a5a460209d7b57aa981200ed4e4651468c6873880eac55ed21b5068b72574ee4` |
+| Samples and randomized order | `cf2640fbbe45da867303719fc4e0933a1d4021cd3bb5f2b1ce01afef5cf389c8`, `0e118725d5b6b7c50a2871a3c0c08bf26ee4cb956783cf6a3ecfc0ac6ce003c7` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

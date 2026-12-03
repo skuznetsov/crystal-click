@@ -76,12 +76,21 @@ The [LZ4 transfer check](COMPACT_JSON_SCAN_BENCHMARK.md#lz4-repeat-fill-transfer
 keeps the 32-mark live p50 around 2.1 ms, versus 1.060 ms for native SQL
 with one reader and 0.806 ms with four. The warm snapshot p50 is 1.047 ms.
 
+The [checked word-load replay](COMPACT_JSON_SCAN_BENCHMARK.md#checked-word-loads-for-compact-event-lanes)
+on 26.12.1.1532 cuts four-mark live p50 by 13.5% and warm snapshot p50 by
+16.2%. The 32-mark warm snapshot takes 1.108 / 1.222 ms p50/p95, versus
+0.987 / 1.202 ms with one native reader and 0.848 / 1.102 ms with four.
+Dense live p50 remains 2.087 ms. The byte load produces a measured CPU
+gain with essentially flat Boehm bytes. Refresh the comparison after
+changing output serialization, per-frame integrity checks, or reader limits.
+
 | Candidate | Probe |
 | --- | --- |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
+| Bind the exact event serializer plan once for a snapshot. | Measure setup and lane census separately after the authenticated physical read. Keep fresh codec budgets and check checksum failure before a malformed lane reaches the callback. |
 
-Keep the checked `UInt64` decoder. It already lowers to one ARM64 load.
+The bulk normalizer's `sum_u64_values` already lowers to one ARM64 load.
 Packing adjacent frame size loads saved about 16 µs in one instrumented
 32-mark pass. Reopen that micro-optimization if paired full-path runs can
 isolate its effect from host noise. A decoder slab has no partial frames
