@@ -36,9 +36,18 @@ put the key read and event window at about 1.69 ms with 32 marks versus
 0.41 ms with four. Both fixtures already decode whole disjoint LZ4 frames
 directly into their detached results.
 
+The [inline event pair batch](COMPACT_JSON_SCAN_BENCHMARK.md#inline-batch-for-the-compact-event-pair)
+cut median Boehm allocation by 9.1% with 32 marks and held the same output
+and corruption behavior. Pooled p50/p95 moved from 2.533 / 2.709 ms to
+2.304 / 2.628 ms. In the control with zero timed collections on either
+Crystal arm, p50 was about 2.18 ms on both. A second hot no-follow path
+lookup cost about 1.3 µs in a paired Release microprobe. Eliminating it on
+both reads for each of 32 marks would account for about 0.08 ms at that
+rate. Probe the repeated index and lane construction first.
+
 | Candidate | Probe |
 | --- | --- |
-| Deliver the exact event pair without the general typed batch sidecar. The public view still constructs the general batch, which creates a typed value map for each supported shape. | Isolate batch construction from transport on the 4- and 32-mark controls. Keep both projection orders, the full-mark row count and callback invalidation. Match RowBinary and the late-checksum prefix, then compare allocation and p95 in paired Release runs. |
+| Use the scalar checked range reader for the key and the combined event extent. The two singleton paths still allocate a range array and a result array each time. | Measure the cost of those wrappers separately from lane normalization. Keep real descriptor opens, range and frame charges, and the checksum error prefix. Include the present empty String lane in the comparison. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share frame geometry across mark reads if a new profile isolates that work. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
 

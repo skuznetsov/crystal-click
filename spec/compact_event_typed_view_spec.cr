@@ -1,5 +1,11 @@
 require "./spec_helper"
 
+struct CrystalClick::WidePartTableBatch
+  def event_view_batch_sidecar_present? : Bool
+    !@batch_sidecar.nil?
+  end
+end
+
 private def event_view_type : CrystalClick::BinaryDataType
   CrystalClick::StaticBinaryBulkColumnDeclaration.parse(
     CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING,
@@ -70,12 +76,17 @@ private def event_view_collect(table : CrystalClick::TypedPartTable) : Tuple(
   tuples = [] of Tuple(Int32, Int32, Int32, UInt64, Array(UInt8))
   table.scan_typed_event_views do |batch|
     batch.column_names.should eq(table.columns)
+    batch.event_view_batch_sidecar_present?.should be_false
+    key_values = batch.values_for("z_row_id")
+    batch.values_for("z_row_id", UInt64).should eq(key_values)
+    expect_raises(CrystalClick::UnsupportedFormatError) { batch.values_for("a_events") }
+    expect_raises(CrystalClick::UnsupportedFormatError) { batch.array_tuple_uint64_string_view_for("z_row_id") }
     callbacks << {
       batch.mark_index,
       batch.mark_row_offset,
       batch.part_row_offset,
       batch.source_row_offset,
-      batch.values_for("z_row_id").to_a,
+      key_values.to_a,
     }
     batch.row_count.not_nil!.should eq(2_u64)
     view = batch.array_tuple_uint64_string_view_for("a_events")
@@ -282,6 +293,52 @@ describe "Typed Compact ordinary MRK4 Array(Tuple) event views" do
       actual.should eq(event_view_rows.map do |row|
         row.map { |number, payload| {number, payload.to_a} }
       end)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "delivers the healthy prefix before rejecting a late bad checksum with unchanged mtime" do
+    root = File.tempname("crystal-click-event-view-checksum-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      event_view_write_part(part_path, CrystalClick::BinaryBulkProfile.with_size_stream)
+      data_path = File.join(part_path, "data.bin")
+      mtime = Time.unix(1_700_000_000)
+      File.utime(mtime, mtime, data_path)
+      original_info = File.info(data_path)
+      budget = CrystalClick::CompressedStreamBudget.read_default
+      index = CrystalClick::CompressedFrameIndex.new(writable_file_bytes(data_path), budget.limits, budget)
+      checksum_offset = index.frames.last.compressed_offset
+      toggle_checksum = -> do
+        File.open(data_path, "r+") do |file|
+          file.seek(checksum_offset)
+          byte = file.read_byte.not_nil!
+          file.seek(checksum_offset)
+          file.write_byte(byte ^ 1_u8)
+        end
+        File.utime(mtime, mtime, data_path)
+      end
+
+      table = CrystalClick::TypedPartTable.open_selected_typed([part_path], ["a_events", "z_row_id"])
+      seen_marks = [] of Int32
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        table.scan_typed_event_views do |batch|
+          seen_marks << batch.mark_index
+          batch.values_for("z_row_id").to_a.should eq([17_u64, 21_u64])
+          toggle_checksum.call
+          changed_info = File.info(data_path)
+          changed_info.same_file?(original_info).should be_true
+          changed_info.size.should eq(original_info.size)
+          changed_info.modification_time.should eq(original_info.modification_time)
+        end
+      end
+      seen_marks.should eq([0_i32])
+
+      toggle_checksum.call
+      callbacks, _rows, _tuples = event_view_collect(table)
+      callbacks.map(&.[0]).should eq([0_i32, 1_i32])
     ensure
       FileUtils.rm_rf(root)
     end

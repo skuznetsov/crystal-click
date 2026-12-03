@@ -4388,6 +4388,74 @@ passed with `-Dwithout_mt`.
 | Independent Release lifetime/corruption and workspace transcripts | `85da9896efd5d98ac4bbb9d3e2659aee91844bc9741ae71773e967d8e1b7dbb9`, `174367858bb2d79ed40623cc628bdc9eb909f4b0448bedf16e34b5a9a9df9d06` |
 | Focused Release test transcripts with and without the multithreaded runtime | `89eac88348ab92c3c704c104838eecd33c038300960a142509ced9bcd0f816ce`, `dac102a24c18058442915ed88a1caa58f619aeacaa0b436ce60ca538fd4a9cfa` |
 
+#### Inline batch for the Compact event pair
+
+The exact callback-scoped event scan now stores its key slice and event view
+in the batch itself. It used to create a sidecar with a hash for every
+supported typed carrier on every positive mark. An isolated Release
+constructor probe measured 4,016 bytes per general batch with a UInt64 lane.
+The direct numeric window constructor control registered zero median bytes.
+
+Both Crystal Release binaries ran the same public API and RowBinary
+serializer with Boehm enabled. The baseline was `a3cc718`. Each arm admitted
+the part and reserved its output before timing. The Crystal scan was serial.
+ClickHouse 26.12.1.1482 generated identical `data.bin` and `data.mrk4` bytes
+to the preceding 4- and 32-mark fixtures. Logged controls verified positive
+read-row participation by one and four native threads before and after each
+campaign. As above, ClickHouse reports buffered ordered SQL plus RowBinary.
+The nested selection needs its own harness for a direct `readRows` comparison.
+
+| Positive marks | Path | Readers | Scan p50 / p95 (ms) | Median Boehm bytes |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal baseline | 1 | 1.066 / 1.349 | 708,712 |
+| 4 | Crystal inline pair | 1 | 1.013 / 1.230 | 692,464 |
+| 4 | ClickHouse 26.12.1.1482 | 1 | 1.026 / 1.196 | |
+| 4 | ClickHouse 26.12.1.1482 | 4 | 0.863 / 1.059 | |
+| 32 | Crystal baseline | 1 | 2.533 / 2.709 | 1,399,152 |
+| 32 | Crystal inline pair | 1 | 2.304 / 2.628 | 1,272,008 |
+| 32 | ClickHouse 26.12.1.1482 | 1 | 1.172 / 1.444 | |
+| 32 | ClickHouse 26.12.1.1482 | 4 | 0.929 / 1.248 | |
+
+The table pools two warm campaigns on the same Mac. Each scored 96 samples
+per arm and layout, with all 24 orders in each of four randomized blocks.
+The p50 is the median and p95 uses nearest rank.
+The first used seeds 20261202–20261205 and six warmup orders per block.
+The second reversed layout order, used seeds 20261212–20261215 and doubled
+the warmups. A comparison of Crystal admission plus the scan timer gives
+1.766 / 2.154 ms at four marks and 3.387 / 3.776 ms at 32 marks for the
+inline pair. Those totals sum each sample before computing percentiles.
+
+The 32-mark allocation reduction held in both campaigns at about 9.1%.
+The pooled p50/p95 fell 9.1% / 3.0%. In campaign one the dense p50/p95 fell
+13.1% / 13.5% and timed collections fell from 90 to zero. In campaign two
+both latencies fell about 1.6% and collections rose from 72 to 82. At four
+marks, p95 fell 20.5% in the first campaign and rose 11.6% in the second.
+Timed collections in the second campaign went from one to 27 at four marks.
+
+A diagnostic rerun set the initial Boehm heap to 32 MiB for both arms and
+saw zero timed collections in either. Four-mark p50/p95 was 1.048 / 1.162 ms
+before and 1.048 / 1.155 ms after. At 32 marks it was 2.182 / 2.527 ms
+before and 2.181 / 2.448 ms after, with mixed p95 direction between blocks.
+The optimization consistently reduced allocation. The latency effect
+depended on GC behavior. The dense p50 still took 1.97 times as long as
+one-reader ClickHouse buffered SQL.
+
+All 2,304 scored runs and 960 warmups used frame checksums and matched the
+same 436,913 bytes across all three campaigns. Native `CHECK TABLE` passed
+and the live part and Crystal fixture file hashes matched before and after
+each campaign. The focused Release suite passed 53 examples. Six further
+event-view examples passed with `-Dwithout_mt`, including late checksum
+corruption with the same inode, size, and mtime, both projection orders,
+nested GC, expired views, and abort followed by retry.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Crystal probe, baseline and candidate Release binaries | `510d2d8a44e10fcc9f06b61963c3df629382755ea8f941ce9bc996d605b8701a`, `39303f6c6ad1135931de7c9957baa61fc0f667611c16fc6dd577c6286754f24f`, `ee866cf2299d4610769f8a993edc089d70d674e411b6c49f11790eff7e44ada4` |
+| ClickHouse binary and part manifest | `1a0b899bc8a58f247828a7146e029469511509d8b3c47bafbd95e5f20cbf03d1`, `26d7c3fe458cc7bebcd80a11aeb62a1176948c9fc856422ef63fa538f3dd1251` |
+| Default Boehm observations, both campaigns | `8750063381f5e970de274001b8f581921489794a47a30bcb00d1c1915766f134`, `8eccbafae49196f03d7451401ef34405aa14c3939a4a7f128cbeaf0f1220a95d` |
+| Equal initial heap diagnostic observations | `d03e39e81d628692c0a8c1cbb65fccbc9a1d33ae730247a7254351ff8a698488` |
+| Focused Release and event lifetime test transcripts | `e77a1daf2fcf9ba07f1932a98006d860ed5d744ff744ef2c32a9179e1ad076c7`, `64e3f8caaeb11b13fcf68a0b6d2614874dd6fc4d8ed303f88a17031232ce9264` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

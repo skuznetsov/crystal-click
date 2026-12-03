@@ -5,20 +5,23 @@ module CrystalClick
   # Column slices alias per-mark arrays and are valid only until the callback
   # returns; callers that need to retain values must copy them.
   struct WidePartTableBatch
-    private struct CompactNullablePairValues
+    private struct CompactPairValues(T)
       getter key_column_index : Int32
       getter key_values : Slice(UInt64)
-      getter nullable_column_index : Int32
-      getter nullable_view : CompactArrayNullableUInt64View
+      getter view_column_index : Int32
+      getter view : T
 
       def initialize(
         @key_column_index : Int32,
         @key_values : Slice(UInt64),
-        @nullable_column_index : Int32,
-        @nullable_view : CompactArrayNullableUInt64View,
+        @view_column_index : Int32,
+        @view : T,
       )
       end
     end
+
+    private alias CompactNullablePairValues = CompactPairValues(CompactArrayNullableUInt64View)
+    private alias CompactEventPairValues = CompactPairValues(CompactArrayTupleUInt64StringView)
 
     getter part_index : Int32
     getter part_name : String
@@ -33,11 +36,10 @@ module CrystalClick
 
     @column_names : Array(String)
     @column_types : Array(String)
-    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64)) | CompactNullablePairValues
+    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64)) | CompactNullablePairValues | CompactEventPairValues
     @batch_sidecar : WidePartTableBatchSidecar? = nil
     @direct_value_window : {Int32, Int32}? = nil
     @compact_array_nullable_uint64_views : Hash(String, CompactArrayNullableUInt64View)? = nil
-    @compact_array_tuple_uint64_string_view : CompactArrayTupleUInt64StringView? = nil
 
     def initialize(
       @part_index : Int32,
@@ -314,6 +316,7 @@ module CrystalClick
         raise CorruptPartError.new("Compact nullable-pair batch row count mismatch")
       end
 
+      pair = CompactNullablePairValues.new(key_column_index, key_values, nullable_column_index, nullable_view)
       new(
         part_index,
         part_name,
@@ -324,12 +327,40 @@ module CrystalClick
         source_row_offset,
         column_names,
         column_types,
-        key_column_index,
-        key_values,
-        nullable_column_index,
-        nullable_view,
+        pair,
         row_count,
       )
+    end
+
+    # :nodoc:
+    # The exact event-view scan emits one complete mark with both lanes already
+    # materialized. Store the two views directly in the callback batch.
+    def self.compact_event_view_pair(
+      part_name : String,
+      part_path : String,
+      mark_index : Int32,
+      mark_start : UInt64,
+      column_names : Array(String),
+      column_types : Array(String),
+      key_column_index : Int32,
+      key_values : Slice(UInt64),
+      event_column_index : Int32,
+      event_view : CompactArrayTupleUInt64StringView,
+      rows : UInt64,
+    ) : WidePartTableBatch
+      unless column_names.size == 2 && column_types.size == 2 &&
+             key_column_index.in?(0..1) && event_column_index == 1 - key_column_index &&
+             column_types[key_column_index] == "UInt64" &&
+             column_types[event_column_index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+        raise CorruptPartError.new("Compact event view batch column roster differs")
+      end
+      unless event_view.row_count.to_u64 == rows && key_values.size.to_u64 == rows
+        raise CorruptPartError.new("Compact event view row count differs from the selected mark")
+      end
+
+      pair = CompactEventPairValues.new(key_column_index, key_values, event_column_index, event_view)
+      new(0_i32, part_name, part_path, mark_index, 0_u64, mark_start, mark_start,
+        column_names, column_types, pair, rows)
     end
 
     private def initialize(
@@ -342,23 +373,9 @@ module CrystalClick
       @source_row_offset : UInt64,
       @column_names : Array(String),
       @column_types : Array(String),
-      key_column_index : Int32,
-      key_values : Slice(UInt64),
-      nullable_column_index : Int32,
-      nullable_view : CompactArrayNullableUInt64View,
-      row_count : UInt64,
+      @column_values : CompactNullablePairValues | CompactEventPairValues,
+      @row_count : UInt64,
     )
-      @row_count = row_count
-      @batch_sidecar = nil
-      @direct_value_window = nil
-      @compact_array_nullable_uint64_views = nil
-      @compact_array_tuple_uint64_string_view = nil
-      @column_values = CompactNullablePairValues.new(
-        key_column_index,
-        key_values,
-        nullable_column_index,
-        nullable_view,
-      )
     end
 
     private def batch_sidecar : WidePartTableBatchSidecar
@@ -378,11 +395,11 @@ module CrystalClick
                 stored_values[index]
               when Array(Slice(UInt64))
                 stored_values[index].as(WidePartNumericSlice)
-              when CompactNullablePairValues
+              when CompactNullablePairValues, CompactEventPairValues
                 if stored_values.key_column_index == index
                   stored_values.key_values.as(WidePartNumericSlice)
                 else
-                  raise CorruptPartError.new("Compact nullable-pair batch has no numeric carrier for this column")
+                  raise CorruptPartError.new("Compact pair batch has no numeric carrier for this column")
                 end
               else
                 raise CorruptPartError.new("batch column values use an unsupported carrier")
@@ -421,7 +438,7 @@ module CrystalClick
       end
       case values = @column_values
       when CompactNullablePairValues
-        return values.nullable_view if values.nullable_column_index == index
+        return values.view if values.view_column_index == index
       end
       nil
     end
@@ -518,20 +535,6 @@ module CrystalClick
       raise CorruptPartError.new("Compact Array(Tuple) carrier received a different declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
       raise CorruptPartError.new("Compact Array(Tuple) carrier row count mismatch") unless values.size == expected_rows
       batch_sidecar.array_tuple_uint64_string_values[column] = values
-      nil
-    end
-
-    # :nodoc:
-    # Install the opted-in callback-scoped view for one complete physical mark.
-    def install_compact_array_tuple_uint64_string_view(
-      column : String,
-      view : CompactArrayTupleUInt64StringView,
-      expected_rows : Int32,
-    ) : Nil
-      index = column_index(column)
-      raise CorruptPartError.new("Compact Array(Tuple) view received a different declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
-      raise CorruptPartError.new("Compact Array(Tuple) view row count mismatch") unless view.row_count == expected_rows
-      @compact_array_tuple_uint64_string_view = view
       nil
     end
 
@@ -1717,8 +1720,11 @@ module CrystalClick
     def array_tuple_uint64_string_view_for(column : String) : CompactArrayTupleUInt64StringView
       index = column_index(column)
       raise UnsupportedFormatError.new("Array(Tuple(UInt64, String)) view accessor requires the exact W51 declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
-      @compact_array_tuple_uint64_string_view ||
-        raise(UnsupportedFormatError.new("Array(Tuple(UInt64, String)) view was not materialized in this batch"))
+      values = @column_values
+      if values.is_a?(CompactEventPairValues) && values.view_column_index == index
+        return values.view
+      end
+      raise UnsupportedFormatError.new("Array(Tuple(UInt64, String)) view was not materialized in this batch")
     end
 
     def array_tuple_nullable_uint64_string_for(column : String) : Slice(Array(Tuple(UInt64?, String)))

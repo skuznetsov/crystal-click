@@ -964,6 +964,7 @@ module CrystalClick
       low_cardinality_transport_budget ||= low_cardinality_plan.try(&.transport_budget)
       selected_cursor = 0
       part_row_offset = 0_u64
+      event_view_type_names = @column_types.map(&.[1]) if event_view_columns
       low_cardinality_scan_cache = if low_cardinality_plan
                                      nil
                                    else
@@ -1046,7 +1047,17 @@ module CrystalClick
           event_mapping_cache,
           event_view_columns,
         )
-        validate_event_view_mark!(values_by_column, mark_rows, event_view_columns) if event_view_columns
+        if indexes = event_view_columns
+          emit_compact_event_view_batch(
+            mark_index,
+            mark_start,
+            mark_rows,
+            values_by_column,
+            indexes,
+            event_view_type_names.not_nil!,
+          ) { |batch| yield batch }
+          next
+        end
         cursor = row_start
         while cursor < row_end
           remaining = row_end - cursor
@@ -1838,7 +1849,6 @@ module CrystalClick
         [] of WidePartNumericSlice,
         row_count: rows,
       )
-      callback_scoped_event_view = nil.as(CompactArrayTupleUInt64StringView?)
       @column_reader_slots.each do |kind, reader_index|
         if kind == :binary
           entry = @readers[reader_index]
@@ -1854,12 +1864,6 @@ module CrystalClick
             batch.retain_binary_value_typed_owner(values)
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_array_tuple_uint64_string_values(entry[0], slice, rows.to_i32)
-          elsif view = carrier.as?(CompactArrayTupleUInt64StringView)
-            unless row_offset == 0_u64 && rows.to_i32 == view.row_count
-              raise CorruptPartError.new("Compact Array(Tuple) view was split across callback batches")
-            end
-            batch.install_compact_array_tuple_uint64_string_view(entry[0], view, rows.to_i32)
-            callback_scoped_event_view = view
           elsif values = carrier.as?(CompactArrayNullableUInt64Mark)
             batch.install_compact_array_nullable_uint64_view(
               entry[0],
@@ -1907,11 +1911,7 @@ module CrystalClick
           end
         end
       end
-      begin
-        yield batch
-      ensure
-        callback_scoped_event_view.try(&.invalidate!)
-      end
+      yield batch
       nil
     end
 
@@ -1997,7 +1997,8 @@ module CrystalClick
       unsupported = -> { UnsupportedFormatError.new("Compact event views require one ordinary MRK4 UInt64 and Array(Tuple(a UInt64, b String)) selection") }
       unless @emit_part_path == @part_path && @columns.size == 2 && @readers.size == 2 &&
              @json_readers.empty? && @json_uint32_path_readers.empty? &&
-             @column_reader_slots.size == 2 && @column_reader_slots.all? { |kind, _index| kind == :binary } &&
+             @column_reader_slots.size == 2 &&
+             @column_reader_slots.each_with_index.all? { |slot, index| slot == {:binary, index} } &&
              @direct_uint64_readers.size == @readers.size
         raise unsupported.call
       end
@@ -2067,21 +2068,36 @@ module CrystalClick
       {nested_rows, owner_bytes}
     end
 
-    private def validate_event_view_mark!(
-      values_by_column : Array(CompactBinaryMarkCarrier),
+    private def emit_compact_event_view_batch(
+      mark_index : Int32,
+      mark_start : UInt64,
       rows : UInt64,
-      event_view_columns : {Int32, Int32}?,
+      values_by_column : Array(CompactBinaryMarkCarrier),
+      event_view_columns : {Int32, Int32},
+      type_names : Array(String),
+      & : WidePartTableBatch -> Nil
     ) : Nil
-      key_reader_index, event_reader_index = event_view_columns ||
-                                             raise(CorruptPartError.new("Compact event view mark validation lost its selected columns"))
+      key_reader_index, event_reader_index = event_view_columns
       key_values = values_by_column[key_reader_index].as?(Slice(UInt64)) ||
                    raise(CorruptPartError.new("Compact event view mark has no typed UInt64 key lane"))
       event_view = values_by_column[event_reader_index].as?(CompactArrayTupleUInt64StringView) ||
                    raise(CorruptPartError.new("Compact event view mark has no borrowed event view"))
-      unless key_values.size.to_u64 == rows && event_view.row_count.to_u64 == rows
-        raise CorruptPartError.new("Compact event view row count differs from the selected mark")
-      end
+      yield WidePartTableBatch.compact_event_view_pair(
+        @emit_part_name,
+        @emit_part_path,
+        mark_index,
+        mark_start,
+        @columns,
+        type_names,
+        key_reader_index,
+        key_values,
+        event_reader_index,
+        event_view,
+        rows,
+      )
       nil
+    ensure
+      event_view.try(&.invalidate!)
     end
 
     private def direct_mark_workspace_bytes : UInt64

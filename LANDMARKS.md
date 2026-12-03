@@ -2,6 +2,14 @@
 
 ## Compact event scan follow-ups
 
+- The exact Compact event batch stores its key slice and event view inline.
+  Boehm allocated about 9.1% fewer bytes per 32-mark scan in both default
+  replays. GC changed between campaigns and the equal-heap diagnostic had
+  nearly identical p50 with zero timed collections in either Crystal arm.
+  The [inline event replay](docs/COMPACT_JSON_SCAN_BENCHMARK.md#inline-batch-for-the-compact-event-pair)
+  records the 26.12.1.1482 comparison and the late-checksum and lifetime checks.
+  Refresh after changing the carrier, GC configuration, or delivery lifetime.
+
 - `scan_typed_event_views` traverses authenticated detached lanes for one
   ordinary Compact MRK4 part with separate String sizes. It emits one mark
   per callback and keeps `scan_typed` as the owned API. On the pinned
