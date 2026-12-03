@@ -4797,6 +4797,90 @@ ClickHouse reports build ID `3766CCC05DEF3883BC298EE45E16A831`.
 | 32-mark `data.bin` and `data.mrk4` | `ed19050d76454c30990439ecfd0ecf761e9d46bb0138c9282c8718abbdf634bc`, `a5a460209d7b57aa981200ed4e4651468c6873880eac55ed21b5068b72574ee4` |
 | Samples and randomized order | `cf2640fbbe45da867303719fc4e0933a1d4021cd3bb5f2b1ce01afef5cf389c8`, `0e118725d5b6b7c50a2871a3c0c08bf26ee4cb956783cf6a3ecfc0ac6ce003c7` |
 
+##### Decoded frame reuse within a Compact event snapshot
+
+After its first checked read, an explicit event snapshot may reuse a
+read-only slice of a complete LZ4 or ZSTD event frame. Each hit checks
+the compressed frame against both its current checksum and the first
+decode's fingerprint. It still reserves the same transport credits,
+normalizes the four MRK4 lanes, and validates the view before delivering
+the mark. The key is read on each scan. The cache is limited to 256 KiB
+per frame and 4 MiB per session, including its index. The existing
+64 MiB logical mark workspace limit also covers the retained readers,
+compressed snapshot, and worst one-mark key and event workspace. The
+ordinary snapshot path handles marks and sessions that exceed these bounds.
+
+The paired baseline is `6b9d41e`. The 4- and 32-mark parts and RowBinary
+oracle are the same as in the word-load replay. The independent 64-mark
+layout has the same 8,192 rows, 19,115 tuples, and 436,913 output bytes.
+The three layouts read 12, 64, and 128 LZ4 frames, respectively, for
+628,062 decoded bytes each. All four-mark event intervals span multiple
+frames and skip the cache. The 32- and 64-mark layouts have one eligible
+frame per event interval, retaining 562,526 decoded payload bytes each.
+
+The Crystal release build uses one reader with Boehm enabled. The timed
+scan includes buffered RowBinary. Byte equality is checked after each
+sample. ClickHouse 26.12.1.1532 runs buffered `ORDER BY id` SQL and
+RowBinary with the same 4 MiB HTTP buffer and `checksum_on_read=1`.
+Both native read-in-order optimizations are enabled for this replay.
+Eight paired blocks across two seeds give 400 scored scans per cell
+after two warmups per arm per block. Native query and thread logs confirm
+the selected marks and exactly one or four readers with positive row
+counts. The four-reader cells each read 2,048 rows per reader. Native
+part file sizes and digests and `CHECK TABLE` agree before and after timing.
+
+| Marks | Snapshot baseline p50 / p95 (ms) | Frame reuse p50 / p95 (ms) | ClickHouse W1 p50 / p95 (ms) | ClickHouse W4 p50 / p95 (ms) | Baseline → trial Boehm bytes per scan | Collections across 400 scans |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.740 / 0.807 | 0.739 / 0.810 | 0.952 / 1.060 | 0.766 / 0.840 | 636,072 → 635,792 | 400 → 400 |
+| 32 | 1.102 / 1.212 | 0.689 / 0.795 | 1.042 / 1.122 | 0.803 / 0.869 | 1,011,888 → 449,032 | 755 → 251 |
+| 64 | 1.476 / 1.619 | 0.933 / 1.158 | 1.148 / 1.211 | 0.842 / 0.942 | 1,457,200 → 895,024 | 1,094 → 549 |
+
+The table uses native `use_uncompressed_cache=0`. At 32 marks, frame reuse
+cuts snapshot p50 by 37.5%, p95 by 34.4%, and median Boehm bytes by 55.6%.
+At 64 marks it cuts p50 by 36.8% and p95 by 28.4%. Both layouts improve
+p50 in all eight paired blocks. The 64-mark snapshot is 18.8% below
+one-reader native p50 and 10.8% above four-reader native p50. Its p95 is
+23.0% above the four-reader reference. The live control remains around
+0.895, 2.040, and 3.528 ms p50 with 4, 32, and 64 marks. The native
+timers include the SQL pipeline. A matching storage-only `readRows`
+comparison for this event shape is still open.
+
+With ClickHouse's uncompressed cache warm, the native log shows 12 or 64
+hits, zero misses, and zero compressed frames read. This route also skips
+the compressed-frame checksum on a hit. At four marks the Crystal snapshot
+is 0.747 / 0.815 ms versus 0.830 / 0.967 ms (W1) and 0.737 / 0.816 ms (W4).
+At 32 marks it is 0.662 / 0.788 ms versus 0.916 / 0.990 ms (W1) and
+0.776 / 0.867 ms (W4). Crystal checks the captured compressed frames in
+both campaigns.
+
+First scan and setup were measured in 24 fresh process pairs per layout,
+with no scan warmup. Candidate setup (open and capture) p50/p95 is
+1.012 / 1.446 ms at four marks and 0.972 / 1.202 ms at 32 marks. Including
+setup and the first scan, the baseline and candidate take 1.631 / 2.015 ms
+and 1.661 / 2.132 ms at four marks, and 2.277 / 2.598 ms and
+2.051 / 2.283 ms at 32 marks. Crystal's repeated-scan lead is a result
+within a reused session.
+
+The focused guards exercise an oversized complete frame beside a cached
+small mark and a late checksum failure before callback. A separate probe
+alters a captured native LZ4 payload, computes a valid checksum for it,
+and proves that both selection orders reject the new fingerprint after
+exactly 31 healthy marks and allow a restored retry. The near-cap probe
+uses a writer-legal 4,096-byte column name and injects a retained-reader
+charge to exercise the 64 MiB decision. It rejects optional cache
+admission while the original one-mark snapshot remains readable. A native
+part with column-level `CODEC(ZSTD(1))` and the admitted LZ4 default
+metadata passes `CHECK TABLE` and cold and warm RowBinary equality.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| Candidate Crystal executable | `ab4d8defeee45a7d37f227258d1a59849eb6c7b8a0c25ea3749fe18941cdbd8f` |
+| 64-mark `data.bin` and `data.mrk4` | `03eba22235ec30c5e1044fe36bae6659d612c8225a4ae2edc20db4aab6d6ebf5`, `2d2fe51ea28aa0c44db53edaa902dee73410e5adba1f4b70e5ecde11825153f5` |
+| Native cache-off samples and order | `2b097cd02298ac8c8a6de49c9da2d3ae7940772640d3d4e3954b41d156d4ef10`, `9b482049a46bfce7acb04c5456aeaaaedcac48978f452ebf308dd22e8447fe82` |
+| Native warm-cache samples and order | `dcb4d66c103e408394d66901d235e8eb41a33d32a98e5936002d8384c4b2220b`, `d45d9b67254419abeb3ae7638cb696ddb25052355e2f4b0913df713165b60864` |
+| 64-mark holdout samples and order | `e694e45aeb974cc18a6c5069b1d7cc97c4a510a7891303cdae0519432331c618`, `44b7a31e3fd4fd20e7f8860cbba331f97012744e1b4230140d9f4b5565e416b0` |
+| First-scan samples | `8941d08a7887d351da165f0a0a5f07d4bd49e5a6f22eb44ae6b23a41e6b32844` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

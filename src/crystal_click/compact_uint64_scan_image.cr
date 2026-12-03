@@ -17,7 +17,7 @@ module CrystalClick
     @source_info : File::Info
     @source_stamp : CompactScanSourceStamp?
     @owned_snapshot : Bool
-    @nullable_lane_cache : CompactArrayNullableUInt64LaneCache?
+    @session_cache : CompactArrayNullableUInt64LaneCache | CompactEventSnapshotRangeCache | Nil
     @closed : Bool
 
     def initialize(
@@ -34,7 +34,7 @@ module CrystalClick
       @frame_index = context.frame_index
       @closed = false
       @owned_snapshot = false
-      @nullable_lane_cache = nil
+      @session_cache = nil
       @retained_mapping = retained_mapping
       stamp = CompactScanSourceStamp.read(@data_path) if guard_source_changes
       @source_stamp = stamp
@@ -75,8 +75,13 @@ module CrystalClick
     private def initialize(
       snapshot : CompactAuthenticatedDataSnapshot,
       @transport_budget : CompressedStreamBudget,
-      @nullable_lane_cache : CompactArrayNullableUInt64LaneCache?,
+      nullable_lane_cache : CompactArrayNullableUInt64LaneCache?,
+      event_range_cache : CompactEventSnapshotRangeCache?,
     )
+      if nullable_lane_cache && event_range_cache
+        raise ArgumentError.new("Compact scan image cannot own two session caches")
+      end
+      @session_cache = nullable_lane_cache || event_range_cache
       @context = snapshot.context
       @data_path = @context.data_path
       @data_size = @context.data_size
@@ -91,14 +96,20 @@ module CrystalClick
       snapshot : CompactAuthenticatedDataSnapshot,
       budget : CompressedStreamBudget,
       nullable_lane_cache : CompactArrayNullableUInt64LaneCache? = nil,
+      event_range_cache : CompactEventSnapshotRangeCache? = nil,
     ) : self
-      new(snapshot, budget, nullable_lane_cache)
+      new(snapshot, budget, nullable_lane_cache, event_range_cache)
     end
 
     # The private snapshot's exact nullable-pair cache remains owned by the
     # lexical session and is shared by its disjoint mark workers.
     protected def nullable_lane_cache : CompactArrayNullableUInt64LaneCache?
-      @nullable_lane_cache
+      @session_cache.as?(CompactArrayNullableUInt64LaneCache)
+    end
+
+    # The explicit event snapshot session owns this cache across fresh scans.
+    protected def event_range_cache : CompactEventSnapshotRangeCache?
+      @session_cache.as?(CompactEventSnapshotRangeCache)
     end
 
     # Only a verified owned image may use a fresh budget in place of the
@@ -152,7 +163,7 @@ module CrystalClick
         @mapping.try(&.close)
       ensure
         @data = Bytes.empty if @owned_snapshot
-        @nullable_lane_cache = nil
+        @session_cache = nil
       end
       nil
     end

@@ -5,7 +5,7 @@ module CrystalClick
   class CompactEventSnapshotSession
     @table : TypedPartTable
     @owner_fiber : Fiber
-    @snapshot : CompactAuthenticatedDataSnapshot?
+    @snapshot : CompactAuthenticatedDataSnapshot | CompactEventSnapshotRangeCache | Nil
     @snapshot_workspace_bytes : UInt64
     @scanning : Bool
     @closed : Bool
@@ -14,9 +14,10 @@ module CrystalClick
       @table : TypedPartTable,
       snapshot : CompactAuthenticatedDataSnapshot,
       @snapshot_workspace_bytes : UInt64,
+      event_range_cache : CompactEventSnapshotRangeCache?,
     )
       @owner_fiber = Fiber.current
-      @snapshot = snapshot
+      @snapshot = event_range_cache || snapshot
       @scanning = false
       @closed = false
     end
@@ -25,8 +26,8 @@ module CrystalClick
       table : TypedPartTable,
       &block : CompactEventSnapshotSession -> T
     ) : T forall T
-      snapshot, workspace_bytes = table.prepare_compact_event_snapshot!
-      session = new(table, snapshot, workspace_bytes)
+      snapshot, workspace_bytes, event_range_cache = table.prepare_compact_event_snapshot!
+      session = new(table, snapshot, workspace_bytes, event_range_cache)
       begin
         yield session
       ensure
@@ -44,8 +45,12 @@ module CrystalClick
 
       @scanning = true
       begin
-        snapshot = @snapshot || raise(CorruptPartError.new("Compact event snapshot lost its captured image"))
-        @table.scan_typed_compact_event_snapshot(snapshot, @snapshot_workspace_bytes) { |batch| yield batch }
+        snapshot, event_range_cache = snapshot_and_cache
+        @table.scan_typed_compact_event_snapshot(
+          snapshot,
+          @snapshot_workspace_bytes,
+          event_range_cache,
+        ) { |batch| yield batch }
       ensure
         @scanning = false
       end
@@ -69,6 +74,17 @@ module CrystalClick
       end
       nil
     end
+
+    private def snapshot_and_cache : {CompactAuthenticatedDataSnapshot, CompactEventSnapshotRangeCache?}
+      case state = @snapshot
+      when CompactEventSnapshotRangeCache
+        {state.snapshot, state}
+      when CompactAuthenticatedDataSnapshot
+        {state, nil}
+      else
+        raise CorruptPartError.new("Compact event snapshot lost its captured image")
+      end
+    end
   end
 
   class TypedPartTable
@@ -82,7 +98,7 @@ module CrystalClick
       end
     end
 
-    protected def prepare_compact_event_snapshot! : {CompactAuthenticatedDataSnapshot, UInt64}
+    protected def prepare_compact_event_snapshot! : {CompactAuthenticatedDataSnapshot, UInt64, CompactEventSnapshotRangeCache?}
       unless singleton_compact_backend?
         raise UnsupportedFormatError.new("Compact event snapshot requires one selected Compact part")
       end
@@ -110,6 +126,7 @@ module CrystalClick
     protected def scan_typed_compact_event_snapshot(
       snapshot : CompactAuthenticatedDataSnapshot,
       snapshot_workspace_bytes : UInt64,
+      event_range_cache : CompactEventSnapshotRangeCache?,
       & : WidePartTableBatch -> Nil
     ) : Nil
       unless singleton_compact_backend?
@@ -117,7 +134,7 @@ module CrystalClick
       end
       reader = @entries[0].reader.as?(CompactPartTable) ||
                raise(CorruptPartError.new("Compact event snapshot lost its Compact backend"))
-      reader.scan_typed_compact_event_snapshot(snapshot, snapshot_workspace_bytes) do |batch|
+      reader.scan_typed_compact_event_snapshot(snapshot, snapshot_workspace_bytes, event_range_cache) do |batch|
         yield rebase_batch!(batch, 0, 0_u64)
       end
       nil

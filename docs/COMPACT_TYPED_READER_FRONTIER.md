@@ -115,7 +115,9 @@ delivery. Use `scan_typed` for owned arrays and Strings.
 The snapshot validates the captured bytes against the admitted file checksum
 and frame index. The selected key and event ranges must contain only complete
 LZ4 or ZSTD frames. A scan checks each touched frame and decodes only the
-selected ranges into the normal callback views.
+selected ranges into the normal callback views. Typed Compact admission
+requires `CODEC(LZ4)` in the part's default-codec metadata. An admitted part
+can still contain individual ZSTD frames.
 
 ```crystal
 table.with_compact_event_snapshot do |snapshot|
@@ -132,6 +134,16 @@ existing 64 MiB logical workspace limit. Each scan starts with the admission
 and capture charges and delivers one complete mark per callback. Use the
 session sequentially on the fiber that opened it. The session closes when the
 block exits. Copy any keys or event bytes that must outlive the callback.
+
+If the entire event interval for a mark is one LZ4 or ZSTD frame of at most
+256 KiB decoded, the session may keep its decoded bytes after the first read.
+The optional cache is capped at 4 MiB, including its mark slots and payloads.
+Admission leaves room for the existing key, event normalization, and view
+workspace. Marks spanning several frames or exceeding the frame cap decode on
+each scan. A session with insufficient workspace uses the ordinary snapshot
+reader. A cache hit still checks the compressed frame in the captured image
+against the checksum recorded on its first decode and takes the usual transport
+and codec charges before delivering the mark.
 
 The capture remains stable if the original files change after capture.
 Call `scan_typed_event_views` to read live files, including layouts with

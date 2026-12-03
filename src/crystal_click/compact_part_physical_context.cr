@@ -1094,9 +1094,13 @@ module CrystalClick
       read_payloads = if range = coalesced_range
                         start, finish = range
                         if image = scan_image
-                          CompressedMarkReader.read_single_range_indexed(
-                            image.data, image.frame_index, start, finish, budget, decode_workspace,
-                          )
+                          if coalesce_adjacent_event_lane_count == 4 && (cache = image.event_range_cache)
+                            cache.read(first_mark, column_name, start, finish, budget, decode_workspace)
+                          else
+                            CompressedMarkReader.read_single_range_indexed(
+                              image.data, image.frame_index, start, finish, budget, decode_workspace,
+                            )
+                          end
                         elsif mapping = retained_mapping
                           CompressedMarkReader.read_retained_range(
                             @data_input.data_path,

@@ -737,6 +737,7 @@ module CrystalClick
     protected def scan_typed_compact_event_snapshot(
       snapshot : CompactAuthenticatedDataSnapshot,
       snapshot_workspace_bytes : UInt64,
+      event_range_cache : CompactEventSnapshotRangeCache?,
       & : WidePartTableBatch -> Nil
     ) : Nil
       event_view_columns = typed_event_view_reader_indexes
@@ -747,7 +748,7 @@ module CrystalClick
       end
 
       scan_budget = snapshot.new_scan_budget
-      image = CompactUInt64ScanImage.from_authenticated_snapshot(snapshot, scan_budget)
+      image = CompactUInt64ScanImage.from_authenticated_snapshot(snapshot, scan_budget, event_range_cache: event_range_cache)
       scan_workspace = CompactUInt64ScanWorkspace.new
       callback_error = nil.as(Exception?)
       begin
@@ -781,7 +782,7 @@ module CrystalClick
 
     # :nodoc:
     # Eligibility and full-frame proof precede capture and session exposure.
-    protected def capture_compact_event_snapshot : {CompactAuthenticatedDataSnapshot, UInt64}
+    protected def capture_compact_event_snapshot : {CompactAuthenticatedDataSnapshot, UInt64, CompactEventSnapshotRangeCache?}
       _, acquired = @compact_event_snapshot_open.compare_and_set(0, 1)
       unless acquired
         raise ArgumentError.new("Compact event snapshot scope is already open for this table")
@@ -807,11 +808,23 @@ module CrystalClick
           raise CorruptPartError.new("Compact event snapshot reader marks differ from its admitted table")
         end
 
+        max_mark_rows = 0_u64
+        max_event_extent = 0_u64
+        eligible_event_ranges = 0
+        cache_payload_bound = 0_u128
         @mark_row_counts.size.times do |mark_index|
           key_start, key_finish = key_reader.compact_snapshot_ordinary_uint64_range(mark_index)
           event_start, event_finish = event_reader.compact_snapshot_event_range(mark_index)
           context.validate_compact_snapshot_full_frames!(key_start, key_finish)
           context.validate_compact_snapshot_full_frames!(event_start, event_finish)
+          rows = @mark_row_counts[mark_index]
+          max_mark_rows = rows if rows > max_mark_rows
+          extent = (event_finish - event_start).to_u64
+          max_event_extent = extent if extent > max_event_extent
+          if CompactEventSnapshotRangeCache.cacheable_range?(context.frame_index, event_start, event_finish)
+            eligible_event_ranges += 1
+            cache_payload_bound += extent.to_u128
+          end
         end
 
         charges = @compact_event_snapshot_admission_charges ||
@@ -837,8 +850,36 @@ module CrystalClick
           raise BoundsError.new("Compact event snapshot and retained readers exceed their workspace limit")
         end
 
+        cache_workspace = compact_event_snapshot_cache_workspace_if_fits(
+          event_reader,
+          @readers[event_index][0],
+          @mark_row_counts.size,
+          eligible_event_ranges,
+          cache_payload_bound,
+          max_mark_rows,
+          max_event_extent,
+          retained_workspace,
+          snapshot_workspace_bytes,
+        )
+
         snapshot = CompactAuthenticatedDataSnapshot.capture(context, charges)
-        {snapshot, snapshot_workspace_bytes}
+        event_range_cache = cache_workspace.try do |workspace_bytes|
+          begin
+            cache = CompactEventSnapshotRangeCache.new(
+              @readers[event_index][0],
+              @mark_row_counts.size,
+              eligible_event_ranges,
+              cache_payload_bound.to_u64,
+              snapshot,
+            )
+            charged_workspace = checked_add(snapshot_workspace_bytes, workspace_bytes)
+            snapshot_workspace_bytes = charged_workspace
+            cache
+          rescue ex : ArgumentError | BoundsError | OverflowError
+            nil
+          end
+        end
+        {snapshot, snapshot_workspace_bytes, event_range_cache}
       rescue ex : OverflowError
         @compact_event_snapshot_open.set(0)
         raise BoundsError.new("Compact event snapshot retained workspace exceeds its limit")
@@ -850,6 +891,58 @@ module CrystalClick
 
     protected def release_compact_event_snapshot : Nil
       @compact_event_snapshot_open.set(0)
+      nil
+    end
+
+    # Optional cache admission is calculated only after the original snapshot
+    # and retained-reader limit passes. Every estimator failure means the
+    # snapshot follows its existing cacheless path.
+    private def compact_event_snapshot_cache_workspace_if_fits(
+      event_reader : CompactBinaryBulkColumnReader,
+      column_name : String,
+      mark_count : Int,
+      eligible_count : Int,
+      payload_bound : UInt128,
+      max_mark_rows : UInt64,
+      max_event_extent : UInt64,
+      retained_workspace : UInt64,
+      snapshot_workspace_bytes : UInt64,
+    ) : UInt64?
+      return nil if eligible_count <= 0 || payload_bound > UInt64::MAX.to_u128
+      payload_bytes = payload_bound.to_u64
+      return nil if payload_bytes > event_reader.logical_read_bytes
+
+      cache_workspace = CompactEventSnapshotRangeCache.prospective_workspace_bytes(
+        mark_count,
+        eligible_count,
+        column_name.bytesize,
+        payload_bytes,
+      )
+      return nil if cache_workspace == 0_u64 || cache_workspace == UInt64::MAX
+
+      physical = event_reader.compact_snapshot_event_physical_workspace_bytes
+      normalized = event_reader.compact_snapshot_event_normalization_workspace_upper_bound(
+        physical,
+        max_event_extent,
+      ) || return nil
+      key_workspace = max_mark_rows.to_u128 * 16_u128
+      base = retained_workspace.to_u128 + snapshot_workspace_bytes.to_u128
+      available = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u128
+      normalization_peak = base + cache_workspace.to_u128 + key_workspace + normalized.to_u128
+      return nil if normalization_peak > available
+
+      roles = event_reader.compact_snapshot_event_role_names || return nil
+      view = CompactArrayTupleUInt64StringMark.event_snapshot_view_workspace_upper_bound(
+        physical,
+        max_event_extent,
+        max_mark_rows,
+        roles,
+      ) || return nil
+      peak = base + cache_workspace.to_u128 + key_workspace +
+             Math.max(normalized, view).to_u128
+      return nil if peak > available
+      cache_workspace
+    rescue ex : CorruptPartError | BoundsError | OverflowError | UnsupportedFormatError | ArgumentError
       nil
     end
 

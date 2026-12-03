@@ -433,6 +433,31 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Existing one-mark physical-window upper bound used by optional
+    # explicit-snapshot raw-range-cache admission.
+    def compact_snapshot_event_physical_workspace_bytes : UInt64
+      unless authenticated_array_tuple_event_scan_context
+        raise UnsupportedFormatError.new("Compact event snapshot requires the exact ordinary MRK4 WithSizeStream reader")
+      end
+      physical_window_workspace_bytes(1_i32, @logical_read_bytes)
+    end
+
+    # :nodoc:
+    def compact_snapshot_event_normalization_workspace_upper_bound(
+      physical_workspace_bytes : UInt64,
+      logical_bytes : UInt64,
+    ) : UInt64?
+      return nil unless authenticated_array_tuple_event_scan_context
+      @normalizer.event_snapshot_normalization_workspace_upper_bound(physical_workspace_bytes, logical_bytes)
+    end
+
+    # :nodoc:
+    def compact_snapshot_event_role_names : Array(String)?
+      return nil unless authenticated_array_tuple_event_scan_context
+      @normalizer.event_snapshot_role_names
+    end
+
+    # :nodoc:
     # Shared Compact metadata is exposed only to the projection admission
     # owner; callers still receive detached key rosters.
     def projection_aggregate_physical_context : CompactPartPhysicalContext

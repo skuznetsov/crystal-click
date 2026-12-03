@@ -11,6 +11,16 @@
   reports fresh admission and repeated scans separately. Refresh it after
   changing admission, selected frame bounds, callback lifetime, or timers.
 
+- An admitted event snapshot can retain one decoded event frame per mark
+  within its frame, cache, and total mark workspace limits. A hit verifies
+  the compressed bytes against the first checked decode's fingerprint and
+  keeps the normal charges and callback order. Warm p50 fell by 37.5% on
+  32 marks and 36.8% on the independent 64-mark layout. The
+  [decoded frame replay](docs/COMPACT_JSON_SCAN_BENCHMARK.md#decoded-frame-reuse-within-a-compact-event-snapshot)
+  includes oversized-frame fallback, a resealed late-frame probe, and
+  cold and warm native controls. Refresh it after changing the codec,
+  owning buffers, mark workspace accounting, or comparator cache settings.
+
 - The exact Compact event batch stores its key slice and event view inline.
   Boehm allocated about 9.1% fewer bytes per 32-mark scan in both default
   replays. GC changed between campaigns and the equal-heap diagnostic had

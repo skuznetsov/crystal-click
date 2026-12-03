@@ -77,6 +77,36 @@ module CrystalClick
       checked_add(setup, observed)
     end
 
+    # Optional one-mark upper bound used only to decide whether an explicit
+    # event snapshot may retain decoded raw ranges. Nil means skip the cache;
+    # it must not change admission of the ordinary snapshot.
+    def event_snapshot_normalization_workspace_upper_bound(
+      physical_workspace_bytes : UInt64,
+      logical_bytes : UInt64,
+    ) : UInt64?
+      return nil unless @profile.with_size_stream? && exact_array_tuple_uint64_string_type?
+      setup = setup_workspace_upper_bound || return nil
+      temporary = Math.max(logical_bytes, estimated_variant_mode_workspace_bytes(4))
+      observed = normalization_workspace_bytes(
+        physical_workspace_bytes, 4, 1, logical_bytes, temporary, true,
+      )
+      checked_add(setup, observed)
+    rescue ex : CorruptPartError | BoundsError | OverflowError
+      nil
+    end
+
+    # The exact ordinary event roster is needed by the view-stage estimate.
+    # This is called only after the cheaper setup bound fits the optional
+    # admission budget, so temporary descriptor/name owners are covered by S.
+    def event_snapshot_role_names : Array(String)?
+      return nil unless @profile.with_size_stream? && exact_array_tuple_uint64_string_type?
+      roles = BinaryBulkTypePlan.new(@type, @profile, nil, @limits, false, false).roles
+      return nil unless roles.size == 4
+      roles
+    rescue ex : CorruptPartError | BoundsError | OverflowError | UnsupportedFormatError | ArgumentError
+      nil
+    end
+
     # Returns the normalized streams and the detached parent-row grid for the
     # supplied window. The caller chooses a complete part window when the
     # descriptor contains LowCardinality state that requires full-grid replay.

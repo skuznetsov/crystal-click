@@ -443,28 +443,13 @@ module CrystalClick
       budget.ensure_future_elements(tuple_edges)
       budget.ensure_future_nodes(checked_add(row_count, tuple_nodes))
 
-      result_bytes = checked_add(
-        checked_multiply(checked_add(row_count, 1_u64), 8_u64),
-        checked_add(
-          checked_multiply(checked_add(element_count, 1_u64), 8_u64),
-          checked_add(checked_multiply(element_count, 8_u64), string_byte_count),
-        ),
-      )
+      result_bytes = flat_result_workspace_bytes(row_count, element_count, string_byte_count)
       if result_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
         raise CorruptPartError.new("Compact flat Array(Tuple) mark exceeds the materialization limit")
       end
 
       retained_normalized = retained_stream_workspace_bytes(streams, roles)
-      flat_output_workspace = checked_add(
-        instance_sizeof(CompactArrayTupleUInt64StringMark).to_u64,
-        checked_add(
-          result_bytes,
-          checked_add(
-            instance_sizeof(Array(UInt64)).to_u64 * 3_u64,
-            sizeof(Bytes).to_u64,
-          ),
-        ),
-      )
+      flat_output_workspace = flat_output_workspace_bytes(row_count, element_count, string_byte_count)
       row_count_i32 = row_count.to_i32
       element_count_i32 = element_count.to_i32
       payload_size = string_byte_count.to_i32
@@ -693,11 +678,19 @@ module CrystalClick
       element_count : Int32,
       string_byte_count : Int32,
     ) : UInt64
-      bytes = row_count.to_u64 * instance_sizeof(Array(Tuple(UInt64, String))).to_u64
-      bytes += element_count.to_u64 * sizeof(Tuple(UInt64, String)).to_u64
-      string_owner_bytes = instance_sizeof(String).to_u64 + 1_u64
-      bytes += element_count.to_u64 * string_owner_bytes
-      bytes + string_byte_count.to_u64
+      nested_rows_contents_workspace_bytes(row_count.to_u64, element_count.to_u64, string_byte_count.to_u64)
+    end
+
+    private def self.nested_rows_contents_workspace_bytes(
+      row_count : UInt64,
+      element_count : UInt64,
+      string_byte_count : UInt64,
+    ) : UInt64
+      bytes = checked_multiply(row_count, instance_sizeof(Array(Tuple(UInt64, String))).to_u64)
+      bytes = checked_add(bytes, checked_multiply(element_count, sizeof(Tuple(UInt64, String)).to_u64))
+      string_owner_bytes = checked_add(instance_sizeof(String).to_u64, 1_u64)
+      bytes = checked_add(bytes, checked_multiply(element_count, string_owner_bytes))
+      checked_add(bytes, string_byte_count)
     end
 
     private def self.ensure_typed_shape_limits!(rows : UInt64, tuples : UInt64, string_bytes : UInt64) : Nil
@@ -740,8 +733,12 @@ module CrystalClick
     end
 
     private def self.retained_stream_workspace_bytes(streams : BinaryBulkStreams, roles : Array(String)) : UInt64
+      retained_stream_workspace_upper_bound(streams.total_input_byte_size, roles)
+    end
+
+    private def self.retained_stream_workspace_upper_bound(total_input_bytes : UInt64, roles : Array(String)) : UInt64
       bytes = checked_add(instance_sizeof(BinaryBulkStreams).to_u64, instance_sizeof(Hash(String, BinaryBulkStream)).to_u64)
-      bytes = checked_add(bytes, streams.total_input_byte_size)
+      bytes = checked_add(bytes, total_input_bytes)
       bytes = checked_add(bytes, checked_multiply(checked_multiply(roles.size.to_u64, 2_u64), sizeof(UInt64).to_u64))
       roles.each do |role|
         bytes = checked_add(bytes, instance_sizeof(BinaryBulkStream).to_u64)
@@ -750,6 +747,67 @@ module CrystalClick
         bytes = checked_add(bytes, instance_sizeof(Array(UInt64)).to_u64)
       end
       bytes
+    end
+
+    # Upper bound for the three observer phases of the exact one-mark view
+    # path. WithSize encodes 8 bytes per row, 16 bytes per tuple, and payload
+    # bytes, so each individual extent is bounded by the complete coalesced
+    # interval. Exact role names preserve its metadata charge.
+    def self.event_snapshot_view_workspace_upper_bound(
+      physical_workspace_bytes : UInt64,
+      logical_bytes : UInt64,
+      max_rows : UInt64,
+      roles : Array(String),
+    ) : UInt64?
+      return nil unless roles.size == 4
+
+      max_tuples = logical_bytes // 16_u64
+      flat = flat_output_workspace_bytes(max_rows, max_tuples, logical_bytes)
+      result_bytes = flat_result_workspace_bytes(max_rows, max_tuples, logical_bytes)
+      return nil if result_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
+
+      retained_streams = retained_stream_workspace_upper_bound(logical_bytes, roles)
+      nested = nested_rows_contents_workspace_bytes(max_rows, max_tuples, logical_bytes)
+      view = view_workspace_bytes
+      decode_phase = checked_add(
+        physical_workspace_bytes,
+        checked_add(retained_streams, flat),
+      )
+      conversion_phase = checked_add(flat, nested)
+      view_phase = checked_add(
+        physical_workspace_bytes,
+        checked_add(retained_streams, view),
+      )
+      Math.max(decode_phase, Math.max(conversion_phase, view_phase))
+    rescue ex : CorruptPartError | BoundsError | OverflowError
+      nil
+    end
+
+    private def self.flat_result_workspace_bytes(
+      row_count : UInt64,
+      element_count : UInt64,
+      string_byte_count : UInt64,
+    ) : UInt64
+      checked_add(
+        checked_multiply(checked_add(row_count, 1_u64), 8_u64),
+        checked_add(
+          checked_multiply(checked_add(element_count, 1_u64), 8_u64),
+          checked_add(checked_multiply(element_count, 8_u64), string_byte_count),
+        ),
+      )
+    end
+
+    private def self.flat_output_workspace_bytes(
+      row_count : UInt64,
+      element_count : UInt64,
+      string_byte_count : UInt64,
+    ) : UInt64
+      result_bytes = flat_result_workspace_bytes(row_count, element_count, string_byte_count)
+      array_headers = checked_multiply(instance_sizeof(Array(UInt64)).to_u64, 3_u64)
+      checked_add(
+        instance_sizeof(CompactArrayTupleUInt64StringMark).to_u64,
+        checked_add(result_bytes, checked_add(array_headers, sizeof(Bytes).to_u64)),
+      )
     end
 
     # :nodoc:

@@ -84,6 +84,15 @@ Dense live p50 remains 2.087 ms. The byte load produces a measured CPU
 gain with essentially flat Boehm bytes. Refresh the comparison after
 changing output serialization, per-frame integrity checks, or reader limits.
 
+The [decoded frame reuse replay](COMPACT_JSON_SCAN_BENCHMARK.md#decoded-frame-reuse-within-a-compact-event-snapshot)
+cuts 32-mark snapshot p50/p95 to 0.689 / 0.795 ms and Boehm bytes by
+55.6%. The 64-mark holdout takes 0.933 / 1.158 ms. Native ordered SQL
+on that holdout takes 1.148 / 1.211 ms with one reader and
+0.842 / 0.942 ms with four. Repeated dense snapshots still normalize
+and validate each mark. The live scan still opens real descriptors and the
+four-mark snapshot lacks complete single event frames. Profile the 64-mark
+holdout before widening the cache or changing worker scheduling.
+
 | Candidate | Probe |
 | --- | --- |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
