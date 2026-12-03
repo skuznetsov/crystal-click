@@ -4706,6 +4706,34 @@ roster while investigating costs with a larger latency contribution.
 | Trial source and Release executable | `7e9a68ad13aba7a58ebacd9cd36b3049abffc6e36f7b437995808c34cb4bccae`, `c97184c6e165fecc176b3a6ef30c7c1c75bf11f37f03d3d51832e9e9c98f9c3d` |
 | Six-arm samples at four and 32 marks | `7ca13ff3586abf13e8972f930f12553a7fb4404b38e1d334a59e1804e99b8ebc`, `3c5bdef95f90de7d93860592b2798cd23685074f06a6ddf60476259bffd447f7` |
 
+##### LZ4 repeat fill transfer check
+
+The event scanner shares the LZ4 decoder with the
+[eight-byte repeat fill](PARALLEL_TYPED_SCAN_FRONTIER.md#eight-byte-lz4-matches-at-distance-one).
+A separate six-arm replay uses the
+original Crystal event program, the same four- and 32-mark parts, and
+600 observations per cell with default Boehm. The Crystal scans use one
+reader. ClickHouse SQL includes its output pipeline with checksum checks
+and the decoded cache off. All output matches the 436,913-byte oracle.
+Before and after timing, manifests, `CHECK TABLE`, and native reader and
+frame witnesses pass.
+
+| Marks | Route | Crystal stock p50 / p95 (ms) | Crystal fill p50 / p95 (ms) | ClickHouse W1 p50 / p95 (ms) | ClickHouse W4 p50 / p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | Live | 1.025 / 1.133 | 1.023 / 1.136 | 0.945 / 1.004 | 0.756 / 0.830 |
+| 4 | Snapshot | 0.867 / 0.953 | 0.876 / 0.946 | 0.945 / 1.004 | 0.756 / 0.830 |
+| 32 | Live | 2.100 / 2.378 | 2.108 / 2.412 | 1.060 / 1.112 | 0.806 / 0.860 |
+| 32 | Snapshot | 1.052 / 1.139 | 1.047 / 1.135 | 1.060 / 1.112 | 0.806 / 0.860 |
+
+Live p50 changes sign between seeds on both parts, with 11 of 24 lower
+trial block medians each. At 32 marks the event live route remains about
+twice native one-reader p50 while the snapshot p50 is comparable. The
+fill executable has SHA-256
+`56662d13f13d0cadfaa3cfa7ee65037edecabe8f6c60b23e86ed2f433e9ddcbf`.
+The four- and 32-mark sample tables have SHA-256
+`ae94d9b68dde48cf97461bda003cd7e24eddaac9e7a93d84993927e542b78b84` and
+`eb240210bf269ab467b63bb391ba8fd24d9fa80aabd4e31182ae0a3e916ea23e`.
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

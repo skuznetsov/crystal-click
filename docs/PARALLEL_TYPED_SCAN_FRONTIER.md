@@ -6523,6 +6523,70 @@ The sorted `filename<TAB>SHA-256<LF>` manifest over the 40 scored sample
 and profiling logs has SHA-256
 `2a6755b82725a558e50e61585e7e111f350a723c30754dd402c17ae06cc95dff`.
 
+#### Eight-byte LZ4 matches at distance one
+
+The dense 256-mark fixture has 20,196 eight-byte matches at distance one
+in its nullable-array frames, and none in the key frames. The previous
+byte is the complete period of each match. Read it once and fill exactly
+eight destination bytes after the same distance and output bounds checks.
+The ARM64 Release probe lowers the fill to a replicated byte load and one
+eight-byte store. Both exact and padded readers retain their other copy
+paths.
+
+The raw decoder replay covers 512 frames and 1,457,231 decoded bytes.
+In 24 alternating blocks with two repeats per arm, p50/p95 fell from
+0.959 / 1.446 to 0.737 / 1.079 ms. Every block median improved. This timer
+excludes checksum and result handling. Stock Crystal, the candidate, and
+liblz4 produce identical output from all 512 checksummed frames. Guards
+outside the destination, an aliased exact-output probe, and 5,016
+malformed exact/padded cases preserve stock error and partial-write behavior.
+The final source passes 118 Release execution-context and 80 serial focused
+examples across the codec and compressed-mark paths.
+
+The full scan replay compares `70a8f44` to the fill on the identical dense
+and 32-mark parts used above. Each cell has 600 observations across 24
+balanced blocks and two seeds. Default Boehm stays enabled and every scan
+matches the ordered 1,231,487-byte RowBinary oracle. Pre- and post-run
+ClickHouse 26.12.1.1524 witnesses pass `CHECK TABLE`, preserve all 11 part
+file hashes, use the requested one and four active readers, and confirm
+the frame counts. Uncached queries verify 512 or 64 frames. Warm decoded
+cache queries record that many hits and zero misses or decoded frames.
+
+| Marks | Route | Workers | Crystal before p50 / p95 (ms) | Crystal fill p50 / p95 (ms) | ClickHouse SQL p50 / p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Live | 1 | 3.302 / 3.593 | 3.072 / 3.341 | 2.471 / 2.631 |
+| 256 | Live | 4 | 1.612 / 1.947 | 1.566 / 1.946 | 1.187 / 1.387 |
+| 256 | Warm snapshot | 1 | 0.685 / 1.023 | 0.687 / 1.018 | 1.947 / 2.009 |
+| 256 | Warm snapshot | 4 | 0.484 / 0.840 | 0.492 / 0.823 | 1.096 / 1.190 |
+| 32 | Live | 1 | 1.926 / 2.088 | 1.720 / 1.901 | 1.939 / 2.047 |
+| 32 | Live | 4 | 1.142 / 1.287 | 1.093 / 1.246 | 1.021 / 1.123 |
+| 32 | Warm snapshot | 1 | 0.500 / 0.546 | 0.504 / 0.558 | 1.425 / 1.484 |
+| 32 | Warm snapshot | 4 | 0.407 / 0.642 | 0.412 / 0.653 | 0.891 / 0.953 |
+
+The ClickHouse column includes buffered SQL and RowBinary. It uses the
+decoded cache off for the live rows and warm for the snapshot rows. The
+Crystal live timer begins after opening the selected table. With the fill,
+dense open plus scan takes 3.725 / 4.069 ms at one worker and 2.186 / 2.519
+ms at four. Dense snapshot capture including open takes 1.507 / 1.644 and
+1.469 / 1.650 ms separately. No direct nested `readRows` timer is available
+for this comparison.
+
+Both seeds improve live p50 for each fixture and worker count. The dense
+live block medians improve in 23 of 24 and 17 of 24 blocks at one and four
+workers. The 32-mark live counts are 24 of 24 and 18 of 24. Median Boehm
+allocation changes by at most 408 bytes on live scans. Warm snapshot p50
+rises by 2–8 microseconds. The dense warm p95 declines by 5–17 microseconds,
+and the 32-mark warm p95 rises by 11–12 microseconds. The change favors live
+decoding on these fixtures and leaves the dense live gap to ClickHouse at
+24.3% and 31.9% p50 for one and four workers. A different LZ4 match mix,
+compiler target, or timer boundary requires a fresh replay.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| Fill patch against `70a8f44` and Release candidate executable | `2922ef3007faff79afb62c3fed83fcbc9ef759f3578fedd4d483a2c5e26fc19c`, `cd05055adfdfe0eccfb0d70bbb50a68568611c3fe5b6fca9b61966a7b2111ac8` |
+| Dense LZ4 match census and raw decoder replay | `1ae24bbe5bcade82135c3b1e2192098e4ac428089627342dd6c2e0b415e47c24`, `efea64222d87e3e837789dd428e33656710ac9e5535471250450bc46da241c32` |
+| Dense and 32-mark full scan sample tables | `304fa37f4a9f9e2660370d51d4b15b7bca0facdc87dfe794b3ed10e44d020359`, `ee8b0831c421926ba74292f2cd209e97ca41d7f1e374026afacc00d0f0ae54d0` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

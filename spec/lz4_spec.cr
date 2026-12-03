@@ -180,6 +180,48 @@ describe CrystalClick::LZ4 do
     end
   end
 
+  it "repeats one initialized byte into an eight-byte match at unaligned offsets" do
+    seed = Bytes[0xfb]
+    {Bytes.empty, Bytes.new(40) { |index| index.to_u8 }}.each do |tail|
+      expected = LZ4SpecFixture.expected_periodic(seed, 8, tail)
+      encoded = LZ4SpecFixture.match_block(seed, 1, 8, tail)
+
+      {0, CrystalClick::LZ4::PADDING_SIZE}.each do |padding|
+        storage = Bytes.new(expected.size + padding + 4, 0xee_u8)
+        destination = storage[3, expected.size + padding]
+        actual = if padding.zero?
+                   CrystalClick::LZ4.decode_into(encoded, destination, expected.size)
+                 else
+                   CrystalClick::LZ4.decode_into_padded(encoded, destination, expected.size)
+                 end
+
+        actual.should eq(expected)
+        storage[0, 3].should eq(Bytes[0xee, 0xee, 0xee])
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
+  it "preserves the eight-byte repeat when the next match distance is invalid" do
+    encoded = Bytes.new(24)
+    encoded[0, 4].copy_from(LZ4SpecFixture.match_block(Bytes[0xfb], 1, 8))
+
+    {0, CrystalClick::LZ4::PADDING_SIZE}.each do |padding|
+      storage = Bytes.new(45 + padding + 4, 0xee_u8)
+      destination = storage[3, 45 + padding]
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        if padding.zero?
+          CrystalClick::LZ4.decode_into(encoded, destination, 45)
+        else
+          CrystalClick::LZ4.decode_into_padded(encoded, destination, 45)
+        end
+      end
+      storage[0, 3].should eq(Bytes[0xee, 0xee, 0xee])
+      storage[3, 9].should eq(Bytes.new(9, 0xfb_u8))
+      storage[12..].should eq(Bytes.new(storage.size - 12, 0xee_u8))
+    end
+  end
+
   it "copies each short disjoint match width at unaligned offsets without touching sink guards" do
     literals = Bytes[0x13, 0x2b, 0x47, 0x5d, 0x62, 0x7e, 0x8b, 0x91, 0xa7, 0xb3, 0xc5, 0xd9, 0xe1]
     guard_size = 16

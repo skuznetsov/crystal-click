@@ -191,14 +191,19 @@ module CrystalClick
           match_source.copy_to(match_destination, match_length)
         end
       else
-        # Seed one period, then grow from the initialized prefix. Each copy is disjoint.
-        match_source.copy_to(match_destination, distance)
-        copied_length = distance
-        while copied_length < match_length
-          remaining_length = match_length - copied_length
-          copy_length = copied_length < remaining_length ? copied_length : remaining_length
-          match_destination.copy_to(match_destination + copied_length, copy_length)
-          copied_length += copy_length
+        if distance == 1 && match_length == 8
+          # The previous byte is the complete repeating pattern for this match.
+          match_destination.fill(8, match_source.value)
+        else
+          # Seed one period, then grow from the initialized prefix. Each copy is disjoint.
+          match_source.copy_to(match_destination, distance)
+          copied_length = distance
+          while copied_length < match_length
+            remaining_length = match_length - copied_length
+            copy_length = copied_length < remaining_length ? copied_length : remaining_length
+            match_destination.copy_to(match_destination + copied_length, copy_length)
+            copied_length += copy_length
+          end
         end
       end
       nil

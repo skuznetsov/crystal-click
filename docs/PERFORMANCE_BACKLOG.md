@@ -72,6 +72,10 @@ saves around 26 KiB of Boehm allocation at 32 marks. The paired live scan
 keeps the same median and p95 rises from 2.437 to 2.464 ms. The warm
 snapshot median moves from 1.046 to 1.037 ms. Keep the generated roster.
 
+The [LZ4 transfer check](COMPACT_JSON_SCAN_BENCHMARK.md#lz4-repeat-fill-transfer-check)
+keeps the 32-mark live p50 around 2.1 ms, versus 1.060 ms for native SQL
+with one reader and 0.806 ms with four. The warm snapshot p50 is 1.047 ms.
+
 | Candidate | Probe |
 | --- | --- |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
@@ -134,6 +138,15 @@ the caller take 0.767 ms and the one geometry pass takes 0.022 ms.
 Preserve the live validation boundaries and same-stamp corruption
 controls when optimizing these stages. A matching nested `readRows`
 replay remains open.
+
+The [eight-byte repeat fill](PARALLEL_TYPED_SCAN_FRONTIER.md#eight-byte-lz4-matches-at-distance-one)
+removes the copy loop for common distance-one LZ4 matches. The dense live
+p50 falls from 3.302 to 3.072 ms at one worker and 1.612 to 1.566 ms at
+four. ClickHouse SQL with frame checks and the decoded cache off takes
+2.471 and 1.187 ms in the paired replay. The 32-mark live control also
+improves. Warm snapshots already cache the array lanes containing these
+matches, and their p50 increases by 2–8 microseconds. Source guard cost
+and repeated geometry work remain the next live-scan targets.
 
 ## Deferred Wide Delta+ZSTD campaign
 
