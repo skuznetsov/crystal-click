@@ -31,26 +31,56 @@ module CrystalClick
   # Indexes every outer frame header without hashing or decompressing payloads.
   # Descriptor allocation happens only after the aggregate frame-record charge.
   class CompressedFrameIndex
+    private struct HeaderScan
+      getter frame_count : Int64
+      getter logical_size : Int64
+      getter single_whole_supported_frame : {Int64, Int64, Int64, Int64, UInt8}?
+
+      def initialize(
+        @frame_count : Int64,
+        @logical_size : Int64,
+        @single_whole_supported_frame : {Int64, Int64, Int64, Int64, UInt8}?,
+      )
+      end
+    end
+
     getter frames : Array(CompressedFrameDescriptor)
     getter data_size : Int64
     getter logical_size : Int64
 
+    @frames : Array(CompressedFrameDescriptor)
+    @data_size : Int64
+    @logical_size : Int64
+
     def initialize(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget)
       @data_size = data.size.to_i64
-      frame_count, @logical_size = scan_headers(data, limits, budget)
+      scan = self.class.scan_headers(data, @data_size, limits, budget)
+      @logical_size = scan.logical_size
+      @frames = emit_descriptors(data, scan.frame_count)
+    end
 
-      @frames = Array(CompressedFrameDescriptor).new(frame_count.to_i)
-      offset = 0_i64
-      logical_offset = 0_i64
-      while offset < @data_size
-        method = data[offset.to_i + CompressedBlock::CHECKSUM_SIZE]
-        compressed_size = read_u32(data, offset.to_i + CompressedBlock::CHECKSUM_SIZE + 1).to_i64
-        decompressed_size = read_u32(data, offset.to_i + CompressedBlock::CHECKSUM_SIZE + 5).to_i64
-        frame_end = offset + CompressedBlock::CHECKSUM_SIZE + compressed_size
-        logical_end = logical_offset + decompressed_size
-        @frames << CompressedFrameDescriptor.new(offset, frame_end, logical_offset, logical_end, method)
-        offset = frame_end
-        logical_offset = logical_end
+    private def initialize(data : Bytes, scan : HeaderScan)
+      @data_size = data.size.to_i64
+      @logical_size = scan.logical_size
+      @frames = emit_descriptors(data, scan.frame_count)
+    end
+
+    # Fresh scalar reads use this after the caller has charged and validated
+    # its one range record. The header scan remains complete and ordered. It
+    # returns one descriptor value only for an exact whole supported frame;
+    # all other shapes receive the ordinary full index built from this scan.
+    # :nodoc:
+    def self.admit_single_range(
+      data : Bytes,
+      limits : CompressedStreamLimits,
+      budget : CompressedStreamBudget,
+      range : {Int64, Int64},
+    ) : CompressedFrameIndex | CompressedFrameDescriptor
+      scan = scan_headers(data, data.size.to_i64, limits, budget, range)
+      if candidate = scan.single_whole_supported_frame
+        CompressedFrameDescriptor.new(candidate[0], candidate[1], candidate[2], candidate[3], candidate[4])
+      else
+        new(data, scan)
       end
     end
 
@@ -235,8 +265,8 @@ module CrystalClick
         end
         header_offset = offset + CompressedBlock::CHECKSUM_SIZE
         method = data[header_offset]
-        compressed_size = read_u32(data, header_offset + 1).to_i64
-        decompressed_size = read_u32(data, header_offset + 5).to_i64
+        compressed_size = CompressedFrameIndex.read_u32(data, header_offset + 1).to_i64
+        decompressed_size = CompressedFrameIndex.read_u32(data, header_offset + 5).to_i64
         frame_end = frame.compressed_offset + CompressedBlock::CHECKSUM_SIZE + compressed_size
         logical_end = frame.logical_start + decompressed_size
         unless method == frame.method &&
@@ -283,22 +313,47 @@ module CrystalClick
       {first.to_i32, low.to_i32}
     end
 
-    private def scan_headers(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget) : Tuple(Int64, Int64)
+    private def emit_descriptors(data : Bytes, frame_count : Int64) : Array(CompressedFrameDescriptor)
+      frames = Array(CompressedFrameDescriptor).new(frame_count.to_i)
+      offset = 0_i64
+      logical_offset = 0_i64
+      while offset < @data_size
+        method = data[offset.to_i + CompressedBlock::CHECKSUM_SIZE]
+        compressed_size = CompressedFrameIndex.read_u32(data, offset.to_i + CompressedBlock::CHECKSUM_SIZE + 1).to_i64
+        decompressed_size = CompressedFrameIndex.read_u32(data, offset.to_i + CompressedBlock::CHECKSUM_SIZE + 5).to_i64
+        frame_end = offset + CompressedBlock::CHECKSUM_SIZE + compressed_size
+        logical_end = logical_offset + decompressed_size
+        frames << CompressedFrameDescriptor.new(offset, frame_end, logical_offset, logical_end, method)
+        offset = frame_end
+        logical_offset = logical_end
+      end
+      frames
+    end
+
+    # :nodoc:
+    def self.scan_headers(
+      data : Bytes,
+      data_size : Int64,
+      limits : CompressedStreamLimits,
+      budget : CompressedStreamBudget,
+      range : {Int64, Int64}? = nil,
+    ) : HeaderScan
       raise CorruptPartError.new("compressed stream is empty") if data.empty?
 
       offset = 0_i64
       logical_offset = 0_i64
       frame_count = 0_i64
-      while offset < @data_size
+      single_whole_supported_frame = nil.as({Int64, Int64, Int64, Int64, UInt8}?)
+      while offset < data_size
         budget.reserve_records(1_i64)
-        if offset > @data_size - CompressedBlock::FRAME_HEADER_SIZE
+        if offset > data_size - CompressedBlock::FRAME_HEADER_SIZE
           raise CorruptPartError.new("compressed frame header is truncated")
         end
 
-        header_offset = offset.to_i + CompressedBlock::CHECKSUM_SIZE
+        header_offset = (offset + CompressedBlock::CHECKSUM_SIZE).to_i
         method = data[header_offset]
-        compressed_size = read_u32(data, header_offset + 1).to_i64
-        decompressed_size = read_u32(data, header_offset + 5).to_i64
+        compressed_size = CompressedFrameIndex.read_u32(data, header_offset + 1).to_i64
+        decompressed_size = CompressedFrameIndex.read_u32(data, header_offset + 5).to_i64
         if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > limits.max_frame_compressed_bytes
           raise CorruptPartError.new("compressed frame size is invalid")
         end
@@ -312,23 +367,35 @@ module CrystalClick
         end
 
         frame_size = CompressedBlock::CHECKSUM_SIZE.to_i64 + compressed_size
-        if frame_size > @data_size - offset
+        if frame_size > data_size - offset
           raise CorruptPartError.new("compressed frame is truncated")
         end
         if decompressed_size > Int64::MAX - logical_offset
           raise CorruptPartError.new("compressed stream logical size overflows")
         end
 
-        offset += frame_size
-        logical_offset += decompressed_size
+        frame_end = offset + frame_size
+        logical_end = logical_offset + decompressed_size
+        if exact_range = range
+          if logical_offset == exact_range[0] && logical_end == exact_range[1] &&
+             (method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD)
+            # Positive decompressed sizes make this exact boundary pair unique.
+            # Keep only scalars until the complete header scan has passed.
+            single_whole_supported_frame = {offset, frame_end, logical_offset, logical_end, method}
+          end
+        end
+
+        offset = frame_end
+        logical_offset = logical_end
         frame_count += 1_i64
       end
 
-      raise CorruptPartError.new("compressed stream has trailing bytes") unless offset == @data_size
-      {frame_count, logical_offset}
+      raise CorruptPartError.new("compressed stream has trailing bytes") unless offset == data_size
+      HeaderScan.new(frame_count, logical_offset, single_whole_supported_frame)
     end
 
-    private def read_u32(bytes : Bytes, offset : Int) : UInt32
+    # :nodoc:
+    def self.read_u32(bytes : Bytes, offset : Int) : UInt32
       if offset < 0 || offset > bytes.size - 4
         raise CorruptPartError.new("truncated compressed frame header")
       end

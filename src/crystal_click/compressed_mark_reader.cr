@@ -333,8 +333,20 @@ module CrystalClick
         budget.limits.max_file_bytes,
         retained_mapping_cache: retained_mapping_cache,
       ) do |data|
-        index = frame_index_for_read(data, budget, expected_frame_index, reuse_expected_frame_index)
-        output = read_live_single_range_payload(data, index, start, finish, budget)
+        output = if expected_frame_index.nil? && !reuse_expected_frame_index
+                   admission = CompressedFrameIndex.admit_single_range(
+                     data, budget.limits, budget, {start, finish},
+                   )
+                   case admission
+                   when CompressedFrameDescriptor
+                     read_live_single_whole_frame_payload(data, admission, budget)
+                   when CompressedFrameIndex
+                     read_live_single_range_payload(data, admission, start, finish, budget)
+                   end
+                 else
+                   index = frame_index_for_read(data, budget, expected_frame_index, reuse_expected_frame_index)
+                   read_live_single_range_payload(data, index, start, finish, budget)
+                 end
       end
       output.not_nil!
     end
@@ -386,6 +398,21 @@ module CrystalClick
         raise ArgumentError.new("logical range is outside the decompressed stream")
       end
       read_single_range_payload_from_index(data, index, start, finish, budget, nil)
+    end
+
+    private def self.read_live_single_whole_frame_payload(
+      data : Bytes,
+      frame : CompressedFrameDescriptor,
+      budget : CompressedStreamBudget,
+    ) : Bytes
+      result_size = frame.decompressed_size
+      budget.reserve_decoded_bytes(result_size)
+      budget.reserve_result_bytes(result_size)
+
+      output = Bytes.new(result_size.to_i)
+      verify_frame_checksum!(data, frame)
+      decode_indexed_frame(data, frame, nil, budget.limits, output)
+      output
     end
 
     private def self.validate_range_file_request!(expected_data_size : Int64, budget : CompressedStreamBudget) : Nil

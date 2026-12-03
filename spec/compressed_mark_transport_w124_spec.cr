@@ -33,6 +33,38 @@ private def w124_oracle_frame(raw : Bytes) : Bytes
   frame
 end
 
+private def w124_oracle_multiple_frame(decompressed_size : UInt32 = 4_u32) : Bytes
+  body = IO::Memory.new
+  body.write_byte(CrystalClick::CompressedBlock::METHOD_MULTIPLE)
+  body.write_bytes(21_u32, IO::ByteFormat::LittleEndian)
+  body.write_bytes(decompressed_size, IO::ByteFormat::LittleEndian)
+  body.write(Bytes[
+    2_u8,
+    CrystalClick::CompressedBlock::METHOD_DELTA,
+    CrystalClick::CompressedBlock::METHOD_ZSTD,
+    CrystalClick::CompressedBlock::METHOD_ZSTD,
+  ])
+  body.write_bytes(9_u32, IO::ByteFormat::LittleEndian)
+  body.write_bytes(decompressed_size, IO::ByteFormat::LittleEndian)
+  body_bytes = body.to_slice
+
+  frame = Bytes.new(CrystalClick::CompressedBlock::CHECKSUM_SIZE + body_bytes.size)
+  body_bytes.copy_to(frame[CrystalClick::CompressedBlock::CHECKSUM_SIZE, body_bytes.size])
+  w124_oracle_write_hash(frame, 0, CrystalClick::CityHashV1.hash128(body_bytes))
+  frame
+end
+
+private def w124_oracle_many_frames(count : Int32) : {Bytes, Array(Bytes)}
+  stream = IO::Memory.new
+  raw_frames = Array(Bytes).new(count)
+  count.times do |index|
+    raw = Bytes[index.to_u8!, (index >> 8).to_u8!, 0xa5_u8, 0x5a_u8]
+    raw_frames << raw
+    stream.write(w124_oracle_frame(raw))
+  end
+  {stream.to_slice, raw_frames}
+end
+
 private def w124_oracle_marks(grid : Array(Tuple(UInt64, UInt64, UInt64))) : Bytes
   io = IO::Memory.new
   grid.each { |record| record.each { |word| w124_oracle_write_u64(io, word) } }
@@ -329,6 +361,246 @@ describe "CompressedMarkReader live scalar range" do
             retained_mapping_cache: cache,
           )
         end
+        scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+      ensure
+        cache.close
+      end
+    end
+  end
+end
+
+describe "CompressedMarkReader fresh whole-frame scalar range" do
+  it "selects only the exact first or last frame after scanning all 128 headers" do
+    data, raw_frames = w124_oracle_many_frames(128)
+    limits = CrystalClick::CompressedStreamLimits.new
+
+    { {0_i64, 4_i64}, {508_i64, 512_i64} }.each do |start, finish|
+      admission_budget = w124_oracle_read_budget(limits)
+      admission = CrystalClick::CompressedFrameIndex.admit_single_range(
+        data, limits, admission_budget, {start, finish},
+      )
+      admission.should be_a(CrystalClick::CompressedFrameDescriptor)
+      admission_budget.record_count.should eq(128_i64)
+    end
+
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      { {0_i64, 4_i64, raw_frames[0]}, {508_i64, 512_i64, raw_frames[127]} }.each do |start, finish, expected|
+        vector_budget = w124_oracle_read_budget(limits)
+        scalar_budget = w124_oracle_read_budget(limits)
+        vector = CrystalClick::CompressedMarkReader.read_ranges(
+          path, data.size.to_i64, [{start, finish}], vector_budget,
+        )
+        scalar = CrystalClick::CompressedMarkReader.read_single_range(
+          path, data.size.to_i64, start, finish, scalar_budget,
+        )
+
+        scalar.should eq(expected)
+        scalar.should eq(vector[0])
+        scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+        scalar_budget.record_count.should eq(129_i64)
+      end
+    end
+  end
+
+  it "uses the whole-frame path for a stock ZSTD frame" do
+    data_path = Dir.glob(File.expand_path("../test/fixtures/public/wide_u64_zstd_cmrk2/part/*.bin", __DIR__)).first.not_nil!
+    data = File.read(data_path).to_slice
+    limits = CrystalClick::CompressedStreamLimits.new
+    initial_index = CrystalClick::CompressedFrameIndex.new(data, limits, w124_oracle_read_budget(limits))
+    frame = initial_index.frames.first
+    frame.method.should eq(CrystalClick::CompressedBlock::METHOD_ZSTD)
+
+    admission_budget = w124_oracle_read_budget(limits)
+    admission = CrystalClick::CompressedFrameIndex.admit_single_range(
+      data, limits, admission_budget, {frame.logical_start, frame.logical_end},
+    )
+    admission.should be_a(CrystalClick::CompressedFrameDescriptor)
+    admission_budget.record_count.should eq(initial_index.frames.size.to_i64)
+
+    vector_budget = w124_oracle_read_budget(limits)
+    scalar_budget = w124_oracle_read_budget(limits)
+    vector = CrystalClick::CompressedMarkReader.read_ranges(
+      data_path, data.size.to_i64, [{frame.logical_start, frame.logical_end}], vector_budget,
+    )
+    scalar = CrystalClick::CompressedMarkReader.read_single_range(
+      data_path, data.size.to_i64, frame.logical_start, frame.logical_end, scalar_budget,
+    )
+    scalar.should eq(vector[0])
+    scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+  end
+
+  it "keeps partial, empty, multiframe, and MULTIPLE ranges on the full-index path" do
+    first = w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8])
+    second = w124_oracle_frame(Bytes[5_u8, 6_u8, 7_u8, 8_u8])
+    stream = IO::Memory.new
+    stream.write(first)
+    stream.write(second)
+    data = stream.to_slice
+    limits = CrystalClick::CompressedStreamLimits.new
+
+    {
+      {1_i64, 3_i64, 2_i64},
+      {4_i64, 4_i64, 2_i64},
+      {0_i64, 8_i64, 2_i64},
+    }.each do |start, finish, expected_records|
+      admission_budget = w124_oracle_read_budget(limits)
+      admission = CrystalClick::CompressedFrameIndex.admit_single_range(
+        data, limits, admission_budget, {start, finish},
+      )
+      admission.should be_a(CrystalClick::CompressedFrameIndex)
+      admission_budget.record_count.should eq(expected_records)
+    end
+
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      { {1_i64, 3_i64, Bytes[2_u8, 3_u8]},
+       {4_i64, 4_i64, Bytes.empty},
+       {0_i64, 8_i64, Bytes[1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8]} }.each do |start, finish, expected|
+        vector_budget = w124_oracle_read_budget(limits)
+        scalar_budget = w124_oracle_read_budget(limits)
+        vector = CrystalClick::CompressedMarkReader.read_ranges(
+          path, data.size.to_i64, [{start, finish}], vector_budget,
+        )
+        scalar = CrystalClick::CompressedMarkReader.read_single_range(
+          path, data.size.to_i64, start, finish, scalar_budget,
+        )
+        scalar.should eq(expected)
+        scalar.should eq(vector[0])
+        scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+      end
+    end
+
+    multiple = w124_oracle_multiple_frame
+    multiple_admission_budget = w124_oracle_read_budget(limits)
+    multiple_admission = CrystalClick::CompressedFrameIndex.admit_single_range(
+      multiple, limits, multiple_admission_budget, {0_i64, 4_i64},
+    )
+    multiple_admission.should be_a(CrystalClick::CompressedFrameIndex)
+    multiple_admission_budget.record_count.should eq(1_i64)
+
+    w124_oracle_files(multiple, Bytes.empty) do |path, _|
+      vector_budget = w124_oracle_read_budget(limits)
+      scalar_budget = w124_oracle_read_budget(limits)
+      vector_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_ranges(
+          path, multiple.size.to_i64, [{0_i64, 4_i64}], vector_budget,
+        )
+      end
+      scalar_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_single_range(
+          path, multiple.size.to_i64, 0_i64, 4_i64, scalar_budget,
+        )
+      end
+      scalar_error.message.should eq(vector_error.message)
+      scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+    end
+  end
+
+  it "reports a late malformed header before the touched checksum or result cap" do
+    first = w124_oracle_frame(Bytes[0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8])
+    second = w124_oracle_frame(Bytes[0x51_u8, 0x52_u8, 0x53_u8, 0x54_u8])
+    stream = IO::Memory.new
+    stream.write(first)
+    stream.write(second)
+    data = stream.to_slice
+    data[0] ^= 0x01_u8
+    second_header = first.size + CrystalClick::CompressedBlock::CHECKSUM_SIZE
+    w124_oracle_write_u32(data, second_header + 1, 1_u32)
+    limits = CrystalClick::CompressedStreamLimits.new(max_result_bytes: 0)
+
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      vector_budget = w124_oracle_read_budget(limits)
+      scalar_budget = w124_oracle_read_budget(limits)
+      vector_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_ranges(
+          path, data.size.to_i64, [{0_i64, 4_i64}], vector_budget,
+        )
+      end
+      scalar_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_single_range(
+          path, data.size.to_i64, 0_i64, 4_i64, scalar_budget,
+        )
+      end
+      scalar_error.message.should eq(vector_error.message)
+      scalar_error.message.not_nil!.should contain("compressed frame size is invalid")
+      scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+      scalar_budget.decoded_byte_count.should eq(0_i64)
+      scalar_budget.result_byte_count.should eq(0_i64)
+      scalar_budget.record_count.should eq(3_i64)
+    end
+  end
+
+  it "preserves the consumed record prefix when the second header exceeds budget" do
+    data = w124_oracle_many_frames(3)[0]
+    limits = CrystalClick::CompressedStreamLimits.new(max_records: 2)
+
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      vector_budget = w124_oracle_read_budget(limits)
+      scalar_budget = w124_oracle_read_budget(limits)
+      vector_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_ranges(
+          path, data.size.to_i64, [{0_i64, 4_i64}], vector_budget,
+        )
+      end
+      scalar_error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::CompressedMarkReader.read_single_range(
+          path, data.size.to_i64, 0_i64, 4_i64, scalar_budget,
+        )
+      end
+      scalar_error.message.should eq(vector_error.message)
+      scalar_error.message.not_nil!.should contain("header-record limit exceeded")
+      scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+      scalar_budget.record_count.should eq(2_i64)
+      scalar_budget.decoded_byte_count.should eq(0_i64)
+      scalar_budget.result_byte_count.should eq(0_i64)
+    end
+  end
+
+  it "accepts same-size changed geometry through a retained mmap cache" do
+    original_first = w124_oracle_frame(Bytes[0xa1_u8])
+    original_second = w124_oracle_frame(Bytes[0xb1_u8, 0xb2_u8])
+    changed_first = w124_oracle_frame(Bytes[0xc1_u8, 0xc2_u8])
+    changed_second = w124_oracle_frame(Bytes[0xd1_u8])
+    original = IO::Memory.new
+    original.write(original_first)
+    original.write(original_second)
+    changed = IO::Memory.new
+    changed.write(changed_first)
+    changed.write(changed_second)
+    original_data = original.to_slice
+    changed_data = changed.to_slice
+    changed_data.size.should eq(original_data.size)
+
+    w124_oracle_files(original_data, Bytes.empty) do |path, _|
+      stamp = Time.unix(1_700_000_000)
+      File.utime(stamp, stamp, path)
+      original_info = File.info(path)
+      cache = CrystalClick::CompactRetainedDataMappingCache.new(path, original_data.size.to_i64)
+      begin
+        CrystalClick::CompressedMarkReader.read_single_range(
+          path, original_data.size.to_i64, 0_i64, 1_i64, w124_oracle_read_budget,
+          retained_mapping_cache: cache,
+        ).should eq(Bytes[0xa1_u8])
+
+        File.open(path, "wb") { |file| file.write(changed_data) }
+        File.utime(stamp, stamp, path)
+        changed_info = File.info(path)
+        changed_info.same_file?(original_info).should be_true
+        changed_info.size.should eq(original_info.size)
+        changed_info.modification_time.should eq(original_info.modification_time)
+
+        limits = CrystalClick::CompressedStreamLimits.new
+        vector_budget = w124_oracle_read_budget(limits)
+        scalar_budget = w124_oracle_read_budget(limits)
+        vector = CrystalClick::CompressedMarkReader.read_ranges(
+          path, changed_data.size.to_i64, [{0_i64, 2_i64}], vector_budget,
+          retained_mapping_cache: cache,
+        )
+        scalar = CrystalClick::CompressedMarkReader.read_single_range(
+          path, changed_data.size.to_i64, 0_i64, 2_i64, scalar_budget,
+          retained_mapping_cache: cache,
+        )
+        scalar.should eq(Bytes[0xc1_u8, 0xc2_u8])
+        scalar.should eq(vector[0])
         scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
       ensure
         cache.close

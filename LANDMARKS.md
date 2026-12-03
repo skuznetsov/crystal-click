@@ -33,6 +33,15 @@
   differential outcomes and timing after changing lane binding, workspace
   accounting, or ownership.
 
+- A fresh scalar Compact read can retain one descriptor when its range
+  exactly covers a complete LZ4 or ZSTD frame. Check and charge every live
+  header before authenticating the selected frame. Preserve fresh opens,
+  first-error order, and the full-index fallback. The
+  [paired live replay](docs/COMPACT_JSON_SCAN_BENCHMARK.md#fresh-compact-scalar-reads-with-one-full-frame-descriptor)
+  improves 64-mark p50/p95 by 10.4%/9.9% with 29.0% fewer Boehm bytes.
+  Refresh the same-size geometry and competing late-header controls after
+  changing transport admission, header validation, or frame ownership.
+
 - The exact Compact event batch stores its key slice and event view inline.
   Boehm allocated about 9.1% fewer bytes per 32-mark scan in both default
   replays. GC changed between campaigns and the equal-heap diagnostic had

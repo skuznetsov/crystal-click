@@ -5024,6 +5024,60 @@ snapshot. A cold or live scan has a different cost.
 | Native warm-cache witnesses | `d412902ab15f045df05d74af412d625fb1a9e134fcc41a5fdbcd4ba0affed45f` |
 | Matched Release differential transcript | `35b9533bfe27c68d88a73b4ed3f2a9c06e86a7f7310d1ef5d5cc866e155b0817` |
 
+##### Fresh Compact scalar reads with one full-frame descriptor
+
+A fresh scalar range read checks and charges every frame header in file
+order. When the range exactly matches a complete LZ4 or ZSTD frame, the
+reader keeps only that frame's geometry and decodes it into the detached
+result after checking its checksum. A partial, empty, multi-frame, or
+MULTIPLE interval uses the full index built after the same header pass.
+Expected-index reads retain their existing geometry checks. The fresh
+file open and file-byte charge occur at the same boundaries.
+
+The Release differential against `2c42a01` matches all 1,731 scalar
+transport outcomes and 2,008 event-reader outcomes. It verifies result
+bytes, budget charges, and the delivered prefix, including a malformed
+late header competing with a selected-frame checksum failure, record
+and byte limits, and valid same-size geometry changes through a retained
+mapping. The focused suites pass 144 Release examples with execution
+contexts and 83 with `-Dwithout_mt`.
+
+The paired replay keeps the same 8,192 rows, 436,913 RowBinary bytes,
+and three part layouts as the preceding section. The native comparator
+is checksum-enabled ordered SQL on ClickHouse 26.12.1.1535, with its
+decoded cache off. The untimed reader receipts confirm 4, 32, or 64
+selected marks, 12, 64, or 128 compressed frames, and one or four active
+readers. Crystal uses one reader with default Boehm. The scan timer
+includes buffered RowBinary, and fresh table admission is measured
+separately. Eight shuffled blocks over seeds 31 and 47 give 400 scored
+scans per cell. Every output matches the oracle, and the part manifests
+and native `CHECK TABLE` agree before and after the campaign.
+
+| Marks | Crystal before p50 / p95 (ms) | Crystal one descriptor (ms) | ClickHouse W1 (ms) | ClickHouse W4 (ms) | Boehm bytes per scan | Collections across 400 scans |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.880 / 0.955 | 0.878 / 0.961 | 0.914 / 1.002 | 0.722 / 0.772 | 642,696 → 641,088 | 354 → 339 |
+| 32 | 1.807 / 2.011 | 1.746 / 1.973 | 0.998 / 1.101 | 0.760 / 0.812 | 796,048 → 712,496 | 402 → 307 |
+| 64 | 3.159 / 3.438 | 2.831 / 3.099 | 1.079 / 1.157 | 0.785 / 0.845 | 1,144,712 → 812,840 | 801 → 414 |
+
+At 64 marks, both percentiles improve in all eight paired blocks. Pooled
+p50 and p95 fall 10.4% and 9.9%, and median allocated bytes fall 29.0%.
+At 32 marks the pooled median falls 3.4%. Its p95 improvement varies by
+seed. The four-mark control has a flat median and its pooled p95 rises
+0.7%, with opposite directions across seeds. The 64-mark live scan
+including fresh admission takes 3.473 / 3.754 ms, down from
+3.814 / 4.082 ms. Its scan-only p50 remains 2.63× the one-reader
+ClickHouse p50 and 3.60× the four-reader p50. The two routes here are
+Crystal live scan with buffered RowBinary and ClickHouse buffered SQL.
+The snapshot timings above come from a separate campaign.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| Candidate executable and sorted source tree | `264cddca2ecfd4d5466dc6c2530d7d9794df464e81fbac05c1c63497a2eea7ed`, `a11ce49ca9bcea5e4b4536227b470b1290fd37a60bfea65840a123d0a9e0d57e` |
+| Production diff against `2c42a01` | `e353c12552506632fc13ebd002c7a3ede8a8df557dfce629d783b5da58679266` |
+| Scored sample log and paired order | `e66bb59425e4c8ddd040a27c82b802d40595d940bf25b889fcce37d6a049f656`, `d3ea0c138ba01bd1dda77d274a9142ddc95bc974f023b18c6ce883bc881a08ae` |
+| Native mark and reader witnesses | `cb80f54ad5f1df1a5fb33987c75af668b4f98b02be947c42fd8c5c5ff967f79d` |
+| Transport and integrated event differential transcripts | `d347fb377afe375f417e989eaf5d01afad4486098ec858b7c516ddaf511e889f`, `35b9533bfe27c68d88a73b4ed3f2a9c06e86a7f7310d1ef5d5cc866e155b0817` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

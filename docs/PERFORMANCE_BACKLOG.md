@@ -107,11 +107,34 @@ p50 and 21.6% less at p95. The live gap remains the priority. Preserve
 the per-range open and its errors, as well as the checksum, geometry,
 and first-error prefix.
 
+The [fresh scalar replay](COMPACT_JSON_SCAN_BENCHMARK.md#fresh-compact-scalar-reads-with-one-full-frame-descriptor)
+keeps only the selected frame descriptor for a whole LZ4 or ZSTD range
+after checking every header. At 64 marks, live p50/p95 falls from
+3.159 / 3.438 to 2.831 / 3.099 ms, with 29.0% fewer Boehm bytes. In that
+campaign ClickHouse 26.12.1.1535 buffered SQL takes 1.079 / 1.157 ms at
+one reader and 0.785 / 0.845 ms at four. The four-mark Crystal control
+has a flat median and its p95 varies by seed. Per-range opens and the
+full header walk remain in the live path.
+
 | Candidate | Probe |
 | --- | --- |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on all three controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
-| Materialize only the selected descriptor when a fresh scalar key interval covers one complete frame. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Visit and charge every live header in order before decoding. Exercise a malformed late header against an earlier checksum failure, same-size valid geometry changes, and near-limit budgets. Compare against the earlier exact-index reuse trial. |
 | Reduce overhead around the fresh live descriptor opens. | Isolate the open and `fstat` wrapper from path lookup in a paired probe. Retain the kernel permission check and reject symbolic links, non-regular files, and changed lengths. A held descriptor is insufficient. |
+
+An arm64 Darwin Release microprobe on warm, 4 KiB regular files compared
+two path lookups and Crystal's File wrapper, one lookup and the same
+wrapper, and one lookup with `open`/`fstat`/`close` directly. All arms
+opened a fresh descriptor, checked its type and length, and charged the
+same file and record budget. Over 40 randomized blocks of 256 opens per
+arm, p50/p95 of the block means were 12.699/17.775, 10.928/17.764, and
+9.475/14.952 µs per open respectively. Relative to one lookup with the
+wrapper, the direct arm's median paired change was −9.0% and its p95
+paired change was +0.8%. These measurements cover descriptor operations,
+before mapping or decode. The File wrapper and direct arm denied access
+to the mode-000 file under the calling user. The direct arm also rejected
+a same-size symlink substituted after preflight and did not block on a
+substituted FIFO. Path races and descriptor ownership need integration
+coverage before considering a change to the live reader.
 
 The bulk normalizer's `sum_u64_values` already lowers to one ARM64 load.
 Packing adjacent frame size loads saved about 16 µs in one instrumented
