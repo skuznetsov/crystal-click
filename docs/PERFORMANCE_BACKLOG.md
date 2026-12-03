@@ -90,14 +90,16 @@ cuts 32-mark snapshot p50/p95 to 0.689 / 0.795 ms and Boehm bytes by
 on that holdout takes 1.148 / 1.211 ms with one reader and
 0.842 / 0.942 ms with four. Repeated dense snapshots still normalize
 and validate each mark. The live scan still opens real descriptors and the
-four-mark snapshot lacks complete single event frames. Profile the 64-mark
-holdout before widening the cache or changing worker scheduling.
+four-mark snapshot lacks complete single event frames. The
+[64-mark phase profile](COMPACT_JSON_SCAN_BENCHMARK.md#phase-profile-of-the-64-mark-event-snapshot)
+puts about half of scan time in normalization. It recorded 64 event cache
+hits, 128 checksums, and 64 key decodes each scan.
 
 | Candidate | Probe |
 | --- | --- |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
-| Bind the exact event serializer plan once for a snapshot. | Measure setup and lane census separately after the authenticated physical read. Keep fresh codec budgets and check checksum failure before a malformed lane reaches the callback. |
+| Borrow the four exact event lanes without rebuilding generic stream owners per mark. | Measure normalization and view preparation after the authenticated physical read. Preserve fresh codec budgets, workspace admission, malformed lane errors, and the delivered prefix after a late integrity failure. Keep the generic path for other layouts. |
 
 The bulk normalizer's `sum_u64_values` already lowers to one ARM64 load.
 Packing adjacent frame size loads saved about 16 µs in one instrumented

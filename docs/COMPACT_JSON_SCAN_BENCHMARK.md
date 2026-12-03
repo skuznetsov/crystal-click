@@ -4881,6 +4881,35 @@ metadata passes `CHECK TABLE` and cold and warm RowBinary equality.
 | 64-mark holdout samples and order | `e694e45aeb974cc18a6c5069b1d7cc97c4a510a7891303cdae0519432331c618`, `44b7a31e3fd4fd20e7f8860cbba331f97012744e1b4230140d9f4b5565e416b0` |
 | First-scan samples | `8941d08a7887d351da165f0a0a5f07d4bd49e5a6f22eb44ae6b23a41e6b32844` |
 
+##### Phase profile of the 64-mark event snapshot
+
+A diagnostic Release build of `4978c7d` timed the same 64-mark part after
+warming the snapshot, with Boehm enabled. Each scan matched all 436,913
+RowBinary bytes over 64 callbacks, 8,192 rows, and 19,115 tuples. The full
+profile recorded 64 event range-cache hits, 128 frame checksum checks,
+and 64 LZ4 decodes of key frames per scan.
+
+| Stage | Median per scan (µs) |
+| --- | ---: |
+| Authenticated event window | 41 |
+| Event normalization and parent grid validation | 523 |
+| Typed event view preparation | 72 |
+| View traversal and buffered RowBinary emission | 284 |
+
+The full profile has 30 samples and a 1.000 ms scan median. All frame
+checksum checks together took 29 µs, within the event and key reads. A
+replay with additional hooks measured a 1.547 ms scan median versus
+1.126 ms in its uninstrumented control. Normalization accounted for
+about half of time in both profiles. Use the phase measurements for
+prioritization and the replay above for the ClickHouse comparison.
+
+A separate 20-sample-per-arm check timed only the key read and its LZ4
+decode. Key reads took 40 µs, including 24 µs of LZ4. Whole scan p50/p95
+was 1.011 / 1.364 ms with these timers and 1.008 / 1.265 ms in the
+uninstrumented control. The remaining reader work is concentrated in
+normalization, which constructs recursive plans, lane builders, and
+stream and offset containers on every mark.
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads
