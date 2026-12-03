@@ -235,6 +235,11 @@ captures a checked copy of the compressed part and delivers up to four marks
 per group. See the
 [snapshot API and buffer lifetimes](docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-pair-snapshot-and-grouped-batches).
 
+For a Compact MRK4 `UInt64` key and `Array(Tuple(a UInt64, b String))` pair,
+`scan_typed_event_views` delivers callback-scoped slices. Repeated scans can
+reuse a checked compressed image with `with_compact_event_snapshot`. See the
+[event view API](docs/COMPACT_TYPED_READER_FRONTIER.md#callback-scoped-event-views).
+
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
 `scan_typed_parallel` on it again. It reuses the admitted metadata and mark

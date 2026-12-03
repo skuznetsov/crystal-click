@@ -55,9 +55,14 @@ opens, checks and closes, which took about 0.83 ms at the median under load.
 The full event geometry sweep took 12.5 µs. Preserve live geometry checks
 and prioritize repeated descriptor cycles over lane construction.
 
+The [owned event snapshot](COMPACT_JSON_SCAN_BENCHMARK.md#owned-snapshot-for-compact-event-views)
+removes descriptor opens from scans inside an explicit session. It covers
+one Compact MRK4 part whose selected ranges consist of complete LZ4 or
+ZSTD frames. A fresh scan still pays for admission and capture.
+
 | Candidate | Probe |
 | --- | --- |
-| Capture a bounded owned compressed image for repeated exact event scans. | Check its full `data.bin` hash and mark geometry at capture and verify every touched frame before decode. Replay the same ordered output, one-shot time including capture, and repeated scans. Exercise source changes before and after capture, callback lifetime, and fresh per-scan budgets. |
+| Share one live descriptor per mark between the key and event reads. | Measure the full first scan, open count, and allocation under the default budget. Preserve the live path and descriptor identity checks at the read boundaries, touched frame checksums, validation of current geometry, and the delivered prefix on an error. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
 
@@ -71,6 +76,18 @@ The earlier [grouped-traversal experiment](COMPACT_JSON_SCAN_BENCHMARK.md#groupe
 did not improve typed p95 across seeds. Reopen that route only when a new
 profile identifies a separable cost. Refresh the baseline when the part,
 worker model, result ownership, or integrity checks change.
+
+## Dense Compact nullable arrays
+
+The [256-mark control](PARALLEL_TYPED_SCAN_FRONTIER.md#dense-nullable-pair-control-against-clickhouse-261211495)
+holds array lengths and NULL locations fixed across two compression profiles.
+One little-endian output write per `UInt64` removes about 2.3–2.5 ms of
+median callback work from the earlier byte-loop runner. Profile four-worker
+decode, owner handoff, and ordered output with the one-write encoder.
+The higher-entropy part also exposes repeated full-file charges on the live
+path. Test file-byte accounting on a shared live image with unchanged
+descriptor, geometry, frame-checksum, and error-prefix checks before
+changing this route.
 
 ## Deferred Wide Delta+ZSTD campaign
 

@@ -411,6 +411,28 @@ module CrystalClick
     end
 
     # :nodoc:
+    # The exact key extent and event extent preflighted by an opt-in owned
+    # event snapshot, using the same reader bindings consumed by live reads.
+    def compact_snapshot_ordinary_uint64_range(mark_index : Int) : {Int64, Int64}
+      slot_index, expected_stream_name = ordinary_uint64_read_target
+      @context.compact_snapshot_uint64_range(@column_name, slot_index, expected_stream_name, mark_index)
+    end
+
+    # :nodoc:
+    def compact_snapshot_ordinary_uint64_context : CompactPartPhysicalContext
+      ordinary_uint64_read_target
+      @context
+    end
+
+    # :nodoc:
+    def compact_snapshot_event_range(mark_index : Int) : {Int64, Int64}
+      unless authenticated_array_tuple_event_scan_context
+        raise UnsupportedFormatError.new("Compact event snapshot requires the exact ordinary MRK4 WithSizeStream reader")
+      end
+      @context.compact_snapshot_event_range(@column_name, @physical_stream_names, mark_index)
+    end
+
+    # :nodoc:
     # Shared Compact metadata is exposed only to the projection admission
     # owner; callers still receive detached key rosters.
     def projection_aggregate_physical_context : CompactPartPhysicalContext
@@ -769,11 +791,15 @@ module CrystalClick
       mark_index : Int,
       workspace_observer : Proc(UInt64, Nil),
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : {CompactArrayTupleUInt64StringView, UInt64}
       normalized, rows, codec_budget, physical_workspace = read_array_tuple_uint64_string_normalized_mark(
         mark_index,
         workspace_observer,
         retained_mapping_cache,
+        scan_image,
+        decode_workspace,
       )
       CompactArrayTupleUInt64StringMark.borrow_typed_view(
         @type,
@@ -790,6 +816,8 @@ module CrystalClick
       mark_index : Int,
       workspace_observer : Proc(UInt64, Nil),
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+      scan_image : CompactUInt64ScanImage? = nil,
+      decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), BinaryCodecBudget, UInt64}
       unless @projection_aggregate_descriptor.nil? &&
              @schema_declaration == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
@@ -810,6 +838,8 @@ module CrystalClick
         workspace_observer,
         retained_mapping_cache: retained_mapping_cache,
         authenticated_event_selection: authenticated_event_selection,
+        scan_image: scan_image,
+        decode_workspace: decode_workspace,
       )
       {normalized, rows, codec_budget, physical_workspace}
     end

@@ -36,10 +36,14 @@ module CrystalClick
     @emit_part_path : String
     @mark_row_counts : Array(UInt64)
     @transport_budget : CompressedStreamBudget
+    @owns_transport_budget : Bool
     @low_cardinality_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @nullable_pair_scan_admission_charges : CompressedStreamBudget::ChargeSnapshot?
+    @compact_event_snapshot_admission_charges : CompressedStreamBudget::ChargeSnapshot?
     @direct_uint64_scan_context : CompactPartPhysicalContext?
     @array_nullable_uint64_pair_scan_context : CompactPartPhysicalContext?
+    @compact_event_snapshot_context : CompactPartPhysicalContext?
+    @compact_event_snapshot_open : Atomic(Int32)
     @nullable_pair_reader_indexes : {Int32, Int32}?
 
     def self.open_selected_typed(parts : Array(String), columns : Array(String)) : CompactPartTable
@@ -110,9 +114,13 @@ module CrystalClick
       end
       budget = shared_transport_budget || CompressedStreamBudget.read_default
       @transport_budget = budget
+      @owns_transport_budget = shared_transport_budget.nil?
       @low_cardinality_scan_admission_charges = nil
+      @compact_event_snapshot_admission_charges = nil
       @direct_uint64_scan_context = nil
       @array_nullable_uint64_pair_scan_context = nil
+      @compact_event_snapshot_context = nil
+      @compact_event_snapshot_open = Atomic(Int32).new(0)
       projection_admission_session = if projection_name
                                        CompactProjectionAggregateReaderAdmissionSession.new(@part_path, budget)
                                      end
@@ -143,6 +151,9 @@ module CrystalClick
       ordinary_array_nullable_uint64_pair_selection = projection_name.nil? && @columns.size == 2 &&
                                                       @columns.count { |column| physical_types[column]? == "UInt64" } == 1 &&
                                                       @columns.count { |column| physical_types[column]? == "Array(Nullable(UInt64))" } == 1
+      ordinary_array_tuple_event_pair_selection = projection_name.nil? && @columns.size == 2 &&
+                                                  @columns.count { |column| physical_types[column]? == "UInt64" } == 1 &&
+                                                  @columns.count { |column| physical_types[column]? == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING } == 1
       if shared_scan_context
         unless direct_plain_uint64_selection &&
                shared_scan_context.data_path == File.join(@part_path, "data.bin") &&
@@ -156,6 +167,13 @@ module CrystalClick
         context = CompactPartPhysicalContext.open(@part_path, budget)
         if context.mode.mrk4?
           @array_nullable_uint64_pair_scan_context = context
+        else
+          pair_reader_context = context
+        end
+      elsif ordinary_array_tuple_event_pair_selection
+        context = CompactPartPhysicalContext.open(@part_path, budget)
+        if context.mode.mrk4?
+          @compact_event_snapshot_context = context
         else
           pair_reader_context = context
         end
@@ -306,7 +324,8 @@ module CrystalClick
             column,
             type,
             transport_budget: budget,
-            context: @direct_uint64_scan_context || @array_nullable_uint64_pair_scan_context || pair_reader_context,
+            context: @direct_uint64_scan_context || @array_nullable_uint64_pair_scan_context ||
+                     @compact_event_snapshot_context || pair_reader_context,
           )
         end
         pair_reader_context = nil
@@ -356,6 +375,7 @@ module CrystalClick
       if @mark_row_counts.size.to_u64 > WidePartTable::MAX_TOTAL_MARKS
         raise BoundsError.new("Compact part mark count exceeds total mark limit")
       end
+      @compact_event_snapshot_admission_charges = budget.charge_snapshot if @compact_event_snapshot_context
       @mark_row_counts.each do |rows|
         if rows == 0_u64 || rows > WidePartTable::MAX_MARK_ROWS
           raise BoundsError.new("Compact mark row count is outside the typed table limit")
@@ -712,6 +732,128 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Immutable event snapshots remain an explicit lexical route. Every scan
+    # receives a fresh image, workspace, and independent transport budget.
+    protected def scan_typed_compact_event_snapshot(
+      snapshot : CompactAuthenticatedDataSnapshot,
+      snapshot_workspace_bytes : UInt64,
+      & : WidePartTableBatch -> Nil
+    ) : Nil
+      event_view_columns = typed_event_view_reader_indexes
+      context = @compact_event_snapshot_context ||
+                raise(UnsupportedFormatError.new("Compact event snapshot requires one admitted MRK4 context"))
+      unless context.same?(snapshot.context) && snapshot.context.transport_budget.same?(@transport_budget)
+        raise(CorruptPartError.new("Compact event snapshot differs from its admitted table context"))
+      end
+
+      scan_budget = snapshot.new_scan_budget
+      image = CompactUInt64ScanImage.from_authenticated_snapshot(snapshot, scan_budget)
+      scan_workspace = CompactUInt64ScanWorkspace.new
+      callback_error = nil.as(Exception?)
+      begin
+        scan_selected_marks(
+          nil,
+          WidePartTable::MAX_MARK_ROWS.to_i,
+          nil,
+          scan_workspace,
+          image,
+          nil,
+          event_view_columns: event_view_columns,
+          compact_event_snapshot_workspace_bytes: snapshot_workspace_bytes,
+        ) { |batch| yield batch }
+      rescue ex
+        callback_error = ex
+        raise ex
+      ensure
+        CompactUInt64ScanImage.close_preserving_error!(image, callback_error)
+      end
+      nil
+    end
+
+    # :nodoc:
+    # Exposes only pointer identity for the focused event-snapshot guard.
+    def compact_event_snapshot_contexts_same? : Bool
+      key_index, event_index = typed_event_view_reader_indexes
+      key_reader = @readers[key_index][3].as(CompactBinaryBulkColumnReader)
+      event_reader = @readers[event_index][3].as(CompactBinaryBulkColumnReader)
+      key_reader.compact_snapshot_ordinary_uint64_context.same?(event_reader.authenticated_array_tuple_event_scan_context)
+    end
+
+    # :nodoc:
+    # Eligibility and full-frame proof precede capture and session exposure.
+    protected def capture_compact_event_snapshot : {CompactAuthenticatedDataSnapshot, UInt64}
+      _, acquired = @compact_event_snapshot_open.compare_and_set(0, 1)
+      unless acquired
+        raise ArgumentError.new("Compact event snapshot scope is already open for this table")
+      end
+
+      begin
+        unless @owns_transport_budget
+          raise UnsupportedFormatError.new("Compact event snapshot requires a table-owned transport budget")
+        end
+        key_index, event_index = typed_event_view_reader_indexes
+        key_reader = @readers[key_index][3].as(CompactBinaryBulkColumnReader)
+        event_reader = @readers[event_index][3].as(CompactBinaryBulkColumnReader)
+        context = @compact_event_snapshot_context ||
+                  raise(UnsupportedFormatError.new("Compact event snapshot requires an admitted MRK4 context"))
+        key_context = key_reader.compact_snapshot_ordinary_uint64_context
+        event_context = event_reader.authenticated_array_tuple_event_scan_context ||
+                        raise(UnsupportedFormatError.new("Compact event snapshot requires the exact MRK4 event reader"))
+        unless context.mode.mrk4? && context.same?(key_context) && context.same?(event_context) &&
+               context.transport_budget.same?(@transport_budget)
+          raise UnsupportedFormatError.new("Compact event snapshot readers do not share one admitted MRK4 context")
+        end
+        unless key_reader.mark_count == @mark_row_counts.size && event_reader.mark_count == @mark_row_counts.size
+          raise CorruptPartError.new("Compact event snapshot reader marks differ from its admitted table")
+        end
+
+        @mark_row_counts.size.times do |mark_index|
+          key_start, key_finish = key_reader.compact_snapshot_ordinary_uint64_range(mark_index)
+          event_start, event_finish = event_reader.compact_snapshot_event_range(mark_index)
+          context.validate_compact_snapshot_full_frames!(key_start, key_finish)
+          context.validate_compact_snapshot_full_frames!(event_start, event_finish)
+        end
+
+        charges = @compact_event_snapshot_admission_charges ||
+                  raise(CorruptPartError.new("Compact event snapshot lacks its immutable admission charges"))
+        snapshot_workspace_bytes = checked_add(
+          CompactAuthenticatedDataSnapshot.storage_bytes(context.data_size),
+          checked_add(
+            instance_sizeof(CompactEventSnapshotSession).to_u64,
+            checked_add(
+              instance_sizeof(CompactUInt64ScanImage).to_u64,
+              instance_sizeof(CompactUInt64ScanWorkspace).to_u64 +
+              instance_sizeof(CompressedBlock::DecodeWorkspace).to_u64,
+            ),
+          ),
+        )
+        retained_workspace = 0_u64
+        @readers.each do |entry|
+          retained_workspace = checked_add(retained_workspace, entry[3].retained_workspace_bytes)
+        end
+        retained_workspace = checked_add(retained_workspace, direct_mark_workspace_bytes)
+        if retained_workspace > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64 ||
+           snapshot_workspace_bytes > WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64 - retained_workspace
+          raise BoundsError.new("Compact event snapshot and retained readers exceed their workspace limit")
+        end
+
+        snapshot = CompactAuthenticatedDataSnapshot.capture(context, charges)
+        {snapshot, snapshot_workspace_bytes}
+      rescue ex : OverflowError
+        @compact_event_snapshot_open.set(0)
+        raise BoundsError.new("Compact event snapshot retained workspace exceeds its limit")
+      rescue ex
+        @compact_event_snapshot_open.set(0)
+        raise ex
+      end
+    end
+
+    protected def release_compact_event_snapshot : Nil
+      @compact_event_snapshot_open.set(0)
+      nil
+    end
+
+    # :nodoc:
     # Internal workspace injection lets one scan operation reuse one slab
     # across Compact parts without retaining it on a reader instance.
     def scan_typed_with_workspace(
@@ -895,6 +1037,7 @@ module CrystalClick
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       event_view_columns : {Int32, Int32}? = nil,
+      compact_event_snapshot_workspace_bytes : UInt64? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       if plan = advanced_json_plan
@@ -922,7 +1065,8 @@ module CrystalClick
           guard_delivery: guard_delivery,
           low_cardinality_transport_budget: low_cardinality_transport_budget,
           retained_mapping_provider: retained_mapping_provider,
-          event_view_columns: event_view_columns) { |batch| yield batch }
+          event_view_columns: event_view_columns,
+          compact_event_snapshot_workspace_bytes: compact_event_snapshot_workspace_bytes) { |batch| yield batch }
       elsif event_view_columns.nil? && reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
         context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
         CompactUInt64ScanImage.with_context(context, @transport_budget) do |opened_image|
@@ -934,7 +1078,8 @@ module CrystalClick
           advanced_json_plan, guard_delivery, low_cardinality_plan,
           low_cardinality_transport_budget: low_cardinality_transport_budget,
           retained_mapping_provider: retained_mapping_provider,
-          event_view_columns: event_view_columns) { |batch| yield batch }
+          event_view_columns: event_view_columns,
+          compact_event_snapshot_workspace_bytes: compact_event_snapshot_workspace_bytes) { |batch| yield batch }
       end
       nil
     end
@@ -959,6 +1104,7 @@ module CrystalClick
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       event_view_columns : {Int32, Int32}? = nil,
+      compact_event_snapshot_workspace_bytes : UInt64? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       low_cardinality_transport_budget ||= low_cardinality_plan.try(&.transport_budget)
@@ -1046,6 +1192,7 @@ module CrystalClick
           pair_retained_mapping,
           event_mapping_cache,
           event_view_columns,
+          compact_event_snapshot_workspace_bytes,
         )
         if indexes = event_view_columns
           emit_compact_event_view_batch(
@@ -1264,6 +1411,7 @@ module CrystalClick
       pair_retained_mapping : CompactRetainedDataMapping? = nil,
       event_mapping_cache : CompactRetainedDataMappingCache? = nil,
       event_view_columns : {Int32, Int32}? = nil,
+      compact_event_snapshot_workspace_bytes : UInt64? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1287,8 +1435,23 @@ module CrystalClick
       end
       retained_workspace = checked_add(retained_workspace, compact_json_uint32_path_mark_workspace_bytes(mark_index))
       retained_workspace = checked_add(retained_workspace, direct_mark_workspace_bytes)
+      snapshot_workspace_bytes = compact_event_snapshot_workspace_bytes
+      if snapshot_workspace_bytes
+        if event_view_columns.nil? || snapshot_workspace_bytes == 0_u64
+          raise CorruptPartError.new("Compact event snapshot lost its retained owner charge")
+        end
+        retained_workspace = checked_add(retained_workspace, snapshot_workspace_bytes)
+      end
 
-      reusable_direct_count = low_cardinality_plan.try(&.direct_uint64_column_count) || reusable_direct_uint64_column_count
+      reusable_direct_count = if snapshot_workspace_bytes && event_view_columns
+                                {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+                                  1_i32
+                                {% else %}
+                                  0_i32
+                                {% end %}
+                              else
+                                low_cardinality_plan.try(&.direct_uint64_column_count) || reusable_direct_uint64_column_count
+                              end
       reusable_direct_workspace = false
       if reusable_direct_count > 0 && scan_workspace && retained_workspace <= remaining_bytes
         if rows > UInt64::MAX // reusable_direct_count.to_u64
@@ -1296,7 +1459,7 @@ module CrystalClick
         end
         required_values = rows * reusable_direct_count.to_u64
         available = remaining_bytes - retained_workspace
-        header_bytes = scan_workspace.retained_header_bytes
+        header_bytes = snapshot_workspace_bytes ? 0_u64 : scan_workspace.retained_header_bytes
         planned_slab_values = if header_bytes <= available
                                 scan_workspace.planned_capacity_values(
                                   required_values,
@@ -1586,10 +1749,17 @@ module CrystalClick
                 end
                 nil
               end
+              snapshot_decode_workspace = if snapshot_workspace_bytes
+                                            workspace = scan_workspace ||
+                                                        raise(CorruptPartError.new("Compact event snapshot lost its scan workspace"))
+                                            workspace.transport_workspace
+                                          end
               view, owner_bytes = reader.read_array_tuple_uint64_string_view_mark(
                 mark_index,
                 workspace_observer,
                 event_mapping_cache,
+                scan_image,
+                snapshot_decode_workspace,
               )
               unless view.row_count.to_u64 == rows && owner_bytes <= available_workspace
                 raise CorruptPartError.new("Compact direct Array(Tuple) view returned an invalid mark extent")

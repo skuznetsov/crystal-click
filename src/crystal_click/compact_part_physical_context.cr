@@ -100,6 +100,102 @@ module CrystalClick
       @data_file_hash
     end
 
+    # :nodoc:
+    # Resolve the exact ordinary UInt64 extent used by the live scalar reader
+    # without reading payload bytes or consuming transport records.
+    def compact_snapshot_uint64_range(
+      column_name : String,
+      slot_index : Int32,
+      expected_stream_name : String?,
+      mark_index : Int,
+    ) : {Int64, Int64}
+      start, finish, _expected_bytes = validated_uint64_mark_range(
+        column_name,
+        slot_index,
+        mark_index,
+        expected_stream_name,
+      )
+      {start, finish}
+    end
+
+    # :nodoc:
+    # Resolves the same four physical slot extents consumed by
+    # read_authenticated_single_mark_event_window. Snapshot admission requires
+    # their exact adjacent order so the read cannot switch between coalesced
+    # and scattered range semantics after the session is exposed.
+    def compact_snapshot_event_range(
+      column_name : String,
+      expected_stream_names : Array(String),
+      mark_index : Int,
+    ) : {Int64, Int64}
+      unless @mode.mrk4? && expected_stream_names.size == 4
+        raise UnsupportedFormatError.new("Compact event snapshot requires an exact four-lane MRK4 binding")
+      end
+      unless mark_index >= 0 && mark_index < @mark_index.mark_count
+        raise ArgumentError.new("Compact event snapshot mark is outside the admitted grid")
+      end
+
+      slots = @columns_substreams.slots_for_physical_reader(column_name)
+      unless slots.size == 4
+        raise UnsupportedFormatError.new("Compact event snapshot requires four physical event lanes")
+      end
+
+      start = 0_i64
+      previous_finish = 0_i64
+      slots.each_with_index do |slot, index|
+        expected_name = expected_stream_names[index]
+        unless slot.column_name == column_name && slot.stream_name == expected_name
+          raise UnsupportedFormatError.new("Compact event snapshot physical lane order differs from its authenticated reader")
+        end
+        lane_start = @mark_index.position_at(mark_index, slot.index)
+        lane_finish = if slot.index + 1 < @mark_index.slot_count
+                        @mark_index.position_at(mark_index, slot.index + 1)
+                      else
+                        @mark_index.position_at(mark_index + 1, 0)
+                      end
+        if lane_finish < lane_start
+          raise CorruptPartError.new("Compact event snapshot lane has descending coordinates")
+        end
+        if index == 0
+          start = lane_start
+        elsif lane_start != previous_finish
+          raise UnsupportedFormatError.new("Compact event snapshot lanes do not form one coalesced interval")
+        end
+        previous_finish = lane_finish
+      end
+      if previous_finish - start > Int32::MAX.to_i64
+        raise UnsupportedFormatError.new("Compact event snapshot coalesced interval exceeds its indexed read bound")
+      end
+      {start, previous_finish}
+    end
+
+    # :nodoc:
+    # A no-decoder-scratch snapshot read is admitted only when the exact
+    # logical interval consumes complete supported frames. Empty ranges remain
+    # valid and incur no frame decode.
+    def validate_compact_snapshot_full_frames!(start : Int64, finish : Int64) : Nil
+      unless @mode.mrk4? && start >= 0 && finish >= start && finish <= @mark_index.frame_index.logical_size
+        raise UnsupportedFormatError.new("Compact event snapshot range is outside its admitted MRK4 data image")
+      end
+      return nil if start == finish
+
+      first, after_last = @mark_index.frame_index.touched_frame_bounds(start, finish)
+      if first >= after_last
+        raise CorruptPartError.new("Compact event snapshot range has no covering frame")
+      end
+      frames = @mark_index.frame_index.frames
+      unless frames[first].logical_start == start && frames[after_last - 1].logical_end == finish
+        raise UnsupportedFormatError.new("Compact event snapshot range cuts through a compressed frame")
+      end
+      (first...after_last).each do |frame_index|
+        method = frames[frame_index].method
+        unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD
+          raise UnsupportedFormatError.new("Compact event snapshot requires full LZ4 or ZSTD frames")
+        end
+      end
+      nil
+    end
+
     def frame_index : CompressedFrameIndex
       @mark_index.frame_index
     end

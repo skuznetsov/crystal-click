@@ -4547,6 +4547,88 @@ depends on the runtime conditions and the scope of the timer.
 | Loaded cohort, log-off replication, and equal-heap diagnostic | `3d69c7bd448235ba61444500b3708af05986ae0d38f88bc735a1f353c4dac0f2`, `676ba19eef642ac6eb795f4cf9c143dad8aca9922cdfd81dd802a72e457511c6`, `f17e0c1ab545c87f5b6bc8403cc804b78936db81de0fc11941049894adefd012` |
 | Logged reader probes before and after replication | `eb4d906dfeb7352a47a55bcefee51303cbe7d0e0024e3ace4a0401a288c3ebb6`, `19fd86f9abd30c87d25ec962712bd2831d1d0c589da3582feb5b271bd59218f6` |
 
+#### Owned snapshot for Compact event views
+
+Both fixtures have complete selected frames. Each positive mark has one
+key frame and one or two complete adjacent event frames. An instrumented
+prototype replaced per-mark live reads with a checked owned image. A
+32-mark scan went from 64 `data.bin` opens to zero after capture. Each
+snapshot scan charged 480 records and 628,062 decoded and result bytes.
+No partial-frame decoder buffer grew. The four-mark scan used 60 records
+and the same decoded and result byte counts.
+
+The prototype ran four order-balanced blocks of 16 groups per arm and
+layout, with five serial scans per admitted group. All 1,280 scored outputs
+matched the 436,913-byte native oracle. The 32-mark repeat p50/p95 fell
+from 2.492 / 2.742 to 1.079 / 1.273 ms. Four marks went from 1.084 /
+1.288 to 0.934 / 1.091 ms. This timer included creation of the per-scan
+image. The prototype initialized the decode workspace outside the timer.
+The observation SHA-256 is
+`623018315c223643d43532c9c3d101e5932b4de70e750b914a3ac412567006f8`.
+
+The production replay uses `TypedPartTable#with_compact_event_snapshot`
+and the live `scan_typed_event_views` on the same Apple M2 Max. Both arms
+share one admitted MRK4 context per exact pair and use the same buffered
+RowBinary encoder. Crystal 1.22.3 with LLVM 23.1.6 builds in Release with
+`-Dpreview_mt -Dexecution_context`. Event scans have one reader and Boehm
+enabled. The scan timer includes image and workspace creation, validation,
+decoding, and ordered serialization. Fresh totals add table admission,
+snapshot capture where applicable, and session cleanup to the first scan.
+The separate five-scan groups reuse one table and, where applicable, one
+owned capture. Repeat measurements exclude scan zero in those groups.
+
+The official full ClickHouse 26.12.1.1495 executable reads the matched
+native parts and reports buffered server elapsed time for ordered SQL and
+RowBinary. Both arms check touched-frame checksums. Read caches and scored
+query logging are off in ClickHouse. Pre- and post-run native witnesses
+confirm one or four positive reader threads, 8,192 read rows, four or 32
+selected marks, and 12 or 64 decoded frames, respectively. Every witness
+reports 628,062 decoded bytes. Both layouts pass `CHECK TABLE` before and
+after the run. All 13 active and copied files in each part match the same
+manifest before and after. These timings compare the same output and
+mark selection with separate library and SQL execution boundaries. A
+direct `readRows` comparison for the nested pair remains open.
+
+Seed `20261204` rotates the four Crystal group types through four blocks
+per layout, with three warmup groups and 24 scored groups per block. Each
+native cell has 96 scored queries. All 2,304 scored Crystal outputs and
+384 scored native outputs match the same 436,913-byte RowBinary hash.
+The table uses the ordinary median and nearest-rank p95 in milliseconds.
+
+| Positive marks | Crystal live repeat p50 / p95 | Crystal snapshot repeat p50 / p95 | ClickHouse SQL W1 p50 / p95 | ClickHouse SQL W4 p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.122 / 1.378 | 0.952 / 1.049 | 1.194 / 1.490 | 1.074 / 1.404 |
+| 32 | 2.072 / 2.358 | 1.126 / 1.281 | 1.368 / 1.977 | 1.158 / 1.561 |
+
+| Positive marks | Fresh live total p50 / p95 | Fresh snapshot total p50 / p95 | Five live scans with one admission p50 / p95 | Five snapshot scans with one capture p50 / p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.444 / 1.769 | 1.617 / 1.937 | 6.123 / 6.898 | 5.334 / 5.798 |
+| 32 | 2.375 / 3.029 | 1.867 / 2.149 | 10.716 / 12.169 | 6.277 / 6.912 |
+
+On 32 marks, repeat p50 falls 45.7% from live and median Boehm allocation
+falls 19.8%, from 1,262,536 to 1,013,160 bytes. The snapshot p50 is 17.7%
+below the one-reader native SQL median and 2.8% below the four-reader
+median in this campaign. The 356,247-byte capture costs 0.310 / 0.415 ms
+p50/p95 in the fresh arm. At four marks the 325,628-byte capture costs
+0.268 / 0.361 ms. It raises first-use p50 by 12.0%, with the first-use
+comparison favoring the live path in each block. Five-scan p50 favors
+the snapshot in each block on both layouts. Repeated four-mark allocations
+fall from 692,176 to 635,936 bytes.
+
+The focused Release verification passes 71 examples with execution
+contexts and 62 in the single-threaded build. The snapshot lifetime guards
+reject a changed same-size source before capture and expose only the healthy
+prefix on a late frame-checksum error. After capture, live-source changes
+leave the captured result intact. A callback error allows a fresh scan with
+reset transport credits in the same session.
+
+| Production replay evidence | SHA-256 |
+| --- | --- |
+| Sample groups and pre/post reader witnesses | `6b45bf8f7e9d3ad9e7b2e0429a61a7e600eb863e7958115e81d9a85defc0eeeb` |
+| Logged native mark and frame counters | `fdf2cdc8e71bdbb6d2ff975b15768983c74d38209b368783f9d38f060a01cf9d` |
+| Crystal worker source and executable | `5ff3f8927771b06930876139c9fd3dbc56d09a0dc79ecc1c4aefa33fa0e9882c`, `263e8cd7bdd2646d7ed301b4093a20cc996a99535d4e42f01eff858e997bbed5` |
+| Production `src/` tree | `b89266db99d13daf3655698cb16357ccc0f8c06d6ea0920e81b0a27cdd9a7fe6` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

@@ -5902,6 +5902,71 @@ last-frame checksum twice within one snapshot at each worker count.
 | Size-lane differential source | `3e13361803dac6ba1aee0b028016eabb264815f202d5af5c3be9df886cfbe8df` |
 | Size-lane probe samples | `af3c6a0e85ae03de50b6e99d904fe3c75af2dc3110c1bbfea0c2206f27c9cfdc` |
 
+### Dense nullable-pair control against ClickHouse 26.12.1.1495
+
+A new native Compact MRK4 part contains 8,192 rows in 256 positive marks,
+147,351 array elements, and 21,050 NULLs. Array lengths range from four
+to 32. It exercises the public live and owned snapshot paths at `b00b0a9`.
+The Crystal 1.22.3 Release build keeps Boehm enabled, uses isolated execution
+contexts and one caller worker, and writes ordered RowBinary to memory.
+The scan timer includes batch checks and the encoder, which writes each
+`UInt64` through eight `write_byte` calls. Exact output checking runs outside
+the timer. Native uses buffered server elapsed time for ordered SQL and
+RowBinary. Frame checksums are enabled in both. The native arm disables
+read caches and scored query logging. Separate logged queries confirm the
+requested reader counts before and after the run. The work here includes the
+application's output encoder and the server's SQL pipeline, respectively.
+
+Crystal contributed 24 scored scans per cell, grouped into six balanced
+blocks. ClickHouse contributed 32 scored queries at each reader count. Every
+output matched all 1,231,487 ordered RowBinary bytes. Both `CHECK TABLE`
+commands passed, and the attached part files stayed byte-identical across the
+run. The table uses the ordinary median and nearest-rank p95. The inclusive
+snapshot column sums open, capture, and the first scan per session.
+
+| Workers | Live scan p50 / p95 (ms) | Live open + scan (ms) | Snapshot scan (ms) | Snapshot open + capture + first scan (ms) | ClickHouse SQL (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.202 / 6.629 | 6.914 / 7.300 | 4.605 / 4.813 | 5.677 / 6.138 | 2.284 / 2.403 |
+| 4 | 4.469 / 4.673 | 5.089 / 5.392 | 3.922 / 4.066 | 4.987 / 5.321 | 1.268 / 2.074 |
+
+A paired serializer control changed each `UInt64` emission to one
+`IO#write_bytes` in little-endian order. Each of 12 blocks ran all four
+snapshot worker and encoder combinations in random order. Each score came
+from a fresh process after two warmup scans. All 48 scored scans and 96
+warmups matched the ordered bytes. The compiler flags, part, and reader
+stayed the same. The encoder runs in the timed callback.
+
+| Workers | Byte-loop scan p50 / p95 (ms) | Bulk-write scan p50 / p95 (ms) | Bulk-write open + capture + scan (ms) | Blocks with lower scan time |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.669 / 6.806 | 2.376 / 2.646 | 3.784 / 4.113 | 12 / 12 |
+| 4 | 4.330 / 13.182 | 2.527 / 16.075 | 3.846 / 17.952 | 11 / 12 |
+
+The paired median savings are 2.274 ms with one worker and 2.499 ms with
+four. Callback serialization explains much of the original measured gap.
+The new scan medians are 1.04× and 1.99× the respective native medians
+from the separate run above. The four-worker control has isolated tail
+outliers and does not establish a p95 improvement. Keep the one-write
+encoder for future comparisons and profile four-worker scan handoffs
+with that encoder.
+
+On a second part with identical row, array-length, and NULL coordinates,
+high-entropy values raised compressed `data.bin` from 293,105 to 820,526
+bytes. A live one-worker run exceeded the default cumulative file-byte
+limit in `read_ordinary_uint64_mark`. The existing four-worker owned
+snapshot returned the exact reference RowBinary. The live path can charge
+the full source file again on successive ranges, so this failure measures
+budget accounting. The timing table uses the lower-entropy part, which
+admitted both arms without changing the limits.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Measured fixture manifest | `01032d2fab142727679202987e203ca055ef5e131ebe610148a2b1e8b2b1cb69` |
+| Measured ordered RowBinary | `0b8db4054d6a1a11bef74c8f996b5ddb449a3921e6ab1e30943ac11369e924f7` |
+| Crystal and native timing records | `402fed99bf87f019d583977edebb4294ef39c838af3774a68cfc47a9382f032a`, `2f6c1406c833d7a827473b5ac6d1288e83669de5f5cac2aa264c3183a4e1f996` |
+| Paired serializer timing records | `9a351b435671e5b748f636699151d4c827b76a13a7408bc1b39acdd7674cf25b` |
+| Byte-loop and one-write runner sources | `3e4c7a99c0f6f02cb9218d85f3e13c1c918ed9447a5538a1e592524a6ceb4c90`, `cfc022ad2f9042cd385a8e2e5db3aa8048845995e6d27e1494e395fdacd9dc8e` |
+| High-entropy `data.bin` and ordered RowBinary | `3017360177f415015d1923ae741d7773145361175fb0cdb7ceda965f321689e0`, `61e1f044c4eaf6fd67933532e9da10683651fd3ba26f58671ca6b331fd078a49` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

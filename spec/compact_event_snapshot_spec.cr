@@ -1,0 +1,353 @@
+require "./spec_helper"
+
+private COMPACT_EVENT_SNAPSHOT_ROWS = [
+  [] of Tuple(UInt64, Bytes),
+  [
+    {101_u64, Bytes.empty},
+    {102_u64, Bytes[0x00_u8]},
+    {103_u64, Bytes[0xff_u8]},
+  ] of Tuple(UInt64, Bytes),
+  [
+    {201_u64, Bytes[0x7f_u8]},
+    {202_u64, Bytes[0x80_u8]},
+    {203_u64, Bytes[0x00_u8, 0xff_u8]},
+  ] of Tuple(UInt64, Bytes),
+  [
+    {301_u64, Bytes[0x7f_u8, 0x80_u8, 0xff_u8]},
+    {302_u64, Bytes.empty},
+  ] of Tuple(UInt64, Bytes),
+  [] of Tuple(UInt64, Bytes),
+  [] of Tuple(UInt64, Bytes),
+]
+
+private def compact_event_snapshot_write_part(part_path : String, frame_bytes : Int = 16) : String
+  event_type = CrystalClick::StaticBinaryBulkColumnDeclaration.parse(
+    CrystalClick::WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING,
+  ) || raise "event type did not parse"
+  tuple_type = event_type.child_at(0)
+  rows = COMPACT_EVENT_SNAPSHOT_ROWS.map do |items|
+    children = items.map do |number, payload|
+      CrystalClick::BinaryValue.tuple(
+        tuple_type,
+        [
+          CrystalClick::BinaryValue.uint64(number),
+          CrystalClick::BinaryValue.string(tuple_type.child_at(1), payload),
+        ] of CrystalClick::BinaryValue,
+      )
+    end
+    CrystalClick::BinaryValue.array(event_type, children)
+  end
+  granules = [] of Array(CrystalClick::BinaryValue)
+  rows.each_slice(2) { |slice| granules << slice.to_a }
+  event_column = CrystalClick::CompactPartColumn.binary_bulk("events", event_type, granules)
+  keys = Slice(UInt64).new(6) { |index| 17_u64 + index.to_u64 * 4_u64 }
+  CrystalClick::CompactPartWriter.write_uint64_columns(
+    part_path,
+    "id",
+    keys,
+    [event_column] of CrystalClick::CompactPartColumn,
+    rows_per_mark: 2,
+    frame_bytes: frame_bytes,
+    mark_format: CrystalClick::CompactMarkFormat::Mrk4,
+    profile: CrystalClick::BinaryBulkProfile.with_size_stream,
+  )
+end
+
+private def compact_event_snapshot_collect(session) : Array({UInt64, Array({UInt64, Array(UInt8)})})
+  rows = [] of {UInt64, Array({UInt64, Array(UInt8)})}
+  session.scan do |batch|
+    batch.column_names.should eq(["id", "events"])
+    batch.row_count.not_nil!.should eq(2_u64)
+    keys = batch.values_for("id", UInt64)
+    view = batch.array_tuple_uint64_string_view_for("events")
+    view.each_row do |row_index, row|
+      row_values = [] of {UInt64, Array(UInt8)}
+      row.each_tuple { |number, bytes| row_values << {number, bytes.to_a} }
+      rows << {keys[row_index], row_values}
+    end
+  end
+  rows
+end
+
+private def compact_event_snapshot_collect_reversed(session) : {Array(UInt64), Array(UInt64)}
+  keys = [] of UInt64
+  event_values = [] of UInt64
+  session.scan do |batch|
+    batch.column_names.should eq(["events", "id"])
+    # Key slices are callback-scoped; copy here before retaining them.
+    keys.concat(batch.values_for("id").to_a)
+    view = batch.array_tuple_uint64_string_view_for("events")
+    view.each_row do |_row_index, row|
+      row.each_tuple { |number, _bytes| event_values << number }
+    end
+  end
+  {keys, event_values}
+end
+
+private def compact_event_snapshot_reseal_manifest!(part : String) : Nil
+  checksums = CrystalClick::PartChecksums.open(part)
+  records = checksums.entries.map do |name, entry|
+    if name == "data.bin"
+      bytes = writable_file_bytes(File.join(part, name))
+      CrystalClick::PartWriterInfrastructure::ChecksumRecord.new(
+        name,
+        bytes.size.to_u64,
+        CrystalClick::CityHashV1.file_hash(bytes),
+        entry.compressed,
+        entry.uncompressed_size,
+        entry.uncompressed_hash,
+      )
+    else
+      CrystalClick::PartWriterInfrastructure::ChecksumRecord.new(
+        name,
+        entry.physical_size,
+        entry.file_hash,
+        entry.compressed,
+        entry.uncompressed_size,
+        entry.uncompressed_hash,
+      )
+    end
+  end
+  CrystalClick::PartWriterInfrastructure::PartChecksumsWriter.write(part, records)
+end
+
+describe "Compact exact event snapshot session" do
+  it "reuses one authenticated image with exact empty and zero-byte String lanes" do
+    root = File.tempname("crystal-click-event-snapshot-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      table.compact_event_snapshot_contexts_same?.should be_true
+      expected = [
+        {17_u64, [] of {UInt64, Array(UInt8)}},
+        {21_u64, [
+          {101_u64, [] of UInt8},
+          {102_u64, [0x00_u8]},
+          {103_u64, [0xff_u8]},
+        ] of {UInt64, Array(UInt8)}},
+        {25_u64, [
+          {201_u64, [0x7f_u8]},
+          {202_u64, [0x80_u8]},
+          {203_u64, [0x00_u8, 0xff_u8]},
+        ] of {UInt64, Array(UInt8)}},
+        {29_u64, [
+          {301_u64, [0x7f_u8, 0x80_u8, 0xff_u8]},
+          {302_u64, [] of UInt8},
+        ] of {UInt64, Array(UInt8)}},
+        {33_u64, [] of {UInt64, Array(UInt8)}},
+        {37_u64, [] of {UInt64, Array(UInt8)}},
+      ] of {UInt64, Array({UInt64, Array(UInt8)})}
+
+      table.with_compact_event_snapshot do |session|
+        compact_event_snapshot_collect(session).should eq(expected)
+        GC.collect
+        compact_event_snapshot_collect(session).should eq(expected)
+      end
+
+      callbacks = 0
+      table.scan_typed_event_views do |_batch|
+        callbacks += 1
+      end
+      callbacks.should eq(3)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "supports reversed selection and copies callback-scoped keys" do
+    root = File.tempname("crystal-click-event-snapshot-reversed-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["events", "id"])
+      table.compact_event_snapshot_contexts_same?.should be_true
+
+      keys = [] of UInt64
+      event_values = [] of UInt64
+      table.with_compact_event_snapshot do |session|
+        keys, event_values = compact_event_snapshot_collect_reversed(session)
+      end
+      keys.should eq([17_u64, 21_u64, 25_u64, 29_u64, 33_u64, 37_u64])
+      event_values.should eq([101_u64, 102_u64, 103_u64, 201_u64, 202_u64, 203_u64, 301_u64, 302_u64])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rejects a wrong selected shape before invoking the lexical callback" do
+    root = File.tempname("crystal-click-event-snapshot-shape-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id"])
+      callbacks = 0
+      expect_raises(CrystalClick::UnsupportedFormatError, /event views require one ordinary MRK4/) do
+        table.with_compact_event_snapshot do |_session|
+          callbacks += 1
+        end
+      end
+      callbacks.should eq(0)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rejects a coalesced event range that cuts a compressed frame before callbacks" do
+    root = File.tempname("crystal-click-event-snapshot-split-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"), frame_bytes: 7)
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      callbacks = 0
+      expect_raises(CrystalClick::UnsupportedFormatError, /range cuts through a compressed frame/) do
+        table.with_compact_event_snapshot do |_session|
+          callbacks += 1
+        end
+      end
+      callbacks.should eq(0)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rejects a same-size post-admission mutation before exposing a session" do
+    root = File.tempname("crystal-click-event-snapshot-hash-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      path = File.join(part, "data.bin")
+      original = writable_file_bytes(path)
+      bytes = original.dup
+      bytes[bytes.size - 1] ^= 1_u8
+      File.open(path, "wb") { |file| file.write(bytes) }
+
+      callbacks = 0
+      expect_raises(CrystalClick::CorruptPartError, /hash differs/) do
+        table.with_compact_event_snapshot do |session|
+          session.scan { |_batch| callbacks += 1 }
+        end
+      end
+      callbacks.should eq(0)
+
+      File.open(path, "wb") { |file| file.write(original) }
+      table.with_compact_event_snapshot do |session|
+        compact_event_snapshot_collect(session).size.should eq(6)
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "keeps a captured image stable after source mutation and retries with fresh scan credits" do
+    root = File.tempname("crystal-click-event-snapshot-retry-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      retained = nil.as(CrystalClick::CompactEventSnapshotSession?)
+      abort_error = Exception.new("event snapshot callback abort")
+
+      table.with_compact_event_snapshot do |session|
+        retained = session
+        expect_raises(ArgumentError, /already scanning/) do
+          session.scan do |_batch|
+            session.scan { |_nested| }
+          end
+        end
+
+        2.times do
+          expect_raises(ArgumentError, /scope is already open/) do
+            table.with_compact_event_snapshot do |nested|
+              nested.scan { |_batch| }
+            end
+          end
+        end
+        compact_event_snapshot_collect(session).size.should eq(6)
+
+        expect_raises(Exception, "event snapshot callback abort") do
+          session.scan do |_batch|
+            raise abort_error
+          end
+        end.should be(abort_error)
+
+        path = File.join(part, "data.bin")
+        original = writable_file_bytes(path)
+        original[0] ^= 1_u8
+        File.open(path, "wb") { |file| file.write(original) }
+        compact_event_snapshot_collect(session).size.should eq(6)
+
+        expect_raises(ArgumentError, /owner fiber/) do
+          errors = Channel(Exception?).new(1)
+          spawn do
+            error = nil.as(Exception?)
+            begin
+              session.scan { |_batch| }
+            rescue ex : Exception
+              error = ex
+            ensure
+              errors.send(error)
+            end
+          end
+          if error = errors.receive
+            raise error
+          end
+        end
+      end
+
+      expect_raises(ArgumentError, /closed/) do
+        retained.not_nil!.scan { |_batch| }
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "checks a selected late frame checksum after admitting the resealed outer file" do
+    root = File.tempname("crystal-click-event-snapshot-checksum-")
+    Dir.mkdir(root)
+    begin
+      part = compact_event_snapshot_write_part(File.join(root, "all_1_1_0"))
+      physical = CrystalClick::CompactPartPhysicalContext.open(part)
+      damaged_mark = 1
+      damaged_window = physical.read_window("events", damaged_mark, 1).granules.first
+      damaged_shard = damaged_window.shards.reverse_each.find { |shard| shard.logical_end > shard.logical_start } ||
+                      raise "fixture has no nonempty event range"
+      bounds = physical.frame_index.touched_frame_bounds(damaged_shard.logical_start, damaged_shard.logical_end)
+      damaged_frame = physical.frame_index.frames[bounds[1] - 1]
+
+      (0...damaged_mark).each do |mark|
+        ["id", "events"].each do |column|
+          prior = physical.read_window(column, mark, 1).granules.first
+          prior.shards.each do |shard|
+            next if shard.logical_end <= shard.logical_start
+            prior_bounds = physical.frame_index.touched_frame_bounds(shard.logical_start, shard.logical_end)
+            (prior_bounds[0]...prior_bounds[1]).each do |frame_index|
+              physical.frame_index.frames[frame_index].compressed_offset.should_not eq(damaged_frame.compressed_offset)
+            end
+          end
+        end
+      end
+
+      data_path = File.join(part, "data.bin")
+      bytes = writable_file_bytes(data_path)
+      bytes[damaged_frame.compressed_offset.to_i] ^= 1_u8
+      File.open(data_path, "wb") { |file| file.write(bytes) }
+      compact_event_snapshot_reseal_manifest!(part)
+
+      table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+      seen_marks = [] of Int32
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        table.with_compact_event_snapshot do |session|
+          session.scan do |batch|
+            seen_marks << batch.mark_index
+          end
+        end
+      end
+      seen_marks.should eq([0])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+end

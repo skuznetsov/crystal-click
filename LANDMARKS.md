@@ -2,6 +2,15 @@
 
 ## Compact event scan follow-ups
 
+- An explicit Compact event snapshot shares one admitted MRK4 context and
+  owns compressed bytes authenticated against the manifest. Admit complete
+  LZ4 or ZSTD frames, charge the retained image to the mark workspace limit,
+  reset per-scan credits, and verify touched checksums before callback
+  delivery. Keys and event slices are callback-scoped. The
+  [snapshot replay](docs/COMPACT_JSON_SCAN_BENCHMARK.md#owned-snapshot-for-compact-event-views)
+  reports fresh admission and repeated scans separately. Refresh it after
+  changing admission, selected frame bounds, callback lifetime, or timers.
+
 - The exact Compact event batch stores its key slice and event view inline.
   Boehm allocated about 9.1% fewer bytes per 32-mark scan in both default
   replays. GC changed between campaigns and the equal-heap diagnostic had

@@ -108,6 +108,35 @@ it inside the batch callback and copy it when it must outlive that scope.
 The scanner completes checksum, lane and traversal validation before
 delivery. Use `scan_typed` for owned arrays and Strings.
 
+### Repeated event scans from an owned snapshot
+
+`TypedPartTable#with_compact_event_snapshot` captures the compressed
+`data.bin` of one admitted part for repeated scans with the same selection.
+The snapshot validates the captured bytes against the admitted file checksum
+and frame index. The selected key and event ranges must contain only complete
+LZ4 or ZSTD frames. A scan checks each touched frame and decodes only the
+selected ranges into the normal callback views.
+
+```crystal
+table.with_compact_event_snapshot do |snapshot|
+  2.times do
+    snapshot.scan do |batch|
+      consume_batch(batch)
+    end
+  end
+end
+```
+
+Each session charges its retained image and mark materialization against the
+existing 64 MiB logical workspace limit. Each scan starts with the admission
+and capture charges and delivers one complete mark per callback. Use the
+session sequentially on the fiber that opened it. The session closes when the
+block exits. Copy any keys or event bytes that must outlive the callback.
+
+The capture remains stable if the original files change after capture.
+Call `scan_typed_event_views` to read live files, including layouts with
+partial frames. See the [scope and replay](COMPACT_JSON_SCAN_BENCHMARK.md#owned-snapshot-for-compact-event-views).
+
 ## Shared Advanced JSON part plan
 
 The scan builds one plan per admitted Compact MRK4 part for a selected

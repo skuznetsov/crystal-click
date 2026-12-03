@@ -70,7 +70,7 @@ module CrystalClick
       end
     end
 
-    private def initialize(snapshot : CompactNullablePairSnapshotImage, @transport_budget : CompressedStreamBudget)
+    private def initialize(snapshot : CompactAuthenticatedDataSnapshot, @transport_budget : CompressedStreamBudget)
       @context = snapshot.context
       @data_path = @context.data_path
       @data_size = @context.data_size
@@ -81,8 +81,8 @@ module CrystalClick
       @owned_snapshot = true
     end
 
-    protected def self.from_nullable_pair_snapshot(
-      snapshot : CompactNullablePairSnapshotImage,
+    protected def self.from_authenticated_snapshot(
+      snapshot : CompactAuthenticatedDataSnapshot,
       budget : CompressedStreamBudget,
     ) : self
       new(snapshot, budget)
@@ -135,7 +135,11 @@ module CrystalClick
     def close : Nil
       return nil if @closed
       @closed = true
-      @mapping.try(&.close)
+      begin
+        @mapping.try(&.close)
+      ensure
+        @data = Bytes.empty if @owned_snapshot
+      end
       nil
     end
 
