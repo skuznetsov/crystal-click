@@ -344,6 +344,51 @@ describe "Typed Compact ordinary MRK4 Array(Tuple) event views" do
     end
   end
 
+  it "rechecks the geometry of a previously delivered frame on the next mark" do
+    root = File.tempname("crystal-click-event-view-geometry-")
+    Dir.mkdir(root)
+    begin
+      part_path = File.join(root, "all_1_1_0")
+      event_view_write_part(part_path, CrystalClick::BinaryBulkProfile.with_size_stream)
+      data_path = File.join(part_path, "data.bin")
+      mtime = Time.unix(1_700_000_000)
+      File.utime(mtime, mtime, data_path)
+      original_info = File.info(data_path)
+      size_offset = CrystalClick::CompressedBlock::CHECKSUM_SIZE.to_i64 + 5_i64
+      original_size = File.open(data_path, "rb") do |file|
+        file.seek(size_offset)
+        file.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
+      end
+      write_frame_size = ->(size : UInt32) do
+        File.open(data_path, "r+b") do |file|
+          file.seek(size_offset)
+          file.write_bytes(size, IO::ByteFormat::LittleEndian)
+        end
+        File.utime(mtime, mtime, data_path)
+      end
+
+      table = CrystalClick::TypedPartTable.open_selected_typed([part_path], ["a_events", "z_row_id"])
+      seen_marks = [] of Int32
+      expect_raises(CrystalClick::CorruptPartError, /frame geometry changed since Compact mark-grid admission/) do
+        table.scan_typed_event_views do |batch|
+          seen_marks << batch.mark_index
+          write_frame_size.call(original_size + 1_u32)
+          changed_info = File.info(data_path)
+          changed_info.same_file?(original_info).should be_true
+          changed_info.size.should eq(original_info.size)
+          changed_info.modification_time.should eq(original_info.modification_time)
+        end
+      end
+      seen_marks.should eq([0_i32])
+
+      write_frame_size.call(original_size)
+      callbacks, _rows, _tuples = event_view_collect(table)
+      callbacks.map(&.[0]).should eq([0_i32, 1_i32])
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "rejects unsupported String0 and non-pair selections before the first callback" do
     root = File.tempname("crystal-click-event-view-reject-")
     Dir.mkdir(root)

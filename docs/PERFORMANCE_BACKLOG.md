@@ -43,13 +43,23 @@ and corruption behavior. Pooled p50/p95 moved from 2.533 / 2.709 ms to
 Crystal arm, p50 was about 2.18 ms on both. A second hot no-follow path
 lookup cost about 1.3 µs in a paired Release microprobe. Eliminating it on
 both reads for each of 32 marks would account for about 0.08 ms at that
-rate. Probe the repeated index and lane construction first.
+rate.
+
+The [scalar transport replay](COMPACT_JSON_SCAN_BENCHMARK.md#scalar-transport-for-checked-compact-marks)
+removes singleton arrays from both reads and saves 7.7–9.7 KiB per dense
+scan across the three cohorts. The matched 26.12.1.1495 replication took
+2.396 / 2.595 ms for a serial 32-mark Crystal scan including RowBinary,
+1.464 / 2.169 ms for one-reader native SQL and 1.257 / 1.714 ms for
+four-reader native SQL. A separate instrumented scan made 64 live descriptor
+opens, checks and closes, which took about 0.83 ms at the median under load.
+The full event geometry sweep took 12.5 µs. Preserve live geometry checks
+and prioritize repeated descriptor cycles over lane construction.
 
 | Candidate | Probe |
 | --- | --- |
-| Use the scalar checked range reader for the key and the combined event extent. The two singleton paths still allocate a range array and a result array each time. | Measure the cost of those wrappers separately from lane normalization. Keep real descriptor opens, range and frame charges, and the checksum error prefix. Include the present empty String lane in the comparison. |
+| Capture a bounded owned compressed image for repeated exact event scans. | Check its full `data.bin` hash and mark geometry at capture and verify every touched frame before decode. Replay the same ordered output, one-shot time including capture, and repeated scans. Exercise source changes before and after capture, callback lifetime, and fresh per-scan budgets. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
-| Share frame geometry across mark reads if a new profile isolates that work. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
+| Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
 
 Keep the checked `UInt64` decoder. It already lowers to one ARM64 load.
 Packing adjacent frame size loads saved about 16 µs in one instrumented

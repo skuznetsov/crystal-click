@@ -940,27 +940,55 @@ module CrystalClick
         end
       end
 
-      ranges_to_read = ranges
-      coalesced_range = nil.as({Int64, Int64}?)
-      if lane_count = coalesce_adjacent_event_lane_count
-        if range = coalesced_adjacent_event_range(ranges, lane_count)
-          # read_ranges consumes one range record for the combined interval.
-          # Precharge the difference to retain the original per-lane charges.
-          budget.reserve_records(ranges.size.to_i64 - 1_i64)
-          ranges_to_read = [{range[0], range[1]}]
-          coalesced_range = range
-        end
+      coalesced_range = coalesce_adjacent_event_lane_count.try do |lane_count|
+        coalesced_adjacent_event_range(ranges, lane_count)
+      end
+      if coalesced_range
+        # The combined interval keeps one transport record. Precharge the
+        # remaining records for the original lane roster before reading it.
+        budget.reserve_records(ranges.size.to_i64 - 1_i64)
       end
 
-      read_payloads = if image = scan_image
-                        unless expected_frame_index && image.transport_budget.same?(budget)
-                          raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
+      if image = scan_image
+        unless expected_frame_index && image.transport_budget.same?(budget)
+          raise CorruptPartError.new("Compact indexed event image differs from its admitted range context")
+        end
+        image.validate_context!(self)
+      end
+
+      read_payloads = if range = coalesced_range
+                        start, finish = range
+                        if image = scan_image
+                          CompressedMarkReader.read_single_range_indexed(
+                            image.data, image.frame_index, start, finish, budget, decode_workspace,
+                          )
+                        elsif mapping = retained_mapping
+                          CompressedMarkReader.read_retained_range(
+                            @data_input.data_path,
+                            @data_input.data_size,
+                            start,
+                            finish,
+                            budget,
+                            @mark_index.frame_index,
+                            mapping,
+                          )
+                        else
+                          CompressedMarkReader.read_single_range(
+                            @data_input.data_path,
+                            @data_input.data_size,
+                            start,
+                            finish,
+                            budget,
+                            expected_frame_index: expected_frame_index,
+                            reuse_expected_frame_index: !expected_frame_index.nil?,
+                            retained_mapping_cache: retained_mapping_cache,
+                          )
                         end
-                        image.validate_context!(self)
+                      elsif image = scan_image
                         CompressedMarkReader.read_ranges_indexed(
                           image.data,
                           image.frame_index,
-                          ranges_to_read,
+                          ranges,
                           budget,
                           workspace: decode_workspace,
                         )
@@ -968,7 +996,7 @@ module CrystalClick
                         CompressedMarkReader.read_ranges(
                           @data_input.data_path,
                           @data_input.data_size,
-                          ranges_to_read,
+                          ranges,
                           budget,
                           expected_frame_index: expected_frame_index,
                           reuse_expected_frame_index: !expected_frame_index.nil?,
@@ -976,11 +1004,7 @@ module CrystalClick
                           retained_mapping_cache: retained_mapping_cache,
                         )
                       end
-      if coalesced_range
-        unless read_payloads.size == 1
-          raise CorruptPartError.new("Compact coalesced reader returned an incomplete event extent")
-        end
-      elsif read_payloads.size != ranges.size
+      if read_payloads.is_a?(Array(Bytes)) && read_payloads.size != ranges.size
         raise CorruptPartError.new("Compact physical reader returned an incomplete shard set")
       end
 
@@ -994,8 +1018,8 @@ module CrystalClick
         shards = Array(CompactPartPhysicalShard).new(slots.size)
         slots.each do |slot|
           start, finish = ranges[shard_index]
-          bytes = if range = coalesced_range
-                    coalesced_event_lane_view(read_payloads[0], start, finish, range[0])
+          bytes = if read_payloads.is_a?(Bytes)
+                    coalesced_event_lane_view(read_payloads, start, finish, ranges[0][0])
                   else
                     read_payloads[shard_index]
                   end
@@ -1475,8 +1499,8 @@ module CrystalClick
         expected_stream_name,
       )
 
-      # One retained input range plus the output descriptor that read_ranges
-      # reserves before allocating its result array.
+      # Retain the input range and transport output descriptor charges even
+      # when the scalar reader does not allocate range or result arrays.
       reserve_uint64_mark_range_records!(budget)
       if image = scan_image
         image.validate_context!(self)
@@ -1511,18 +1535,18 @@ module CrystalClick
         return bytes
       end
 
-      ranges = [{start, finish}]
-      authenticated = CompressedMarkReader.read_ranges(
+      bytes = CompressedMarkReader.read_single_range(
         @data_input.data_path,
         @data_input.data_size,
-        ranges,
+        start,
+        finish,
         budget,
         retained_mapping_cache: retained_mapping_cache,
       )
-      unless authenticated.size == 1 && authenticated[0].size.to_u64 == expected_bytes
+      unless bytes.size.to_u64 == expected_bytes
         raise CorruptPartError.new("Compact UInt64 reader returned an invalid selected mark")
       end
-      authenticated[0]
+      bytes
     end
 
     # Authenticates one admitted ordinary UInt64 mark directly into a

@@ -175,6 +175,83 @@ describe "CompressedMarkReader retained scalar range" do
   end
 end
 
+describe "CompressedMarkReader live scalar range" do
+  it "matches singleton range bytes and charges with fresh and retained geometry" do
+    stream = IO::Memory.new
+    stream.write(w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8]))
+    stream.write(w124_oracle_frame(Bytes[5_u8, 6_u8, 7_u8, 8_u8]))
+    data = stream.to_slice
+    limits = CrystalClick::CompressedStreamLimits.new
+    index = CrystalClick::CompressedFrameIndex.new(data, limits, w124_oracle_read_budget(limits))
+
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      cache = CrystalClick::CompactRetainedDataMappingCache.new(path, data.size.to_i64)
+      begin
+        {nil, index}.each do |expected_index|
+          { {1_i64, 7_i64, Bytes[2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8]},
+           {4_i64, 4_i64, Bytes.empty} }.each do |start, finish, expected|
+            vector_budget = w124_oracle_read_budget(limits)
+            scalar_budget = w124_oracle_read_budget(limits)
+            vector = CrystalClick::CompressedMarkReader.read_ranges(
+              path, data.size.to_i64, [{start, finish}], vector_budget,
+              expected_frame_index: expected_index,
+              reuse_expected_frame_index: !expected_index.nil?,
+            )
+            scalar = CrystalClick::CompressedMarkReader.read_single_range(
+              path, data.size.to_i64, start, finish, scalar_budget,
+              expected_frame_index: expected_index,
+              reuse_expected_frame_index: !expected_index.nil?,
+              retained_mapping_cache: cache,
+            )
+            scalar.should eq(expected)
+            scalar.should eq(vector[0])
+            scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+          end
+        end
+      ensure
+        cache.close
+      end
+    end
+  end
+
+  it "checks a live cached frame checksum after charging the same work as a vector read" do
+    data = w124_oracle_frame(Bytes[0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8])
+    w124_oracle_files(data, Bytes.empty) do |path, _|
+      stamp = Time.unix(1_700_000_000)
+      File.utime(stamp, stamp, path)
+      original_info = File.info(path)
+      cache = CrystalClick::CompactRetainedDataMappingCache.new(path, data.size.to_i64)
+      begin
+        CrystalClick::CompressedMarkReader.read_single_range(
+          path, data.size.to_i64, 0_i64, 4_i64, w124_oracle_read_budget,
+          retained_mapping_cache: cache,
+        ).should eq(Bytes[0x41_u8, 0x42_u8, 0x43_u8, 0x44_u8])
+        File.open(path, "r+b") { |file| file.write_byte(data[0] ^ 0x01_u8) }
+        File.utime(stamp, stamp, path)
+        changed_info = File.info(path)
+        changed_info.same_file?(original_info).should be_true
+        changed_info.size.should eq(original_info.size)
+        changed_info.modification_time.should eq(original_info.modification_time)
+
+        vector_budget = w124_oracle_read_budget
+        scalar_budget = w124_oracle_read_budget
+        vector_error = expect_raises(CrystalClick::CorruptPartError, /checksum/) do
+          CrystalClick::CompressedMarkReader.read_ranges(path, data.size.to_i64, [{0_i64, 4_i64}], vector_budget)
+        end
+        expect_raises(CrystalClick::CorruptPartError, vector_error.message) do
+          CrystalClick::CompressedMarkReader.read_single_range(
+            path, data.size.to_i64, 0_i64, 4_i64, scalar_budget,
+            retained_mapping_cache: cache,
+          )
+        end
+        scalar_budget.charge_snapshot.should eq(vector_budget.charge_snapshot)
+      ensure
+        cache.close
+      end
+    end
+  end
+end
+
 describe "CompressedMarkReader caller-owned ranges" do
   it "charges an indexed singleton before validating its coordinates" do
     data = w124_oracle_frame(Bytes[1_u8, 2_u8, 3_u8, 4_u8])

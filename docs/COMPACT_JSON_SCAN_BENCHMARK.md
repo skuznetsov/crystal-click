@@ -4456,6 +4456,97 @@ nested GC, expired views, and abort followed by retry.
 | Equal initial heap diagnostic observations | `d03e39e81d628692c0a8c1cbb65fccbc9a1d33ae730247a7254351ff8a698488` |
 | Focused Release and event lifetime test transcripts | `e77a1daf2fcf9ba07f1932a98006d860ed5d744ff744ef2c32a9179e1ad076c7`, `64e3f8caaeb11b13fcf68a0b6d2614874dd6fc4d8ed303f88a17031232ce9264` |
 
+#### Scalar transport for checked Compact marks
+
+The exact event scan reads its key interval and the coalesced event interval
+as scalar slices. Each read used to create a one-element range array and a
+one-element result array. The scalar paths still charge both intervals and
+all original lane records. They keep live descriptor checks, geometry
+validation, checksum-before-decode, and the detached result lifetime.
+
+On the 32-mark fixture, three instrumented runs of `1de6775` each matched
+the complete RowBinary oracle. Each scan opened, checked and closed 64
+descriptors. The median time inside those calls was about 0.83 ms under
+host load. Across the 32 fresh key index builds, the count pass inspected
+4,096 headers and the fill pass built 4,096 descriptors in 120 µs combined.
+Event geometry revalidated 4,096 headers in 12.5 µs. Event LZ4 spent 252 µs
+across 32 selected frames. The scan also decoded the 32 key frames. The
+other 64 frames contain unselected columns. The paired Release runs below
+use uninstrumented binaries.
+
+A separate 48-block Release microprobe compared real `open`, `fstat` and
+`close` on a warm file. `File.open` took 10.93 / 11.54 µs p50/p95 per cycle.
+The direct calls through Crystal's syscall scheduler took 9.33 / 10.22 µs.
+The difference would account for about 0.10 ms at 64 cycles. The dominant
+cost remains the repeated descriptor operations themselves.
+
+ClickHouse initializes and retains its read buffer for the stream and
+seeks within that buffer for later marks.
+[ClickHouse source at `64df569`](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/MergeTree/MergeTreeReaderStream.cpp#L107-L168)
+[Mark and column seek](https://github.com/ClickHouse/ClickHouse/blob/64df5691d12c8031af9ef7f2b210eed6aab7791e/src/Storages/MergeTree/MergeTreeReaderStream.cpp#L204-L245)
+
+The Release suites passed 67 examples with `-Dpreview_mt -Dexecution_context`
+and 27 with `-Dwithout_mt`. Tests compare the scalar and vector budget
+charges for empty and cross-frame ranges and after a checksum failure on
+a cached mapping. Editing the header of a frame already delivered to a
+callback while restoring its mtime stopped the scan before its next mark.
+Restoring the original header allowed an exact retry.
+
+##### Matched event replay on ClickHouse 26.12.1.1495
+
+The four- and 32-positive-mark replicas each have a terminal mark. Their
+`data.bin` and `data.mrk4` match the earlier 26.12.1.1482 fixtures byte for
+byte. Every scored run for each layout emitted 8,192 rows, 19,115 event
+tuples, and 436,913 identical ordered RowBinary bytes. Native `CHECK TABLE`
+passed for both layouts before and after the replay. Untimed logged probes
+confirmed the requested one or four positive readers and 8,192 read rows
+at both boundaries.
+
+On the Apple M2 Max, four order-balanced blocks of 24 samples per arm and
+layout used Crystal 1.22.3 Release with execution contexts and ordinary
+Boehm behavior. Crystal measures one serial scan and buffered RowBinary
+after part admission. Admission and admission plus scan are reported
+separately. ClickHouse measures server elapsed time for ordered SQL and
+buffered RowBinary with frame checksums enabled and query, query condition,
+uncompressed block and deserialization prefix caches disabled. The replay
+disables native query logging during timing and samples host load at block
+boundaries. Both timers exclude hashing the result and native network
+transfer. The C++ `readRows` harness still needs an `id, events` projection
+to compare the two storage paths at the same boundary.
+
+| Positive marks | Crystal `1de6775` scan | Crystal scalar scan | Crystal scalar admission + scan | ClickHouse 1 reader | ClickHouse 4 readers |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.174 / 1.275 | 1.168 / 1.273 | 1.975 / 2.248 | 1.362 / 1.773 | 1.221 / 1.837 |
+| 32 | 2.416 / 2.684 | 2.396 / 2.595 | 3.349 / 3.727 | 1.464 / 2.169 | 1.257 / 1.714 |
+
+Values are median and nearest-rank p95 in milliseconds. Median Boehm bytes
+in the scan fell from 693,536 to 692,608 at four marks and from 1,273,464 to
+1,263,528 at 32. At 32 marks, the scalar scan took 1.64× as long as the
+one-reader SQL median and 1.91× as long as the four-reader median. The
+first, load-sensitive cohort at 32 marks had a 0.5% lower p50 and a 4.2%
+higher p95 after the change. The four-block replication recorded a 0.8%
+lower p50 and a 3.3% lower p95. On the replication, baseline admission plus
+scan was 1.939 / 2.226 ms at four marks and 3.350 / 3.679 ms at 32.
+
+A Crystal-only diagnostic gave both arms the same 128 MiB initial Boehm
+heap. Boehm stayed enabled and no collections occurred inside any of the
+384 timed observations. The four-mark baseline and scalar p50/p95 were
+0.949 / 1.049 ms and 0.957 / 1.030 ms. The dense pair was 2.136 / 2.324 ms
+and 2.089 / 2.223 ms. Median dense scan allocations fell by 7,928 bytes in
+this diagnostic and by at least 9,768 bytes in each natural-GC cohort.
+The repeatable gain is lower dense scan allocation. The latency change
+depends on the runtime conditions and the scope of the timer.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse full executable and part manifest | `95f86bc7784fb2d5c86b5b036a2b43e2975a8264c48c657caf344e9ccbd5bbec`, `3b2281d3c6d5a7c1fcc543622f18590dbd360f4e3966ebad89d62d8298e04942` |
+| Crystal probe, baseline and candidate Release executables | `782ab8db267f7536d122658e12dea118dcf75c36db37078cd3363b914d0b8d44`, `ab5e21fdc4d294b1795f61f1997fb925908cd6603a6d6648b3d5297512ea3459`, `7a042ce67459474a9a9ca0876faea7bf740dfd71932d689f2bc924714d9153b5` |
+| Four-mark `data.bin` and `data.mrk4` | `305106d38582ed51f455ebf5e77828bd1248a06d579f2a531878d1e06b61ca14`, `9d87d4a10b2b762f3d43805a5e23132fb1dac0cd7db2e3d37916a7a81f4289be` |
+| 32-mark `data.bin` and `data.mrk4` | `6a87432aac25790f89f13c86500db7856edb559dfa607b2951521b334e6aecee`, `20453336e069311e37941ee087aa1602ac638b634547aa2763f5289b1e76a88a` |
+| Ordered RowBinary for both layouts | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Loaded cohort, log-off replication, and equal-heap diagnostic | `3d69c7bd448235ba61444500b3708af05986ae0d38f88bc735a1f353c4dac0f2`, `676ba19eef642ac6eb795f4cf9c143dad8aca9922cdfd81dd802a72e457511c6`, `f17e0c1ab545c87f5b6bc8403cc804b78936db81de0fc11941049894adefd012` |
+| Logged reader probes before and after replication | `eb4d906dfeb7352a47a55bcefee51303cbe7d0e0024e3ace4a0401a288c3ebb6`, `19fd86f9abd30c87d25ec962712bd2831d1d0c589da3582feb5b271bd59218f6` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

@@ -307,6 +307,37 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Detached singleton read with the same live descriptor and charge order
+    # as read_ranges. An expected index still checks every current header.
+    def self.read_single_range(
+      data_path : String,
+      expected_data_size : Int64,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      expected_frame_index : CompressedFrameIndex? = nil,
+      reuse_expected_frame_index : Bool = false,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+    ) : Bytes
+      validate_range_file_request!(expected_data_size, budget)
+      reserve_single_range_record!(start, finish, budget)
+
+      preflight_regular_file(data_path, expected_data_size, "data file")
+      budget.reserve_file_bytes(expected_data_size)
+      output = nil.as(Bytes?)
+      MMapDataSource.with_file(
+        data_path,
+        expected_data_size,
+        budget.limits.max_file_bytes,
+        retained_mapping_cache: retained_mapping_cache,
+      ) do |data|
+        index = frame_index_for_read(data, budget, expected_frame_index, reuse_expected_frame_index)
+        output = read_live_single_range_payload(data, index, start, finish, budget)
+      end
+      output.not_nil!
+    end
+
+    # :nodoc:
     # Reads one scalar interval from a retained Compact mapping. Keep this
     # path paired with read_ranges' admission, full live geometry check, and
     # single-interval decode so callers can avoid singleton range/result
@@ -321,7 +352,15 @@ module CrystalClick
       retained_mapping : CompactRetainedDataMapping,
     ) : Bytes
       validate_range_file_request!(expected_data_size, budget)
+      reserve_single_range_record!(start, finish, budget)
 
+      data = retained_mapping.checked_data(data_path, expected_data_size)
+      budget.reserve_file_bytes(expected_data_size)
+      index = frame_index_for_read(data, budget, expected_frame_index, true)
+      read_live_single_range_payload(data, index, start, finish, budget)
+    end
+
+    private def self.reserve_single_range_record!(start : Int64, finish : Int64, budget : CompressedStreamBudget) : Nil
       # Match read_ranges' charge-before-range-validation order for one range.
       budget.reserve_records(1_i64)
       if start < 0 || finish < start
@@ -331,10 +370,16 @@ module CrystalClick
       if result_size > Int32::MAX
         raise CorruptPartError.new("logical range result exceeds supported in-memory domain")
       end
+      nil
+    end
 
-      data = retained_mapping.checked_data(data_path, expected_data_size)
-      budget.reserve_file_bytes(expected_data_size)
-      index = frame_index_for_read(data, budget, expected_frame_index, true)
+    private def self.read_live_single_range_payload(
+      data : Bytes,
+      index : CompressedFrameIndex,
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+    ) : Bytes
       if finish > index.logical_size
         raise ArgumentError.new("logical range is outside the decompressed stream")
       end
