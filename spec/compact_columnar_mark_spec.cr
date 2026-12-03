@@ -593,16 +593,51 @@ describe "Compact columnar MRK4 marks" do
       empty = CrystalClick::BinaryValue.array(nested_array, [] of CrystalClick::BinaryValue)
       ccm_write_part(part_path, "items", nested_array, [value, empty] of CrystalClick::BinaryValue)
 
-      probe_reader, probe_budget = ccm_open_transport_reader(part_path, nested_array, CrystalClick::CompressedStreamLimits.new)
-      admission_records = probe_budget.record_count
+      default_limits = CrystalClick::CompressedStreamLimits.new
+      probe_reader, probe_budget = ccm_open_transport_reader(part_path, nested_array, default_limits)
+      probe_before = probe_budget.charge_snapshot
       probe_reader.read_columnar_mark(0)
-      exact_records = probe_budget.record_count
-      (exact_records > admission_records).should be_true
+      probe_after = probe_budget.charge_snapshot
+      probe_after.file_bytes.should be > probe_before.file_bytes
+      probe_after.records.should be > probe_before.records
+      probe_after.decoded_bytes.should be > probe_before.decoded_bytes
+      probe_after.result_bytes.should be > probe_before.result_bytes
+      columnar_delta = {
+        probe_after.file_bytes - probe_before.file_bytes,
+        probe_after.records - probe_before.records,
+        probe_after.decoded_bytes - probe_before.decoded_bytes,
+        probe_after.result_bytes - probe_before.result_bytes,
+      }
 
-      exact_limits = CrystalClick::CompressedStreamLimits.new(max_records: exact_records)
+      legacy_probe_reader, legacy_probe_budget = ccm_open_transport_reader(part_path, nested_array, default_limits)
+      legacy_probe_before = legacy_probe_budget.charge_snapshot
+      legacy_probe_before.should eq(probe_before)
+      legacy_probe_reader.read_marks(0, 1)
+      legacy_probe_after = legacy_probe_budget.charge_snapshot
+      legacy_delta = {
+        legacy_probe_after.file_bytes - legacy_probe_before.file_bytes,
+        legacy_probe_after.records - legacy_probe_before.records,
+        legacy_probe_after.decoded_bytes - legacy_probe_before.decoded_bytes,
+        legacy_probe_after.result_bytes - legacy_probe_before.result_bytes,
+      }
+      columnar_delta.should eq(legacy_delta)
+
+      # Cap each consumptive counter at the successful probe's final total.
+      # Both readers must still pass with no headroom after admission.
+      exact_records = probe_after.records
+      exact_limits = CrystalClick::CompressedStreamLimits.new(
+        max_file_bytes: probe_after.file_bytes,
+        max_records: exact_records,
+        max_decoded_bytes: probe_after.decoded_bytes,
+        max_result_bytes: probe_after.result_bytes,
+      )
+      exact_legacy_reader, exact_legacy_budget = ccm_open_transport_reader(part_path, nested_array, exact_limits)
+      exact_legacy_reader.read_marks(0, 1)
+      exact_legacy_budget.charge_snapshot.should eq(probe_after)
+
       exact_columnar_reader, exact_columnar_budget = ccm_open_transport_reader(part_path, nested_array, exact_limits)
       exact_columnar_reader.read_columnar_mark(0)
-      exact_columnar_budget.record_count.should eq(exact_records)
+      exact_columnar_budget.charge_snapshot.should eq(probe_after)
 
       short_limits = CrystalClick::CompressedStreamLimits.new(max_records: exact_records - 1)
       short_columnar_reader, short_columnar_budget = ccm_open_transport_reader(part_path, nested_array, short_limits)
@@ -726,6 +761,80 @@ describe "Compact columnar MRK4 marks" do
       end
       error.message.not_nil!.should contain("checksum mismatch")
       retained.array_values(0).tuple_child(0).leaf_bytes(0).to_a.should eq(Bytes[4_u8, 3_u8, 2_u8, 1_u8].to_a)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "revalidates unrelated live headers while leaving unrelated checksums lazy" do
+    root = File.tempname("crystal-click-columnar-unrelated-frame-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      uint32 = CrystalClick::BinaryDataType.primitive("UInt32")
+      int32 = CrystalClick::BinaryDataType.primitive("Int32")
+      nullable_int32 = CrystalClick::BinaryDataType.nullable(int32)
+      tuple = CrystalClick::BinaryDataType.tuple(
+        [uint32, nullable_int32] of CrystalClick::BinaryDataType,
+        ["x", "y"] of String,
+      )
+      array_type = CrystalClick::BinaryDataType.array(tuple)
+      ccm_write_part(part_path, "items", array_type, ccm_rows(array_type))
+
+      physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      selected_window = physical.read_window("items", 0, 1)
+      selected_frames = [] of Int32
+      selected_window.granules.first.shards.each do |shard|
+        next if shard.logical_start == shard.logical_end
+
+        first_frame, after_last_frame = physical.frame_index.touched_frame_bounds(shard.logical_start, shard.logical_end)
+        (first_frame...after_last_frame).each do |frame_index|
+          selected_frames << frame_index
+        end
+      end
+      selected_frames = selected_frames.uniq
+      unrelated_index = physical.frame_index.frames.each_index.find do |frame_index|
+        !selected_frames.includes?(frame_index.to_i32)
+      end || raise "fixture has no compressed frame outside mark 0's touched data"
+      unrelated_frame = physical.frame_index.frames[unrelated_index]
+
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", array_type, columnar: true)
+      retained = reader.read_columnar_mark(0).root
+      expected_x_bytes = Bytes[0x78_u8, 0x56_u8, 0x34_u8, 0x12_u8]
+      retained.array_values(1).tuple_child(0).leaf_bytes(0).to_a.should eq(expected_x_bytes.to_a)
+      data_path = File.join(part_path, "data.bin")
+      stable_mtime = File.info(data_path).modification_time
+      header_method_offset = unrelated_frame.compressed_offset + CrystalClick::CompressedBlock::CHECKSUM_SIZE
+      checksum_offset = unrelated_frame.compressed_offset
+      original_method = unrelated_frame.method
+      original_checksum = nil.as(UInt8?)
+      File.open(data_path, "r+") do |file|
+        file.seek(checksum_offset)
+        original_checksum = file.read_byte || raise "unrelated frame has no checksum byte"
+
+        file.seek(header_method_offset)
+        file.write_byte(0xff_u8)
+      end
+      File.utime(stable_mtime, stable_mtime, data_path)
+      File.info(data_path).modification_time.should eq(stable_mtime)
+
+      expect_raises(CrystalClick::UnsupportedFormatError, /unsupported ClickHouse compression method/) do
+        reader.read_columnar_mark(0)
+      end
+      retained.array_values(1).tuple_child(0).leaf_bytes(0).to_a.should eq(expected_x_bytes.to_a)
+
+      File.open(data_path, "r+") do |file|
+        file.seek(header_method_offset)
+        file.write_byte(original_method)
+        file.seek(checksum_offset)
+        file.write_byte(original_checksum.not_nil! ^ 0x01_u8)
+      end
+      File.utime(stable_mtime, stable_mtime, data_path)
+      File.info(data_path).modification_time.should eq(stable_mtime)
+
+      reread = reader.read_columnar_mark(0)
+      reread.root.array_values(1).tuple_child(0).leaf_bytes(0).to_a.should eq(expected_x_bytes.to_a)
+      retained.array_values(1).tuple_child(0).leaf_bytes(0).to_a.should eq(expected_x_bytes.to_a)
     ensure
       FileUtils.rm_rf(root)
     end

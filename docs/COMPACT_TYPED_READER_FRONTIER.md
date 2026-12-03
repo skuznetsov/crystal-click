@@ -266,6 +266,14 @@ but an invalid physical lane or a failed logical limit. A successful view in
 either case would invalidate the boundary. Removing the opt-in reader method
 and its decoder rolls back the slice independently of the existing paths.
 
+The recursive mark transport may read adjacent physical lanes as one interval
+and split the detached result into read-only lane views. Nonadjacent ranges use
+the existing range reader. A coalesced read must validate all current frame
+headers, verify the checksums of exactly the touched frames, and account for
+the original lane records and bytes. In particular, an unrelated malformed
+header still rejects the read, an unrelated bad payload checksum stays lazy,
+and a retained mark remains valid through subsequent reads and collection.
+
 Measure a checked single-reader scan with buffered RowBinary against
 `read_marks` over the same marks. Both routes open with `columnar: true` to
 admit the same shape and prepare the schema outside the scan timer.
@@ -385,6 +393,54 @@ eight marks with signed zero, a NaN payload, NULLs, empty arrays, and binary
 strings. Retained marks and out-of-order reads also matched on all three
 fixtures. The direct C++ `readRows` comparison remains open pending a matching
 `dbms` build and a nested schema in the harness.
+
+### Coalesced adjacent lanes
+
+Replay the same fixture SQL with ClickHouse 26.12.1.1601
+(`8390a3a54742e6e06a73af9dc55332f8aec05ecb`) and compare the recursive mark
+probe at baseline `91c8838` and with lane coalescing. The same two original
+parts were used throughout. Each selected `items` mark spans one complete LZ4
+frame. Coalescing lets the existing whole-frame path expand it directly into
+one detached buffer, with read-only slices for the lanes. Every read still scans
+all the current frame headers. The recursive normalizer still builds and copies
+its output lanes.
+
+Crystal 1.22.3 ran with `--release`, one reader, and Boehm enabled on an
+interactive Apple M2 Max. Each arm collected 200 samples in alternating blocks
+of 20, with six warmup pairs per block. Reader open and admission, the forced
+GC before each sample, sink creation, and the final oracle comparison were
+outside the timers. Both builds returned the same 8,192 rows and 176,096
+RowBinary bytes in every sample.
+
+ClickHouse timed `SELECT items FROM default.native_items FORMAT RowBinary`
+in a separate run on the same host. It used `max_threads=1`,
+`max_block_size` equal to the rows per mark, `preferred_block_size_bytes=0`,
+and `checksum_on_read=1`. The query, query condition, uncompressed, and
+filesystem caches were disabled. Each layout used 20 warmups and 200
+measured queries. The same independent oracle verified row order on every
+response. The SQL timer came from `X-ClickHouse-Summary.elapsed_ns` with
+`wait_end_of_query=1`. It includes the SQL pipeline and RowBinary.
+[Pinned server timer](https://github.com/ClickHouse/ClickHouse/blob/8390a3a54742e6e06a73af9dc55332f8aec05ecb/src/Server/HTTP/WriteBufferFromHTTPServerResponse.cpp#L61-L66)
+
+| Marks | Crystal read p50 / p95 before (ms) | Crystal read p50 / p95 after (ms) | Crystal read + RowBinary p50 / p95 before (ms) | Crystal read + RowBinary p50 / p95 after (ms) | ClickHouse SQL p50 / p95 (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.379 / 0.446 | 0.356 / 0.425 | 1.031 / 1.143 | 0.996 / 1.100 | 1.358 / 1.672 | 1,146,512 → 891,328 |
+| 64 | 2.325 / 2.645 | 2.143 / 2.412 | 3.002 / 3.344 | 2.830 / 3.098 | 2.242 / 3.042 | 2,470,816 → 1,787,576 |
+
+The logged control selected 4 or 64 marks and read all 8,192 rows from one
+reader. ClickHouse counted 8 or 128 compressed buffer blocks in its SQL
+pipeline. A direct storage comparison for this schema still requires a
+nested `readRows` probe.
+
+Both parts and an eight-mark `WithSizeStream` control matched their
+independent oracles after reading marks in reverse order, dropping the
+reader, and collecting garbage. In part copies, a changed checksum in the
+selected LZ4 frame rejected the read. A changed checksum in an unrelated
+frame stayed lazy, and a malformed header in that frame rejected the same
+read even with the modification time restored. The two measured parts passed
+`CHECK TABLE` again afterward, and all three part manifests matched. The 89
+focused columnar, compressed transport, and physical context specs passed in
+default and release builds.
 
 ## Target contract and composition laws
 

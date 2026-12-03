@@ -808,6 +808,26 @@ module CrystalClick
     end
 
     # :nodoc:
+    # Reads one fresh ordinary MRK4 mark and coalesces its complete physical
+    # callback roster only when those lane intervals are adjacent.
+    protected def read_coalesced_single_mark_window(
+      column_name : String,
+      mark_index : Int,
+    ) : CompactPartPhysicalWindow
+      unless @mode.mrk4?
+        raise UnsupportedFormatError.new("coalesced Compact columnar windows require MRK4 marks")
+      end
+      read_window_internal(
+        column_name,
+        mark_index,
+        1,
+        @budget,
+        nil,
+        coalesce_all_adjacent_lanes: true,
+      )
+    end
+
+    # :nodoc:
     # Exact MRK4 array event reads bind their selected window to the frame
     # geometry admitted with this mark grid. Payload checksums remain lazy and
     # are still verified for every touched frame.
@@ -1029,6 +1049,7 @@ module CrystalClick
       expected_frame_index : CompressedFrameIndex?,
       retained_mapping : CompactRetainedDataMapping? = nil,
       coalesce_adjacent_event_lane_count : Int32? = nil,
+      coalesce_all_adjacent_lanes : Bool = false,
       scan_image : CompactUInt64ScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
@@ -1075,12 +1096,16 @@ module CrystalClick
         end
       end
 
-      coalesced_range = coalesce_adjacent_event_lane_count.try do |lane_count|
-        coalesced_adjacent_event_range(ranges, lane_count)
-      end
-      if coalesced_range
-        # The combined interval keeps one transport record. Precharge the
-        # remaining records for the original lane roster before reading it.
+      coalesced_range = if coalesce_all_adjacent_lanes
+                          coalesced_adjacent_event_range(ranges, ranges.size.to_i32)
+                        else
+                          coalesce_adjacent_event_lane_count.try do |lane_count|
+                            coalesced_adjacent_event_range(ranges, lane_count)
+                          end
+                        end
+      if coalesced_range && !coalesce_all_adjacent_lanes
+        # Preserve the exact event route's split range charge. Columnar
+        # reads reserve all lane records together in read_single_range.
         budget.reserve_records(ranges.size.to_i64 - 1_i64)
       end
 
@@ -1121,6 +1146,7 @@ module CrystalClick
                             expected_frame_index: expected_frame_index,
                             reuse_expected_frame_index: !expected_frame_index.nil?,
                             retained_mapping_cache: retained_mapping_cache,
+                            range_record_count: coalesce_all_adjacent_lanes ? ranges.size : 1_i32,
                           )
                         end
                       elsif image = scan_image
@@ -1237,7 +1263,7 @@ module CrystalClick
       ranges : Array({Int64, Int64}),
       expected_lane_count : Int32,
     ) : {Int64, Int64}?
-      return nil unless ranges.size == expected_lane_count
+      return nil if ranges.empty? || ranges.size != expected_lane_count
       # Ranges follow the physical slot roster and the admitted mark grid.
       combined_start = ranges[0][0]
       combined_end = combined_start

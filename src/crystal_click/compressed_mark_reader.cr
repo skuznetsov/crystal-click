@@ -311,6 +311,7 @@ module CrystalClick
     # :nodoc:
     # Detached singleton read with the same live descriptor and charge order
     # as read_ranges. An expected index still checks every current header.
+    # A caller combining adjacent ranges pays their full record count here.
     def self.read_single_range(
       data_path : String,
       expected_data_size : Int64,
@@ -320,9 +321,10 @@ module CrystalClick
       expected_frame_index : CompressedFrameIndex? = nil,
       reuse_expected_frame_index : Bool = false,
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+      range_record_count : Int32 = 1_i32,
     ) : Bytes
       validate_range_file_request!(expected_data_size, budget)
-      reserve_single_range_record!(start, finish, budget)
+      reserve_range_records!(start, finish, budget, range_record_count)
 
       preflight_regular_file(data_path, expected_data_size, "data file")
       budget.reserve_file_bytes(expected_data_size)
@@ -366,7 +368,7 @@ module CrystalClick
       retained_mapping : CompactRetainedDataMapping,
     ) : Bytes
       validate_range_file_request!(expected_data_size, budget)
-      reserve_single_range_record!(start, finish, budget)
+      reserve_range_records!(start, finish, budget, 1_i32)
 
       data = retained_mapping.checked_data(data_path, expected_data_size)
       retained_mapping.reserve_file_bytes_for_read!(budget)
@@ -374,9 +376,15 @@ module CrystalClick
       read_live_single_range_payload(data, index, start, finish, budget)
     end
 
-    private def self.reserve_single_range_record!(start : Int64, finish : Int64, budget : CompressedStreamBudget) : Nil
-      # Match read_ranges' charge-before-range-validation order for one range.
-      budget.reserve_records(1_i64)
+    private def self.reserve_range_records!(
+      start : Int64,
+      finish : Int64,
+      budget : CompressedStreamBudget,
+      range_record_count : Int32,
+    ) : Nil
+      # Match read_ranges' single reservation before validating coordinates.
+      raise ArgumentError.new("logical range record count must be positive") if range_record_count <= 0
+      budget.reserve_records(range_record_count.to_i64)
       if start < 0 || finish < start
         raise ArgumentError.new("logical range must be nonnegative and ordered")
       end
