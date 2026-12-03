@@ -6062,6 +6062,67 @@ and preserves the original sample files.
 | ClickHouse samples by seed | `9af9ecb259f77166997991384fd21b051df81b6c21dcdf3198cf881ae7400450`, `b4afb4943ca5772353e935802ab33dbaa8f13cd67957ac9d46621d1534373f22` |
 | ClickHouse worker and fixture audit, executable provenance correction | `615fc3e471e3c03404910af432d3ab73d145b0d2d73f36cdc327b4dbf9ada74a`, `7cddbc5b4a2953a976115e4dc4a59567b7573d456cc559e07213af34b947044b` |
 
+#### Live phases and LZ4 controls on the higher-entropy part
+
+At `eb57b29`, a one-worker Release profile with Boehm enabled ran 50 live
+scans. Each emitted 256 ordered callbacks and matched the full RowBinary
+oracle. The median attributed times were 0.983 ms in LZ4, 0.826 ms in live
+source checks, 0.541 ms in geometry, 0.162 ms in frame checksums, and 0.797 ms
+in the callback encoder. Each of the first four stages ran 512 times per scan.
+Every geometry pass visited all 512 descriptors. Instrumented p50/p95 were
+4.603/4.936 ms and the separate 50-scan uninstrumented control took
+4.068/4.539 ms. These stage timers overlap with nested budget instrumentation
+and the reported medians describe approximate attribution.
+
+The decoder-only control uses the same 512 LZ4 payloads and preallocated
+buffers. The 1,457,231 decoded bytes matched liblz4 in every frame before and
+after the timed rounds. All 512 CityHash checks passed during preflight.
+Across 36 balanced rounds, exact Crystal p50/p95 were 1.010/1.040 ms per pass,
+padded Crystal took 0.973/1.012 ms, and liblz4 1.11.1 took 0.621/0.642 ms.
+The table above uses a separate timer for the complete scans and queries.
+
+A scratch Crystal variant combines an exact eight-byte literal/match pair
+with a masked word store. A distance of at least eight and a full initialized
+source word let it use the earlier bytes directly. It enters the stock path
+for aliasing, short margins, other widths, or overlapping copies. An
+independent replay counted 141,073 eligible pairs using a six-byte input
+margin and matched liblz4 on all 512 frames. The Crystal variant also matched
+stock bytes on all frames and preserved stock errors, partial writes, and
+canaries across distance boundaries, truncation, aliasing, and 2,500 malformed
+inputs. In 48 order-balanced sweeps per arm, exact stock p50/p95 were
+0.987/1.067 ms and the trial took 1.114/1.182 ms. The timing log retained only
+the runner's upper median and p95. Keep the stock decoder for this path.
+
+A separate arm64 C++ pilot extracts the small-block kernels from ClickHouse
+HEAD `64df5691d12c8031af9ef7f2b210eed6aab7791e`. Clang 23.1.6 builds the
+kernels with `-O3 -DNDEBUG`. Each frame uses one shared pair of source and
+destination buffers with 64 bytes of padding per buffer, allocated before
+timing. The pilot checks all 512 CityHash values during preflight and each
+decoder matches all the liblz4 output bytes before and after the timed sweeps.
+The dispatcher selects the stock eight-byte path on 256 key frames and the
+short-pair path on 256 array frames. The 48 rounds cover all 24 run orders
+twice. Timing includes the codec calls and excludes the part reader and
+checksums. p50 is the ordinary median and p95 uses nearest rank.
+
+| Decoder | p50 / p95 per 512 frames (ms) |
+| --- | ---: |
+| liblz4 1.11.1 | 0.609 / 0.728 |
+| ClickHouse source, stock eight-byte | 0.481 / 0.572 |
+| ClickHouse source, short pairs | 0.454 / 0.475 |
+| ClickHouse source, dispatch | 0.461 / 0.545 |
+
+The dispatcher saves about 4% median time over the stock source kernel on
+this fixture. The stock source kernel already has a substantially lower
+median than the exact Crystal decoder in these separate pilots. Validate
+any future kernel under the existing exact-buffer, alias, malformed-input,
+and checksum tests, then remeasure the live and snapshot readers.
+
+The Crystal and C++ sample tables hash to
+`f1b34dd2856ada0a0b528151b203c1f84b8d172052b8b4462626a24fc98b296f` and
+`aa2f41af478104265f679ceae3ef169ececa3679a6761253522f8fe97d0da25e`, respectively.
+The extracted C++ kernel slice hashes to
+`cf7c857598cfe3df77f6a902acf89cf3184cd5a57aea3ce27046a2dc47b7fd4b`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

@@ -88,9 +88,12 @@ per mapping, so the higher-entropy part fits the default file-byte budget.
 The live path still checks the source and scans all admitted frame headers
 on each lane access, including after callbacks. Preserve the first-error
 prefix for same-stamp header and selected-payload changes in future trials.
-Profile these checks and first-use costs next. The instrumented snapshot
-pilot measured about 7 µs in four-worker delivery outside the callback.
-A matching nested `readRows` run is needed for a storage-only comparison.
+The [live profile and LZ4 controls](PARALLEL_TYPED_SCAN_FRONTIER.md#live-phases-and-lz4-controls-on-the-higher-entropy-part)
+put LZ4, source checks, and geometry at about 0.98, 0.83, and 0.54 ms.
+An exact eight-byte Crystal pair specialization regressed on the same 512
+frames. The instrumented snapshot pilot measured about 7 µs in four-worker
+delivery outside the callback. First-use timing and a matching nested
+`readRows` run still need controlled campaigns.
 
 ## Deferred Wide Delta+ZSTD campaign
 
