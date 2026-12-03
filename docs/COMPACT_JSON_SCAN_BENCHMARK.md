@@ -4218,6 +4218,176 @@ files, marks files and RowBinary oracles kept their hashes.
 | Key and integrated Release guard transcripts | `a76aff2cbe782a5942bf6b77fcd8f250b3b8c028c848e24b8e659c4b177c86d8`, `43958637782859966a346e445ff9065ced6c7dee8c24d2071ea3b253ff73e06e` |
 | Post-campaign integrity summary and both identical `CHECK TABLE` results | `f44fd5f9a4518b5b39017a08c5d19bc842c819e52dc9acb1fdb5615fca962ff8`, `a50f02b90931c1ba69b17cf455d4070ab589a4ec7b1dc6a6fec77882c24157fc` |
 
+#### Separating ownership and transport in the Compact event scan
+
+The `df6aacf` profile used the same 8,192 rows, 19,115 tuples and plain MRK4
+layout. ClickHouse 26.12.1.1462 reproduced both historical `data.bin` and
+`data.mrk4` digests and the same 436,913 bytes of ordered `id, events`
+RowBinary. The pinned .1462 build identifies itself as
+`98c19e7228870791cfff52e36431c5aa9cc36f71`. Its full macOS AArch64 executable
+hash is `06c416b5bec3353f914a550f4bf81bb4b21f487ea4ecef2f91c23a298cffb21f`.
+
+The serial Release stage probe used eight warmups and 40 samples per mark
+layout with Boehm enabled. Separate passes sampled time and allocated bytes.
+Each scan kept the existing checksum and codec checks and matched the whole
+buffer against the oracle. Admission and the explicit between-scan collection
+were outside the timer. Each table row reports independent stage medians.
+
+| Stage | 4 marks, ms | 32 marks, ms | 4 marks, Boehm bytes | 32 marks, Boehm bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Key read | 0.117 | 0.876 | 71,232 | 249,544 |
+| Authenticated event window | 0.297 | 0.814 | 574,448 | 603,184 |
+| Event lane normalization | 0.045 | 0.188 | 45,024 | 342,064 |
+| Event census | 0.073 | 0.100 | 6,704 | 40,448 |
+| Owned nested rows and Strings | 0.796 | 1.012 | 1,375,856 | 1,386,808 |
+| Buffered RowBinary | 0.192 | 0.207 | 0 | 0 |
+| Scan and RowBinary | 1.542 | 3.453 | 2,090,096 | 2,772,824 |
+
+Owned rows accounted for 65.8% and 50.0% of Boehm bytes in the four- and
+32-mark runs. Key and event-window time grew from 0.414 to 1.690 ms with the
+same row and tuple counts. A separate AArch64 Release assembly probe found
+one `ldr` in both the existing checked `UInt64` loop and the proposed
+`LittleEndian.decode` replacement. That primitive stayed unchanged.
+
+The two selections touch disjoint complete LZ4 frames. At four marks the
+key touches four frames and the events touch eight, out of 28 part frames.
+At 32 marks they each touch 32, out of 128. These spans decode into the
+detached results directly, so decoder workspace reuse has no partial-frame
+allocation to remove on either fixture.
+
+The diagnostic then timed the stock owned typed scan and a lexical traversal
+of the same validated event lanes. The traversal precharges the existing
+codec traversal ledger and yields the row width, then the `UInt64` and a
+read-only byte slice for each tuple. Both arms use the same preallocated
+RowBinary buffer and writer. Boehm stays enabled, and explicit collection
+runs before the timed scan. Admission is timed separately.
+On ClickHouse, the server elapsed time includes ordered SQL and buffered
+RowBinary. This shape has no direct `readRows` comparison yet, and the
+Crystal diagnostic runs with one reader on both layouts.
+
+| Positive marks | Path | Actual readers | Scan p50 / p95 (ms) | Median Boehm bytes |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal owned `df6aacf` | 1 | 1.243 / 1.609 | 2,084,824 |
+| 4 | Crystal lexical lane traversal | 1 | 0.924 / 0.986 | 688,840 |
+| 4 | ClickHouse 26.12.1.1462 | 1 | 1.055 / 1.135 | |
+| 4 | ClickHouse 26.12.1.1462 | 4 | 0.798 / 0.912 | |
+| 32 | Crystal owned `df6aacf` | 1 | 2.600 / 2.805 | 2,768,392 |
+| 32 | Crystal lexical lane traversal | 1 | 1.915 / 2.096 | 1,248,504 |
+| 32 | ClickHouse 26.12.1.1462 | 1 | 1.170 / 1.278 | |
+| 32 | ClickHouse 26.12.1.1462 | 4 | 0.867 / 0.987 | |
+
+The lexical traversal reduced 32-mark p50/p95 by 26.4%/25.3% and allocated
+54.9% fewer Boehm bytes. At 32 marks, its p50 was 1.64x the one-reader server
+elapsed time and 2.21x the four-reader time. On four marks the lexical arm
+used 12.3% less time at p50 than the one-reader server. The 32-mark Crystal
+admission was 0.653 / 0.756 ms, and admission plus scan was 2.571 / 2.824 ms
+in the lexical arm. These are measured distribution percentiles.
+
+The lexical arm won both percentile comparisons against the owned arm in all
+12 blocks of each layout. Two seeds each supplied six blocks with all 24
+permutations of arm order. That gave 288 measured samples per arm and layout.
+All 2,304 measured and 320 warmup results matched the oracle byte for byte.
+Pre- and post-run native reader witnesses had one positive 8,192-row reader
+or four positive 2,048-row readers. Both `CHECK TABLE` results passed, and the
+active native part manifests stayed byte-identical. The host had sustained
+background CPU pressure, including an XProtect process consuming about one
+core. Use the balanced relative measurements for this run and repeat absolute
+latency comparisons on a quieter host.
+
+The Release hostile probe exercised an empty row, an empty payload, NUL and
+`0xff`, String lengths 127 and 128, and `UInt64::MAX` against an independent
+RowBinary encoder. A nested scan with forced GC left the outer bytes intact.
+The callback abort exposed only its ordered prefix, and retry returned all
+rows. A late checksum mutation with preserved mtime failed at the same mark
+after the same four valid rows on both paths. The 69 targeted Release specs
+passed with both execution flags. The diagnostic measured a whole-mark
+callback and direct-fit workspace only.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Native part manifest | `e8db99189b0f8db41fb6c3922492486668223197ff8d06cca5efbb3541029648` |
+| Ordered RowBinary oracle | `16402f3ea8ad48f484ff06a3a48a82e6be9e0aa9b83646d79a4ca75b470ef769` |
+| Release diagnostic executable | `9f1da862b8ea1e9c94d64874b978c34af254b0d8da3e6f263ef3fd47777a46eb` |
+| Paired samples | `4fe93f2e95f5cc370a6554b89529256b3fd419cb61a0ccea2e4369328dd1a461` |
+| Native reader witnesses before and after | `9917d67af165a52ed3edfd35ced27cbd7f058525135a3ef0104370d1e657b9de`, `b73e69964e4255334777435aa7a83e5fb85456bfe044f7137d0f9ab7959673c6` |
+| Independent lifetime, abort and corruption transcript | `9ec4787eb36bfbf19212c28b179101a00f5720a0b4a4394e59e961be215753c4` |
+
+#### Public Compact event view scan
+
+The [public event view](COMPACT_TYPED_READER_FRONTIER.md#callback-scoped-event-views)
+uses the original selected-mark scan and one cursor over each normalized
+mark. The callbacks serialize directly from read-only String byte slices.
+The owned `scan_typed` arm from the same build still creates nested arrays
+and Strings. Both use the preceding RowBinary recipe over the same pinned
+4- and 32-mark parts, and both include buffered RowBinary in the scan timer.
+The Crystal Release build uses `--release --no-debug -Dpreview_mt
+-Dexecution_context` with Boehm enabled. Each arm admits the part before the
+scan, reserves the output buffer, and runs explicit GC outside the timer.
+The ClickHouse `elapsed_ns` arm includes ordered SQL and RowBinary with
+`checksum_on_read=1`. It uses in-order read planning, concurrent read row
+and byte thresholds of zero, and minimum read tasks of one or four marks
+for the 4- and 32-mark layouts respectively. The query, condition,
+uncompressed and deserialization-prefix caches and query logging are
+disabled for scoring. Logged controls confirm the positive reader counts
+with the same selection and read settings.
+
+| Positive marks | Path | Actual readers | Scan p50 / p95 (ms) | Median Boehm bytes |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Crystal owned | 1 | 1.720 / 1.955 | 2,083,968 |
+| 4 | Crystal event view | 1 | 1.031 / 1.142 | 707,896 |
+| 4 | ClickHouse 26.12.1.1462 | 1 | 1.289 / 1.565 | |
+| 4 | ClickHouse 26.12.1.1462 | 4 | 1.046 / 1.393 | |
+| 32 | Crystal owned | 1 | 3.386 / 4.004 | 2,770,320 |
+| 32 | Crystal event view | 1 | 2.287 / 2.675 | 1,403,792 |
+| 32 | ClickHouse 26.12.1.1462 | 1 | 1.456 / 1.758 | |
+| 32 | ClickHouse 26.12.1.1462 | 4 | 1.128 / 1.445 | |
+
+At 32 marks the view cut p50 by 32.4%, p95 by 33.2% and Boehm bytes by
+49.3%. At four marks the reductions were 40.1%, 41.6% and 66.0%. The view
+beat the owned arm on p50 and p95 in all four blocks of both layouts.
+Crystal used 20.0% less time at four-mark p50 than the one-reader SQL arm.
+At 32 marks, its p50 took 1.57 times as long as the one-reader SQL arm and
+2.03 times as long as the four-reader arm. These are comparisons with
+the buffered SQL timer. Adding Crystal admission gives
+1.975 / 2.303 ms at four marks and 3.344 / 3.858 ms at 32
+marks for the view arm. These are per-sample sums before taking percentiles.
+
+Seeds `20261202` and `20261203` each ran two blocks with every permutation
+of the four arms. All 96 scored samples per arm and layout and all 320
+warmups matched the 436,913-byte oracle. The source and binary hashes stayed
+fixed. Both native `CHECK TABLE` results passed and scored part files
+retained their hashes. This was a warm run on a shared host.
+
+An owned-only control alternated the earlier diagnostic build with the
+integrated build, using identical `scan_typed` and serialization code. On
+32 marks, p50/p95 moved from 2.951/3.276 to 2.978/3.371 ms. Block p50 changes
+ranged from −1.2% to +2.5%, and p95 changes from −4.3% to +6.2%. The four-mark
+p50 moved in both directions by block. The control covered 96 pairs per
+layout with Boehm and exact RowBinary.
+
+Independent Release checks matched owned and viewed RowBinary on an
+8,192-row single-mark native control and on a fixture with empty rows,
+NUL, `0xff`, lengths 127/128 and `UInt64::MAX`. Skipped or partially consumed
+rows kept the next row aligned. A nested scan and forced GC preserved the
+outer callback's bytes. A late checksum edit with restored mtime stopped
+both routes after the same four valid rows. Aborting a callback and restoring
+the corrupt frame each allowed a fresh exact scan. At the exact legacy
+workspace limit the view passed with the same codec ledger counts as the
+owned path. One byte below the limit failed before delivery.
+
+The focused Release suite passed 80 Compact and Wide examples with
+`-Dpreview_mt -Dexecution_context`. All five event-view examples also
+passed with `-Dwithout_mt`.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Integrated Crystal source tree and Release executable | `3e7b95ae1a06286e7c155b7cb1d308e1b0fef8b70b4c3872628c196928bcdcb4`, `e0a9e2a06cdaa8a4b72c78f53c913b0f39df59348653b82fd53cbb588a766bff` |
+| Balanced measurements and campaign receipt | `bf2065db7ce0bd63d49693ea8278f8e6e4453c43c9b16b1958dd476789697f00`, `168d87335410224f935b9c1413cc2aa06cf03f0e0b4f632f71fc623ff19ae2b3` |
+| Native reader witnesses before and after | `36b4efdec42c79fe46811b5609d8b913c26b0f3a5cbdb288a6f4ae24d0d47953`, `24eaa683d2a2a265839e035a87b4a57efc01096d3ab4d1ed91c639838addd9c8` |
+| Owned-only control observations | `9e12b94131df3df2363dbfd0792ab5f7a50f992874b554fc5b98d2128737452e` |
+| Independent Release lifetime/corruption and workspace transcripts | `85da9896efd5d98ac4bbb9d3e2659aee91844bc9741ae71773e967d8e1b7dbb9`, `174367858bb2d79ed40623cc628bdc9eb909f4b0448bedf16e34b5a9a9df9d06` |
+| Focused Release test transcripts with and without the multithreaded runtime | `89eac88348ab92c3c704c104838eecd33c038300960a142509ced9bcd0f816ce`, `dac102a24c18058442915ed88a1caa58f619aeacaa0b436ce60ca538fd4a9cfa` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

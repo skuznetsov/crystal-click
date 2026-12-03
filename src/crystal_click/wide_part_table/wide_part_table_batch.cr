@@ -37,6 +37,7 @@ module CrystalClick
     @batch_sidecar : WidePartTableBatchSidecar? = nil
     @direct_value_window : {Int32, Int32}? = nil
     @compact_array_nullable_uint64_views : Hash(String, CompactArrayNullableUInt64View)? = nil
+    @compact_array_tuple_uint64_string_view : CompactArrayTupleUInt64StringView? = nil
 
     def initialize(
       @part_index : Int32,
@@ -351,6 +352,7 @@ module CrystalClick
       @batch_sidecar = nil
       @direct_value_window = nil
       @compact_array_nullable_uint64_views = nil
+      @compact_array_tuple_uint64_string_view = nil
       @column_values = CompactNullablePairValues.new(
         key_column_index,
         key_values,
@@ -516,6 +518,20 @@ module CrystalClick
       raise CorruptPartError.new("Compact Array(Tuple) carrier received a different declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
       raise CorruptPartError.new("Compact Array(Tuple) carrier row count mismatch") unless values.size == expected_rows
       batch_sidecar.array_tuple_uint64_string_values[column] = values
+      nil
+    end
+
+    # :nodoc:
+    # Install the opted-in callback-scoped view for one complete physical mark.
+    def install_compact_array_tuple_uint64_string_view(
+      column : String,
+      view : CompactArrayTupleUInt64StringView,
+      expected_rows : Int32,
+    ) : Nil
+      index = column_index(column)
+      raise CorruptPartError.new("Compact Array(Tuple) view received a different declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+      raise CorruptPartError.new("Compact Array(Tuple) view row count mismatch") unless view.row_count == expected_rows
+      @compact_array_tuple_uint64_string_view = view
       nil
     end
 
@@ -1694,6 +1710,15 @@ module CrystalClick
       index = column_index(column)
       raise UnsupportedFormatError.new("Array(Tuple(UInt64, String)) accessor requires the exact W51 declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
       batch_sidecar.array_tuple_uint64_string_values[column]? || raise(UnsupportedFormatError.new("Array(Tuple(UInt64, String)) column was not materialized in this batch"))
+    end
+
+    # Borrow normalized tuple payload bytes for this whole-mark callback only.
+    # Use `scan_typed_event_views` to opt into this non-owned lexical view.
+    def array_tuple_uint64_string_view_for(column : String) : CompactArrayTupleUInt64StringView
+      index = column_index(column)
+      raise UnsupportedFormatError.new("Array(Tuple(UInt64, String)) view accessor requires the exact W51 declaration") unless @column_types[index] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+      @compact_array_tuple_uint64_string_view ||
+        raise(UnsupportedFormatError.new("Array(Tuple(UInt64, String)) view was not materialized in this batch"))
     end
 
     def array_tuple_nullable_uint64_string_for(column : String) : Slice(Array(Tuple(UInt64?, String)))

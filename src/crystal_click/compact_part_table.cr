@@ -18,7 +18,7 @@ module CrystalClick
     private alias CompactColumnReader = CompactBinaryBulkColumnReader | CompactDynamicBulkColumnReader
     private alias SelectedReader = {String, String, BinaryDataType, CompactColumnReader}
     private alias SelectedCarrier = CompactJsonColumnMark
-    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64) | Array(Array(Tuple(UInt64, String))) | CompactArrayNullableUInt64Mark
+    private alias CompactBinaryMarkCarrier = Array(BinaryValue) | Array(String) | Slice(UInt64) | Array(Array(Tuple(UInt64, String))) | CompactArrayTupleUInt64StringView | CompactArrayNullableUInt64Mark
     private alias MaterializedMark = {Array(CompactBinaryMarkCarrier), Array(SelectedCarrier), Array(Slice(UInt32)), UInt64}
     private EMPTY_JSON_UINT32_PATH_VALUES = [] of Slice(UInt32)
 
@@ -695,6 +695,22 @@ module CrystalClick
       nil
     end
 
+    # Opt into a callback-scoped view over exact ordinary MRK4 WithSizeStream event lanes.
+    # This emits one complete physical mark per callback; `scan_typed` keeps
+    # its established owned nested String behavior.
+    def scan_typed_event_views(& : WidePartTableBatch -> Nil) : Nil
+      event_view_columns = typed_event_view_reader_indexes
+      scan_selected_marks(
+        nil,
+        WidePartTable::MAX_MARK_ROWS.to_i,
+        nil,
+        scan_workspace_for_scan(nil),
+        nil,
+        event_view_columns: event_view_columns,
+      ) { |batch| yield batch }
+      nil
+    end
+
     # :nodoc:
     # Internal workspace injection lets one scan operation reuse one slab
     # across Compact parts without retaining it on a reader instance.
@@ -878,6 +894,7 @@ module CrystalClick
       guard_delivery : Bool = true,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
+      event_view_columns : {Int32, Int32}? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       if plan = advanced_json_plan
@@ -904,17 +921,20 @@ module CrystalClick
           object_document_workspace, low_cardinality_plan: low_cardinality_plan,
           guard_delivery: guard_delivery,
           low_cardinality_transport_budget: low_cardinality_transport_budget,
-          retained_mapping_provider: retained_mapping_provider) { |batch| yield batch }
-      elsif reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
+          retained_mapping_provider: retained_mapping_provider,
+          event_view_columns: event_view_columns) { |batch| yield batch }
+      elsif event_view_columns.nil? && reusable_uint64_scan? && candidate_marks.try(&.empty?) != true
         context = @direct_uint64_scan_context || raise(CorruptPartError.new("Compact direct UInt64 scan lost its admitted context"))
         CompactUInt64ScanImage.with_context(context, @transport_budget) do |opened_image|
-          scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, opened_image, object_document_workspace) { |batch| yield batch }
+          scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, opened_image, object_document_workspace,
+            event_view_columns: event_view_columns) { |batch| yield batch }
         end
       else
         scan_selected_marks_loop(candidate_marks, batch_rows, window_rows, scan_workspace, nil, object_document_workspace,
           advanced_json_plan, guard_delivery, low_cardinality_plan,
           low_cardinality_transport_budget: low_cardinality_transport_budget,
-          retained_mapping_provider: retained_mapping_provider) { |batch| yield batch }
+          retained_mapping_provider: retained_mapping_provider,
+          event_view_columns: event_view_columns) { |batch| yield batch }
       end
       nil
     end
@@ -938,6 +958,7 @@ module CrystalClick
       low_cardinality_plan : CompactLowCardinalityStringParallelScanPlan? = nil,
       low_cardinality_transport_budget : CompressedStreamBudget? = nil,
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
+      event_view_columns : {Int32, Int32}? = nil,
       & : WidePartTableBatch -> Nil
     ) : Nil
       low_cardinality_transport_budget ||= low_cardinality_plan.try(&.transport_budget)
@@ -1006,6 +1027,10 @@ module CrystalClick
           end
         end
 
+        if event_view_columns && (row_start != 0_u64 || row_end != mark_rows || row_end > batch_rows.to_u64)
+          raise CorruptPartError.new("Compact event view scan did not select one complete mark")
+        end
+
         values_by_column, json_carriers, path_values, retained_charge = materialize_mark(
           mark_index,
           mark_rows,
@@ -1019,7 +1044,9 @@ module CrystalClick
           retained_mapping_provider,
           pair_retained_mapping,
           event_mapping_cache,
+          event_view_columns,
         )
+        validate_event_view_mark!(values_by_column, mark_rows, event_view_columns) if event_view_columns
         cursor = row_start
         while cursor < row_end
           remaining = row_end - cursor
@@ -1225,6 +1252,7 @@ module CrystalClick
       retained_mapping_provider : CompactRetainedDataMappingProvider? = nil,
       pair_retained_mapping : CompactRetainedDataMapping? = nil,
       event_mapping_cache : CompactRetainedDataMappingCache? = nil,
+      event_view_columns : {Int32, Int32}? = nil,
     ) : MaterializedMark
       remaining_bytes = WidePartTable::MAX_MARK_MATERIALIZED_BYTES.to_u64
       retained_workspace = 0_u64
@@ -1283,6 +1311,24 @@ module CrystalClick
         raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
       end
       remaining_bytes -= retained_workspace
+
+      event_view_future_key_reservation = 0_u64
+      if indexes = event_view_columns
+        key_reader_index, event_reader_index = indexes
+        if event_reader_index < key_reader_index && !reusable_direct_workspace
+          if rows > UInt64::MAX // sizeof(UInt64).to_u64
+            raise CorruptPartError.new("Compact UInt64 mark materialization charge overflows")
+          end
+          # The later key path may temporarily hold both its authenticated
+          # byte window and a portable typed copy. Reserve that peak before an
+          # earlier event view is admitted and retained.
+          direct_key_bytes = rows * sizeof(UInt64).to_u64
+          if direct_key_bytes > UInt64::MAX // 2_u64
+            raise CorruptPartError.new("Compact UInt64 mark materialization charge overflows")
+          end
+          event_view_future_key_reservation = direct_key_bytes * 2_u64
+        end
+      end
 
       # Prepare the full LC schedule only after a selected mark reaches
       # materialization. The conservative preflight happens before read_window,
@@ -1516,6 +1562,33 @@ module CrystalClick
         if entry[1] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
           reader = entry[3].as?(CompactBinaryBulkColumnReader) ||
                    raise(CorruptPartError.new("Compact direct Array(Tuple) selection has a non-BinaryBulk reader"))
+          if indexes = event_view_columns
+            _key_reader_index, event_reader_index = indexes
+            if reader_index == event_reader_index
+              if event_view_future_key_reservation > remaining_bytes
+                raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+              end
+              available_workspace = remaining_bytes - event_view_future_key_reservation
+              workspace_observer = ->(current_workspace : UInt64) do
+                if current_workspace > available_workspace
+                  raise CorruptPartError.new("Compact selected mark exceeds aggregate materialization limit")
+                end
+                nil
+              end
+              view, owner_bytes = reader.read_array_tuple_uint64_string_view_mark(
+                mark_index,
+                workspace_observer,
+                event_mapping_cache,
+              )
+              unless view.row_count.to_u64 == rows && owner_bytes <= available_workspace
+                raise CorruptPartError.new("Compact direct Array(Tuple) view returned an invalid mark extent")
+              end
+              remaining_bytes -= owner_bytes
+              retained_total = checked_add(retained_total, owner_bytes)
+              values_by_column << view
+              next
+            end
+          end
           values, owner_bytes = materialize_array_tuple_mark(
             reader,
             mark_index,
@@ -1614,6 +1687,7 @@ module CrystalClick
           next if values_by_column[column_index].is_a?(Slice(UInt64))
           next if values_by_column[column_index].is_a?(Array(String))
           next if values_by_column[column_index].is_a?(Array(Array(Tuple(UInt64, String))))
+          next if values_by_column[column_index].is_a?(CompactArrayTupleUInt64StringView)
           if direct = values_by_column[column_index].as?(CompactArrayNullableUInt64Mark)
             if cursor == 0_u64
               estimated = direct.carrier_estimate_bytes
@@ -1764,6 +1838,7 @@ module CrystalClick
         [] of WidePartNumericSlice,
         row_count: rows,
       )
+      callback_scoped_event_view = nil.as(CompactArrayTupleUInt64StringView?)
       @column_reader_slots.each do |kind, reader_index|
         if kind == :binary
           entry = @readers[reader_index]
@@ -1779,6 +1854,12 @@ module CrystalClick
             batch.retain_binary_value_typed_owner(values)
             slice = Slice.new(values.to_unsafe + row_offset.to_i, rows.to_i)
             batch.install_compact_array_tuple_uint64_string_values(entry[0], slice, rows.to_i32)
+          elsif view = carrier.as?(CompactArrayTupleUInt64StringView)
+            unless row_offset == 0_u64 && rows.to_i32 == view.row_count
+              raise CorruptPartError.new("Compact Array(Tuple) view was split across callback batches")
+            end
+            batch.install_compact_array_tuple_uint64_string_view(entry[0], view, rows.to_i32)
+            callback_scoped_event_view = view
           elsif values = carrier.as?(CompactArrayNullableUInt64Mark)
             batch.install_compact_array_nullable_uint64_view(
               entry[0],
@@ -1826,7 +1907,11 @@ module CrystalClick
           end
         end
       end
-      yield batch
+      begin
+        yield batch
+      ensure
+        callback_scoped_event_view.try(&.invalidate!)
+      end
       nil
     end
 
@@ -1908,6 +1993,35 @@ module CrystalClick
       nil
     end
 
+    private def typed_event_view_reader_indexes : {Int32, Int32}
+      unsupported = -> { UnsupportedFormatError.new("Compact event views require one ordinary MRK4 UInt64 and Array(Tuple(a UInt64, b String)) selection") }
+      unless @emit_part_path == @part_path && @columns.size == 2 && @readers.size == 2 &&
+             @json_readers.empty? && @json_uint32_path_readers.empty? &&
+             @column_reader_slots.size == 2 && @column_reader_slots.all? { |kind, _index| kind == :binary } &&
+             @direct_uint64_readers.size == @readers.size
+        raise unsupported.call
+      end
+
+      key_reader_index = nil.as(Int32?)
+      event_reader_index = nil.as(Int32?)
+      @readers.each_with_index do |entry, reader_index|
+        if entry[1] == WideTypePlan::TYPE_ARRAY_TUPLE_UINT64_STRING
+          raise unsupported.call if event_reader_index
+          raise unsupported.call if @direct_uint64_readers[reader_index]
+          event_reader = entry[3].as?(CompactBinaryBulkColumnReader) || raise(unsupported.call)
+          raise unsupported.call unless event_reader.authenticated_array_tuple_event_scan_context
+          event_reader_index = reader_index.to_i32
+        elsif entry[2].name == "UInt64" && @direct_uint64_readers[reader_index] &&
+              !projection_aggregate_state?(entry[0], entry[1])
+          raise unsupported.call if key_reader_index
+          key_reader_index = reader_index.to_i32
+        else
+          raise unsupported.call
+        end
+      end
+      {key_reader_index || raise(unsupported.call), event_reader_index || raise(unsupported.call)}
+    end
+
     private def materialize_array_tuple_mark(
       reader : CompactBinaryBulkColumnReader,
       mark_index : Int32,
@@ -1951,6 +2065,23 @@ module CrystalClick
                     end
       owner_bytes = checked_add(outer_bytes, nested_bytes)
       {nested_rows, owner_bytes}
+    end
+
+    private def validate_event_view_mark!(
+      values_by_column : Array(CompactBinaryMarkCarrier),
+      rows : UInt64,
+      event_view_columns : {Int32, Int32}?,
+    ) : Nil
+      key_reader_index, event_reader_index = event_view_columns ||
+                                             raise(CorruptPartError.new("Compact event view mark validation lost its selected columns"))
+      key_values = values_by_column[key_reader_index].as?(Slice(UInt64)) ||
+                   raise(CorruptPartError.new("Compact event view mark has no typed UInt64 key lane"))
+      event_view = values_by_column[event_reader_index].as?(CompactArrayTupleUInt64StringView) ||
+                   raise(CorruptPartError.new("Compact event view mark has no borrowed event view"))
+      unless key_values.size.to_u64 == rows && event_view.row_count.to_u64 == rows
+        raise CorruptPartError.new("Compact event view row count differs from the selected mark")
+      end
+      nil
     end
 
     private def direct_mark_workspace_bytes : UInt64

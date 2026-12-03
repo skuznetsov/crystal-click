@@ -282,6 +282,21 @@ module CrystalClick
       scan_typed_parts(batch_rows, shared_wide_mmaps: false) { |batch| yield batch }
     end
 
+    # Opt into callback-scoped normalized event lanes for one exact ordinary
+    # Compact MRK4 WithSizeStream projection. Each callback contains one whole physical mark.
+    # The default `scan_typed` API continues to return owned String values.
+    def scan_typed_event_views(& : WidePartTableBatch -> Nil) : Nil
+      unless @entries.size == 1
+        raise UnsupportedFormatError.new("event views require one selected Compact part")
+      end
+      reader = @entries[0].reader.as?(CompactPartTable) ||
+               raise(UnsupportedFormatError.new("event views require one selected Compact part"))
+      reader.scan_typed_event_views do |batch|
+        yield rebase_batch!(batch, 0, 0_u64)
+      end
+      nil
+    end
+
     # :nodoc:
     # The parallel facade uses this serial loop when one worker owns the
     # schedule. It preserves the ordinary row/order path while sharing each

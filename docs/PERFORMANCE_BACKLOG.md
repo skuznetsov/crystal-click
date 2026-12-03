@@ -26,11 +26,27 @@ saved 6.2% of Boehm bytes at 32 marks. Pooled p50 moved from 2.871 to
 2.844 ms, with pooled p95 rising from 3.198 to 3.609 ms. Keep the existing
 fresh index while measuring the remaining event materialization and delivery.
 
+The [public event view replay](COMPACT_JSON_SCAN_BENCHMARK.md#public-compact-event-view-scan)
+on the same 32 marks reduced one-reader Crystal scan and RowBinary p50/p95
+from 3.386 / 4.004 to 2.287 / 2.675 ms. Boehm bytes declined by 49.3%.
+ClickHouse 26.12.1.1462 buffered SQL took 1.456 / 1.758 ms with one reader
+and 1.128 / 1.445 ms with four. The
+[stage profile](COMPACT_JSON_SCAN_BENCHMARK.md#separating-ownership-and-transport-in-the-compact-event-scan)
+put the key read and event window at about 1.69 ms with 32 marks versus
+0.41 ms with four. Both fixtures already decode whole disjoint LZ4 frames
+directly into their detached results.
+
 | Candidate | Probe |
 | --- | --- |
-| Deliver flat event offsets and leaf slices to consumers that can borrow them. The [typed carrier](../src/crystal_click/compact_array_tuple_uint64_string_mark.cr#L454) materializes nested arrays and Strings. | Compare an ordered borrowed callback with the current owned typed result and the same buffered RowBinary. Check nested scans, early exit, detached snapshots and lifetime through the final callback. |
+| Deliver the exact event pair without the general typed batch sidecar. The public view still constructs the general batch, which creates a typed value map for each supported shape. | Isolate batch construction from transport on the 4- and 32-mark controls. Keep both projection orders, the full-mark row count and callback invalidation. Match RowBinary and the late-checksum prefix, then compare allocation and p95 in paired Release runs. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share frame geometry across mark reads if a new profile isolates that work. Each [event window](../src/crystal_click/compact_part_physical_context.cr) revalidates current headers, and each key read builds a fresh frame index. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Measure an unchanged part and exercise same-size header changes and near-limit budgets. |
+
+Keep the checked `UInt64` decoder. It already lowers to one ARM64 load.
+Packing adjacent frame size loads saved about 16 µs in one instrumented
+32-mark pass. Reopen that micro-optimization if paired full-path runs can
+isolate its effect from host noise. A decoder slab has no partial frames
+to absorb on these fixtures.
 
 The earlier [grouped-traversal experiment](COMPACT_JSON_SCAN_BENCHMARK.md#grouped-traversal-accounting-for-id-events)
 did not improve typed p95 across seeds. Reopen that route only when a new

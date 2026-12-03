@@ -82,6 +82,32 @@ first callback. This path uses one reader. The
 [public typed benchmark](COMPACT_JSON_SCAN_BENCHMARK.md#direct-nested-carrier-for-id-events)
 compares the same output and marks with ClickHouse 26.11 and 26.12.
 
+### Callback-scoped event views
+
+`scan_typed_event_views` accepts one ordinary Compact MRK4 part with a
+selection of one `UInt64` column and one exact
+`Array(Tuple(a UInt64, b String))` column with the separate String size lane.
+Column names and selection order can vary. Each callback covers one complete
+mark in source order.
+
+```crystal
+table = CrystalClick::TypedPartTable.open_selected_typed([part], ["id", "events"])
+table.scan_typed_event_views do |batch|
+  ids = batch.values_for("id", UInt64)
+  batch.array_tuple_uint64_string_view_for("events").each_row do |index, row|
+    row.each_tuple do |number, bytes|
+      consume_event(ids[index], number, bytes)
+    end
+  end
+end
+```
+
+Traverse the single-pass view and row handles on the callback's fiber.
+Each `Bytes` value is a read-only slice of the detached decoded mark. Use
+it inside the batch callback and copy it when it must outlive that scope.
+The scanner completes checksum, lane and traversal validation before
+delivery. Use `scan_typed` for owned arrays and Strings.
+
 ## Shared Advanced JSON part plan
 
 The scan builds one plan per admitted Compact MRK4 part for a selected

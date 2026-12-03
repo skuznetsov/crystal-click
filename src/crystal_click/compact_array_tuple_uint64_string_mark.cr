@@ -140,6 +140,109 @@ module CrystalClick
       end
     end
 
+    # Callback-scoped, single-pass access to one validated normalized mark.
+    # This heap owner keeps the detached decoded lanes alive while row handles
+    # borrow their String byte slices. It is deliberately not a public
+    # materialized column representation.
+    class View
+      # Stack-only row handle. It points back to the per-mark heap owner rather
+      # than to a Cursor local, and the generation check rejects use after the
+      # row callback has advanced or returned.
+      struct Row
+        @view : View
+        getter row_index : Int32
+        getter tuple_count : Int32
+
+        def initialize(@view : View, @row_index : Int32, @tuple_count : Int32)
+        end
+
+        def each_tuple(&block : UInt64, Bytes -> Nil) : Nil
+          @view.consume_row_tuples(@row_index, @tuple_count) do |value, string_bytes|
+            yield value, string_bytes
+          end
+          nil
+        end
+      end
+
+      getter row_count : Int32
+
+      @prepared : PreparedMark
+      @cursor : Cursor
+      @iteration_started : Bool
+      @active_row_index : Int32?
+      @active_tuple_count : Int32
+      @active_tuple_remaining : Int32
+      @active_tuples_consumed : Bool
+      @invalid : Bool
+
+      def initialize(@prepared : PreparedMark, @cursor : Cursor)
+        @row_count = @prepared.row_count
+        @iteration_started = false
+        @active_row_index = nil
+        @active_tuple_count = 0
+        @active_tuple_remaining = 0
+        @active_tuples_consumed = false
+        @invalid = false
+      end
+
+      def each_row(&block : Int32, Row -> Nil) : Nil
+        raise ArgumentError.new("Compact Array(Tuple) view expired after its callback") if @invalid
+        if @iteration_started
+          raise ArgumentError.new("Compact Array(Tuple) view can only be traversed once")
+        end
+        @iteration_started = true
+        begin
+          @row_count.times do |row_index|
+            tuple_count = @cursor.next_row_count
+            @active_row_index = row_index
+            @active_tuple_count = tuple_count
+            @active_tuple_remaining = tuple_count
+            @active_tuples_consumed = false
+            yield row_index, Row.new(self, row_index, tuple_count)
+            finish_active_row!
+            @active_row_index = nil
+          end
+          @cursor.ensure_consumed!
+          nil
+        ensure
+          @active_row_index = nil
+        end
+      end
+
+      # :nodoc:
+      # Called by the stack row handle; every borrowed value remains valid only
+      # while the enclosing batch callback keeps this view alive.
+      def consume_row_tuples(row_index : Int32, tuple_count : Int32, &block : UInt64, Bytes -> Nil) : Nil
+        raise ArgumentError.new("Compact Array(Tuple) view expired after its callback") if @invalid
+        unless @active_row_index == row_index && @active_tuple_count == tuple_count && !@active_tuples_consumed
+          raise ArgumentError.new("Compact Array(Tuple) row handle is stale or already consumed")
+        end
+        @active_tuples_consumed = true
+        tuple_count.times do
+          value, string_bytes = @cursor.next_tuple
+          @active_tuple_remaining -= 1
+          yield value, Bytes.new(string_bytes.to_unsafe, string_bytes.size, read_only: true)
+        end
+        nil
+      end
+
+      # :nodoc:
+      # Prevent a retained batch from extending the lexical view's usable life.
+      def invalidate! : Nil
+        @invalid = true
+        @active_row_index = nil
+        nil
+      end
+
+      private def finish_active_row! : Nil
+        while @active_tuple_remaining > 0
+          @cursor.next_tuple
+          @active_tuple_remaining -= 1
+        end
+        nil
+      end
+    end
+
     @row_offsets : Array(UInt64)
     @uint64_values : Array(UInt64)
     @string_offsets : Array(UInt64)
@@ -434,6 +537,13 @@ module CrystalClick
     end
 
     # :nodoc:
+    # The borrowed view retains the normalized physical owner and one cursor.
+    # The row handle itself is a stack struct, so no per-row objects accumulate.
+    private def self.view_workspace_bytes : UInt64
+      checked_add(instance_sizeof(View).to_u64, sizeof(View::Row).to_u64)
+    end
+
+    # :nodoc:
     # Try to account the already-preflighted row/tuple traversal once after all
     # caller callbacks. If a callback consumed shared capacity, the cursor
     # retains its incremental charging path and its established partial-failure
@@ -478,6 +588,47 @@ module CrystalClick
         flat = materialize_flat(prepared)
         {flat, prepared.nested_contents_workspace_bytes}
       end
+    end
+
+    # :nodoc:
+    # Build one detached-lane view after the same flat-decode and flat-to-nested
+    # admission checks as the owned reader. All codec traversal charges finish
+    # before the view can be published to a callback.
+    def self.borrow_typed_view(
+      type : BinaryDataType,
+      streams : BinaryBulkStreams,
+      rows_per_mark : Array(UInt64),
+      profile : BinaryBulkProfile,
+      budget : BinaryCodecBudget,
+      physical_workspace_bytes : UInt64,
+      workspace_observer : Proc(UInt64, Nil),
+    ) : {View, UInt64}
+      prepared = prepare(type, streams, rows_per_mark, profile, budget, physical_workspace_bytes)
+      workspace_observer.call(flat_decode_workspace_bytes(prepared))
+      ensure_typed_shape_limits!(prepared.row_count.to_u64, prepared.element_count.to_u64, prepared.string_byte_count.to_u64)
+      workspace_observer.call(flat_conversion_workspace_bytes(prepared))
+
+      retained_view_bytes = checked_add(
+        prepared.physical_workspace_bytes,
+        checked_add(prepared.normalized_workspace_bytes, view_workspace_bytes),
+      )
+      workspace_observer.call(retained_view_bytes)
+
+      precharged = try_charge_traversal(prepared)
+      unless precharged
+        # Bulk reservation may fail atomically because another shared budget
+        # consumer ran first. Complete the existing incremental charge path
+        # now, before publication, then use a precharged cursor in callbacks.
+        preflight_cursor = Cursor.new(prepared, false)
+        prepared.row_count.times do
+          tuple_count = preflight_cursor.next_row_count
+          tuple_count.times { preflight_cursor.next_tuple }
+        end
+        preflight_cursor.ensure_consumed!
+      end
+
+      view = View.new(prepared, Cursor.new(prepared, true))
+      {view, retained_view_bytes}
     end
 
     # Build the established standalone flat owner after the shared census.
@@ -625,4 +776,6 @@ module CrystalClick
       left * right
     end
   end
+
+  alias CompactArrayTupleUInt64StringView = CompactArrayTupleUInt64StringMark::View
 end

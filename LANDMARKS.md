@@ -2,12 +2,24 @@
 
 ## Compact event scan follow-ups
 
+- `scan_typed_event_views` traverses authenticated detached lanes for one
+  ordinary Compact MRK4 part with separate String sizes. It emits one mark
+  per callback and keeps `scan_typed` as the owned API. On the pinned
+  32-mark part, scan and RowBinary p50/p95 fell from 3.386/4.004 to
+  2.287/2.675 ms and Boehm bytes fell 49.3%. ClickHouse 26.12.1.1462
+  buffered SQL took 1.456/1.758 ms on one reader and 1.128/1.445 ms on four.
+  Preserve checksum, workspace and traversal admission before delivery,
+  whole-mark order, and detached lifetime across nested scans. Refresh the
+  [integrated comparison](docs/COMPACT_JSON_SCAN_BENCHMARK.md#public-compact-event-view-scan)
+  after changing scan ownership, transport, granularity, or the pinned oracle.
+
 - At `efcbe61`, the exact Compact MRK4 `id, events` scan coalesces adjacent
   checked event lanes into one backing buffer. The repeated 8,192-row
   comparison reached 1.340 / 1.450 ms p50/p95 at one Crystal worker and
-  allocated 15.2% fewer Boehm bytes. Focus next on measured gaps in other
-  scan shapes. The [deferred probes](docs/PERFORMANCE_BACKLOG.md#deferred-compact-event-scan-work)
-  record mapping, borrowed output, and larger-part parallel experiments.
+  allocated 15.2% fewer Boehm bytes. The
+  [event scan backlog](docs/PERFORMANCE_BACKLOG.md#compact-event-scan-work)
+  records the later shared mapping, borrowed output, and remaining dense
+  transport cost.
 
 - The Compact mark index stores cumulative row boundaries. On dense MRK4
   UInt64 and nullable-array scans over live files, the serial reader checks every

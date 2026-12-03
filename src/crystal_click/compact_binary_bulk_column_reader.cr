@@ -762,6 +762,30 @@ module CrystalClick
       )
     end
 
+    # :nodoc:
+    # Return a callback-scoped cursor over validated detached MRK4 event lanes.
+    # The existing typed reader remains the default owned materialization path.
+    def read_array_tuple_uint64_string_view_mark(
+      mark_index : Int,
+      workspace_observer : Proc(UInt64, Nil),
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+    ) : {CompactArrayTupleUInt64StringView, UInt64}
+      normalized, rows, codec_budget, physical_workspace = read_array_tuple_uint64_string_normalized_mark(
+        mark_index,
+        workspace_observer,
+        retained_mapping_cache,
+      )
+      CompactArrayTupleUInt64StringMark.borrow_typed_view(
+        @type,
+        normalized,
+        rows,
+        @ordinary_profile,
+        codec_budget,
+        physical_workspace,
+        workspace_observer,
+      )
+    end
+
     private def read_array_tuple_uint64_string_normalized_mark(
       mark_index : Int,
       workspace_observer : Proc(UInt64, Nil),
