@@ -6411,6 +6411,73 @@ still open.
 | 32-part workspace fallback | `254b65739e87d62e05d7365488f9485c201b13c4c2b8bfd3d8dc67534a3900ae` |
 | Resealed frame and retry | `bc14901efbbf9b06c44911dd8f056daf686c81c4bb16848652bc80e4225720fd` |
 
+#### Writing nullable array RowBinary from the typed lanes
+
+`CompactArrayNullableUInt64View::Row#write_row_binary(io)` appends one
+`Array(Nullable(UInt64))` value. It writes the VarUInt length and packs up
+to 32 cells at a time in a 288-byte stack buffer. A NULL emits one marker.
+A present value emits its marker and eight existing little-endian bytes.
+The row keeps the lane owner alive. The method uses the same checked row
+bounds as `each` and leaves legacy row materialization lazy. The scan
+still authenticates and decodes its selected frames before exposing a row.
+
+The Release replay compares scalar `each` with the packed sink at
+`756a1b4`. It writes the same key and array fields into a reused memory
+buffer and compares all 1,231,487 RowBinary bytes after every timed read.
+The 256- and 32-mark parts each have 8,192 rows from the
+[fixed-row MRK4 replay](#live-nullable-pair-replay-on-clickhouse-26121439),
+with `index_granularity` set to 32 and 256 respectively. ClickHouse
+26.12.1.1524 on macOS arm64 reproduced all eleven file hashes for both
+fixtures and passed `CHECK TABLE` before and after timing. The SQL arms
+include server query execution and buffered RowBinary. With the decoded
+cache disabled, the native log witnesses show 512 and 64 compressed
+frames read at each worker count, respectively. With it enabled, the
+warm queries hit every frame and decompress zero. `checksum_on_read=1`
+is set on both SQL arms. Crystal keeps the existing touched-frame checks,
+including on snapshot cache hits. Both sides use one or four actual
+readers of the same marks. Crystal keeps default Boehm scheduling.
+
+Each warm cell has 600 scored samples in 24 order-balanced blocks across
+two seeds. p50 is the median and p95 is the nearest rank. The snapshot
+columns exclude open and capture. Live scan timing starts after a fresh
+table open. A direct nested ClickHouse `readRows` comparison remains open.
+
+| Mode | Marks | Workers | Crystal scalar p50 / p95 (ms) | Crystal packed (ms) | ClickHouse SQL (ms) | ClickHouse SQL with decoded cache (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Snapshot | 256 | 1 | 1.482 / 1.835 | 0.697 / 1.062 | 2.511 / 2.864 | 1.992 / 2.320 |
+| Snapshot | 256 | 4 | 1.347 / 1.677 | 0.526 / 0.896 | 1.198 / 1.656 | 1.134 / 1.721 |
+| Snapshot | 32 | 1 | 1.276 / 1.517 | 0.503 / 0.552 | 1.957 / 2.231 | 1.423 / 1.723 |
+| Snapshot | 32 | 4 | 1.184 / 1.450 | 0.405 / 0.671 | 1.026 / 1.214 | 0.903 / 1.069 |
+| Live | 256 | 1 | 4.210 / 4.571 | 3.431 / 3.813 | 2.481 / 2.876 | 1.957 / 2.373 |
+| Live | 256 | 4 | 2.364 / 2.719 | 1.708 / 2.082 | 1.190 / 1.534 | 1.143 / 1.596 |
+
+The packed sink lowers p50 in all 24 paired blocks of each warm cell.
+Median Boehm bytes change by at most 728 bytes per scan. The prepared
+256-mark packed scan allocates 253,120 bytes at one worker and 269,032
+bytes at four. It retains the baseline counts of 120 and 144 collections
+across 600 samples. The 32-mark snapshot has the same collection counts
+as its baseline too. The gain comes from fewer small writes and direct
+byte copies inside the ordered callback. The live path remains 38% and
+44% slower at p50 than its checksum-enabled SQL control with the decoded
+cache off, respectively. Live open plus scan takes 4.081 / 4.587 ms at
+one worker and 2.334 / 2.728 ms at four.
+
+A separate first-scan campaign uses 48 new processes per cell with zero
+prior Crystal scans. Capture plus the first scan goes from 4.359 / 4.623
+to 3.668 / 3.908 ms at one worker and from 3.295 / 3.733 to 3.195 / 3.787
+ms at four. First-scan p95 rises by 0.054 ms at four workers.
+In that campaign, native SQL with its decoded cache off takes
+2.713 / 3.101 ms and 1.430 / 1.723 ms at one and four readers.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| ClickHouse executable, build `B131F14A62F13FAEB35675E5733344A6` | `a9cd00490a8ac08f9400d9a3eac0f2a20229cc80d41a6d35bde419994cc0a055` |
+| Ordered RowBinary oracle | `61e1f044c4eaf6fd67933532e9da10683651fd3ba26f58671ca6b331fd078a49` |
+| Dense warm samples | `3b6e31b95e06cd482a7dcf00cf7d8bc6e179acf68977c35fbf7315c87c6a1121` |
+| 32-mark warm samples | `46d7094099ee75cfc820a8ae7ee178061491dcdb5948d035ebbeff41d78d272d` |
+| Dense first-scan samples | `3a41acac130eb456e3b5e84792ab307d8d0380ef6f97da7d918a4a663af19dc1` |
+| Matched Crystal scan driver | `9310925f52110149b71e60c13f3db3bffeb4c8e2239c6b72fa3abc7f1667b314` |
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size

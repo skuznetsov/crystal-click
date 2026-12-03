@@ -108,13 +108,19 @@ fixtures and preserves touched-frame checksum checks, scan-local budget
 charges, and the healthy prefix before a malformed or resealed frame. Cold
 capture and scan show no repeatable speedup.
 
-The 256-mark warm four-worker callback occupies 93.5% of the scan in a
-separate profile, including typed iteration and RowBinary encoding. Isolate
-native nested `readRows` and equivalent result consumption before treating
-the remaining SQL gap as a storage gap. In the live reader, source checks
-and geometry are still measurable targets. Keep both live validation
-boundaries and use the same-stamp corruption controls when comparing any
-lower-cost validator.
+The [packed RowBinary sink](PARALLEL_TYPED_SCAN_FRONTIER.md#writing-nullable-array-rowbinary-from-the-typed-lanes)
+removes per-value writes from the ordered callback. On the 256-mark warm
+snapshot, p50 falls to 0.697 ms with one worker and 0.526 ms with four.
+Native 26.12.1.1524 SQL with a warm decoded cache takes 1.992 and 1.134 ms
+on the same part. Live p50 remains 3.431 and 1.708 ms, compared with 2.481
+and 1.190 ms for native SQL with the decoded cache off. The first scan
+still pays for capture and each cold decode.
+
+Reprofile the live path with the packed sink before selecting the next
+change. Measure source checks, geometry, checksum, decode, typed
+materialization, and ordered output with matching transport charges.
+Preserve both live validation boundaries and the same-stamp corruption
+controls. A matching nested `readRows` replay remains open.
 
 ## Deferred Wide Delta+ZSTD campaign
 

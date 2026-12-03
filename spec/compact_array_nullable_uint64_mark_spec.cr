@@ -772,20 +772,85 @@ describe "Compact direct Array(Nullable(UInt64)) marks" do
     expect_raises(IndexError) { row[-1] }
     expect_raises(IndexError) { row[3] }
 
+    output = IO::Memory.new
+    row.write_row_binary(output)
+    output.size.should eq(20)
+    output.to_slice[0, 3].should eq(Bytes[3_u8, 1_u8, 0_u8])
+    output.to_slice[3, 8].should eq(data[8, 8])
+    output.to_slice[11].should eq(0_u8)
+    output.to_slice[12, 8].should eq(data[16, 8])
+
     partial = [] of UInt64?
     malformed = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, 3_u32, 2_u32)
     expect_raises(IndexError, /outside its mark/) do
       malformed.each { |value| partial << value }
     end
     partial.should eq([UInt64::MAX])
+    output.clear
+    expect_raises(IndexError, /outside its mark/) { malformed.write_row_binary(output) }
+    output.size.should eq(10)
+    output.to_slice[0, 2].should eq(Bytes[2_u8, 0_u8])
+    output.to_slice[2, 8].should eq(data[24, 8])
 
     empty_invalid = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, UInt32::MAX, 0_u32)
     yielded = false
     empty_invalid.each { |_value| yielded = true }
     yielded.should be_false
+    output.clear
+    empty_invalid.write_row_binary(output)
+    output.to_slice.should eq(Bytes[0_u8])
 
     oversized = CrystalClick::CompactArrayNullableUInt64View::Row.new(mark, 0_u32, UInt32::MAX)
     expect_raises(OverflowError) { oversized.each { |_value| } }
+    output.clear
+    expect_raises(OverflowError) { oversized.write_row_binary(output) }
+    output.size.should eq(0)
+    view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
+  end
+
+  it "writes exact RowBinary across nullable chunk and VarUInt length boundaries" do
+    nullable = CrystalClick::BinaryDataType.nullable(CrystalClick::BinaryDataType.primitive("UInt64"))
+    type = CrystalClick::BinaryDataType.array(nullable)
+    word = 0x0123_4567_89ab_cdef_u64
+    rows = [
+      Array(UInt64?).new(31, word),
+      Array(UInt64?).new(32, word),
+      Array(UInt64?).new(32, nil),
+      Array(UInt64?).new(33, word),
+      Array(UInt64?).new(130) { |index| word + index.to_u64 if index.odd? },
+    ]
+    lengths = [Bytes[31_u8], Bytes[32_u8], Bytes[32_u8], Bytes[33_u8], Bytes[0x82_u8, 1_u8]]
+    values = rows.map do |row|
+      children = row.map do |value|
+        CrystalClick::BinaryValue.nullable(nullable, value.try { |scalar| CrystalClick::BinaryValue.uint64(scalar) })
+      end
+      CrystalClick::BinaryValue.array(type, children)
+    end
+    mark = CrystalClick::CompactArrayNullableUInt64Mark.materialize_typed(
+      type,
+      CrystalClick::BinaryBulkCodec.encode(type, [values]),
+      [rows.size.to_u64],
+      CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS),
+      ->(_elements : UInt64, _present : UInt64) { nil },
+      ->(_bytes : UInt64) { nil },
+    )
+
+    expected = IO::Memory.new
+    rows.each_with_index do |row, index|
+      expected.write(lengths[index])
+      row.each do |value|
+        if value.nil?
+          expected.write_byte(1_u8)
+        else
+          expected.write_byte(0_u8)
+          expected.write_bytes(value, IO::ByteFormat::LittleEndian)
+        end
+      end
+    end
+    output = IO::Memory.new
+    view = mark.view(0, rows.size)
+    view.each { |row| row.write_row_binary(output) }
+    output.to_slice.should eq(expected.to_slice)
     view.array_nullable_uint64_w286_legacy_rows_materialized?.should be_false
   end
 
