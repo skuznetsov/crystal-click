@@ -4629,6 +4629,83 @@ reset transport credits in the same session.
 | Crystal worker source and executable | `5ff3f8927771b06930876139c9fd3dbc56d09a0dc79ecc1c4aefa33fa0e9882c`, `263e8cd7bdd2646d7ed301b4093a20cc996a99535d4e42f01eff858e997bbed5` |
 | Production `src/` tree | `b89266db99d13daf3655698cb16357ccc0f8c06d6ea0920e81b0a27cdd9a7fe6` |
 
+#### Compact event baseline on ClickHouse 26.12.1.1524
+
+Revision `70a8f44` uses one reader for both Crystal event routes. The live
+timer starts after opening the selected table and includes ordered RowBinary
+serialization. The repeat snapshot timer starts after capture and warmup.
+ClickHouse reports buffered server elapsed time for `SELECT id, events
+ORDER BY id FORMAT RowBinary` with checksums enabled and the decoded cache
+disabled. These measurements include each engine's output path. A matching
+nested `readRows` storage-only comparison remains open.
+
+Both layouts have 8,192 rows. The physical `data.bin` and `data.mrk4`
+match the fixtures above. Pre- and post-run witnesses confirm one and four
+active ClickHouse readers, four or 32 selected positive marks, and 12 or 64
+decoded frames, respectively. Each witness reads 628,062 decompressed bytes.
+Both `CHECK TABLE` runs pass and all 13 part files retain their hashes.
+Each latency cell contains 400 scored observations across eight blocks with
+each of two seeds, with default Boehm settings. Every result matches the
+436,913-byte native RowBinary oracle.
+
+| Positive marks | Crystal live W1 p50 / p95 (ms) | Crystal snapshot W1 p50 / p95 (ms) | ClickHouse SQL W1 p50 / p95 (ms) | ClickHouse SQL W4 p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.100 / 1.189 | 0.892 / 0.992 | 0.977 / 1.051 | 0.788 / 0.874 |
+| 32 | 2.466 / 3.441 | 1.114 / 1.331 | 1.327 / 1.614 | 1.011 / 1.282 |
+
+The live open and scan together take 1.688 / 1.975 ms at four marks and
+3.227 / 4.323 ms at 32 marks. Live median Boehm allocation is 693,080
+and 1,264,328 bytes. The warm snapshot uses 636,480 and 1,011,712 bytes.
+
+The live route opens the current source independently for the key and event
+lanes. A macOS probe with an unprivileged user kept an open descriptor,
+removed file permissions with `chmod 000`, and confirmed that no-follow
+`stat` and reading the old descriptor still succeeded. A fresh read-only
+open failed. This rules out using descriptor identity and file geometry to
+replace the second live open while preserving current source errors. The
+owned snapshot provides a separate source lifetime for repeated scans.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| Official ClickHouse executable, build `B131F14A62F13FAEB35675E5733344A6` | `a9cd00490a8ac08f9400d9a3eac0f2a20229cc80d41a6d35bde419994cc0a055` |
+| Crystal runner and Release executable | `a5c8c0d06538f70940511c3a16261ac83ecfb2041f9162f4e65402c2ec5be835`, `95d400cc4b984536a5874dcae774a4f10af2db59a7ce8986c10d7ccc911d99da` |
+| Sample groups at four and 32 marks | `998f09ebf31b73faff41e28c4882d753a406c02849e7bf0885846dd5defbf123`, `1a046656903d7da0cf8693d6a04eb9065c2e42d57622aa877323111b13683520` |
+
+##### Static role roster trial
+
+The exact event decoder reconstructs a `BinaryBulkTypePlan` and its sorted
+lane names for every selected mark. The trial substitutes a fixed tuple of
+role names once the decoder has validated the exact declaration. It keeps
+descriptor traversal, role membership and grid checks, codec budget
+charges, workspace accounting, and the physical checksum path. The
+direct-mark suite verifies both String profiles. A separate probe rejects
+a renamed role, an extra role, and a size-stream profile mismatch.
+
+The same fixtures and byte oracle ran under six balanced arms in 24 blocks
+across two seeds, with 600 observations per cell and default Boehm. The
+part manifests, `CHECK TABLE`, and reader witnesses pass before and after
+timing. The Crystal routes use one reader and report scan time without
+open or snapshot capture. ClickHouse SQL includes its output pipeline.
+
+| Positive marks | Route | Crystal stock p50 / p95 (ms) | Static roster p50 / p95 (ms) | Lower trial block median |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Live | 1.031 / 1.138 | 1.022 / 1.116 | 15 / 24 |
+| 4 | Snapshot | 0.876 / 0.959 | 0.872 / 0.955 | 14 / 24 |
+| 32 | Live | 2.125 / 2.437 | 2.122 / 2.464 | 12 / 24 |
+| 32 | Snapshot | 1.046 / 1.136 | 1.037 / 1.131 | 15 / 24 |
+
+The paired ClickHouse SQL controls take 0.900 / 1.080 ms at one reader
+and 0.735 / 0.847 at four readers with four marks. At 32 marks they take
+1.005 / 1.188 and 0.797 / 0.934 ms. The 32-mark trial saves 26,496 median
+Boehm bytes in the live path and 26,960 in the warm snapshot. Its live
+median gains 0.003 ms and p95 increases by 0.027 ms. Keep the generated
+roster while investigating costs with a larger latency contribution.
+
+| Replay evidence | SHA-256 |
+| --- | --- |
+| Trial source and Release executable | `7e9a68ad13aba7a58ebacd9cd36b3049abffc6e36f7b437995808c34cb4bccae`, `c97184c6e165fecc176b3a6ef30c7c1c75bf11f37f03d3d51832e9e9c98f9c3d` |
+| Six-arm samples at four and 32 marks | `7ca13ff3586abf13e8972f930f12553a7fb4404b38e1d334a59e1804e99b8ebc`, `3c5bdef95f90de7d93860592b2798cd23685074f06a6ddf60476259bffd447f7` |
+
 ### Small metadata fingerprints in filtered Compact JSON
 
 An instrumented `79c145c` replay made 49 metadata file fingerprint reads

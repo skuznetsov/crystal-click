@@ -60,9 +60,20 @@ removes descriptor opens from scans inside an explicit session. It covers
 one Compact MRK4 part whose selected ranges consist of complete LZ4 or
 ZSTD frames. A fresh scan still pays for admission and capture.
 
+The [26.12.1.1524 replay](COMPACT_JSON_SCAN_BENCHMARK.md#compact-event-baseline-on-clickhouse-261211524)
+measures 2.466 / 3.441 ms p50/p95 for a serial live scan at 32 marks and
+1.114 / 1.331 ms for a repeat snapshot scan. Native SQL takes 1.327 / 1.614
+ms with one reader and 1.011 / 1.282 ms with four. An unprivileged file
+permission probe shows why the live route needs both descriptor opens. A
+retained descriptor remains readable when a fresh open would fail.
+
+The [static role roster trial](COMPACT_JSON_SCAN_BENCHMARK.md#static-role-roster-trial)
+saves around 26 KiB of Boehm allocation at 32 marks. The paired live scan
+keeps the same median and p95 rises from 2.437 to 2.464 ms. The warm
+snapshot median moves from 1.046 to 1.037 ms. Keep the generated roster.
+
 | Candidate | Probe |
 | --- | --- |
-| Share one live descriptor per mark between the key and event reads. | Measure the full first scan, open count, and allocation under the default budget. Preserve the live path and descriptor identity checks at the read boundaries, touched frame checksums, validation of current geometry, and the delivered prefix on an error. |
 | Measure parallel event delivery on a many-mark fixture. The public Crystal route is serial on the four- and 32-mark controls. | Record actual reader counts, worker-local allocation and p95 at one and four readers. Require ordered delivery, bounded scratch, and the same corruption and output checks. Measure a matching ClickHouse `readRows` shape if available. |
 | Share live key frame geometry only if a new candidate can improve on the previous reuse trial. Each [event window](../src/crystal_click/compact_part_physical_context.cr) already reuses the index and revalidates current headers. | Preserve the first failed range, delivered row prefix, live transport charges, and checksum checks. Exercise same-size header changes and near-limit budgets. |
 
@@ -116,11 +127,13 @@ on the same part. Live p50 remains 3.431 and 1.708 ms, compared with 2.481
 and 1.190 ms for native SQL with the decoded cache off. The first scan
 still pays for capture and each cold decode.
 
-Reprofile the live path with the packed sink before selecting the next
-change. Measure source checks, geometry, checksum, decode, typed
-materialization, and ordered output with matching transport charges.
-Preserve both live validation boundaries and the same-stamp corruption
-controls. A matching nested `readRows` replay remains open.
+The [packed-sink live profile](PARALLEL_TYPED_SCAN_FRONTIER.md#live-nullable-scan-stages-after-packed-rowbinary)
+measures 0.844 ms of source lookups, 0.486 ms of geometry checks, and
+0.854 ms of LZ4 at one worker. At four workers, 261 source lookups on
+the caller take 0.767 ms and the one geometry pass takes 0.022 ms.
+Preserve the live validation boundaries and same-stamp corruption
+controls when optimizing these stages. A matching nested `readRows`
+replay remains open.
 
 ## Deferred Wide Delta+ZSTD campaign
 

@@ -6478,6 +6478,51 @@ In that campaign, native SQL with its decoded cache off takes
 | Dense first-scan samples | `3a41acac130eb456e3b5e84792ab307d8d0380ef6f97da7d918a4a663af19dc1` |
 | Matched Crystal scan driver | `9310925f52110149b71e60c13f3db3bffeb4c8e2239c6b72fa3abc7f1667b314` |
 
+#### Live nullable scan stages after packed RowBinary
+
+A Release instrumentation replay at `70a8f44` uses the same dense
+256-mark part, the packed sink, and the exact 1,231,487-byte RowBinary
+oracle above. Each arm opens a fresh table per scan. Five fresh-process
+groups alternate the baseline and profiled order at one and four workers.
+There are four warmups and 20 scored scans per arm per group. All scored
+runs emitted 256 batches and passed exact byte comparison. Default Boehm
+settings remain in use.
+
+| Workers | Baseline scan p50 / p95 (ms) | Profiled scan p50 / p95 (ms) | Baseline open + scan (ms) | Baseline allocated bytes p50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.562 / 3.814 | 3.642 / 3.807 | 4.256 / 4.544 | 1,726,920 |
+| 4 | 1.804 / 2.158 | 1.785 / 2.127 | 2.396 / 2.727 | 1,728,384 |
+
+| Instrumented stage | One worker p50 (ms) | Four workers p50 (ms) | Calls at one / four workers |
+| --- | ---: | ---: | ---: |
+| Live source lookup and stamp sampling | 0.844 | 1.662 | 514 / 517 |
+| Full geometry validation | 0.486 | 0.022 | 512 / 1 |
+| Touched-frame checksum | 0.143 | 0.156 | 512 / 512 |
+| LZ4 | 0.854 | 1.014 | 512 / 512 |
+| Nullable lane normalization | 0.064 | 0.072 | 256 / 256 |
+| Nullable lane materialization | 0.056 | 0.076 | 256 / 256 |
+| Ordered RowBinary callback | 0.357 | 0.360 | 256 / 256 |
+
+The four-worker stage timings sum elapsed intervals over concurrent workers
+and the caller. They do not add up to scan latency. The caller performs 261
+source lookups or stamp reads at a median of 0.767 ms. This includes the
+checks before delivering prefetched results. The serial route revisits
+262,144 headers across its 512 geometry passes. The four-worker route
+visits 512 at image admission. The timers cover nested intervals and
+include time spent descheduled or paused in a measured interval.
+
+The [matched native replay above](#writing-nullable-array-rowbinary-from-the-typed-lanes)
+uses the same part and bytes. It estimates the native SQL gap separately
+from the cost of profiling. The serial profile points to source checks,
+geometry, and LZ4 as the largest measured stages. At four workers, the
+caller-side source guard is the largest measured serial stage. Any reuse
+of a live validation result must preserve the first failed read boundary,
+including same-stamp file changes.
+
+The sorted `filename<TAB>SHA-256<LF>` manifest over the 40 scored sample
+and profiling logs has SHA-256
+`2a6755b82725a558e50e61585e7e111f350a723c30754dd402c17ae06cc95dff`.
+
 ## Falsifiers
 
 - An ordered scan must match serial rows, batch coordinates, and batch size
