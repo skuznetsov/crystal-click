@@ -21,7 +21,7 @@ module CrystalClick
     def checked_or_create(
       data_path : String,
       data_size : Int64,
-      file : File,
+      file : MMapDataSource::OpenDescriptor,
       opened_info : File::Info,
     ) : Bytes?
       return nil unless @reuse_enabled

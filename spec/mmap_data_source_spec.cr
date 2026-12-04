@@ -14,14 +14,14 @@ MMAP_TEST_MAX_BYTES = 256_i64 * 1024 * 1024
       def initialize(@storage : Bytes, @unmap_result : Int32 = 0, @map_result : Pointer(Void)? = nil)
       end
 
-      def map(file : File, size : UInt64, offset : Int64) : Pointer(Void)
+      def map(file : IO::FileDescriptor, size : UInt64, offset : Int64) : Pointer(Void)
         @map_sizes << size
         @map_offsets << offset
         @map_was_open << !file.closed?
         @map_result || @storage.to_unsafe.as(Pointer(Void))
       end
 
-      def unmap(file : File, pointer : Pointer(Void), size : UInt64) : Int32
+      def unmap(file : IO::FileDescriptor, pointer : Pointer(Void), size : UInt64) : Int32
         @unmap_sizes << size
         @unmap_was_open << !file.closed?
         @unmap_result
@@ -76,6 +76,26 @@ describe CrystalClick::MMapDataSource do
       observed.should eq({bytes[1234], bytes.size, true})
     end
   end
+
+  {% if flag?(:unix) %}
+    it "rejects a symbolic link at the open of a retained mapping" do
+      with_mmap_file(Bytes[1, 2, 3]) do |target|
+        path = File.tempname("crystal-click-mmap-link")
+        cache = CrystalClick::CompactRetainedDataMappingCache.new(path, 3_i64)
+        begin
+          File.symlink(target, path)
+          expect_raises(CrystalClick::CorruptPartError) do
+            CrystalClick::MMapDataSource.with_file(path, 3_i64, MMAP_TEST_MAX_BYTES, retained_mapping_cache: cache) do |_|
+              fail "the mapping followed a symbolic link"
+            end
+          end
+        ensure
+          cache.close
+          File.delete?(path)
+        end
+      end
+    end
+  {% end %}
 
   it "rejects empty, changed, and oversized files before mapping" do
     with_mmap_file(Bytes.new(0)) do |path|

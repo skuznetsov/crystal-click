@@ -278,6 +278,7 @@ module CrystalClick
         spans << RangeSpan.new(start, finish, index.to_i32) if spans && finish > start
       end
       spans.try &.sort_by! { |span| {span.start, span.finish, span.output_index} }
+      no_follow_open = {% if flag?(:unix) %} !retained_mapping_cache.nil? {% else %} false {% end %}
 
       mapped_data = if mapping = retained_mapping
                       # Existing explicit retained mappings keep their original
@@ -286,7 +287,7 @@ module CrystalClick
                       mapping.reserve_file_bytes_for_read!(budget)
                       data
                     else
-                      preflight_regular_file(data_path, expected_data_size, "data file")
+                      preflight_regular_file(data_path, expected_data_size, "data file", no_follow_open)
                       budget.reserve_file_bytes(expected_data_size)
                       nil
                     end
@@ -326,7 +327,8 @@ module CrystalClick
       validate_range_file_request!(expected_data_size, budget)
       reserve_range_records!(start, finish, budget, range_record_count)
 
-      preflight_regular_file(data_path, expected_data_size, "data file")
+      no_follow_open = {% if flag?(:unix) %} !retained_mapping_cache.nil? {% else %} false {% end %}
+      preflight_regular_file(data_path, expected_data_size, "data file", no_follow_open)
       budget.reserve_file_bytes(expected_data_size)
       output = nil.as(Bytes?)
       MMapDataSource.with_file(
@@ -1455,9 +1457,18 @@ module CrystalClick
       raise ArgumentError.new("expected #{label} size must be nonnegative") if size < 0
     end
 
-    private def self.preflight_regular_file(path : String, expected_size : Int64, label : String) : Nil
+    private def self.preflight_regular_file(
+      path : String,
+      expected_size : Int64,
+      label : String,
+      no_follow_open : Bool = false,
+    ) : Nil
       info = File.info?(path, follow_symlinks: false) || raise(CorruptPartError.new("#{label} is missing or inaccessible"))
-      raise CorruptPartError.new("#{label} must not be a symbolic link") if File.symlink?(path)
+      if no_follow_open
+        raise CorruptPartError.new("#{label} must not be a symbolic link") if info.type.symlink?
+      else
+        raise CorruptPartError.new("#{label} must not be a symbolic link") if File.symlink?(path)
+      end
       raise CorruptPartError.new("#{label} is not a regular file") unless info.type.file?
       raise CorruptPartError.new("#{label} size does not match its physical input") unless info.size == expected_size
       nil

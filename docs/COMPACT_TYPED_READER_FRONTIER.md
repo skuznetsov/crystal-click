@@ -652,7 +652,7 @@ including empty strings, VarUInt lengths, and Nullable flags. A NULL omits its
 child bytes. The separately exposed columnar views check caller-supplied
 indices and ranges.
 
-ClickHouse 26.12.1.1629-testing (`9fef8bbd3b8ce200c02121eac0ab57813941a422`)
+ClickHouse 26.12.1.1629-testing (`9fef8bbd8b3ce200c02121eac0ab57813941a422`)
 wrote the four- and 64-mark Compact parts from the same fixture SQL. Each
 selected mark occupies one LZ4 frame. Both parts match the independent
 176,096-byte RowBinary oracle for 8,192 rows.
@@ -709,6 +709,73 @@ checks exercised an injected `IO` failure after a partial row, checked the
 emitted prefix and read-only slices, and verified that closed and read-only
 memory sinks raise. The focused specs also exercise nested strings, multi-byte
 VarUInt lengths, empty arrays, and selected-frame checksum failures.
+
+### Fresh descriptors for scoped Compact mappings
+
+On Unix, the scoped reader gets type and size from one non-following path
+lookup before charging file bytes. It then opens a fresh read-only descriptor
+for each mark. `O_NOFOLLOW` protects the final path component at open time,
+and `O_NONBLOCK` keeps a substituted FIFO from blocking before `fstat` rejects
+it. A link substituted after the path lookup can consume its file-byte
+reservation before open rejects it. The scan uses the descriptor directly
+for `fstat`, mapping, and close.
+Mapping reuse still requires matching descriptor identity, size, and mtime.
+The scan checks live frame geometry and each selected frame's checksum before
+decoding. A file made unreadable between callbacks fails the next open.
+
+The measurement used the same four- and 64-mark Compact MRK4 parts and the
+same independent 176,096-byte RowBinary oracle as the preceding experiment.
+The parts contain 8,192 rows of `Array(Tuple(x UInt32, y Nullable(Int32)))`.
+Two Crystal 1.22.3 release executables with Boehm enabled compared `86da576`
+with scoped descriptors. They used one reader and balanced baseline and
+candidate order over ten process pairs per layout, with six warmups and 20
+samples per process. Each sample checked the mark and row counts and the full
+RowBinary output. Fresh reader admission, forced GC, sink allocation, and
+oracle comparison were outside the scan and writer timers.
+
+| Marks | Read p50 / p95 before → after (ms) | Read + RowBinary p50 / p95 before → after (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.243 / 0.320 → 0.236 / 0.289 | 0.814 / 0.893 → 0.810 / 0.868 | 302,832 → 302,064 |
+| 64 | 1.420 / 1.592 → 1.292 / 1.489 | 2.008 / 2.196 → 1.904 / 2.158 | 726,536 → 704,568 |
+
+Repeating the run with four marks first gave 64-mark read p50 / p95 of
+1.382 / 1.493 → 1.252 / 1.371 ms and read + RowBinary of 1.962 / 2.093 →
+1.832 / 1.956 ms. Four-mark read + RowBinary p50 changed by less than 1% in
+both runs, with p95 moving in opposite directions. Reader admission p50 in
+the primary candidate run was 0.240 ms at four marks and 0.277 ms at 64.
+
+A separate 60-sample diagnostic per arm on 64 marks counted 64 opens, 64
+descriptor stats, 64 checksum checks, 64 LZ4 frames, one mmap, and one unmap
+per scan. The single-reader diagnostic shares its counters across OS threads
+so a fiber that resumes on another thread after a syscall keeps recording
+the same scan. Median path preflight decreased from 0.212 to 0.131 ms.
+Opening the files remained the largest measured stage at 0.664 ms on the
+candidate.
+
+The pinned ClickHouse 26.12.1.1629-testing server read both parts with one
+thread, `checksum_on_read=1`, `pread`, warm mark cache, and query logging and
+result, condition, uncompressed, filesystem, and userspace page caches
+disabled. Both parts passed `CHECK TABLE` before and after the timed runs.
+Each layout ran 20 warmups and 200 measured queries with exact RowBinary
+comparison. A logged control per layout confirmed the mark-cache hit, 8,192
+rows, 249,820 logical read bytes, and the same 4 or 64 compressed blocks.
+The server timer used `X-ClickHouse-Summary.elapsed_ns` with buffered HTTP
+responses. The ratios use Crystal's primary read + RowBinary result and
+ClickHouse's SQL + RowBinary response. Direct nested C++ `readRows` timing
+remains open.
+[ClickHouse response timer](https://github.com/ClickHouse/ClickHouse/blob/9fef8bbd8b3ce200c02121eac0ab57813941a422/src/Server/HTTP/WriteBufferFromHTTPServerResponse.cpp#L62-L67)
+
+| Marks | ClickHouse SQL + RowBinary p50 / p95 (ms) | Crystal / ClickHouse (p50 / p95) |
+| ---: | ---: | ---: |
+| 4 | 0.685 / 0.803 | 1.18× / 1.08× |
+| 64 | 1.764 / 1.879 | 1.08× / 1.15× |
+
+All 151 focused examples passed in default and release builds. The direct
+symlink-open example fails on the baseline and passes with the scoped
+descriptor. Separate checks exercised permission revocation between marks,
+FIFO replacement under a bounded watchdog, invalid frame data, reentry, and
+the order of file-byte charges. The recursive scan also passed the compiler's
+no-codegen check for Linux x86-64.
 
 ## Target contract and composition laws
 

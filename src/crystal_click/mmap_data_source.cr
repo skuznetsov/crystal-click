@@ -11,8 +11,37 @@ module CrystalClick
   # Opens read-only mappings for bounded scan operations.
   module MMapDataSource
     {% if flag?(:unix) %}
+      # :nodoc:
+      # Scoped ownership for the fresh descriptor used by retained mmap reads.
+      # It avoids constructing an IO wrapper while keeping close inside the
+      # caller's mapping scope.
+      struct ScopedDescriptor
+        getter fd : Crystal::System::FileDescriptor::Handle
+
+        def initialize(@fd : Crystal::System::FileDescriptor::Handle)
+        end
+
+        def info : File::Info
+          Crystal::System::FileDescriptor.system_info(@fd)
+        end
+
+        def close : Nil
+          if LibC.close(@fd) != 0
+            case Errno.value
+            when Errno::EINTR, Errno::EINPROGRESS
+              # The descriptor may already be closed; do not retry its number.
+            else
+              raise IO::Error.from_errno("Error closing file")
+            end
+          end
+          nil
+        end
+      end
+
+      alias OpenDescriptor = IO::FileDescriptor | ScopedDescriptor
+
       private struct NativeBackend
-        def map(file : File, size : UInt64, offset : Int64) : Pointer(Void)
+        def map(file : OpenDescriptor, size : UInt64, offset : Int64) : Pointer(Void)
           {% if flag?(:read_rows_profile) %}
             started = Time.instant
           {% end %}
@@ -26,7 +55,7 @@ module CrystalClick
           pointer
         end
 
-        def unmap(file : File, pointer : Pointer(Void), size : UInt64) : Int32
+        def unmap(file : OpenDescriptor, pointer : Pointer(Void), size : UInt64) : Int32
           {% if flag?(:read_rows_profile) %}
             started = Time.instant
           {% end %}
@@ -143,6 +172,15 @@ module CrystalClick
       # with_file ensure closes it.
       # :nodoc:
       def self.map_shared_file(file : File, expected_size : Int64) : MappedFile?
+        map_shared_file_fd(file.fd, expected_size)
+      end
+
+      # :nodoc:
+      def self.map_shared_file(file : OpenDescriptor, expected_size : Int64) : MappedFile?
+        map_shared_file_fd(file.fd, expected_size)
+      end
+
+      private def self.map_shared_file_fd(fd : Crystal::System::FileDescriptor::Handle, expected_size : Int64) : MappedFile?
         if expected_size <= 0 || expected_size > Int32::MAX
           raise CorruptPartError.new("data file exceeds supported in-memory domain")
         end
@@ -150,7 +188,7 @@ module CrystalClick
         {% if flag?(:read_rows_profile) %}
           map_started = Time.instant
         {% end %}
-        pointer = LibC.mmap(nil, size, LibC::PROT_READ, LibC::MAP_SHARED, file.fd, 0_i64)
+        pointer = LibC.mmap(nil, size, LibC::PROT_READ, LibC::MAP_SHARED, fd, 0_i64)
         {% if flag?(:read_rows_profile) %}
           map_finished = Time.instant
           ReadRowsProfile.current_worker?.try &.add_mapping(
@@ -168,12 +206,40 @@ module CrystalClick
         path : String,
         expected_size : Int64,
         max_size : Int64,
+        backend : NativeBackend,
+        retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
+        & : Bytes ->
+      ) : Nil
+        if cache = retained_mapping_cache
+          file, opened_info = open_regular_file_without_following(path, expected_size, max_size)
+          with_opened_file(file, opened_info, path, expected_size, backend, cache) { |bytes| yield bytes }
+        else
+          file, opened_info = open_regular_file(path, expected_size, max_size)
+          with_opened_file(file, opened_info, path, expected_size, backend, nil) { |bytes| yield bytes }
+        end
+      end
+
+      private def self.with_file_using_backend(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
         backend,
         retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
         & : Bytes ->
       ) : Nil
         file, opened_info = open_regular_file(path, expected_size, max_size)
+        with_opened_file(file, opened_info, path, expected_size, backend, retained_mapping_cache) { |bytes| yield bytes }
+      end
 
+      private def self.with_opened_file(
+        file : T,
+        opened_info : File::Info,
+        path : String,
+        expected_size : Int64,
+        backend,
+        retained_mapping_cache : CompactRetainedDataMappingCache?,
+        & : Bytes ->
+      ) : Nil forall T
         begin
           if cache = retained_mapping_cache
             if cached = cache.checked_or_create(path, expected_size, file, opened_info)
@@ -216,13 +282,30 @@ module CrystalClick
       end
 
       private def self.open_regular_file(path : String, expected_size : Int64, max_size : Int64) : {File, File::Info}
-        raise CorruptPartError.new("data file size is invalid") if expected_size <= 0 || expected_size > max_size
+        open_regular_file(path, expected_size, max_size) { File.open(path, "rb") }
+      end
+
+      private def self.open_regular_file_without_following(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+      ) : {ScopedDescriptor, File::Info}
+        open_regular_file(path, expected_size, max_size) { open_descriptor_without_following(path) }
+      end
+
+      private def self.open_regular_file(
+        path : String,
+        expected_size : Int64,
+        max_size : Int64,
+        &block : -> T
+      ) : {T, File::Info} forall T
+        validate_file_size_request!(expected_size, max_size)
 
         file = begin
           {% if flag?(:read_rows_profile) %}
             open_started = Time.instant
           {% end %}
-          opened = File.open(path, "rb")
+          opened = yield
           {% if flag?(:read_rows_profile) %}
             open_finished = Time.instant
             ReadRowsProfile.current_worker?.try &.add_file_open(ReadRowsProfile.elapsed_ns_between(open_started, open_finished))
@@ -233,30 +316,55 @@ module CrystalClick
         end
 
         begin
-          info = begin
-            {% if flag?(:read_rows_profile) %}
-              stat_started = Time.instant
-            {% end %}
-            result = file.info
-            {% if flag?(:read_rows_profile) %}
-              stat_finished = Time.instant
-              ReadRowsProfile.current_worker?.try &.add_file_stat(ReadRowsProfile.elapsed_ns_between(stat_started, stat_finished))
-            {% end %}
-            result
-          rescue ex : IO::Error
-            raise CorruptPartError.new(ex.message || "cannot stat data file")
-          end
-          raise CorruptPartError.new("data file is not a regular file") unless info.file?
-          actual_size = info.size
-          raise CorruptPartError.new("data file size changed") unless actual_size == expected_size
-          raise CorruptPartError.new("data file size is invalid") if actual_size <= 0 || actual_size > max_size
+          info = opened_regular_file_info(file, expected_size, max_size)
           {file, info}
         rescue ex
-          file.close unless file.closed?
+          file.close
           raise ex
         end
       end
+
+      private def self.validate_file_size_request!(expected_size : Int64, max_size : Int64) : Nil
+        raise CorruptPartError.new("data file size is invalid") if expected_size <= 0 || expected_size > max_size
+      end
+
+      private def self.opened_regular_file_info(
+        file : OpenDescriptor,
+        expected_size : Int64,
+        max_size : Int64,
+      ) : File::Info
+        info = begin
+          {% if flag?(:read_rows_profile) %}
+            stat_started = Time.instant
+          {% end %}
+          result = file.info
+          {% if flag?(:read_rows_profile) %}
+            stat_finished = Time.instant
+            ReadRowsProfile.current_worker?.try &.add_file_stat(ReadRowsProfile.elapsed_ns_between(stat_started, stat_finished))
+          {% end %}
+          result
+        rescue ex : IO::Error
+          raise CorruptPartError.new(ex.message || "cannot stat data file")
+        end
+        raise CorruptPartError.new("data file is not a regular file") unless info.file?
+        actual_size = info.size
+        raise CorruptPartError.new("data file size changed") unless actual_size == expected_size
+        raise CorruptPartError.new("data file size is invalid") if actual_size <= 0 || actual_size > max_size
+        info
+      end
+
+      private def self.open_descriptor_without_following(path : String) : ScopedDescriptor
+        flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK
+        case result = Crystal::EventLoop.current.open(path, flags, File::Permissions.new(0), true)
+        in Tuple(Crystal::System::FileDescriptor::Handle, Bool)
+          ScopedDescriptor.new(result[0])
+        in Errno
+          raise File::Error.from_os_error("Error opening file with mode 'rb'", result, file: path)
+        end
+      end
     {% else %}
+      alias OpenDescriptor = File
+
       class MappedFile
         getter bytes : Bytes
 
