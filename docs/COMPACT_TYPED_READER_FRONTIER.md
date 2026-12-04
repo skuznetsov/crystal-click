@@ -259,6 +259,17 @@ xs.count.times do |i|
 end
 ```
 
+Use `each_columnar_mark(first_mark, mark_count)` to read a contiguous mark
+window in physical order. The block can retain marks and their views after
+the scan returns.
+
+```crystal
+output = IO::Memory.new
+reader.each_columnar_mark(0, reader.mark_count) do |mark|
+  mark.write_row_binary(output)
+end
+```
+
 Qualification uses `crystal spec spec/compact_columnar_mark_spec.cr` with real
 MRK4 data, nested compositions, exact ordered RowBinary, a retained view, and
 bad-input controls. The key falsifier is a nested mark with valid checksums
@@ -563,6 +574,74 @@ The 114 focused specs passed in default and release builds. They cover live
 header and checksum errors, retention after GC, and exact budget boundaries.
 The roster isolation assertion rejects a control that copies the array but
 shares its String payloads.
+
+### Scoped columnar mapping
+
+`each_columnar_mark` holds a shared `data.bin` mapping across a selected
+window. Each mark opens and checks the current descriptor, scans the live
+frame headers, and checksums the touched payloads. The cache reuses pages
+only for the same file identity, size, and modification time. A same-size
+replacement disables reuse for the rest of the window. Decoded marks own
+their buffers and can outlive the mapping. The mapping closes on exit from
+the scan scope.
+
+On the 64-mark fixture, diagnostic instrumentation attributed 0.720 ms of
+the independent scan's 1.960 ms median to `File.open`, 0.337 ms to live
+header checks, and 0.194 ms to mapping and unmapping. Combining the two
+adjacent size loads in the header pass gave inconsistent results in the
+throughput runs. The scoped mapping targets repeated mapping work.
+The diagnostic run at 64 marks dropped from 64 maps and unmaps to one of
+each, with 64 file opens, stats, and LZ4 decodes. A callback that raised on
+the first mark left one map and one unmap and propagated its exception.
+
+ClickHouse 26.12.1.1610-testing (`5e73a1d380dd408b03fba301e1d2085414d36610`)
+wrote both 8,192-row layouts using the fixture above. Each selected
+mark occupied one LZ4 frame. Each trial used one Crystal 1.22.3 release
+executable and ran 50 measured pairs per block in `independent`, `scoped`,
+`scoped`, `independent` order for each layout, with six warmup pairs per
+block and Boehm enabled. Each scan matched the 176,096-byte independent
+RowBinary oracle. The reader opens are outside the timers. Both trials
+ran on an interactive Apple M2 Max host.
+
+```sh
+crystal build --release benchmarks/compact_columnar_mark_probe.cr -o "$run/probe"
+for mode in independent scoped scoped independent; do
+  "$run/probe" "$part" items "$oracle" 50 "$mode"
+done
+```
+
+| Trial | Marks | Read p50 / p95 independent → scoped (ms) | Read + RowBinary p50 / p95 independent → scoped (ms) | Median Boehm read bytes independent → scoped |
+| --- | ---: | ---: | ---: | ---: |
+| Prototype | 4 | 0.320 / 0.391 → 0.300 / 0.379 | 0.996 / 1.084 → 0.978 / 1.072 | 308,576 → 309,120 |
+| Prototype | 64 | 1.967 / 2.155 → 1.482 / 1.654 | 2.648 / 2.838 → 2.169 / 2.350 | 723,664 → 722,248 |
+| Final | 4 | 0.332 / 0.397 → 0.302 / 0.374 | 1.028 / 1.120 → 0.998 / 1.085 | 307,408 → 310,552 |
+| Final | 64 | 2.191 / 2.637 → 1.851 / 2.042 | 2.916 / 3.514 → 2.717 / 2.965 | 722,864 → 724,720 |
+
+At 64 marks, read p50 fell by 24.7% in the prototype trial and 15.5% in
+the final trial. The measured RowBinary write median at 64 marks was close
+in the prototype trial (0.681 and 0.684 ms) and differed in the final trial
+(0.726 and 0.867 ms). The cause of that difference is open.
+
+The same parts were attached to a local ClickHouse server and passed
+`CHECK TABLE` before and after 200 timed queries per layout. The query log
+confirmed 8,192 rows and 4 or 64 decompressed frames. Every query used
+`max_threads=1` and `checksum_on_read=1` and returned the same RowBinary.
+
+| Marks | ClickHouse SQL + RowBinary p50 / p95 (ms) | Prototype Crystal / ClickHouse (p50 / p95) | Final Crystal / ClickHouse (p50 / p95) |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.641 / 0.714 | 1.53× / 1.50× | 1.56× / 1.52× |
+| 64 | 1.717 / 1.832 | 1.26× / 1.28× | 1.58× / 1.62× |
+
+ClickHouse measures server SQL execution and formatting via
+`X-ClickHouse-Summary.elapsed_ns` with `wait_end_of_query=1` and a 1 MiB
+output buffer. The server queries ran in a separate time slot. The direct
+nested `readRows` comparison remains open.
+[ClickHouse response timer](https://github.com/ClickHouse/ClickHouse/blob/5e73a1d380dd408b03fba301e1d2085414d36610/src/Server/HTTP/WriteBufferFromHTTPServerResponse.cpp#L62-L67)
+
+All 137 focused examples passed in default and release builds. The mark
+window test crosses the signed 8-bit boundary, reenters the reader, compares
+transport charges, and retains results through GC. The same-size, same-mtime
+replacement test fails when the cache's file identity guard is removed.
 
 ## Target contract and composition laws
 

@@ -1,6 +1,6 @@
 module CrystalClick
   # :nodoc:
-  # Scope-owned shared mapping used only by the exact typed-event scan route.
+  # Scope-owned shared mapping for checked Compact mark scans.
   # Every read still opens and validates the current path first; this owner
   # reuses bytes only when that opened descriptor names the mapped source.
   class CompactRetainedDataMappingCache

@@ -813,6 +813,7 @@ module CrystalClick
     protected def read_coalesced_single_mark_window(
       column_name : String,
       mark_index : Int,
+      retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
     ) : CompactPartPhysicalWindow
       unless @mode.mrk4?
         raise UnsupportedFormatError.new("coalesced Compact columnar windows require MRK4 marks")
@@ -824,6 +825,7 @@ module CrystalClick
         @budget,
         nil,
         coalesce_all_adjacent_lanes: true,
+        retained_mapping_cache: retained_mapping_cache,
       )
     end
 

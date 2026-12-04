@@ -563,6 +563,102 @@ describe "Compact columnar MRK4 marks" do
     end
   end
 
+  it "enumerates a mark window with the same output and budget charges as individual reads" do
+    root = File.tempname("crystal-click-columnar-mark-window-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      array_type = CrystalClick::BinaryDataType.array(CrystalClick::BinaryDataType.primitive("UInt64"))
+      rows = (1_u64..260_u64).map do |value|
+        CrystalClick::BinaryValue.array(array_type, [CrystalClick::BinaryValue.uint64(value)])
+      end.to_a
+      ccm_write_part(part_path, "items", array_type, rows)
+      limits = CrystalClick::CompressedStreamLimits.new
+      direct, direct_budget = ccm_open_transport_reader(part_path, array_type, limits)
+      scanned, scanned_budget = ccm_open_transport_reader(part_path, array_type, limits)
+
+      expected = IO::Memory.new
+      direct.read_columnar_mark(127_i8).write_row_binary(expected)
+      expected_nested = IO::Memory.new
+      direct.read_columnar_mark(0).write_row_binary(expected_nested)
+      direct.read_columnar_mark(128).write_row_binary(expected)
+      retained = [] of CrystalClick::CompactColumnarMark
+      nested = IO::Memory.new
+      scanned.each_columnar_mark(127_i8, 2_i8) do |mark|
+        if retained.empty?
+          scanned.each_columnar_mark(0, 1) { |inner| inner.write_row_binary(nested) }
+        end
+        retained << mark
+      end
+      nested.to_slice.should eq(expected_nested.to_slice)
+      scanned_budget.charge_snapshot.should eq(direct_budget.charge_snapshot)
+
+      before_empty = scanned_budget.charge_snapshot
+      scanned.each_columnar_mark(scanned.mark_count, 0) { raise "empty window yielded a mark" }
+      scanned_budget.charge_snapshot.should eq(before_empty)
+      expect_raises(ArgumentError) do
+        scanned.each_columnar_mark(scanned.mark_count, 1) { raise "invalid window yielded a mark" }
+      end
+
+      GC.collect
+      actual = IO::Memory.new
+      retained.each { |mark| mark.write_row_binary(actual) }
+      retained.size.should eq(2)
+      actual.to_slice.should eq(expected.to_slice)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "checks the current file after a same-size, same-mtime replacement between marks" do
+    root = File.tempname("crystal-click-columnar-mark-replacement-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      array_type = CrystalClick::BinaryDataType.array(CrystalClick::BinaryDataType.primitive("UInt64"))
+      rows = (1_u64..8_u64).map do |value|
+        CrystalClick::BinaryValue.array(array_type, [CrystalClick::BinaryValue.uint64(value)])
+      end.to_a
+      ccm_write_part(part_path, "items", array_type, rows)
+      physical = CrystalClick::CompactPartPhysicalContext.open(part_path)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", array_type, columnar: true)
+      last_mark = reader.mark_count - 1
+      last_shard = physical.read_window("items", last_mark, 1).granules.first.shards.first
+      first_frame, _ = physical.frame_index.touched_frame_bounds(last_shard.logical_start, last_shard.logical_end)
+      checksum_offset = physical.frame_index.frames[first_frame].compressed_offset.to_i
+      data_path = physical.data_path
+      stamp = Time.utc(2026, 1, 1)
+      File.utime(stamp, stamp, data_path)
+      original_info = File.info(data_path)
+      replacement = File.join(root, "replacement.bin")
+      bad_data = File.read(data_path).to_slice.dup
+      bad_data[checksum_offset] ^= 0x01_u8
+      File.write(replacement, bad_data)
+      File.utime(stamp, stamp, replacement)
+
+      expected = IO::Memory.new
+      reader.read_columnar_mark(last_mark - 1).write_row_binary(expected)
+      retained = [] of CrystalClick::CompactColumnarMark
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        reader.each_columnar_mark(last_mark - 1, 2) do |mark|
+          retained << mark
+          retained.size.should eq(1)
+          File.rename(replacement, data_path)
+          current_info = File.info(data_path)
+          current_info.same_file?(original_info).should be_false
+          current_info.size.should eq(original_info.size)
+          current_info.modification_time.should eq(original_info.modification_time)
+        end
+      end
+      GC.collect
+      actual = IO::Memory.new
+      retained.first.write_row_binary(actual)
+      actual.to_slice.should eq(expected.to_slice)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "preserves nested Array boundaries and floating point payload bits" do
     root = File.tempname("crystal-click-columnar-nested-array-")
     part_path = File.join(root, "all_1_1_0")

@@ -689,15 +689,57 @@ module CrystalClick
     # Read one ordinary MRK4 mark from a reader opened with `columnar: true`.
     # The returned views retain the normalized lanes and can outlive this reader.
     def read_columnar_mark(mark_index : Int) : CompactColumnarMark
+      read_columnar_mark_with_cache(mark_index, nil)
+    end
+
+    # Reads a selected block of ordinary MRK4 marks through one scoped mapping
+    # cache. Every mark still reopens and checks the current path, scans all
+    # live frame headers, and authenticates touched payloads. Yielded marks own
+    # their normalized lanes and can outlive the cache scope.
+    def each_columnar_mark(
+      first_mark : Int,
+      mark_count : Int,
+      & : CompactColumnarMark ->
+    ) : Nil
+      validate_selection!(first_mark, mark_count)
+      @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
+      first_index = first_mark.to_i32
+      cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size)
+      loop_error = nil.as(Exception?)
+      begin
+        mark_count.to_i32.times do |offset|
+          yield read_columnar_mark_with_cache(first_index + offset, cache)
+        end
+      rescue ex
+        loop_error = ex
+        raise ex
+      ensure
+        begin
+          cache.close
+        rescue cleanup_error : Error
+          if original = loop_error
+            raise MMapCleanupError.new(original, cleanup_error)
+          end
+          raise cleanup_error
+        end
+      end
+      nil
+    end
+
+    private def read_columnar_mark_with_cache(
+      mark_index : Int,
+      retained_mapping_cache : CompactRetainedDataMappingCache?,
+    ) : CompactColumnarMark
       validate_selection!(mark_index, 1)
       plan = @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
       no_workspace_observer = ->(_workspace_bytes : UInt64) { nil }
       streams, rows, _ = read_normalized_window(
-        mark_index,
+        mark_index.to_i32,
         1,
         codec_budget,
         no_workspace_observer,
+        retained_mapping_cache: retained_mapping_cache,
         columnar_plan: plan,
       )
       plan.decode_mark(streams, rows[0], codec_budget)
@@ -1069,7 +1111,11 @@ module CrystalClick
                    retained_mapping_cache: retained_mapping_cache,
                  )
                elsif columnar_plan
-                 @context.read_coalesced_single_mark_window(@column_name, first_mark)
+                 @context.read_coalesced_single_mark_window(
+                   @column_name,
+                   first_mark,
+                   retained_mapping_cache: retained_mapping_cache,
+                 )
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end

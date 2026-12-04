@@ -3,15 +3,15 @@
 # ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
 # preparation are outside each paired timer.
 #
-#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES]
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped]
 #
 # Both routes use the same explicit `columnar: true` open admission so this
 # held-out type is accepted and its descriptor is prepared before timing.
 # Every pair gets fresh legacy and columnar readers to reset cumulative
-# transport budgets. Both routes read every positive mark with one-mark calls,
-# retain all mark results until serialization, and write to equal-capacity
-# buffered sinks. The wider logical codec limits are identical on both routes
-# so a large-mark-count control and an equal-row four-mark case are admissible.
+# transport budgets. Both routes read every positive mark, retain all mark
+# results until serialization, and write to equal-capacity buffered sinks.
+# The optional scoped mode runs the columnar route through one mapping scope.
+# The wider logical codec limits admit both the four- and 64-mark layouts.
 require "../src/crystal_click"
 
 module CompactColumnarMarkProbe
@@ -98,9 +98,18 @@ module CompactColumnarMarkProbe
     end
   end
 
-  private def read_columnar(reader : CrystalClick::CompactBinaryBulkColumnReader)
-    Array.new(reader.mark_count) do |mark|
-      reader.read_columnar_mark(mark)
+  private def read_columnar(reader : CrystalClick::CompactBinaryBulkColumnReader, mode : String)
+    case mode
+    when "independent"
+      Array.new(reader.mark_count) do |mark|
+        reader.read_columnar_mark(mark)
+      end
+    when "scoped"
+      marks = Array(CrystalClick::CompactColumnarMark).new(reader.mark_count)
+      reader.each_columnar_mark(0, reader.mark_count) { |mark| marks << mark }
+      marks
+    else
+      raise ArgumentError.new("columnar mode must be independent or scoped")
     end
   end
 
@@ -151,11 +160,12 @@ module CompactColumnarMarkProbe
   private def timed_columnar(
     reader : CrystalClick::CompactBinaryBulkColumnReader,
     oracle : Bytes,
+    mode : String,
   ) : Sample
     GC.collect
     allocation_start = GC.stats.total_bytes
     scan_started = Time.instant
-    marks = read_columnar(reader)
+    marks = read_columnar(reader, mode)
     read_ms = (Time.instant - scan_started).total_milliseconds
     read_gc_bytes = GC.stats.total_bytes - allocation_start
     unless columnar_row_count(marks) == reader.row_count.to_i64
@@ -217,9 +227,12 @@ module CompactColumnarMarkProbe
     nil
   end
 
-  private def run(part_path : String, column_name : String, oracle_path : String, sample_count : Int32) : Nil
+  private def run(part_path : String, column_name : String, oracle_path : String, sample_count : Int32, mode : String) : Nil
     unless sample_count >= 20 && sample_count <= 10_000
       raise ArgumentError.new("sample count must be between 20 and 10000")
+    end
+    unless mode == "independent" || mode == "scoped"
+      raise ArgumentError.new("columnar mode must be independent or scoped")
     end
     oracle_text = File.read(oracle_path)
     oracle = oracle_text.to_slice
@@ -255,8 +268,9 @@ module CompactColumnarMarkProbe
     puts "oracle_bytes=#{oracle.size}"
     puts "limits=max_depth:#{limits.max_depth},max_nodes:#{limits.max_nodes},max_elements:#{limits.max_elements},max_bytes:#{limits.max_bytes}"
     puts "measured_pairs=#{sample_count} warmup_pairs=#{WARMUP_PAIRS}"
+    puts "columnar_physical_mode=#{mode}"
     puts "reader_open_scope=two_fresh_readers_per_pair_outside_timers,columnar:true_for_both,descriptor_preparation_excluded"
-    puts "read_scope=all_one_mark_calls_and_materialized_mark_results"
+    puts "read_scope=all_positive_marks_and_materialized_mark_results"
     puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
     puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
     puts "order=alternating_reader_open_and_scan_order"
@@ -286,9 +300,9 @@ module CompactColumnarMarkProbe
 
       if pair.even?
         legacy = timed_legacy(legacy_reader, oracle)
-        columnar = timed_columnar(columnar_reader, oracle)
+        columnar = timed_columnar(columnar_reader, oracle, mode)
       else
-        columnar = timed_columnar(columnar_reader, oracle)
+        columnar = timed_columnar(columnar_reader, oracle, mode)
         legacy = timed_legacy(legacy_reader, oracle)
       end
 
@@ -310,15 +324,16 @@ module CompactColumnarMarkProbe
   end
 
   def main : Nil
-    unless ARGV.size >= 3 && ARGV.size <= 4
-      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES]"
+    unless ARGV.size >= 3 && ARGV.size <= 5
+      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped]"
       exit(2)
     end
     part_path = ARGV[0]
     column_name = ARGV[1]
     oracle_path = ARGV[2]
-    sample_count = ARGV.size == 4 ? ARGV[3].to_i32 : DEFAULT_SAMPLES
-    run(part_path, column_name, oracle_path, sample_count)
+    sample_count = ARGV.size >= 4 ? ARGV[3].to_i32 : DEFAULT_SAMPLES
+    mode = ARGV.size == 5 ? ARGV[4] : "independent"
+    run(part_path, column_name, oracle_path, sample_count, mode)
   end
 end
 
