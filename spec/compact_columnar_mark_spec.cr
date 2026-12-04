@@ -20,6 +20,12 @@ class CrystalClick::CompactColumnarMark
   end
 end
 
+class CrystalClick::CompactBinaryBulkColumnReader
+  def ccm_callback_roster_for_spec : Array(String)
+    @normalizer.expected_physical_callback_roster
+  end
+end
+
 class CrystalClick::CompactColumnarPlan
   def decode_mark_for_spec(
     streams : CrystalClick::BinaryBulkStreams,
@@ -471,6 +477,13 @@ describe "Compact columnar MRK4 marks" do
         CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", array_type)
       end
       reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", array_type, columnar: true)
+      # The normalizer's exported roster must not expose the prepared names
+      # or the array used to validate later live callbacks.
+      detached_roster = reader.ccm_callback_roster_for_spec
+      detached_roster.first.to_unsafe[0] = 'X'.ord.to_u8
+      detached_roster.pop
+      reader.ccm_callback_roster_for_spec.should eq(reader.physical_stream_names)
+
       mark = reader.read_columnar_mark(1)
       ccm_assert_borrowed_callback_lanes(
         mark,

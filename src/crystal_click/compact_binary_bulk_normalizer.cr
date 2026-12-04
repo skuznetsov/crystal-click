@@ -48,33 +48,66 @@ module CrystalClick
       end
     end
 
+    # Ordinary columnar reader setup whose type/profile/limits binding is
+    # carried by the exact immutable plan instance admitted by the reader.
+    # Callback names stay private; public roster queries return detached data.
+    private struct PreparedColumnarSetup
+      getter columnar_plan : CompactColumnarPlan
+      getter physical_plan : BinaryBulkPhysicalPlan
+      getter roles : Array(String)
+      getter expected_callbacks : Array(String)
+      getter workspace_upper_bound : UInt64?
+
+      def initialize(
+        @columnar_plan : CompactColumnarPlan,
+        @physical_plan : BinaryBulkPhysicalPlan,
+        @roles : Array(String),
+        @expected_callbacks : Array(String),
+        @workspace_upper_bound : UInt64?,
+      )
+      end
+    end
+
     @type : BinaryDataType
     @column : String
     @profile : BinaryBulkProfile
     @limits : BinaryCodecLimits
+    @prepared_columnar_setup : PreparedColumnarSetup?
 
     def initialize(
       @type : BinaryDataType,
       column : String,
       @profile : BinaryBulkProfile,
       @limits : BinaryCodecLimits = BinaryBulkCodec::DEFAULT_LIMITS,
+      columnar_plan : CompactColumnarPlan? = nil,
     )
       raise ArgumentError.new("Compact selected column name must be nonempty") if column.empty?
       @column = String.new(column.to_slice)
+      @prepared_columnar_setup = columnar_plan.try { |plan| build_prepared_columnar_setup(plan) }
     end
 
     # Logical retained normalizer owners, derived from stored fields without
-    # cloning. The shared parsed BinaryDataType descriptor graph is owned
-    # intentionally excluded from this baseline census.
+    # cloning. The shared parsed BinaryDataType descriptor graph is
+    # intentionally excluded from this census.
     def retained_workspace_bytes : UInt64
       bytes = instance_sizeof(CompactBinaryBulkNormalizer).to_u64
       bytes = checked_add(bytes, instance_sizeof(BinaryBulkProfile).to_u64)
-      checked_add(bytes, checked_add(instance_sizeof(String).to_u64, checked_add(@column.bytesize.to_u64, 1_u64)))
+      bytes = checked_add(bytes, checked_add(instance_sizeof(String).to_u64, checked_add(@column.bytesize.to_u64, 1_u64)))
+      if setup = @prepared_columnar_setup
+        # Reuse the existing conservative setup census for these persistent
+        # physical/type/callback owners; later ordinary reads still account
+        # their own transient setup separately.
+        bytes = checked_add(bytes, setup.workspace_upper_bound || 0_u64)
+      end
+      bytes
     end
 
-    # Setup-owner upper bound used by scan-level preflights before the
-    # normalizer starts allocating plans, callback rosters, and escaped names.
+    # Setup-owner upper bound for scan preflights. Covers plans, callback
+    # rosters, escaped names, and the cursor's setup fields.
     def setup_workspace_upper_bound : UInt64?
+      if setup = @prepared_columnar_setup
+        return setup.workspace_upper_bound
+      end
       estimated_setup_workspace_bytes(@type)
     end
 
@@ -571,6 +604,7 @@ module CrystalClick
           raise ArgumentError.new("authenticated Compact columnar borrowing requires one matching MRK4 columnar proof")
         end
       end
+      prepared_columnar_setup = prepared_columnar_setup_for(columnar_plan)
       if selection = borrowed_selection
         valid_selection = case selection
                           when .array_tuple_u_int64_string?
@@ -589,10 +623,14 @@ module CrystalClick
           raise ArgumentError.new(message)
         end
       end
-      setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
-      # Account the retained serializer plans, callback roster, and the active
-      # granule cursor before constructing any of them. The same allowance is
-      # carried by every later observation while those owners remain live.
+      setup_workspace_bytes = if setup = prepared_columnar_setup
+                                setup.workspace_upper_bound || 0_u64
+                              else
+                                estimated_setup_workspace_bytes(@type) || 0_u64
+                              end
+      # Reserve the setup allowance before the mark's transient allocations.
+      # The same allowance covers plans, the callback roster, and the cursor
+      # in every later observation while those owners remain live.
       workspace_observer.call(checked_add(physical_workspace_bytes, setup_workspace_bytes))
       operation_observer = ->(workspace_bytes : UInt64) {
         workspace_observer.call(checked_add(workspace_bytes, setup_workspace_bytes))
@@ -600,7 +638,11 @@ module CrystalClick
 
       type_context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
       type_context.validate_type_tree(@type)
-      physical_plan, roles = validated_physical_plan_and_roles
+      physical_plan, roles = if setup = prepared_columnar_setup
+                               {setup.physical_plan, setup.roles}
+                             else
+                               validated_physical_plan_and_roles
+                             end
       if selection = borrowed_selection
         if selection.array_tuple_u_int64_string?
           unless roles.size == 4
@@ -624,7 +666,11 @@ module CrystalClick
         0_u64,
         0_u64,
       )
-      expected_events = callback_roster(physical_plan)
+      expected_events = if setup = prepared_columnar_setup
+                          setup.expected_callbacks
+                        else
+                          callback_roster(physical_plan)
+                        end
       observe_workspace(
         operation_observer,
         physical_workspace_bytes,
@@ -951,13 +997,12 @@ module CrystalClick
     # binding. mrk3 is intentionally not name-bound: its one physical slot is
     # a grammar-delimited tape and callers must not fabricate substream names.
     def expected_physical_callback_roster : Array(String)
+      if setup = @prepared_columnar_setup
+        return detach_strings(setup.expected_callbacks)
+      end
       if exact_array_nullable_uint64_type?
         physical, roles = validated_physical_plan_and_roles
-        unless roles.size == 3 && roles.includes?("root.sizes") &&
-               roles.includes?("root.elements.nulls") &&
-               roles.includes?("root.elements.nested.data")
-          raise CorruptPartError.new("Compact physical roles differ from the selected recursive descriptor")
-        end
+        validate_exact_nullable_uint64_roles!(roles)
         return callback_roster(physical)
       end
       physical, _roles = validated_physical_plan_and_roles
@@ -982,6 +1027,52 @@ module CrystalClick
         raise CorruptPartError.new("Compact physical roles differ from the selected recursive descriptor")
       end
       {physical, roles}
+    end
+
+    private def build_prepared_columnar_setup(
+      columnar_plan : CompactColumnarPlan,
+    ) : PreparedColumnarSetup
+      unless columnar_plan.matches_normalizer?(@type, @profile, @limits)
+        raise ArgumentError.new("prepared Compact columnar setup does not match its reader")
+      end
+      physical_plan, roles = validated_physical_plan_and_roles
+      if exact_array_nullable_uint64_type?
+        validate_exact_nullable_uint64_roles!(roles)
+      end
+      PreparedColumnarSetup.new(
+        columnar_plan,
+        physical_plan,
+        roles,
+        callback_roster(physical_plan),
+        estimated_setup_workspace_bytes(@type),
+      )
+    end
+
+    private def prepared_columnar_setup_for(
+      columnar_plan : CompactColumnarPlan?,
+    ) : PreparedColumnarSetup?
+      plan = columnar_plan || return nil
+      setup = @prepared_columnar_setup || return nil
+      return nil unless setup.columnar_plan.same?(plan)
+
+      setup
+    end
+
+    private def validate_exact_nullable_uint64_roles!(roles : Array(String)) : Nil
+      unless roles.size == 3 && roles.includes?("root.sizes") &&
+             roles.includes?("root.elements.nulls") &&
+             roles.includes?("root.elements.nested.data")
+        raise CorruptPartError.new("Compact physical roles differ from the selected recursive descriptor")
+      end
+      nil
+    end
+
+    private def detach_strings(names : Array(String)) : Array(String)
+      detached = Array(String).new(names.size)
+      names.each do |name|
+        detached << String.new(name.to_slice)
+      end
+      detached
     end
 
     private def callback_roster(

@@ -300,6 +300,7 @@ module CrystalClick
         @column_name,
         @ordinary_profile,
         @limits,
+        columnar_plan: @columnar_plan,
       )
 
       roster = @context.physical_roster

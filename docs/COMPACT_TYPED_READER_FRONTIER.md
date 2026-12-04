@@ -499,6 +499,71 @@ truncation error on the legacy and columnar readers. All 114 focused columnar,
 transport, physical-context, and marked-read specs passed in default and
 release builds.
 
+### Prepared columnar normalization
+
+A reader opened with `columnar: true` keeps the validated physical plan,
+logical roles, ordered callbacks, and setup workspace bound for its selected
+column. Only the reader's original columnar plan can use that setup. The
+normalizer detaches callback names returned to callers and includes the
+prepared setup in its retained workspace estimate. Each read still validates
+the live frame headers and selected checksums, visits the callback events in
+order, and charges the operation's codec and transport budgets.
+
+An instrumented `abe9b92` build constructed one physical plan and callback
+roster at open and rebuilt both for every mark. On the 64-mark part those
+rebuilds took about 214 µs of a 2.916 ms diagnostic read, and the repeated
+metadata census took another 10 µs. The throughput builds omit those timers.
+
+ClickHouse 26.12.1.1606-testing (`e0ecc807c076201dd4653bd2f4c3faed4688d4d9`)
+wrote fresh four- and 64-mark parts with the same fixture SQL. Each selected
+mark occupied one LZ4 frame. Both builds read 8,192 rows and matched the same
+176,096-byte independent RowBinary oracle on every sample. The single-reader
+probe used Crystal 1.22.3 `--release` with Boehm on an Apple M2 Max, with 200
+samples per build and layout in alternating 20-sample blocks. It timed each
+fresh open separately. Forced GC before open and read, sink allocation, and
+oracle comparison were outside the latency intervals. Open plus read uses
+each sample's summed intervals before computing percentiles.
+
+| Marks | Read p50 / p95 before → after (ms) | Open + read p50 / p95 before → after (ms) | Read + RowBinary p50 / p95 before → after (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.363 / 0.441 → 0.338 / 0.417 | 0.698 / 0.836 → 0.655 / 0.780 | 1.077 / 1.215 → 1.103 / 1.241 | 333,720 → 305,528 |
+| 64 | 2.304 / 2.620 → 2.100 / 2.533 | 2.664 / 2.974 → 2.434 / 2.899 | 2.996 / 3.362 → 2.859 / 3.406 | 1,128,592 → 726,376 |
+
+Read p50 fell in eight of ten paired blocks at four marks and ten of ten at
+64 marks. The median write interval rose from 0.711 to 0.754 ms at four marks
+and from 0.695 to 0.758 ms at 64. The four-mark open plus read plus RowBinary
+median stayed near 1.42 ms. At 64 marks it fell from 3.367 to 3.206 ms and
+its p95 rose from 3.693 to 3.819 ms.
+
+A diagnostic release build toggled the prepared setup at open in one
+executable. Across 100 oracle-checked samples per mode and layout, writer p50
+changed by +0.17% and +0.26% at 4 and 64 marks. Read plus RowBinary p50 fell
+by 1.92% and 7.55%, respectively. The larger writer increase in the separate
+builds did not reproduce with the same machine code. Its cause remains open.
+
+The same ClickHouse build served the two parts over HTTP after `ATTACH PART`.
+All 11 original files matched their fixture hashes, and `CHECK TABLE` passed
+before and after the run. `SELECT items ... FORMAT RowBinary` used
+`max_threads=1`, `checksum_on_read=1`, and 20 warmups followed by 200 samples per
+layout. The query log reported 8,192 rows and exactly 4 or 64 decompressed
+frames per query. Every response matched the independent RowBinary oracle.
+
+| Marks | ClickHouse SQL + RowBinary p50 / p95 (ms) | Crystal read + RowBinary latency / ClickHouse (p50 / p95) |
+| ---: | ---: | ---: |
+| 4 | 0.717 / 0.755 | 1.54× / 1.64× |
+| 64 | 2.005 / 2.153 | 1.43× / 1.58× |
+
+The ClickHouse interval uses the server's `X-ClickHouse-Summary.elapsed_ns`
+with `wait_end_of_query=1` and a 1 MiB output buffer. It includes server SQL
+execution and RowBinary formatting. Crystal starts its measured interval
+with an open reader. A direct comparison with `readRows` for this nested
+type remains open. [ClickHouse response timer](https://github.com/ClickHouse/ClickHouse/blob/e0ecc807c076201dd4653bd2f4c3faed4688d4d9/src/Server/HTTP/WriteBufferFromHTTPServerResponse.cpp#L62-L67)
+
+The 114 focused specs passed in default and release builds. They cover live
+header and checksum errors, retention after GC, and exact budget boundaries.
+The roster isolation assertion rejects a control that copies the array but
+shares its String payloads.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce
