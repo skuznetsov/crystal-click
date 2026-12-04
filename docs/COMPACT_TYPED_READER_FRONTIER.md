@@ -643,6 +643,73 @@ window test crosses the signed 8-bit boundary, reenters the reader, compares
 transport charges, and retains results through GC. The same-size, same-mtime
 replacement test fails when the cache's file identity guard is removed.
 
+### RowBinary from validated columnar lanes
+
+The recursive serializer walks the mark's validated Array and String offsets
+and exact-width numeric lanes directly. The constructor admits those extents
+before a mark can be serialized. RowBinary keeps the ordered `IO` calls,
+including empty strings, VarUInt lengths, and Nullable flags. A NULL omits its
+child bytes. The separately exposed columnar views check caller-supplied
+indices and ranges.
+
+ClickHouse 26.12.1.1629-testing (`9fef8bbd3b8ce200c02121eac0ab57813941a422`)
+wrote the four- and 64-mark Compact parts from the same fixture SQL. Each
+selected mark occupies one LZ4 frame. Both parts match the independent
+176,096-byte RowBinary oracle for 8,192 rows.
+
+The writer experiment used both serializers in one Crystal 1.22.3 release
+executable with Boehm enabled and one reader. Each pair used fresh columnar
+readers and balanced the route order across adjacent groups of four pairs.
+The scan uses `each_columnar_mark`. Reader admission, the forced GC before
+each sample, sink allocation, and oracle verification are outside the
+latency intervals. The per-sample total adds scan and writer intervals. The
+writer receives the whole decoded mark sequence and an equally sized
+`IO::Memory` sink in both arms. Every sample checks the complete oracle.
+The 200-pair run processed 64 marks first. A separate 50-pair run processed
+four marks first and reproduced the reduction for both layouts.
+
+| Marks | RowBinary p50 / p95 before → after (ms) | Read + RowBinary p50 / p95 before → after (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.707 / 0.740 → 0.635 / 0.667 | 0.969 / 1.017 → 0.899 / 0.945 | 311,416 → 311,224 |
+| 64 | 0.744 / 0.837 → 0.667 / 0.747 | 2.333 / 2.654 → 2.273 / 2.536 | 725,936 → 726,072 |
+
+The writer was faster in 200 of 200 pairs at four marks and 196 of 200 pairs
+at 64 marks. Read p50 was 0.261 → 0.260 ms at four marks and 1.561 → 1.574 ms
+at 64 marks. A separate 30-sample diagnostic on the baseline reader measured
+2.155 ms median read time at 64 marks. The median stage times were 1.067 ms
+for `File.open`, 0.367 ms for path preflight, 0.114 ms for all live frame
+headers, 0.027 ms for selected payload checksums, and 0.155 ms for LZ4. Each
+scan opened and checked 64 descriptors and used one mapping. This diagnostic
+adds stage timers and is separate from the latency comparison.
+
+The parts passed `CHECK TABLE` on the same ClickHouse build before and after
+200 timed queries per layout with 20 warmups. The timed queries projected
+only `items` with one reader, `checksum_on_read=1`, `pread`, a warm mark
+cache, `log_queries=0`, and query result, query condition, uncompressed,
+and filesystem caches disabled. The block row limit matched the granule
+size. Every response matched the same RowBinary oracle. A logged control
+per layout confirmed a mark cache hit, 8,192 rows, and 249,820 reported read
+bytes. The control selected and decompressed the same 4 or 64 frames as the
+Crystal scan.
+
+| Marks | ClickHouse SQL + RowBinary p50 / p95 (ms) | Crystal / ClickHouse (p50 / p95) |
+| ---: | ---: | ---: |
+| 4 | 0.656 / 0.751 | 1.37× / 1.26× |
+| 64 | 1.769 / 2.225 | 1.28× / 1.14× |
+
+Server timing used `X-ClickHouse-Summary.elapsed_ns` with
+`wait_end_of_query=1` and a 1 MiB response buffer in a separate time slot.
+Direct nested C++ `readRows` latency remains unmeasured. With the mark cache
+disabled and query logging enabled together, server p50 / p95 were
+1.029 / 1.335 ms at four marks and 2.812 / 3.575 ms at 64 marks.
+[ClickHouse HTTP response buffering](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http#response-buffering)
+
+All 137 focused examples passed in default and release builds. Native-part
+checks exercised an injected `IO` failure after a partial row, checked the
+emitted prefix and read-only slices, and verified that closed and read-only
+memory sinks raise. The focused specs also exercise nested strings, multi-byte
+VarUInt lengths, empty arrays, and selected-frame checksum failures.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

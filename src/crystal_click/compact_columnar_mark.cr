@@ -343,11 +343,15 @@ module CrystalClick
       node = @plan.node_at(node_index)
       case node.kind
       when .array?
-        range = view_array_range(node_index, occurrence_index)
-        write_var_uint(io, (range.end - range.begin).to_u64)
+        offsets = @array_offset_starts[node_index]
+        first = @array_offsets[offsets + occurrence_index]
+        finish = @array_offsets[offsets + occurrence_index + 1]
+        write_var_uint(io, (finish - first).to_u64)
         child_index = @plan.child_at(node_index, 0)
-        range.each do |child_occurrence|
+        child_occurrence = first
+        while child_occurrence < finish
           write_node_binary(child_index, child_occurrence, io)
+          child_occurrence += 1
         end
       when .tuple?
         node.child_count.times do |index|
@@ -361,11 +365,15 @@ module CrystalClick
           write_node_binary(@plan.child_at(node_index, 0), occurrence_index, io)
         end
       when .string?
-        raw = view_leaf_bytes(node_index, occurrence_index)
+        offsets = @string_offset_starts[node_index]
+        start = @string_offsets[offsets + occurrence_index]
+        finish = @string_offsets[offsets + occurrence_index + 1]
+        raw = prevalidated_lane_slice(@lanes[node.data_slot], start, finish - start)
         write_var_uint(io, raw.size.to_u64)
         io.write(raw)
       when .numeric?
-        io.write(view_leaf_bytes(node_index, occurrence_index))
+        offset = (occurrence_index.to_i64 * node.width).to_i32
+        io.write(prevalidated_lane_slice(@lanes[node.data_slot], offset, node.width))
       end
       nil
     end
@@ -381,6 +389,13 @@ module CrystalClick
       if start < 0 || size < 0 || start > bytes.size || size > bytes.size - start
         raise CorruptPartError.new("Compact columnar borrowed leaf is outside its normalized lane")
       end
+      prevalidated_lane_slice(bytes, start, size)
+    end
+
+    private def prevalidated_lane_slice(bytes : Bytes, start : Int32, size : Int32) : Bytes
+      # The constructor checks exact numeric lane extents and bounds String
+      # offsets by their lane size. The writer visits only complete logical
+      # occurrences reached through these validated row and child grids.
       if size == 0
         Bytes.new(0, read_only: true)
       else
