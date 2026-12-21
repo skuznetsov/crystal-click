@@ -260,6 +260,9 @@ Call `mark.write_row_binary(io)` to stream a mark from its validated lanes.
 Custom sinks must consume or copy each slice during `write`. See the
 [RowBinary writer](docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-rowbinary-output-from-compact-marks)
 and [prepared program measurements](docs/COMPACT_TYPED_READER_FRONTIER.md#prepared-rowbinary-program-and-cursors).
+The [nested Compact benchmark](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison)
+compares reading and RowBinary serialization separately with ClickHouse
+26.12 `readRows` on the same parts.
 
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call

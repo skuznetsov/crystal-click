@@ -14,8 +14,9 @@
   to lane binding, buffer ownership, budgets, or scan timing boundaries.
   [Direct lane binding](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-compact-lane-binding-and-scan-local-slabs)
   maps authenticated callbacks to plan slots. Keep published offset ranges
-  disjoint across marks and isolate nested scans. Establish the matching
-  nested ClickHouse `readRows` baseline before widening the performance claim.
+  disjoint across marks and isolate nested scans. The [nested readRows baseline](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison)
+  covers one reader on three layouts. Recheck both ordinary and dense
+  parts before generalizing the small median advantage on ordinary 64 marks.
 
 ## Compact event scan follow-ups
 

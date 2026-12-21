@@ -11,7 +11,22 @@ if (NOT TARGET clickhouse-read-rows)
         "${CMAKE_SOURCE_DIR}/src/Functions/intDiv.cpp"
         "${CMAKE_SOURCE_DIR}/src/Functions/divideImpl.cpp"
         "${CMAKE_SOURCE_DIR}/src/Functions/plus.cpp")
+    if (EXISTS "${CMAKE_SOURCE_DIR}/src/Functions/FunctionBinaryArithmetic.cpp")
+        target_sources(clickhouse-read-rows PRIVATE
+            "${CMAKE_SOURCE_DIR}/src/Functions/FunctionBinaryArithmetic.cpp")
+    endif()
     target_link_libraries(clickhouse-read-rows PRIVATE dbms)
+    execute_process(
+        COMMAND git rev-parse HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE clickhouse_source_revision
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE clickhouse_revision_status)
+    if (NOT clickhouse_revision_status EQUAL 0)
+        set(clickhouse_source_revision "unknown")
+    endif()
+    target_compile_definitions(clickhouse-read-rows PRIVATE CLICKHOUSE_SOURCE_REVISION="${clickhouse_source_revision}")
 endif()
 
 if (CLICKHOUSE_READ_ROWS_PROFILE)

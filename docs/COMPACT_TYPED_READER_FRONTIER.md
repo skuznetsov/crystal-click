@@ -297,10 +297,9 @@ to detached normalization restores its previous allocation behavior.
 Measure a checked single-reader scan with buffered RowBinary against
 `read_marks` over the same marks. Both routes open with `columnar: true` to
 admit the same shape and prepare the schema outside the scan timer.
-Direct physical-lane binding, worker-local slabs, and parallel delivery remain
-future slices. A storage-engine comparison with ClickHouse requires a matched
-nested `readRows` run. The existing nested SQL measurements include the SQL
-pipeline.
+See [direct lane binding](#direct-compact-lane-binding-and-scan-local-slabs)
+and the [single-reader comparison](#direct-nested-readrows-comparison).
+The nested SQL measurements below include the SQL pipeline.
 
 ### Matched Crystal probe on native parts
 
@@ -1192,6 +1191,51 @@ compared directly with cumulative Boehm allocations. Crystal total p50
 was 36.8%, 35.0% and 9.6% below server elapsed time. The server includes
 SQL execution and formatting. These results cannot establish relative
 storage-only performance against nested C++ `readRows`.
+
+#### Direct nested readRows comparison
+
+The [reproduction guide](../benchmarks/clickhouse_read_rows/NESTED.md)
+compares the immutable Crystal reader at `9f78bcb` with a Release build of
+ClickHouse commit `4eee6cbf676da4861116da8b739389ae5e73c9a6`, the source
+revision reported by 26.12.4.8. The official binary generated the fixtures
+and RowBinary oracles. The timed C++ code links the storage engine directly.
+This run used an Apple M2 Max, Crystal 1.22.3 with Boehm and a single reader
+per side. Only `items Array(Tuple(x UInt32, y Nullable(Int32)))` was selected.
+Each scan retained all 8,192 rows by mark. Each layout had 20 alternating
+process pairs, six warmups and 20 timed scans per process (400 samples
+per reader). Times are median / nearest-rank p95 in milliseconds.
+
+| Marks | Crystal read | CH readRows | Crystal write | CH write | Crystal read + write | CH read + write |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.177 / 0.202 | 0.119 / 0.133 | 0.219 / 0.240 | 0.216 / 0.234 | 0.396 / 0.439 | 0.336 / 0.368 |
+| 64 | 0.231 / 0.264 | 0.237 / 0.256 | 0.212 / 0.235 | 0.235 / 0.255 | 0.444 / 0.493 | 0.473 / 0.504 |
+| 64 dense | 0.490 / 0.549 | 0.364 / 0.416 | 0.739 / 0.783 | 0.785 / 0.845 | 1.230 / 1.324 | 1.150 / 1.251 |
+
+Allocation deltas in bytes per scan, median / p95. Total includes the
+pre-sized sink even though sink construction is outside both timers.
+Crystal measures Boehm cumulative bytes. C++ counts process-wide system
+allocator requests in a separate replay. Their coverage differs.
+
+| Marks | Crystal read | CH read | Crystal total | CH total | CH read requests p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 296,440 / 302,832 | 731,487 / 731,487 | 472,552 / 478,944 | 907,599 / 907,599 | 256 / 256 |
+| 64 | 415,656 / 424,192 | 752,629 / 752,629 | 591,768 / 600,304 | 928,741 / 928,741 | 2,537 / 2,537 |
+| 64 dense | 969,920 / 976,896 | 1,674,614 / 1,674,614 | 1,649,840 / 1,656,816 | 2,354,534 / 2,354,534 | 2,537 / 2,537 |
+
+A second full run regenerated all three parts with identical data, marks
+and oracle hashes. Crystal read medians relative to C++ moved from +48.8%
+to +46.6%, −2.3% to −2.9%, and +34.5% to +34.8%. On ordinary 64 marks
+Crystal won 15/20 and 18/20 paired read medians, with a higher read p95
+in both runs. It won all 40 paired read-plus-write medians there. ClickHouse
+won every paired read median on the other two layouts. Both readers rejected
+a damaged final frame checksum and a wrong final oracle byte on each layout.
+All measured outputs matched byte for byte, and pre/post `CHECK TABLE` passed.
+
+The four-mark and dense deficits are concentrated in reading. Profile
+decompression, physical lane validation and retained buffer copies separately
+before changing serialization. This comparison covers warm single-reader,
+one-call-per-mark scans of this schema. It does not predict larger native
+batches, concurrent scans or query latency.
 
 ## Target contract and composition laws
 

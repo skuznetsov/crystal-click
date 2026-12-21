@@ -35,6 +35,7 @@
 #include <Common/ErrorCodes.h>
 #include <Common/Exception.h>
 #include <Common/ThreadStatus.h>
+#include <Common/config_version.h>
 #include <Core/NamesAndTypes.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeMap.h>
@@ -135,7 +136,7 @@ std::vector<size_t> parseMarks(std::string_view value)
 Options parseOptions(int argc, char ** argv)
 {
     if (argc != 15 && argc != 17 && argc != 19)
-        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json] [--native-read-allocations 1]");
+        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested] [--native-read-allocations 1]");
 
     Options options;
     for (int i = 1; i < argc; i += 2)
@@ -166,18 +167,20 @@ Options parseOptions(int argc, char ** argv)
 
     if (options.layout != "wide" && options.layout != "compact")
         fail("--layout must be wide or compact");
-    if (options.schema != "uint64" && options.schema != "json")
-        fail("--schema must be uint64 or json");
-    if (options.schema == "json" && options.layout != "compact")
-        fail("--schema json requires --layout compact");
-    if (options.native_read_allocations && options.schema != "json")
-        fail("--native-read-allocations requires --schema json");
+    if (options.schema != "uint64" && options.schema != "json" && options.schema != "nested")
+        fail("--schema must be uint64, json or nested");
+    if (options.schema != "uint64" && options.layout != "compact")
+        fail("--schema json or nested requires --layout compact");
+    if (options.native_read_allocations && options.schema == "uint64")
+        fail("--native-read-allocations requires --schema json or nested");
+    if (options.schema == "nested" && options.workers != 1)
+        fail("--schema nested requires --workers 1");
     if (options.workers != 1 && options.workers != 4)
         fail("--workers must be 1 or 4");
     if (!options.mark_rows)
         fail("--mark-rows must be positive");
-    if (options.schema == "uint64" && options.marks.empty())
-        fail("--marks must contain at least one mark for --schema uint64");
+    if (options.schema != "json" && options.marks.empty())
+        fail("--marks must contain at least one mark");
     if (!options.marks.empty() && options.marks.size() < options.workers)
         fail("--marks must provide at least one mark per worker");
     if (options.part.empty() || options.oracle.empty() || options.work_dir.empty())
@@ -239,35 +242,60 @@ void initializeMergeTreePools()
     DB::getPartsCleaningThreadPool().initializeWithDefaultSettingsIfNotInitialized();
 }
 
+template <typename Type, typename... Args>
+DB::DataTypePtr makeDataType(Args &&... args)
+{
+    if constexpr (std::is_convertible_v<std::shared_ptr<Type>, DB::DataTypePtr>)
+        return std::make_shared<Type>(std::forward<Args>(args)...);
+    else
+        return DB::make_intrusive<Type>(std::forward<Args>(args)...);
+}
+
+template <typename Object>
+DB::DataTypePtr makeFixtureJsonDocTypeImpl()
+{
+    auto construct = []<typename Paths>()
+    {
+        Paths typed_paths;
+        typed_paths.emplace("rank", makeDataType<DB::DataTypeNullable>(makeDataType<DB::DataTypeUInt32>()));
+        typed_paths.emplace("tenant_id", makeDataType<DB::DataTypeUInt32>());
+        typed_paths.emplace("title", makeDataType<DB::DataTypeString>());
+        return makeDataType<Object>(Object::SchemaFormat::JSON, std::move(typed_paths),
+            std::unordered_set<DB::String>{}, std::vector<DB::String>{}, 4, 2);
+    };
+    if constexpr (requires { typename Object::TypedPathsMap; })
+        return construct.template operator()<typename Object::TypedPathsMap>();
+    else
+        return construct.template operator()<std::unordered_map<DB::String, DB::DataTypePtr>>();
+}
+
 DB::DataTypePtr makeFixtureJsonDocType()
 {
-    std::unordered_map<DB::String, DB::DataTypePtr> typed_paths;
-    typed_paths.emplace("rank", std::make_shared<DB::DataTypeNullable>(std::make_shared<DB::DataTypeUInt32>()));
-    typed_paths.emplace("tenant_id", std::make_shared<DB::DataTypeUInt32>());
-    typed_paths.emplace("title", std::make_shared<DB::DataTypeString>());
-    return std::make_shared<DB::DataTypeObject>(
-        DB::DataTypeObject::SchemaFormat::JSON,
-        std::move(typed_paths),
-        std::unordered_set<DB::String>{},
-        std::vector<DB::String>{},
-        /*max_dynamic_paths=*/4,
-        /*max_dynamic_types=*/2);
+    return makeFixtureJsonDocTypeImpl<DB::DataTypeObject>();
 }
 
 DB::DataTypePtr makeFixtureEventsType()
 {
-    auto tuple = std::make_shared<DB::DataTypeTuple>(
-        DB::DataTypes{std::make_shared<DB::DataTypeUInt64>(), std::make_shared<DB::DataTypeString>()},
+    auto tuple = makeDataType<DB::DataTypeTuple>(
+        DB::DataTypes{makeDataType<DB::DataTypeUInt64>(), makeDataType<DB::DataTypeString>()},
         DB::Strings{"a", "b"});
-    return std::make_shared<DB::DataTypeArray>(tuple);
+    return makeDataType<DB::DataTypeArray>(tuple);
+}
+
+DB::DataTypePtr makeFixtureNestedType()
+{
+    auto nullable = makeDataType<DB::DataTypeNullable>(makeDataType<DB::DataTypeInt32>());
+    auto tuple = makeDataType<DB::DataTypeTuple>(
+        DB::DataTypes{makeDataType<DB::DataTypeUInt32>(), nullable}, DB::Strings{"x", "y"});
+    return makeDataType<DB::DataTypeArray>(tuple);
 }
 
 DB::DataTypePtr makeFixtureAttrsType()
 {
-    auto nullable_u64 = std::make_shared<DB::DataTypeNullable>(std::make_shared<DB::DataTypeUInt64>());
-    return std::make_shared<DB::DataTypeMap>(
-        std::make_shared<DB::DataTypeString>(),
-        std::make_shared<DB::DataTypeArray>(nullable_u64));
+    auto nullable_u64 = makeDataType<DB::DataTypeNullable>(makeDataType<DB::DataTypeUInt64>());
+    return makeDataType<DB::DataTypeMap>(
+        makeDataType<DB::DataTypeString>(),
+        makeDataType<DB::DataTypeArray>(nullable_u64));
 }
 
 DB::DataTypePtr getStoredDocType(const DB::MergeTreeData::DataPartPtr & part)
@@ -319,15 +347,17 @@ NativeTable loadNativePart(const Options & options)
     DB::StorageInMemoryMetadata in_memory_metadata;
     DB::ColumnsDescription columns;
     const std::string key_column = options.schema == "json" ? "id" : "pk";
-    columns.add(DB::ColumnDescription(key_column, std::make_shared<DB::DataTypeUInt64>()));
-    if (options.schema == "json")
+    columns.add(DB::ColumnDescription(key_column, makeDataType<DB::DataTypeUInt64>()));
+    if (options.schema == "nested")
+        columns.add(DB::ColumnDescription("items", makeFixtureNestedType()));
+    else if (options.schema == "json")
     {
         columns.add(DB::ColumnDescription("doc", makeFixtureJsonDocType()));
         columns.add(DB::ColumnDescription("events", makeFixtureEventsType()));
         columns.add(DB::ColumnDescription("attrs", makeFixtureAttrsType()));
     }
     else
-        columns.add(DB::ColumnDescription("value", std::make_shared<DB::DataTypeUInt64>()));
+        columns.add(DB::ColumnDescription("value", makeDataType<DB::DataTypeUInt64>()));
     in_memory_metadata.setColumns(columns);
 
     DB::ASTPtr key_ast(new DB::ASTIdentifier(key_column));
@@ -431,6 +461,23 @@ NativeTable loadNativePart(const Options & options)
         if (column_it != stored_columns.end())
             fail("native JSON fixture contains unexpected physical columns");
     }
+    else if (options.schema == "nested")
+    {
+        if (column_it->name != "pk" || column_it->type->getName() != "UInt64")
+            fail("nested fixture must start with pk UInt64");
+        ++column_it;
+        const auto expected = makeFixtureNestedType();
+        if (column_it->name != "items" || !column_it->type->equals(*expected)
+            || column_it->type->getName() != expected->getName())
+            fail("nested fixture must contain items Array(Tuple(x UInt32, y Nullable(Int32)))");
+        if (part->getMarksFileExtension() != ".mrk4" && part->getMarksFileExtension() != ".cmrk4")
+            fail("nested fixture requires Advanced Compact MRK4 marks");
+        if (options.marks.size() != part->index_granularity->getMarksCountWithoutFinal())
+            fail("nested fixture requires every positive mark");
+        for (size_t index = 0; index < options.marks.size(); ++index)
+            if (options.marks[index] != index)
+                fail("nested fixture requires consecutive marks beginning at zero");
+    }
     else
     {
         if (column_it->name != "pk" || column_it->type->getName() != "UInt64")
@@ -529,11 +576,48 @@ struct WorkerState
     std::thread::id native_thread_id;
     DB::MergeTreeReaderPtr reader;
     std::vector<size_t> processed_marks;
+    std::vector<size_t> range_ends;
     std::exception_ptr exception;
 #ifdef CLICKHOUSE_READ_ROWS_PROFILE
     DB::ReadRowsProfile::WorkerCounters profile;
 #endif
 };
+
+template <typename Reader>
+size_t readRowsCompat(Reader & reader, size_t mark, size_t range_end, bool continuing, size_t rows,
+    DB::MutableColumns & columns, DB::Columns * shared_scratch = nullptr)
+{
+    if constexpr (requires { reader.readRows(mark, range_end, continuing, rows, columns, std::declval<DB::Columns &>()); })
+    {
+        DB::Columns local_shared;
+        if (!shared_scratch)
+            local_shared.resize(columns.size());
+        auto & shared = shared_scratch ? *shared_scratch : local_shared;
+        const size_t result = reader.readRows(mark, range_end, continuing, rows, columns, shared);
+        for (size_t index = 0; index < shared.size(); ++index)
+            if (shared[index])
+                fail("unexpected shared column with columns cache disabled");
+        return result;
+    }
+    else
+        return reader.readRows(mark, continuing, rows, columns);
+}
+
+template <typename PartInfo>
+DB::MergeTreeReaderPtr createReaderCompat(
+    const PartInfo & part_info, const DB::NamesAndTypesList & columns, const NativeTable & table,
+    const DB::MarkRanges & ranges, const DB::MergeTreeReaderSettings & settings)
+{
+    if constexpr (requires {
+        DB::createMergeTreeReader(part_info, columns, table.snapshot, table.settings, ranges, DB::VirtualFields{},
+            nullptr, nullptr, nullptr, nullptr, settings, DB::ValueSizeMap{}, DB::ReadBufferFromFileBase::ProfileCallback{});
+    })
+        return DB::createMergeTreeReader(part_info, columns, table.snapshot, table.settings, ranges, DB::VirtualFields{},
+            nullptr, nullptr, nullptr, nullptr, settings, DB::ValueSizeMap{}, DB::ReadBufferFromFileBase::ProfileCallback{});
+    else
+        return DB::createMergeTreeReader(part_info, columns, table.snapshot, table.settings, ranges, DB::VirtualFields{},
+            nullptr, nullptr, nullptr, settings, DB::ValueSizeMap{}, DB::ReadBufferFromFileBase::ProfileCallback{});
+}
 
 #ifdef CLICKHOUSE_READ_ROWS_PROFILE
 void copyToOrderedOutput(UInt64 * destination, const UInt64 * source, size_t bytes)
@@ -554,12 +638,22 @@ void prepareWorkers(
     DB::NamesAndTypesList columns = stored_columns;
     if (options.schema == "json")
         columns = DB::NamesAndTypesList(stored_columns.begin(), std::next(stored_columns.begin(), 2));
+    else if (options.schema == "nested")
+        columns = DB::NamesAndTypesList(std::next(stored_columns.begin()), stored_columns.end());
     for (size_t worker_index = 0; worker_index < options.workers; ++worker_index)
     {
         auto & worker = workers[worker_index];
         worker.begin = options.marks.size() * worker_index / options.workers;
         worker.end = options.marks.size() * (worker_index + 1) / options.workers;
         worker.processed_marks.reserve(worker.end - worker.begin);
+        worker.range_ends.resize(worker.end - worker.begin);
+        for (size_t index = worker.end; index > worker.begin;)
+        {
+            --index;
+            worker.range_ends[index - worker.begin] =
+                index + 1 < worker.end && options.marks[index] + 1 == options.marks[index + 1]
+                ? worker.range_ends[index + 1 - worker.begin] : options.marks[index] + 1;
+        }
 
         DB::MarkRanges ranges;
         ranges.reserve(worker.end - worker.begin);
@@ -584,19 +678,7 @@ void prepareWorkers(
         reader_settings.load_marks_asynchronously = false;
         reader_settings.can_read_part_without_marks = false;
 
-        worker.reader = DB::createMergeTreeReader(
-            part_info,
-            columns,
-            native_table.snapshot,
-            native_table.settings,
-            ranges,
-            DB::VirtualFields{},
-            /*uncompressed_cache=*/nullptr,
-            /*mark_cache=*/nullptr,
-            /*deserialization_prefixes_cache=*/nullptr,
-            reader_settings,
-            DB::ValueSizeMap{},
-            DB::ReadBufferFromFileBase::ProfileCallback{});
+        worker.reader = createReaderCompat(part_info, columns, native_table, ranges, reader_settings);
     }
 }
 
@@ -768,7 +850,8 @@ private:
                         const bool continue_reading = selected_index > worker.begin
                             && options.marks[selected_index - 1] + 1 == mark;
                         auto & columns = materialized[selected_index];
-                        const size_t rows_read = worker.reader->readRows(mark, continue_reading, options.mark_rows, columns);
+                        const size_t rows_read = readRowsCompat(*worker.reader, mark,
+                            worker.range_ends[selected_index - worker.begin], continue_reading, options.mark_rows, columns);
                         if (rows_read != options.mark_rows)
                             fail("readRows returned a partial JSON mark");
                         if (columns.size() != 2 || !columns[0] || !columns[1])
@@ -999,7 +1082,8 @@ void runWorker(
         const size_t mark = options.marks[selected_index];
         const bool continue_reading = selected_index > worker.begin
             && options.marks[selected_index - 1] + 1 == mark;
-        const size_t rows_read = worker.reader->readRows(mark, continue_reading, options.mark_rows, columns);
+        const size_t rows_read = readRowsCompat(*worker.reader, mark,
+            worker.range_ends[selected_index - worker.begin], continue_reading, options.mark_rows, columns);
         if (rows_read != options.mark_rows)
             fail("readRows returned a partial mark");
 
@@ -1202,10 +1286,106 @@ int runJson(const Options & options, const std::vector<UInt8> & oracle)
     return 0;
 }
 
+void scanNestedOnce(const Options & options, const NativeTable & table,
+    const std::vector<UInt8> & oracle, const NativeReadAllocations & allocations, bool & exported)
+{
+    const auto prepare_started = Clock::now();
+    std::vector<WorkerState> workers(1);
+    prepareWorkers(workers, options, table);
+    const UInt64 prepare_ns = elapsedNanoseconds(prepare_started);
+    const auto stored = table.part->getColumns();
+    const auto format_settings = DB::getFormatSettings(table.context);
+    const auto serializer = std::next(stored.begin())->type->getDefaultSerialization();
+
+    // Count all allocations for this sample, including the retained columns and sink.
+    const auto total_before = allocations.snapshot();
+    const auto read_before = allocations.snapshot();
+    const auto read_started = Clock::now();
+    std::vector<DB::MutableColumns> materialized(options.marks.size());
+    for (auto & columns : materialized)
+        columns.resize(1);
+    DB::Columns shared_scratch(1);
+    for (size_t index = 0; index < options.marks.size(); ++index)
+    {
+        auto & columns = materialized[index];
+        const size_t rows = readRowsCompat(*workers[0].reader, options.marks[index],
+            workers[0].range_ends[index], index != 0, options.mark_rows, columns, &shared_scratch);
+        if (rows != options.mark_rows || columns.size() != 1 || !columns[0]
+            || columns[0]->size() != rows)
+            fail("nested readRows returned an unexpected mark shape");
+    }
+    const UInt64 read_ns = elapsedNanoseconds(read_started);
+    const auto read_after = allocations.snapshot();
+
+    std::string rowbinary(oracle.size(), '\0');
+    DB::WriteBufferFromString output(rowbinary);
+    const auto write_before = allocations.snapshot();
+    const auto write_started = Clock::now();
+    for (const auto & columns : materialized)
+        for (size_t row = 0; row < options.mark_rows; ++row)
+            serializer->serializeBinary(*columns[0], row, output, format_settings);
+    output.finalize();
+    const UInt64 write_ns = elapsedNanoseconds(write_started);
+    const auto write_after = allocations.snapshot();
+    if (rowbinary.size() != oracle.size()
+        || (!rowbinary.empty() && std::memcmp(rowbinary.data(), oracle.data(), rowbinary.size()) != 0))
+        fail("nested RowBinary differs bytewise from the native oracle");
+    if (!exported)
+    {
+        exportRowBinary(options.work_dir / "rowbinary.bin", rowbinary);
+        exported = true;
+    }
+    std::cout << "{\"version\":\"" << VERSION_STRING << "\",\"source_revision\":\"" << CLICKHOUSE_SOURCE_REVISION
+              << "\",\"prepare_ns\":" << prepare_ns
+              << ",\"read_ns\":" << read_ns << ",\"write_ns\":" << write_ns
+              << ",\"rows\":" << options.marks.size() * options.mark_rows
+              << ",\"effective_workers\":1,\"checksum_on_read_policy\":\"enabled\",\"worker_marks\":[[";
+    for (size_t index = 0; index < options.marks.size(); ++index)
+    {
+        if (index)
+            std::cout << ',';
+        std::cout << options.marks[index];
+    }
+    std::cout << "]],\"rowbinary_bytes\":" << rowbinary.size() << ",\"rowbinary_file\":\"rowbinary.bin\"";
+    if (options.native_read_allocations)
+        std::cout << ",\"native_read_allocation_requests\":" << read_after.requests - read_before.requests
+                  << ",\"native_read_requested_bytes\":" << read_after.bytes - read_before.bytes
+                  << ",\"native_write_allocation_requests\":" << write_after.requests - write_before.requests
+                  << ",\"native_write_requested_bytes\":" << write_after.bytes - write_before.bytes
+                  << ",\"native_total_allocation_requests\":" << write_after.requests - total_before.requests
+                  << ",\"native_total_requested_bytes\":" << write_after.bytes - total_before.bytes;
+    std::cout << "}\n" << std::flush;
+}
+
+int runNested(const Options & options, const std::vector<UInt8> & oracle)
+{
+    const NativeReadAllocations allocations(options.native_read_allocations);
+    NativeTable table = loadNativePart(options);
+    std::cout << "READY\n" << std::flush;
+    std::string command;
+    bool exported = false;
+    while (std::getline(std::cin, command))
+    {
+        if (command == "quit")
+            break;
+        if (command != "scan")
+            fail("stdin command must be scan or quit");
+        scanNestedOnce(options, table, oracle, allocations, exported);
+    }
+    table.storage->flushAndShutdown();
+    std::error_code error;
+    fs::remove_all(options.work_dir / "tmp", error);
+    if (error)
+        std::cerr << "temporary directory cleanup failed: " << error.message() << '\n';
+    return 0;
+}
+
 int run(const Options & options)
 {
     static_assert(std::endian::native == std::endian::little, "the oracle protocol uses little-endian UInt64 arrays");
     const std::vector<UInt8> oracle = readOracle(options);
+    if (options.schema == "nested")
+        return runNested(options, oracle);
     if (options.schema == "json")
         return runJson(options, oracle);
 
