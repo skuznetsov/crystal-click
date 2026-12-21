@@ -244,7 +244,10 @@ For one ordinary Compact MRK4 column, `read_columnar_mark` exposes retained
 array ranges, tuple fields, NULL flags, and read-only leaf slices.
 Use `each_columnar_mark` for a contiguous window. It charges a retained
 mapping once per scan and reuses a shared boundary frame after checking its
-live checksum. Returned marks can outlive the scan. By default the reader
+live checksum. The reader binds checked physical slices directly to the plan.
+Returned marks can outlive the scan and keep their physical buffers and
+[metadata and offset slabs](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-compact-lane-binding-and-scan-local-slabs)
+alive. By default the reader
 reopens the path and validates frame geometry for every mark. If you can
 keep the part unchanged throughout the scan, use
 `reader.each_columnar_mark(0, reader.mark_count, immutable: true) { |mark| ... }`

@@ -5,21 +5,30 @@ require "../scripts/support/compact_columnar_mark_fixture"
 
 include CompactColumnarMarkFixture
 
-class CrystalClick::BinaryBulkStream
-  def ccm_authenticated_window_owner_for_spec : CrystalClick::CompactPartPhysicalWindow?
-    @authenticated_window_owner
-  end
-end
-
 class CrystalClick::CompactPartPhysicalWindow
   def ccm_authenticated_shard_bytes_for_spec(mark : Int, slot_index : Int) : Bytes
     shard_bytes_for_authenticated_reader(mark, slot_index)
   end
 end
 
+struct CrystalClick::CompactColumnarIntSpan
+  def ccm_owner_for_spec : Array(Int32)
+    @owner
+  end
+end
+
 class CrystalClick::CompactColumnarMark
-  def ccm_streams_for_spec : CrystalClick::BinaryBulkStreams
-    @streams
+  def ccm_slab_owners_for_spec
+    {@node_counts.ccm_owner_for_spec, @array_offsets.ccm_owner_for_spec, @string_offsets.ccm_owner_for_spec}
+  end
+
+  def ccm_window_for_spec : CrystalClick::CompactPartPhysicalWindow
+    @owner.as(CrystalClick::CompactPartPhysicalWindow)
+  end
+
+  def ccm_each_lane_for_spec(& : String, Bytes ->) : Nil
+    @lanes.size.should eq(@plan.role_count)
+    @lanes.each_with_index { |lane, index| yield @plan.role_at(index), lane }
   end
 end
 
@@ -155,25 +164,15 @@ private def ccm_assert_borrowed_callback_lanes(
   physical_names : Array(String),
 ) : Nil
   physical = CrystalClick::BinaryBulkPhysicalPlan.new(type, column_name, profile)
-  streams = mark.ccm_streams_for_spec
-  first_role = streams.roles.first? || raise "columnar mark has no normalized lanes"
-  first_stream = streams.stream(first_role)
-  first_stream.ccm_authenticated_window_owner_for_spec.should_not be_nil
-  owner = first_stream.ccm_authenticated_window_owner_for_spec.not_nil!
-
-  streams.roles.each do |role|
-    stream = streams.stream(role)
-    stream.offset_count.should eq(2)
-    stream.offset_at(0).should eq(0_u64)
-    stream.offset_at(1).should eq(stream.byte_size.to_u64)
-    stream.ccm_authenticated_window_owner_for_spec.not_nil!.same?(owner).should be_true
-
+  owner = mark.ccm_window_for_spec
+  owner.mark_count.should eq(1)
+  mark.ccm_each_lane_for_spec do |role, borrowed|
+    borrowed.read_only?.should be_true
     physical_name = physical.stream_names[role]?
     physical_name.should_not be_nil
     slot_index = physical_names.index(physical_name.not_nil!)
     slot_index.should_not be_nil
     expected = owner.ccm_authenticated_shard_bytes_for_spec(owner.first_mark, slot_index.not_nil!)
-    borrowed = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
     borrowed.size.should eq(expected.size)
     if borrowed.size > 0
       borrowed.to_unsafe.address.should eq(expected.to_unsafe.address)
@@ -337,6 +336,165 @@ describe "Compact columnar MRK4 marks" do
       retained.each { |mark| mark.write_row_binary(actual) }
       retained.size.should eq(2)
       actual.to_slice.should eq(expected.to_slice)
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "isolates slab ranges, handles oversized reservations and preserves earlier offsets" do
+    slab = CrystalClick::CompactColumnarIntSlab.new
+    first = slab.reserve(1023)
+    first[1022] = 91
+    large = slab.reserve(CrystalClick::CompactColumnarIntSlab::MAX_SLAB + 1)
+    large[0] = 17
+    last = slab.reserve(1)
+    last.ccm_owner_for_spec.same?(first.ccm_owner_for_spec).should be_true
+    last[0] = 42
+    expect_raises(IndexError) { first[1023] }
+    expect_raises(IndexError) { last[-1] = 0 }
+    expect_raises(IndexError) { last.subspan(1, 1) }
+    next_slab = slab.reserve(1)
+    next_slab.ccm_owner_for_spec.same?(first.ccm_owner_for_spec).should be_false
+    next_slab[0] = 33
+    first[1022].should eq(91)
+    last[0].should eq(42)
+    large[0].should eq(17)
+  end
+
+  it "retains independent Array and String offsets after nested scans and mapping teardown" do
+    root = File.tempname("crystal-click-retained-offsets-")
+    part_path = File.join(root, "all_1_1_0")
+    retained = [] of CrystalClick::CompactColumnarMark
+    expected = [] of Bytes
+    begin
+      Dir.mkdir(root)
+      t = CrystalClick::BinaryDataType
+      type = t.tuple([t.array(t.nullable(t.primitive("String")))], ["items"])
+      rows = Array(CrystalClick::BinaryValue).new(160) do |index|
+        values = Array(String?).new(index % 5) do |child|
+          child == 1 ? nil : "#{index}/#{child}"
+        end
+        output = IO::Memory.new
+        output.write_byte(values.size.to_u8)
+        values.each do |value|
+          if value
+            output.write_byte(0_u8)
+            output.write_byte(value.bytesize.to_u8)
+            output << value
+          else
+            output.write_byte(1_u8)
+          end
+        end
+        expected << output.to_slice.dup
+        ccm_nested_tuple(type, values)
+      end
+      ccm_write_part(part_path, "nested", type, rows, CrystalClick::BinaryBulkProfile.with_size_stream, frame_bytes: 4096)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "nested", type, columnar: true)
+      reader.each_columnar_mark(0, 80, immutable: true) do |mark|
+        if retained.size == 31
+          reader.each_columnar_mark(79, 1) do |inner|
+            inner.root.tuple_child(0).array_values(1).count.should eq(4)
+          end
+        end
+        retained << mark
+      end
+      reader.each_columnar_mark(0, 80) { |mark| mark.root.count.should eq(2) }
+    ensure
+      FileUtils.rm_rf(root)
+    end
+
+    GC.collect
+    retained.size.should eq(80)
+    first_owners = retained.first.ccm_slab_owners_for_spec
+    second_owners = retained[1].ccm_slab_owners_for_spec
+    first_owners[0].same?(second_owners[0]).should be_true
+    first_owners[1].same?(second_owners[1]).should be_true
+    first_owners[1].same?(first_owners[2]).should be_true
+    retained.reverse_each.with_index do |mark, index|
+      first = (79 - index) * 2
+      output = IO::Memory.new
+      mark.write_row_binary(output)
+      output.to_slice.should eq(expected[first] + expected[first + 1])
+      values = mark.root.tuple_child(0).array_values(1)
+      values.count.should eq((first + 1) % 5)
+      if values.count > 0
+        bytes = values.nullable_child(0).not_nil!.leaf_bytes(0)
+        bytes.read_only?.should be_true
+        String.new(bytes).should eq("#{first + 1}/0")
+      end
+    end
+  end
+
+  it "keeps the physical occurrence bound even for roots without child edges" do
+    root = File.tempname("crystal-click-bound-occurrences-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      type = CrystalClick::BinaryDataType.primitive("UInt64")
+      rows = Array.new(64) { |i| CrystalClick::BinaryValue.uint64(i.to_u64) }
+      ccm_write_part(part_path, "items", type, rows, rows_per_mark: 64)
+      limits = CrystalClick::BinaryCodecLimits.new(max_depth: 64, max_nodes: 4096, max_elements: 32, max_bytes: 1_000_000)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, limits, columnar: true)
+      expect_raises(CrystalClick::CorruptPartError, /bounded domain/) { reader.read_columnar_mark(0) }
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "enforces the complete wire budget before yielding directly bound lanes" do
+    root = File.tempname("crystal-click-bound-budget-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      type = CrystalClick::BinaryDataType.array(CrystalClick::BinaryDataType.primitive("UInt64"))
+      rows = [CrystalClick::BinaryValue.array(type, [CrystalClick::BinaryValue.uint64(7_u64)])]
+      ccm_write_part(part_path, "items", type, rows)
+      limits = CrystalClick::BinaryBulkCodec::DEFAULT_LIMITS
+      budget = CrystalClick::BinaryCodecBudget.new(limits)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, codec_budget: budget, columnar: true)
+      before = budget.wire_byte_count
+      reader.read_marks(0, 1)
+      required = (budget.wire_byte_count - before).to_u64
+      required.should be > 0_u64
+      [false, true].each do |immutable|
+        [0_u64, 1_u64].each do |shortfall|
+          shared = CrystalClick::BinaryCodecBudget.new(limits)
+          scanned = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, codec_budget: shared, columnar: true)
+          shared.charge_wire_bytes(shared.remaining_wire_bytes - required + shortfall)
+          if shortfall == 0
+            delivered = 0
+            scanned.each_columnar_mark(0, 1, immutable: immutable) { |_| delivered += 1 }
+            delivered.should eq(1)
+            shared.remaining_wire_bytes.should eq(0_u64)
+          else
+            expect_raises(CrystalClick::CorruptPartError, /byte limit exceeded/) do
+              scanned.each_columnar_mark(0, 1, immutable: immutable) { |_| raise "over-budget mark escaped" }
+            end
+          end
+        end
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "rejects an authenticated non-binary null flag before delivery in both scan modes" do
+    root = File.tempname("crystal-click-bound-null-")
+    part_path = File.join(root, "all_1_1_0")
+    begin
+      Dir.mkdir(root)
+      t = CrystalClick::BinaryDataType
+      type = t.array(t.nullable(t.primitive("UInt64")))
+      profile = CrystalClick::BinaryBulkProfile.single_stream
+      callback = CrystalClick::BinaryBulkPhysicalPlan.new(type, "items", profile).stream_name_for("root.elements.nulls")
+      rows = [CrystalClick::BinaryValue.array(type, [CrystalClick::BinaryValue.nullable(type.child_at(0))])]
+      ccm_write_part(part_path, "items", type, rows, profile, corrupt_callback_byte: {callback, 0, 2_u8})
+      [false, true].each do |immutable|
+        reader = CrystalClick::CompactBinaryBulkColumnReader.open(part_path, "items", type, columnar: true)
+        expect_raises(CrystalClick::CorruptPartError, /null-map/) do
+          reader.each_columnar_mark(0, 1, immutable: immutable) { |_| raise "invalid null flag escaped" }
+        end
+      end
     ensure
       FileUtils.rm_rf(root)
     end

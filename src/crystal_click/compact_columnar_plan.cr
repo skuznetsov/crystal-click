@@ -181,8 +181,19 @@ module CrystalClick
       streams : BinaryBulkStreams,
       row_count : UInt64,
       budget : BinaryCodecBudget,
+      workspace : CompactColumnarScanWorkspace? = nil,
     ) : CompactColumnarMark
-      CompactColumnarMark.new(self, streams, row_count, budget)
+      CompactColumnarMark.new(self, streams, row_count, budget, workspace: workspace)
+    end
+
+    protected def decode_mark(
+      lanes : Array(Bytes),
+      owner : CompactPartPhysicalWindow,
+      row_count : UInt64,
+      budget : BinaryCodecBudget,
+      workspace : CompactColumnarScanWorkspace? = nil,
+    ) : CompactColumnarMark
+      CompactColumnarMark.new(self, lanes, row_count, budget, owner, workspace)
     end
 
     private def compile_row_node(index : Int32, register : Int32) : Nil

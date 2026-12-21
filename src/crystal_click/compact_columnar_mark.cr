@@ -1,26 +1,28 @@
 require "./compact_columnar_row_buffer"
+require "./compact_columnar_scan_workspace"
 
 module CrystalClick
-  # Validated borrowed view of one complete normalized Compact mark. The mark
-  # retains the normalized stream owner so its read-only slices remain live
-  # across later scans and garbage collections.
+  # A mark retains its physical window or normalized streams so read-only
+  # slices remain live across later scans and garbage collections.
   class CompactColumnarMark
     getter row_count : Int32
 
     @plan : CompactColumnarPlan
-    @streams : BinaryBulkStreams
+    @owner : BinaryBulkStreams | CompactPartPhysicalWindow
     @lanes : Array(Bytes)
-    @node_counts : Array(Int32)
-    @array_offset_starts : Array(Int32)
-    @array_offsets : Array(Int32)
-    @string_offset_starts : Array(Int32)
-    @string_offsets : Array(Int32)
+    @node_counts : CompactColumnarIntSpan
+    @array_offset_starts : CompactColumnarIntSpan
+    @array_offsets : CompactColumnarIntSpan
+    @string_offset_starts : CompactColumnarIntSpan
+    @string_offsets : CompactColumnarIntSpan
 
     protected def initialize(
       @plan : CompactColumnarPlan,
-      @streams : BinaryBulkStreams,
+      source : BinaryBulkStreams | Array(Bytes),
       row_count : UInt64,
       budget : BinaryCodecBudget,
+      owner : CompactPartPhysicalWindow? = nil,
+      workspace : CompactColumnarScanWorkspace? = nil,
     )
       if budget.writing?
         raise ArgumentError.new("Compact columnar decode requires a read-direction budget")
@@ -48,32 +50,37 @@ module CrystalClick
       traversal.preflight_children(metadata_records)
       metadata_records.times { budget.charge_node }
 
-      unless @streams.mark_count == 1 && @streams.role_count == @plan.role_count
-        raise CorruptPartError.new("Compact columnar normalized role grid is not one complete mark")
-      end
-
-      @lanes = Array(Bytes).new(@plan.role_count)
       total_wire_bytes = 0_u64
-      @plan.role_count.times do |slot|
-        role = @plan.role_at(slot)
-        unless @streams.has_role?(role)
-          raise CorruptPartError.new("Compact columnar normalized role set is incomplete")
+      if source.is_a?(BinaryBulkStreams)
+        @owner = source
+        unless source.mark_count == 1 && source.role_count == @plan.role_count
+          raise CorruptPartError.new("Compact columnar normalized role grid is not one complete mark")
         end
-        stream = @streams.stream(role)
-        unless stream.mark_count == 1 && stream.offset_count == 2 &&
-               stream.offset_at(0) == 0_u64 && stream.offset_at(1) == stream.byte_size.to_u64
-          raise CorruptPartError.new("Compact columnar normalized lane does not have the exact [0,size] grid")
+        @lanes = Array(Bytes).new(@plan.role_count)
+        @plan.role_count.times do |slot|
+          role = @plan.role_at(slot)
+          unless source.has_role?(role)
+            raise CorruptPartError.new("Compact columnar normalized role set is incomplete")
+          end
+          stream = source.stream(role)
+          unless stream.mark_count == 1 && stream.offset_count == 2 &&
+                 stream.offset_at(0) == 0_u64 && stream.offset_at(1) == stream.byte_size.to_u64
+            raise CorruptPartError.new("Compact columnar normalized lane does not have the exact [0,size] grid")
+          end
+          raw = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
+          lane = raw.empty? ? Bytes.new(0, read_only: true) : Bytes.new(raw.to_unsafe, raw.size, read_only: true)
+          @lanes << lane
+          total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
         end
-        raw = stream.borrowed_slice(0_u64, stream.byte_size.to_u64)
-        # Stream owners are retained above. Rewrap each view as read-only so
-        # callers cannot mutate bytes through this mark's public leaf access.
-        lane = if raw.empty?
-                 Bytes.new(0, read_only: true)
-               else
-                 Bytes.new(raw.to_unsafe, raw.size, read_only: true)
-               end
-        @lanes << lane
-        total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
+      else
+        @owner = owner || raise ArgumentError.new("authenticated columnar lanes require their window owner")
+        unless source.size == @plan.role_count
+          raise CorruptPartError.new("Compact columnar authenticated role grid is incomplete")
+        end
+        @lanes = source
+        @lanes.each do |lane|
+          total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
+        end
       end
 
       budget.ensure_wire_bytes(total_wire_bytes)
@@ -87,11 +94,22 @@ module CrystalClick
       budget.ensure_future_nodes(minimum_nodes)
       budget.ensure_future_elements(minimum_edges)
 
-      @node_counts = Array(Int32).new(@plan.node_count, 0_i32)
-      @array_offset_starts = Array(Int32).new(@plan.node_count, -1_i32)
-      @string_offset_starts = Array(Int32).new(@plan.node_count, -1_i32)
-      @array_offsets = [] of Int32
-      @string_offsets = [] of Int32
+      workspace ||= CompactColumnarScanWorkspace.new(false)
+      node_count = @plan.node_count
+      if node_count > Int32::MAX // 3
+        raise CorruptPartError.new("Compact columnar metadata exceeds Int32")
+      end
+      metadata = workspace.reserve(node_count * 3)
+      @node_counts = metadata.subspan(0_i32, node_count)
+      @array_offset_starts = metadata.subspan(node_count, node_count)
+      @string_offset_starts = metadata.subspan(node_count * 2, node_count)
+      node_count.times do |index|
+        @node_counts[index] = 0_i32
+        @array_offset_starts[index] = -1_i32
+        @string_offset_starts[index] = -1_i32
+      end
+      @array_offsets = workspace.reserve_offsets(0_i32)
+      @string_offsets = workspace.reserve_offsets(0_i32)
       @logical_value_nodes = 0_u64
       @logical_child_edges = 0_u64
       @array_offset_entry_count = 0_u64
@@ -110,8 +128,16 @@ module CrystalClick
 
       # Prefix offsets are bounded by the validated per-mark logical counts
       # and are the only per-element metadata retained by this borrowed view.
-      @array_offsets = Array(Int32).new(@array_offset_entry_count.to_i)
-      @string_offsets = Array(Int32).new(@string_offset_entry_count.to_i)
+      offset_count = checked_add(@array_offset_entry_count, @string_offset_entry_count)
+      if offset_count <= Int32::MAX.to_u64
+        offsets = workspace.reserve_offsets(offset_count.to_i32)
+        @array_offsets = offsets.subspan(0_i32, @array_offset_entry_count.to_i32)
+        @string_offsets = offsets.subspan(@array_offset_entry_count.to_i32, @string_offset_entry_count.to_i32)
+      else
+        # Each table independently supports the full Int32 domain.
+        @array_offsets = workspace.reserve_offsets(@array_offset_entry_count.to_i32)
+        @string_offsets = workspace.reserve_offsets(@string_offset_entry_count.to_i32)
+      end
       build_offsets!
     end
 
@@ -247,8 +273,8 @@ module CrystalClick
     end
 
     private def measure_node(node_index : Int32, occurrences : UInt64) : Nil
-      if occurrences > Int32::MAX.to_u64
-        raise CorruptPartError.new("Compact columnar occurrence count exceeds its supported domain")
+      if occurrences > Int32::MAX.to_u64 || occurrences > @plan.limits.max_elements.to_u64
+        raise CorruptPartError.new("Compact recursive occurrence count exceeds its bounded domain")
       end
       @node_counts[node_index] = occurrences.to_i32
       @logical_value_nodes = checked_add(@logical_value_nodes, occurrences)
@@ -313,8 +339,11 @@ module CrystalClick
             raise CorruptPartError.new("Compact columnar String payload exceeds its supported in-memory domain")
           end
         end
-        unless @lanes[node.data_slot].size.to_u64 == byte_count
-          raise CorruptPartError.new("Compact columnar String payload extent differs from its size lane")
+        actual_bytes = @lanes[node.data_slot].size.to_u64
+        if actual_bytes < byte_count
+          raise CorruptPartError.new("Compact callback tape is truncated")
+        elsif actual_bytes > byte_count
+          raise CorruptPartError.new("Compact mrk4 callback contains trailing bytes")
         end
         @string_offset_entry_count = checked_offset_entry_count(@string_offset_entry_count, occurrences)
       end
@@ -322,12 +351,15 @@ module CrystalClick
     end
 
     private def build_offsets! : Nil
+      array_position = 0_i32
+      string_position = 0_i32
       @plan.node_count.times do |node_index|
         node = @plan.node_at(node_index)
         case node.kind
         when .array?
-          @array_offset_starts[node_index] = @array_offsets.size
-          @array_offsets << 0_i32
+          @array_offset_starts[node_index] = array_position
+          @array_offsets[array_position] = 0_i32
+          array_position += 1
           lane = @lanes[node.sizes_slot]
           cumulative = 0_u64
           @node_counts[node_index].times do |index|
@@ -335,11 +367,13 @@ module CrystalClick
             if cumulative > Int32::MAX.to_u64
               raise CorruptPartError.new("Compact columnar Array offset exceeds Int32")
             end
-            @array_offsets << cumulative.to_i32
+            @array_offsets[array_position] = cumulative.to_i32
+            array_position += 1
           end
         when .string?
-          @string_offset_starts[node_index] = @string_offsets.size
-          @string_offsets << 0_i32
+          @string_offset_starts[node_index] = string_position
+          @string_offsets[string_position] = 0_i32
+          string_position += 1
           lane = @lanes[node.string_sizes_slot]
           cumulative = 0_u64
           @node_counts[node_index].times do |index|
@@ -347,14 +381,15 @@ module CrystalClick
             if cumulative > Int32::MAX.to_u64
               raise CorruptPartError.new("Compact columnar String offset exceeds Int32")
             end
-            @string_offsets << cumulative.to_i32
+            @string_offsets[string_position] = cumulative.to_i32
+            string_position += 1
           end
         else
           nil
         end
       end
-      unless @array_offsets.size.to_u64 == @array_offset_entry_count &&
-             @string_offsets.size.to_u64 == @string_offset_entry_count
+      unless array_position.to_u64 == @array_offset_entry_count &&
+             string_position.to_u64 == @string_offset_entry_count
         raise CorruptPartError.new("Compact columnar offset owner differs from its validated extent")
       end
       nil

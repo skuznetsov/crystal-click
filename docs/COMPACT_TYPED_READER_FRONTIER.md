@@ -1133,6 +1133,66 @@ medians. Only the four-mark advantage survives both comparisons. SQL
 timing includes query execution and formatting. A matched nested C++
 `readRows` measurement is still needed for a storage-only comparison.
 
+#### Direct Compact lane binding and scan-local slabs
+
+The ordinary MRK4 columnar reader resolves physical callback names to
+plan slots at admission. Each mark checks the ordered roster and parent
+row count, retains the authenticated window and binds read-only slices
+without per-mark role hashes, lane builders or normalized stream wrappers.
+The columnar traversal checks extents, occurrence limits, NULL flags and
+logical budgets before delivery. Both wire accounting stages remain in
+place. The general materializing reader still uses the normalizer.
+
+Each strict or immutable scan has separate append-only Int32 slabs for
+node metadata and Array/String prefix offsets. Each published mark owns
+disjoint ranges. Nested scans start new workspaces. A retained mark can
+pin a slab of up to 32,768 entries per pool, even if it uses a small
+fraction. Larger reservations and independent reads use exact-sized
+storage. The scan shares storage capacity, never the contents of offset
+tables from different granules.
+
+The baseline was `8610afd`. The release probe used Crystal 1.22.3 with
+Boehm enabled and the three native 8,192-row parts above. Each layout
+had 20 alternating process pairs, six warmups and 20 immutable scans per
+process, giving 400 samples per arm. Each scan retained all marks until
+serialization. Total time adds read and RowBinary write time, excluding
+reader admission, sink construction and byte comparison. Total allocated
+bytes include the sink. Tables show median / nearest-rank p95.
+
+| Marks | Read before (ms) | Read after | Total before | Total after | CH SQL + RowBinary |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.220 / 0.249 | 0.186 / 0.226 | 0.430 / 0.466 | 0.413 / 0.476 | 0.654 / 0.801 |
+| 64 | 0.715 / 0.849 | 0.263 / 0.302 | 0.944 / 1.092 | 0.487 / 0.540 | 0.749 / 0.867 |
+| 64 dense | 0.736 / 0.824 | 0.546 / 0.607 | 1.477 / 1.582 | 1.296 / 1.385 | 1.433 / 1.639 |
+
+| Marks | Read bytes before | Read bytes after | Total bytes before | Total bytes after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 312,480 / 319,520 | 295,960 / 301,808 | 488,592 / 495,632 | 472,072 / 477,920 |
+| 64 | 712,400 / 718,720 | 417,056 / 425,088 | 888,512 / 894,832 | 593,168 / 601,200 |
+| 64 dense | 1,271,088 / 1,276,544 | 968,848 / 974,992 | 1,951,008 / 1,956,496 | 1,648,768 / 1,654,912 |
+
+Read medians improved in 19, 20 and 20 of the 20 pairs respectively.
+Total medians improved in 18, 20 and 20 pairs. The four-mark total p95
+rose by 2.1%. Write-only p50 / p95 moved from 0.207 / 0.228 to
+0.224 / 0.258 ms, 0.224 / 0.279 to 0.221 / 0.245 ms and 0.735 / 0.799
+to 0.744 / 0.809 ms. A separate bounded Slice(Int32) variant failed to
+recover the four-mark write median (0.209 to 0.239 ms). Keep the simple
+owner and start index. The ordinary 64-mark baseline read median varied
+from 0.516 to 0.715 ms between runs, so use contemporaneous controls.
+
+ClickHouse 26.12.4.8 ran the same buffered one-thread HTTP query as above
+with checksum verification, pread and both caches disabled. Two runs in
+opposite layout order each had 20 warmups and 200 measured requests per
+layout. All 12 pre/post `CHECK TABLE` results passed. The data and marks
+matched the native controls byte for byte. Every response and Crystal
+sample matched the ordered RowBinary oracle. Separate strict and immutable
+replays also passed. Server query memory at both percentiles was 5,316,892
+bytes for ordinary parts and 5,628,143 for dense. This metric cannot be
+compared directly with cumulative Boehm allocations. Crystal total p50
+was 36.8%, 35.0% and 9.6% below server elapsed time. The server includes
+SQL execution and formatting. These results cannot establish relative
+storage-only performance against nested C++ `readRows`.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

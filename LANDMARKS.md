@@ -12,9 +12,10 @@
   covers both 4- and 64-mark layouts, with separate native controls for
   nested String and all numeric widths. Refresh the results after changes
   to lane binding, buffer ownership, budgets, or scan timing boundaries.
-  Direct checked lane binding is the next implementation step. Establish
-  the matching nested ClickHouse `readRows` baseline before widening the
-  performance claim.
+  [Direct lane binding](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-compact-lane-binding-and-scan-local-slabs)
+  maps authenticated callbacks to plan slots. Keep published offset ranges
+  disjoint across marks and isolate nested scans. Establish the matching
+  nested ClickHouse `readRows` baseline before widening the performance claim.
 
 ## Compact event scan follow-ups
 

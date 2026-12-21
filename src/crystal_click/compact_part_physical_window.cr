@@ -239,7 +239,8 @@ module CrystalClick
       bytes
     end
 
-    private def retained_granule_at(mark : Int) : CompactPartPhysicalGranule
+    # Internal readers must retain the window while borrowing a granule.
+    protected def retained_granule_at(mark : Int) : CompactPartPhysicalGranule
       unless mark >= @first_mark && mark - @first_mark < @granules.size
         raise ArgumentError.new("Compact window mark is outside its captured grid")
       end

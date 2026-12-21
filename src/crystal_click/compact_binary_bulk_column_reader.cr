@@ -708,6 +708,7 @@ module CrystalClick
       validate_selection!(first_mark, mark_count)
       @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       first_index = first_mark.to_i32
+      workspace = CompactColumnarScanWorkspace.new
       if immutable
         # The caller guarantees that data.bin remains immutable for this
         # lexical scan. Detach the index before validating the mapping so
@@ -715,7 +716,7 @@ module CrystalClick
         return nil if mark_count == 0
         CompactUInt64ScanImage.with_context(@context, @context.transport_budget, detach_index: true) do |image|
           mark_count.to_i32.times do |offset|
-            yield read_columnar_mark_with_cache(first_index + offset, nil, image)
+            yield read_columnar_mark_with_cache(first_index + offset, nil, image, workspace)
           end
         end
         return nil
@@ -724,7 +725,7 @@ module CrystalClick
       loop_error = nil.as(Exception?)
       begin
         mark_count.to_i32.times do |offset|
-          yield read_columnar_mark_with_cache(first_index + offset, cache)
+          yield read_columnar_mark_with_cache(first_index + offset, cache, nil, workspace)
         end
       rescue ex
         loop_error = ex
@@ -746,21 +747,26 @@ module CrystalClick
       mark_index : Int,
       retained_mapping_cache : CompactRetainedDataMappingCache?,
       scan_image : CompactUInt64ScanImage? = nil,
+      workspace : CompactColumnarScanWorkspace? = nil,
     ) : CompactColumnarMark
       validate_selection!(mark_index, 1)
       plan = @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
-      no_workspace_observer = ->(_workspace_bytes : UInt64) { nil }
-      streams, rows, _ = read_normalized_window(
-        mark_index.to_i32,
-        1,
-        codec_budget,
-        no_workspace_observer,
-        retained_mapping_cache: retained_mapping_cache,
-        columnar_plan: plan,
-        scan_image: scan_image,
-      )
-      plan.decode_mark(streams, rows[0], codec_budget)
+      mark_index = mark_index.to_i32
+      window = if image = scan_image
+                 @context.read_indexed_columnar_mark_window(@column_name, mark_index, image)
+               else
+                 @context.read_coalesced_single_mark_window(
+                   @column_name,
+                   mark_index,
+                   retained_mapping_cache: retained_mapping_cache,
+                 )
+               end
+      lanes, rows = @normalizer.bind_columnar_mark(window, codec_budget, plan)
+      unless rows == @mark_row_counts[mark_index]
+        raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
+      end
+      plan.decode_mark(lanes, window, rows, codec_budget, workspace)
     end
 
     # This fast path is deliberately limited to a single ordinary MRK4 mark
@@ -1070,15 +1076,8 @@ module CrystalClick
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
       workspace_logical_read_bytes : UInt64? = nil,
       retained_mapping_cache : CompactRetainedDataMappingCache? = nil,
-      columnar_plan : CompactColumnarPlan? = nil,
     ) : {BinaryBulkStreams, Array(UInt64), UInt64}
       selection = authenticated_event_selection
-      if columnar_plan
-        unless selection.nil? && mark_count == 1 && @context.mode.mrk4? &&
-               @projection_aggregate_descriptor.nil? && transport_budget.nil?
-          raise ArgumentError.new("authenticated Compact columnar borrowing requires one ordinary MRK4 mark")
-        end
-      end
       if selection
         unless mark_count == 1 && @context.mode.mrk4? &&
                @projection_aggregate_descriptor.nil? && transport_budget.nil?
@@ -1128,28 +1127,10 @@ module CrystalClick
                    decode_workspace: decode_workspace,
                    retained_mapping_cache: retained_mapping_cache,
                  )
-               elsif columnar_plan
-                 if image = scan_image
-                   @context.read_indexed_columnar_mark_window(@column_name, first_mark, image)
-                 else
-                   @context.read_coalesced_single_mark_window(
-                     @column_name,
-                     first_mark,
-                     retained_mapping_cache: retained_mapping_cache,
-                   )
-                 end
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
-      normalized, rows = if columnar_plan
-                           @normalizer.normalize_columnar_mark(
-                             window,
-                             codec_budget,
-                             workspace_observer,
-                             physical_workspace,
-                             columnar_plan,
-                           )
-                         elsif selection
+      normalized, rows = if selection
                            case selection
                            when .array_tuple_u_int64_string?
                              @normalizer.normalize_authenticated_single_mark_events(

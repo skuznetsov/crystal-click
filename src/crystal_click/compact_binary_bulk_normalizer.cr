@@ -53,16 +53,14 @@ module CrystalClick
     # Callback names stay private; public roster queries return detached data.
     private struct PreparedColumnarSetup
       getter columnar_plan : CompactColumnarPlan
-      getter physical_plan : BinaryBulkPhysicalPlan
-      getter roles : Array(String)
       getter expected_callbacks : Array(String)
+      getter callback_role_slots : Array(Int32)
       getter workspace_upper_bound : UInt64?
 
       def initialize(
         @columnar_plan : CompactColumnarPlan,
-        @physical_plan : BinaryBulkPhysicalPlan,
-        @roles : Array(String),
         @expected_callbacks : Array(String),
+        @callback_role_slots : Array(Int32),
         @workspace_upper_bound : UInt64?,
       )
       end
@@ -170,27 +168,6 @@ module CrystalClick
       physical_workspace_bytes : UInt64,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
       normalize_internal(window, budget, workspace_observer, physical_workspace_bytes, nil)
-    end
-
-    # Normalize one ordinary MRK4 columnar mark through the same checked walk
-    # as the detached path, while retaining the exact read-only event slices.
-    # The plan is the reader's existing admission proof; this does not widen
-    # the public normalization API or repeat recursive type admission.
-    protected def normalize_columnar_mark(
-      window : CompactPartPhysicalWindow,
-      budget : BinaryCodecBudget,
-      workspace_observer : Proc(UInt64, Nil),
-      physical_workspace_bytes : UInt64,
-      columnar_plan : CompactColumnarPlan,
-    ) : Tuple(BinaryBulkStreams, Array(UInt64))
-      normalize_internal(
-        window,
-        budget,
-        workspace_observer,
-        physical_workspace_bytes,
-        nil,
-        columnar_plan,
-      )
     end
 
     protected def normalize_authenticated_single_mark_events(
@@ -582,13 +559,56 @@ module CrystalClick
       null_count
     end
 
+    # Bind authenticated MRK4 payloads directly to the prepared role slots.
+    # The returned slices borrow only from the retained physical window.
+    protected def bind_columnar_mark(
+      window : CompactPartPhysicalWindow,
+      budget : BinaryCodecBudget,
+      plan : CompactColumnarPlan,
+    ) : {Array(Bytes), UInt64}
+      setup = prepared_columnar_setup_for(plan) ||
+              raise(ArgumentError.new("Compact columnar binding requires the reader's prepared plan"))
+      unless !budget.writing? && same_limits?(budget.limits, @limits) &&
+             window.mode.mrk4? && window.column == @column && window.mark_count == 1
+        raise ArgumentError.new("Compact columnar binding requires one matching MRK4 window")
+      end
+
+      traversal = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
+      traversal.validate_type_tree(@type)
+      records = multiply_checked(plan.role_count.to_u64, 2_u64)
+      budget.preflight_children(records)
+      records.times { budget.charge_node }
+
+      granule = window.retained_granule_at(window.first_mark)
+      if granule.row_count > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
+      end
+      shards = granule.shard_view_for_authenticated_reader
+      unless shards.size == setup.expected_callbacks.size
+        raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+      end
+      lanes = Array(Bytes).new(plan.role_count, Bytes.new(0, read_only: true))
+      shards.each_with_index do |shard, index|
+        unless shard.stream_name == setup.expected_callbacks[index]
+          raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+        end
+        bytes = shard.bytes_for_authenticated_reader
+        lane = Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
+        lanes[setup.callback_role_slots[index]] = lane
+      end
+      lanes.each do |lane|
+        budget.ensure_wire_bytes(lane.size.to_u64)
+        budget.charge_wire_bytes(lane.size.to_u64)
+      end
+      {lanes, granule.row_count}
+    end
+
     private def normalize_internal(
       window : CompactPartPhysicalWindow,
       budget : BinaryCodecBudget,
       workspace_observer : Proc(UInt64, Nil),
       physical_workspace_bytes : UInt64,
       borrowed_selection : CompactAuthenticatedSingleMarkEventSelection?,
-      columnar_plan : CompactColumnarPlan? = nil,
     ) : Tuple(BinaryBulkStreams, Array(UInt64))
       unless !budget.writing?
         raise ArgumentError.new("Compact BinaryBulk normalization requires a read-direction budget")
@@ -598,13 +618,6 @@ module CrystalClick
       end
 
       mark_count = window.mark_count
-      if columnar_plan
-        unless borrowed_selection.nil? && mark_count == 1 && window.mode.mrk4? &&
-               columnar_plan.matches_normalizer?(@type, @profile, @limits)
-          raise ArgumentError.new("authenticated Compact columnar borrowing requires one matching MRK4 columnar proof")
-        end
-      end
-      prepared_columnar_setup = prepared_columnar_setup_for(columnar_plan)
       if selection = borrowed_selection
         valid_selection = case selection
                           when .array_tuple_u_int64_string?
@@ -623,11 +636,7 @@ module CrystalClick
           raise ArgumentError.new(message)
         end
       end
-      setup_workspace_bytes = if setup = prepared_columnar_setup
-                                setup.workspace_upper_bound || 0_u64
-                              else
-                                estimated_setup_workspace_bytes(@type) || 0_u64
-                              end
+      setup_workspace_bytes = estimated_setup_workspace_bytes(@type) || 0_u64
       # Reserve the setup allowance before the mark's transient allocations.
       # The same allowance covers plans, the callback roster, and the cursor
       # in every later observation while those owners remain live.
@@ -638,11 +647,7 @@ module CrystalClick
 
       type_context = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
       type_context.validate_type_tree(@type)
-      physical_plan, roles = if setup = prepared_columnar_setup
-                               {setup.physical_plan, setup.roles}
-                             else
-                               validated_physical_plan_and_roles
-                             end
+      physical_plan, roles = validated_physical_plan_and_roles
       if selection = borrowed_selection
         if selection.array_tuple_u_int64_string?
           unless roles.size == 4
@@ -666,11 +671,7 @@ module CrystalClick
         0_u64,
         0_u64,
       )
-      expected_events = if setup = prepared_columnar_setup
-                          setup.expected_callbacks
-                        else
-                          callback_roster(physical_plan)
-                        end
+      expected_events = callback_roster(physical_plan)
       observe_workspace(
         operation_observer,
         physical_workspace_bytes,
@@ -696,7 +697,7 @@ module CrystalClick
         0_u64,
       )
       lanes = Hash(String, CompactBinaryBulkLaneBuilder).new(initial_capacity: roles.size)
-      borrow_event_lanes = !borrowed_selection.nil? || !columnar_plan.nil?
+      borrow_event_lanes = !borrowed_selection.nil?
       roles.each do |role|
         dictionary_header = role.ends_with?(".dictionary")
         lane = CompactBinaryBulkLaneBuilder.new(String.new(role.to_slice), dictionary_header ? 8_u64 : 0_u64)
@@ -1039,12 +1040,29 @@ module CrystalClick
       if exact_array_nullable_uint64_type?
         validate_exact_nullable_uint64_roles!(roles)
       end
+      callbacks = callback_roster(physical_plan)
+      unless roles.size == columnar_plan.role_count && callbacks.size == roles.size
+        raise CorruptPartError.new("Compact columnar role roster differs from its physical callbacks")
+      end
+      by_name = Hash(String, Int32).new
+      roles.each_with_index do |role, index|
+        unless columnar_plan.role_at(index) == role
+          raise CorruptPartError.new("Compact columnar role order differs from its physical plan")
+        end
+        name = body_name(role, physical_plan)
+        if by_name.has_key?(name)
+          raise CorruptPartError.new("Compact columnar physical callbacks are not unique")
+        end
+        by_name[name] = index.to_i32
+      end
+      slots = callbacks.map do |name|
+        by_name[name]? || raise(CorruptPartError.new("Compact columnar callback has no role"))
+      end
       PreparedColumnarSetup.new(
         columnar_plan,
-        physical_plan,
-        roles,
-        callback_roster(physical_plan),
-        estimated_setup_workspace_bytes(@type),
+        callbacks,
+        slots,
+        estimated_setup_workspace_bytes(@type).try { |bytes| checked_add(bytes, checked_add(instance_sizeof(Array(Int32)).to_u64, checked_multiply(slots.size.to_u64, sizeof(Int32).to_u64))) },
       )
     end
 
