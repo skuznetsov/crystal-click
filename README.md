@@ -241,7 +241,12 @@ reuse a checked compressed image with `with_compact_event_snapshot`. See the
 [event view API](docs/COMPACT_TYPED_READER_FRONTIER.md#callback-scoped-event-views).
 
 For one ordinary Compact MRK4 column, `read_columnar_mark` exposes retained
-array ranges, tuple fields, NULL flags, and read-only leaf slices. See the
+array ranges, tuple fields, NULL flags, and read-only leaf slices.
+Use `each_columnar_mark` for a contiguous window. It charges a retained
+mapping once per scan and reuses a shared boundary frame after checking its
+live checksum. Returned marks can outlive the scan. See the
+[scan budgets and frame cursor](docs/COMPACT_TYPED_READER_FRONTIER.md#scan-budgets-and-frame-cursor)
+and the
 [recursive columnar mark profile](docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-columnar-marks).
 
 For repeated Compact `LowCardinality(String)` scans of the same sealed

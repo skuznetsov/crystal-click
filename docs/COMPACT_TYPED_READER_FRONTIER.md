@@ -716,9 +716,10 @@ On Unix, the scoped reader gets type and size from one non-following path
 lookup before charging file bytes. It then opens a fresh read-only descriptor
 for each mark. `O_NOFOLLOW` protects the final path component at open time,
 and `O_NONBLOCK` keeps a substituted FIFO from blocking before `fstat` rejects
-it. A link substituted after the path lookup can consume its file-byte
-reservation before open rejects it. The scan uses the descriptor directly
-for `fstat`, mapping, and close.
+it. In this earlier version, a link substituted after the path lookup could
+consume its file-byte reservation before open rejected it. See the updated
+[scan accounting](#scan-budgets-and-frame-cursor) below. The scan uses the
+descriptor directly for `fstat`, mapping, and close.
 Mapping reuse still requires matching descriptor identity, size, and mtime.
 The scan checks live frame geometry and each selected frame's checksum before
 decoding. A file made unreadable between callbacks fails the next open.
@@ -776,6 +777,102 @@ descriptor. Separate checks exercised permission revocation between marks,
 FIFO replacement under a bounded watchdog, invalid frame data, reentry, and
 the order of file-byte charges. The recursive scan also passed the compiler's
 no-codegen check for Linux x86-64.
+
+### Scan budgets and frame cursor
+
+For a contiguous `each_columnar_mark` scan, a retained `data.bin` mapping
+costs its file size once, in addition to reader admission. The charge occurs
+after the scoped descriptor opens and passes validation, before mapping.
+An open failure consumes no mapping bytes. A replacement that disables
+mapping reuse and each subsequent fallback mapping incur a fresh charge.
+A nested or later invocation owns another cursor and mapping. The reader's
+budget remains cumulative, including work charged before errors. Independent
+`read_columnar_mark` calls retain their per-call charges.
+
+For coalesced lanes the cursor keeps at most one private decoded LZ4 or ZSTD
+frame across callbacks. Ordered disjoint intervals can overlap a prior frame
+only at the prior interval's trailing edge. Each mark reopens the path,
+validates all live frame headers and checks the selected payloads, including
+cache hits. Reuse requires matching physical and logical bounds, method and
+verified CityHash128. A valid rewrite with a new checksum triggers a decode.
+Marks own detached results. The cursor charges decoded bytes for misses,
+including nested work for Multiple, and keeps per-mark result and record
+charges. Multiple and nonadjacent ranges do not use decoded frame reuse.
+The cache is scoped to a scan and provides no concurrent-write snapshot.
+
+Run the deterministic work probe with a writable scratch directory in
+`TMPDIR`.
+
+```sh
+crystal run benchmarks/compact_frame_cursor_probe.cr -Dwithout_mt -Dread_rows_profile
+```
+
+The probe constructs 15 Compact MRK4 layouts for
+`Array(Tuple(x UInt32, y Nullable(Int32)))`, computes touched frames from
+the physical stride, and checks exact ordered RowBinary against a separate
+encoder. All 15 passed under the original 256 MiB file and 64 MiB decode
+limits. At 65,536 rows and 256 marks, the baseline stopped after 169 marks
+at the file limit for all three frame sizes. With only that limit raised,
+the 256 KiB case stopped after 252 marks at the decode limit. The table
+uses complete baseline runs with limits raised where necessary. Charges
+exclude admission.
+
+| Rows / marks | Frame size | LZ4 calls before → after | File bytes before → after | Decoded bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 / 256 | 256 KiB | 256 → 1 | 50,272,512 → 196,377 | 50,069,504 → 195,584 |
+| 65,536 / 256 | 16 KiB | 319 → 96 | 402,784,256 → 1,573,376 | 5,210,112 → 1,564,672 |
+| 65,536 / 256 | 64 KiB | 271 → 24 | 402,286,592 → 1,571,432 | 17,678,336 → 1,564,672 |
+| 65,536 / 256 | 256 KiB | 261 → 6 | 402,166,784 → 1,570,964 | 68,075,520 → 1,564,672 |
+
+With shared frames, a separate release timing run used the same scoped
+reader and independent oracle as the work probe, with the timers from
+`compact_columnar_mark_probe`. Four alternating process pairs gave 80
+measured samples per arm per layout after six warmups per process.
+Both layouts have 8,192 rows, 256 marks and 64,512 output bytes. Every
+sample retained the marks and checked the full serialized result.
+
+| Frame size | Read p50 / p95 before → after (ms) | Read + RowBinary p50 / p95 before → after (ms) | Median Boehm read bytes before → after |
+| ---: | ---: | ---: | ---: |
+| 64 KiB | 20.939 / 25.456 → 9.821 / 12.447 | 21.353 / 25.925 → 10.286 / 12.987 | 18,615,008 → 2,056,408 |
+| 256 KiB | 48.444 / 60.356 → 17.341 / 18.418 | 48.849 / 60.905 → 17.809 / 18.845 | 51,972,352 → 2,056,584 |
+
+These synthetic layouts test cross-mark sharing. The native controls below
+use different physical boundaries and do not measure this speedup.
+
+#### Native one-reader comparison
+
+ClickHouse 26.12.4.8 regenerated the two 8,192-row fixtures above. A dense
+64-mark control changes the array length to `number % 5 + 8` and sets both
+compression block sizes to 1 MiB. All three layouts have separate frames
+for successive marks. The server and Crystal inputs matched by SHA-256 for
+both `data.bin` and `data.mrk4`. The server passed `CHECK TABLE` before and
+after the queries. Every sample matched ordered RowBinary (176,096 bytes
+for the standard parts, 679,913 bytes for the dense control).
+
+Crystal 1.22.3 used the release build of `compact_columnar_mark_probe`
+in `scoped` mode with Boehm enabled, comparing the source of `1800f46`
+with the cursor. Five alternating process pairs per layout used six warmups
+and 20 measured samples per process. Reader admission, forced GC, sink
+construction and the output comparison are outside the timers. The server
+ran `SELECT items FROM table_name FORMAT RowBinary` with one thread,
+`checksum_on_read=1`, pread, uncompressed and query caches disabled,
+`wait_end_of_query=1` and a 1 MiB response buffer. Each layout used 20
+warmups and 200 samples of the HTTP summary's `elapsed_ns`. The server timer
+includes SQL execution and response formatting. These numbers do not
+isolate the C++ storage reader.
+
+| Marks | Crystal read p50 / p95 before → after (ms) | Crystal read + RowBinary before → after (ms) | CH SQL + RowBinary p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.362 / 0.454 → 0.371 / 0.520 | 1.132 / 1.323 → 1.155 / 1.366 | 0.988 / 1.233 |
+| 64 | 1.700 / 1.981 → 1.694 / 1.922 | 2.480 / 2.888 → 2.492 / 2.797 | 1.388 / 3.576 |
+| 64 dense | 2.209 / 2.543 → 2.062 / 2.329 | 5.055 / 5.737 → 4.767 / 5.130 | 2.517 / 2.797 |
+
+The standard four-mark control regressed in this run. At 64 marks the
+standard read median moved by less than 1%. Median read allocations rose
+from 307,464 to 309,704 bytes, 703,136 to 708,320 bytes and 1,261,400 to
+1,268,648 bytes respectively. The stable cursor still checks geometry twice
+to distinguish an index refresh from a charged validation. Rechecking a
+shared payload after every callback also remains part of this API.
 
 ## Target contract and composition laws
 

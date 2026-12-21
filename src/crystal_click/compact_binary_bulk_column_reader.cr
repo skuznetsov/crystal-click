@@ -695,7 +695,9 @@ module CrystalClick
     # Reads a selected block of ordinary MRK4 marks through one scoped mapping
     # cache. Every mark still reopens and checks the current path, scans all
     # live frame headers, and authenticates touched payloads. Yielded marks own
-    # their normalized lanes and can outlive the cache scope.
+    # their normalized lanes and can outlive the cache scope. The reader
+    # charges one retained mapping per scan and only actual frame decodes.
+    # Reentry creates a separate cursor against the same cumulative budget.
     def each_columnar_mark(
       first_mark : Int,
       mark_count : Int,
@@ -704,7 +706,7 @@ module CrystalClick
       validate_selection!(first_mark, mark_count)
       @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       first_index = first_mark.to_i32
-      cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size)
+      cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size, @context.transport_budget)
       loop_error = nil.as(Exception?)
       begin
         mark_count.to_i32.times do |offset|

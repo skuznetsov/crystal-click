@@ -288,7 +288,7 @@ module CrystalClick
                       data
                     else
                       preflight_regular_file(data_path, expected_data_size, "data file", no_follow_open)
-                      budget.reserve_file_bytes(expected_data_size)
+                      budget.reserve_file_bytes(expected_data_size) unless retained_mapping_cache.try(&.scan_budget?(budget))
                       nil
                     end
       results = nil.as(Array(Bytes)?)
@@ -326,10 +326,14 @@ module CrystalClick
     ) : Bytes
       validate_range_file_request!(expected_data_size, budget)
       reserve_range_records!(start, finish, budget, range_record_count)
+      scan_cache = retained_mapping_cache.try(&.scan_budget?(budget)) || false
+      if scan_cache && (expected_frame_index || reuse_expected_frame_index)
+        raise ArgumentError.new("Compact scan cursor cannot override an expected frame index")
+      end
 
       no_follow_open = {% if flag?(:unix) %} !retained_mapping_cache.nil? {% else %} false {% end %}
       preflight_regular_file(data_path, expected_data_size, "data file", no_follow_open)
-      budget.reserve_file_bytes(expected_data_size)
+      budget.reserve_file_bytes(expected_data_size) unless scan_cache
       output = nil.as(Bytes?)
       MMapDataSource.with_file(
         data_path,
@@ -337,7 +341,9 @@ module CrystalClick
         budget.limits.max_file_bytes,
         retained_mapping_cache: retained_mapping_cache,
       ) do |data|
-        output = if expected_frame_index.nil? && !reuse_expected_frame_index
+        output = if cursor = retained_mapping_cache.try(&.frame_cursor)
+                   cursor.read(data, start, finish, budget)
+                 elsif expected_frame_index.nil? && !reuse_expected_frame_index
                    admission = CompressedFrameIndex.admit_single_range(
                      data, budget.limits, budget, {start, finish},
                    )
@@ -566,7 +572,8 @@ module CrystalClick
       frame.logical_start == start && frame.logical_end == finish && supports_frame_destination?(frame)
     end
 
-    private def self.fingerprint_matches_frame?(
+    # :nodoc:
+    def self.fingerprint_matches_frame?(
       fingerprint : CompressedFrameFingerprint,
       frame : CompressedFrameDescriptor,
     ) : Bool
@@ -1271,7 +1278,8 @@ module CrystalClick
       prefix_touched || body_touched
     end
 
-    private def self.copy_interval(
+    # :nodoc:
+    def self.copy_interval(
       decoded : Bytes,
       frame : CompressedFrameDescriptor,
       interval_start : Int64,
@@ -1302,11 +1310,13 @@ module CrystalClick
       decode_indexed_frame(data, frame, workspace, limits, destination)
     end
 
-    private def self.supports_frame_destination?(frame : CompressedFrameDescriptor) : Bool
+    # :nodoc:
+    def self.supports_frame_destination?(frame : CompressedFrameDescriptor) : Bool
       frame.method == CompressedBlock::METHOD_LZ4 || frame.method == CompressedBlock::METHOD_ZSTD
     end
 
-    private def self.decode_indexed_frame(
+    # :nodoc:
+    def self.decode_indexed_frame(
       data : Bytes,
       frame : CompressedFrameDescriptor,
       workspace : CompressedBlock::DecodeWorkspace?,
@@ -1336,7 +1346,8 @@ module CrystalClick
       decoded.output
     end
 
-    private def self.verify_frame_checksum!(data : Bytes, frame : CompressedFrameDescriptor) : {UInt64, UInt64}
+    # :nodoc:
+    def self.verify_frame_checksum!(data : Bytes, frame : CompressedFrameDescriptor) : {UInt64, UInt64}
       offset = frame.compressed_offset.to_i
       actual = CityHashV1.hash128(data[offset + CompressedBlock::CHECKSUM_SIZE, frame.compressed_size.to_i])
       expected_low = read_u64(data, offset)
@@ -1349,7 +1360,8 @@ module CrystalClick
 
     # Returns the visible nested ZSTD output size after validating every header
     # that controls the Multiple decoder's pre-checksum workspace allocation.
-    private def self.multiple_nested_size(
+    # :nodoc:
+    def self.multiple_nested_size(
       data : Bytes,
       frame : CompressedFrameDescriptor,
       limits : CompressedStreamLimits,
@@ -1476,7 +1488,8 @@ module CrystalClick
       raise CorruptPartError.new(ex.message || "cannot inspect #{label}")
     end
 
-    private def self.checked_add(left : Int64, right : Int64, label : String) : Int64
+    # :nodoc:
+    def self.checked_add(left : Int64, right : Int64, label : String) : Int64
       if left < 0 || right < 0 || right > Int64::MAX - left
         raise CorruptPartError.new("#{label} size overflows")
       end
