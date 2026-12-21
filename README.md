@@ -253,6 +253,9 @@ The mapping is not a snapshot. See the
 [scan budgets and frame cursor](docs/COMPACT_TYPED_READER_FRONTIER.md#scan-budgets-and-frame-cursor)
 and the
 [recursive columnar mark profile](docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-columnar-marks).
+Call `mark.write_row_binary(io)` to stream a mark from its validated lanes.
+Custom sinks must consume or copy each slice during `write`. See the
+[RowBinary writer and measurements](docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-rowbinary-output-from-compact-marks).
 
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call

@@ -1,3 +1,5 @@
+require "./compact_columnar_row_buffer"
+
 module CrystalClick
   # Validated borrowed view of one complete normalized Compact mark. The mark
   # retains the normalized stream owner so its read-only slices remain live
@@ -219,9 +221,19 @@ module CrystalClick
     # child of a NULL Nullable while validation above has still consumed and
     # checked every corresponding physical child lane.
     def write_row_binary(io : IO) : Nil
-      @row_count.times do |row|
-        write_node_binary(0_i32, row.to_i32, io)
+      return if @row_count == 0
+      root = @plan.node_at(0_i32)
+      if root.kind.numeric?
+        io.write(@lanes[root.data_slot])
+        return
       end
+      storage = uninitialized StaticArray(UInt8, CompactColumnarRowBuffer::CAPACITY)
+      size = 0_i32
+      output = CompactColumnarRowBuffer.new(io, storage.to_unsafe, pointerof(size))
+      @row_count.times do |row|
+        write_node_binary(0_i32, row.to_i32, pointerof(output))
+      end
+      output.flush
       nil
     end
 
@@ -339,41 +351,47 @@ module CrystalClick
       nil
     end
 
-    private def write_node_binary(node_index : Int32, occurrence_index : Int32, io : IO) : Nil
+    private def write_node_binary(node_index : Int32, occurrence_index : Int32, output : Pointer(CompactColumnarRowBuffer)) : Nil
       node = @plan.node_at(node_index)
       case node.kind
       when .array?
         offsets = @array_offset_starts[node_index]
         first = @array_offsets[offsets + occurrence_index]
         finish = @array_offsets[offsets + occurrence_index + 1]
-        write_var_uint(io, (finish - first).to_u64)
+        output.value.var_uint((finish - first).to_u64)
         child_index = @plan.child_at(node_index, 0)
+        child = @plan.node_at(child_index)
+        if child.kind.numeric?
+          # Numeric array elements are contiguous in the normalized lane.
+          lane = @lanes[child.data_slot]
+          output.value.copy(lane.to_unsafe + first.to_i64 * child.width, (finish - first) * child.width)
+          return
+        end
         child_occurrence = first
         while child_occurrence < finish
-          write_node_binary(child_index, child_occurrence, io)
+          write_node_binary(child_index, child_occurrence, output)
           child_occurrence += 1
         end
       when .tuple?
         node.child_count.times do |index|
-          write_node_binary(@plan.child_at(node_index, index), occurrence_index, io)
+          write_node_binary(@plan.child_at(node_index, index), occurrence_index, output)
         end
       when .nullable?
         if @lanes[node.nulls_slot][occurrence_index] == 1_u8
-          io.write_byte(1_u8)
+          output.value.byte(1_u8)
         else
-          io.write_byte(0_u8)
-          write_node_binary(@plan.child_at(node_index, 0), occurrence_index, io)
+          output.value.byte(0_u8)
+          write_node_binary(@plan.child_at(node_index, 0), occurrence_index, output)
         end
       when .string?
         offsets = @string_offset_starts[node_index]
         start = @string_offsets[offsets + occurrence_index]
         finish = @string_offsets[offsets + occurrence_index + 1]
-        raw = prevalidated_lane_slice(@lanes[node.data_slot], start, finish - start)
-        write_var_uint(io, raw.size.to_u64)
-        io.write(raw)
+        output.value.var_uint((finish - start).to_u64)
+        output.value.copy(@lanes[node.data_slot].to_unsafe + start, finish - start)
       when .numeric?
         offset = (occurrence_index.to_i64 * node.width).to_i32
-        io.write(prevalidated_lane_slice(@lanes[node.data_slot], offset, node.width))
+        output.value.scalar(@lanes[node.data_slot].to_unsafe + offset, node.width)
       end
       nil
     end
@@ -417,15 +435,6 @@ module CrystalClick
         raise CorruptPartError.new("Compact columnar size lane is truncated")
       end
       IO::ByteFormat::LittleEndian.decode(UInt64, bytes[offset, sizeof(UInt64)])
-    end
-
-    private def write_var_uint(io : IO, value : UInt64) : Nil
-      remaining = value
-      while remaining >= 0x80_u64
-        io.write_byte(((remaining & 0x7f_u64).to_u8) | 0x80_u8)
-        remaining >>= 7
-      end
-      io.write_byte(remaining.to_u8)
     end
 
     private def checked_add(left : UInt64, right : UInt64) : UInt64

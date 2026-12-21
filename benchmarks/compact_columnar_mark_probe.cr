@@ -3,7 +3,7 @@
 # ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
 # preparation are outside each paired timer.
 #
-#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare]
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable]
 #
 # Both routes use the same explicit `columnar: true` open admission so this
 # held-out type is accepted and its descriptor is prepared before timing.
@@ -12,6 +12,7 @@
 # results until serialization, and write to equal-capacity buffered sinks.
 # The optional scoped mode runs the columnar route through one mapping scope.
 # Compare mode pairs strict scoped and immutable scoped columnar reads.
+# Immutable mode measures one reader per sample and isolates write allocations.
 # The wider logical codec limits admit both the four- and 64-mark layouts.
 require "../src/crystal_click"
 
@@ -31,11 +32,12 @@ module CompactColumnarMarkProbe
     getter write_ms : Float64
     getter total_ms : Float64
     getter read_gc_bytes : UInt64
+    getter write_gc_bytes : UInt64
     getter total_gc_bytes : UInt64
     getter output_bytes : Int32
 
     def initialize(@read_ms : Float64, @write_ms : Float64, @total_ms : Float64,
-                   @read_gc_bytes : UInt64, @total_gc_bytes : UInt64, @output_bytes : Int32)
+                   @read_gc_bytes : UInt64, @write_gc_bytes : UInt64, @total_gc_bytes : UInt64, @output_bytes : Int32)
     end
   end
 
@@ -151,15 +153,17 @@ module CompactColumnarMarkProbe
     end
 
     output = IO::Memory.new(oracle.size)
+    write_allocation_start = GC.stats.total_bytes
     write_started = Time.instant
     serialize_legacy(marks, output)
     write_ms = (Time.instant - write_started).total_milliseconds
+    write_gc_bytes = GC.stats.total_bytes - write_allocation_start
     total_gc_bytes = GC.stats.total_bytes - allocation_start
     result = output.to_slice
     unless result.size == oracle.size && result == oracle
       raise CrystalClick::CorruptPartError.new("legacy Compact RowBinary output differs from the independent oracle")
     end
-    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, total_gc_bytes, result.size)
+    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, write_gc_bytes, total_gc_bytes, result.size)
   end
 
   private def timed_columnar(
@@ -178,15 +182,17 @@ module CompactColumnarMarkProbe
     end
 
     output = IO::Memory.new(oracle.size)
+    write_allocation_start = GC.stats.total_bytes
     write_started = Time.instant
     serialize_columnar(marks, output)
     write_ms = (Time.instant - write_started).total_milliseconds
+    write_gc_bytes = GC.stats.total_bytes - write_allocation_start
     total_gc_bytes = GC.stats.total_bytes - allocation_start
     result = output.to_slice
     unless result.size == oracle.size && result == oracle
       raise CrystalClick::CorruptPartError.new("columnar Compact RowBinary output differs from the independent oracle")
     end
-    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, total_gc_bytes, result.size)
+    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, write_gc_bytes, total_gc_bytes, result.size)
   end
 
   private def percentile(values : Array(Float64), percent : Float64) : Float64
@@ -216,7 +222,17 @@ module CompactColumnarMarkProbe
     end
   end
 
-  private def print_summary(route : String, samples : Array(Sample)) : Nil
+  private def print_summary(route : String, samples : Array(Sample), extended : Bool = false) : Nil
+    allocations = if extended
+                    [median(samples.map(&.read_gc_bytes)).to_s,
+                     percentile(samples.map(&.read_gc_bytes.to_f64), 0.95).to_u64.to_s,
+                     median(samples.map(&.write_gc_bytes)).to_s,
+                     percentile(samples.map(&.write_gc_bytes.to_f64), 0.95).to_u64.to_s,
+                     median(samples.map(&.total_gc_bytes)).to_s,
+                     percentile(samples.map(&.total_gc_bytes.to_f64), 0.95).to_u64.to_s]
+                  else
+                    [median(samples.map(&.read_gc_bytes)).to_s, median(samples.map(&.total_gc_bytes)).to_s]
+                  end
     puts [
       "summary",
       route,
@@ -226,9 +242,7 @@ module CompactColumnarMarkProbe
       percentile(samples.map(&.write_ms), 0.95).to_s,
       median(samples.map(&.total_ms)).to_s,
       percentile(samples.map(&.total_ms), 0.95).to_s,
-      median(samples.map(&.read_gc_bytes)).to_s,
-      median(samples.map(&.total_gc_bytes)).to_s,
-    ].join(',')
+    ].concat(allocations).join(',')
     nil
   end
 
@@ -236,8 +250,8 @@ module CompactColumnarMarkProbe
     unless sample_count >= 20 && sample_count <= 10_000
       raise ArgumentError.new("sample count must be between 20 and 10000")
     end
-    unless mode == "independent" || mode == "scoped" || mode == "compare"
-      raise ArgumentError.new("columnar mode must be independent, scoped or compare")
+    unless mode == "independent" || mode == "scoped" || mode == "compare" || mode == "immutable"
+      raise ArgumentError.new("columnar mode must be independent, scoped, compare or immutable")
     end
     oracle_text = File.read(oracle_path)
     oracle = oracle_text.to_slice
@@ -272,14 +286,39 @@ module CompactColumnarMarkProbe
     puts "positive_marks=#{physical.granule_count}"
     puts "oracle_bytes=#{oracle.size}"
     puts "limits=max_depth:#{limits.max_depth},max_nodes:#{limits.max_nodes},max_elements:#{limits.max_elements},max_bytes:#{limits.max_bytes}"
-    puts "measured_pairs=#{sample_count} warmup_pairs=#{WARMUP_PAIRS}"
     puts "columnar_physical_mode=#{mode}"
-    puts "reader_open_scope=two_fresh_readers_per_pair_outside_timers,columnar:true_for_both,descriptor_preparation_excluded"
+    if mode == "immutable"
+      puts "measured_samples=#{sample_count} warmup_samples=#{WARMUP_PAIRS}"
+      puts "reader_open_scope=one_fresh_reader_per_sample_outside_timers,columnar:true,descriptor_preparation_excluded"
+      puts "write_gc_scope=serialize_only_excluding_sink"
+    else
+      puts "measured_pairs=#{sample_count} warmup_pairs=#{WARMUP_PAIRS}"
+      puts "reader_open_scope=two_fresh_readers_per_pair_outside_timers,columnar:true_for_both,descriptor_preparation_excluded"
+      puts "order=alternating_reader_open_and_scan_order"
+    end
     puts "read_scope=all_positive_marks_and_materialized_mark_results"
     puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
     puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
-    puts "order=alternating_reader_open_and_scan_order"
-    puts "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes"
+    puts(mode == "immutable" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes")
+
+    if mode == "immutable"
+      samples = [] of Sample
+      (WARMUP_PAIRS + sample_count).times do |index|
+        reader = open_reader(part_path, column_name, type, limits)
+        unless reader.mark_count == physical.granule_count && reader.row_count == physical.row_count
+          raise CrystalClick::CorruptPartError.new("reader disagrees with admitted part")
+        end
+        sample = timed_columnar(reader, oracle, "immutable")
+        if index >= WARMUP_PAIRS
+          samples << sample
+          puts [index - WARMUP_PAIRS, "immutable", sample.read_ms, sample.write_ms, sample.total_ms,
+                sample.read_gc_bytes, sample.write_gc_bytes, sample.total_gc_bytes, sample.output_bytes].join(',')
+        end
+      end
+      puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,p50_read_gc_bytes,p95_read_gc_bytes,p50_write_gc_bytes,p95_write_gc_bytes,p50_total_gc_bytes,p95_total_gc_bytes"
+      print_summary("immutable", samples, true)
+      return
+    end
 
     legacy_samples = [] of Sample
     columnar_samples = [] of Sample
@@ -339,7 +378,7 @@ module CompactColumnarMarkProbe
 
   def main : Nil
     unless ARGV.size >= 3 && ARGV.size <= 5
-      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare]"
+      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable]"
       exit(2)
     end
     part_path = ARGV[0]

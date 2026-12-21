@@ -993,6 +993,76 @@ RowBinary on all three layouts. Treat the server gaps as run-specific.
 An earlier control during development had server medians of 1.889, 1.151
 and 1.642 ms, showing substantial host variability.
 
+#### Recursive RowBinary output from Compact marks
+
+`CompactColumnarMark#write_row_binary(io)` consumes validated numeric,
+string, null-map and offset slices. The previous writer already used
+these lanes. Its remaining overhead included a separate IO operation for
+each scalar, length byte and null flag. The new writer interleaves fields
+in a 4 KiB stack buffer shared by the recursive calls for one mark. It
+writes numeric roots directly, copies adjacent numeric array elements as
+a run, and sends payloads of at least 4 KiB directly to the sink after
+draining pending bytes. No schema-specific tuple layout is required.
+
+Use a synchronous `IO` implementation. A custom sink that queues data for
+later must copy the supplied bytes before returning from `write`. The
+writer leaves the sink open and never flushes the caller's IO. It does
+not roll back bytes the sink accepted before a failure. Repeating the
+operation on a fresh sink serializes the complete mark again.
+
+The benchmark compares the writer in `5231c0f` with this implementation.
+Build the same `benchmarks/compact_columnar_mark_probe.cr` against each
+source tree with `crystal build --release`, then run
+`compact_columnar_mark_probe PART items ORACLE 20 immutable`. Each
+sample uses a fresh reader with admission outside the timers, retains
+the marks and writes all rows to a preallocated `IO::Memory`. The write
+timer and allocation delta exclude sink creation. Total time sums the
+read and write intervals. Total Boehm bytes include the sink. Every
+output is compared byte for byte outside the timed section.
+
+A separate synchronous counting sink compared every chunk with the
+corresponding bytes from ClickHouse. On both strict and immutable scans,
+IO write calls fell from 65,525 to 44 for four marks, 65,525 to 64 for
+64 marks and 237,560 to 192 for the dense control. These counts include
+the old sink's default handling of `write_byte`. Frame checksums and mark
+validation remain in the reader.
+
+The three native ClickHouse 26.12.4.8 layouts above matched the previous
+`data.bin`, `data.mrk4` and RowBinary hashes. Two balanced runs reversed
+process and layout order, each with ten process pairs per layout, six
+warmups and 20 measured iterations per process. Tables pool 400 samples
+per arm and layout. ClickHouse ran the same single-threaded SQL query
+with checksums, pread and buffered HTTP responses as above. Each server
+run used 20 warmups and 200 measured requests per layout. The server
+timer covers SQL and formatting. It cannot isolate C++ serialization or
+`readRows`. All latencies below are p50 / p95 in milliseconds.
+
+| Marks | Write before | Write after | Read + write before | Read + write after | CH SQL + RowBinary |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.081 / 1.540 | 0.749 / 1.107 | 1.439 / 2.050 | 1.105 / 1.576 | 1.048 / 1.287 |
+| 64 | 1.098 / 1.577 | 0.767 / 1.144 | 1.743 / 2.502 | 1.749 / 2.360 | 1.225 / 1.561 |
+| 64 dense | 3.761 / 5.604 | 2.507 / 3.926 | 4.854 / 7.075 | 3.643 / 5.518 | 2.322 / 2.895 |
+
+The write median fell in 19 of 20 process pairs on each layout. Read
+p50 / p95 moved from 0.355 / 0.514 to 0.348 / 0.465 ms on four marks,
+0.643 / 0.936 to 0.926 / 1.287 on 64 marks and 1.068 / 1.571 to
+1.114 / 1.575 on dense data. The ordinary 64-mark total median was
+effectively flat. The reader code was unchanged and the cause of that
+read-time increase remains unresolved.
+
+With Boehm enabled, the write-only allocation delta was 0 / 48 bytes
+(p50 / p95) for both writers across all layouts. The gain comes with
+fewer sink calls and no measurable reduction in median write allocations.
+The table gives total Crystal allocation deltas in bytes and the server's
+HTTP summary memory_usage in bytes. The latter measures tracked query
+memory and cannot establish cumulative allocation traffic in ClickHouse.
+
+| Marks | Crystal bytes before | Crystal bytes after | CH query memory |
+| ---: | ---: | ---: | ---: |
+| 4 | 494,912 / 500,784 | 489,264 / 497,904 | 5,316,780 / 5,316,780 |
+| 64 | 896,744 / 897,104 | 886,992 / 893,568 | 5,316,844 / 5,316,844 |
+| 64 dense | 1,952,256 / 1,954,640 | 1,948,864 / 1,953,264 | 5,628,031 / 5,628,031 |
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce
