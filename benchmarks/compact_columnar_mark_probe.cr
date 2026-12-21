@@ -3,7 +3,7 @@
 # ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
 # preparation are outside each paired timer.
 #
-#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped]
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare]
 #
 # Both routes use the same explicit `columnar: true` open admission so this
 # held-out type is accepted and its descriptor is prepared before timing.
@@ -11,6 +11,7 @@
 # transport budgets. Both routes read every positive mark, retain all mark
 # results until serialization, and write to equal-capacity buffered sinks.
 # The optional scoped mode runs the columnar route through one mapping scope.
+# Compare mode pairs strict scoped and immutable scoped columnar reads.
 # The wider logical codec limits admit both the four- and 64-mark layouts.
 require "../src/crystal_click"
 
@@ -108,8 +109,12 @@ module CompactColumnarMarkProbe
       marks = Array(CrystalClick::CompactColumnarMark).new(reader.mark_count)
       reader.each_columnar_mark(0, reader.mark_count) { |mark| marks << mark }
       marks
+    when "immutable"
+      marks = Array(CrystalClick::CompactColumnarMark).new(reader.mark_count)
+      reader.each_columnar_mark(0, reader.mark_count, immutable: true) { |mark| marks << mark }
+      marks
     else
-      raise ArgumentError.new("columnar mode must be independent or scoped")
+      raise ArgumentError.new("columnar mode must be independent, scoped or immutable")
     end
   end
 
@@ -231,8 +236,8 @@ module CompactColumnarMarkProbe
     unless sample_count >= 20 && sample_count <= 10_000
       raise ArgumentError.new("sample count must be between 20 and 10000")
     end
-    unless mode == "independent" || mode == "scoped"
-      raise ArgumentError.new("columnar mode must be independent or scoped")
+    unless mode == "independent" || mode == "scoped" || mode == "compare"
+      raise ArgumentError.new("columnar mode must be independent, scoped or compare")
     end
     oracle_text = File.read(oracle_path)
     oracle = oracle_text.to_slice
@@ -280,8 +285,9 @@ module CompactColumnarMarkProbe
     columnar_samples = [] of Sample
     total_pairs = WARMUP_PAIRS + sample_count
     total_pairs.times do |pair|
+      strict_first = pair.even? != (mode == "compare" && ENV["PROBE_REVERSE"]? == "1")
       # Each route gets the same open boundary and a fresh transport budget.
-      if pair.even?
+      if strict_first
         legacy_reader = open_reader(part_path, column_name, type, limits)
         columnar_reader = open_reader(part_path, column_name, type, limits)
       else
@@ -298,7 +304,15 @@ module CompactColumnarMarkProbe
         puts "ordinary_profile=#{profile_name}"
       end
 
-      if pair.even?
+      if mode == "compare"
+        if strict_first
+          legacy = timed_columnar(legacy_reader, oracle, "scoped")
+          columnar = timed_columnar(columnar_reader, oracle, "immutable")
+        else
+          columnar = timed_columnar(columnar_reader, oracle, "immutable")
+          legacy = timed_columnar(legacy_reader, oracle, "scoped")
+        end
+      elsif pair.even?
         legacy = timed_legacy(legacy_reader, oracle)
         columnar = timed_columnar(columnar_reader, oracle, mode)
       else
@@ -310,22 +324,22 @@ module CompactColumnarMarkProbe
         sample = pair - WARMUP_PAIRS
         legacy_samples << legacy
         columnar_samples << columnar
-        puts [sample, "legacy", legacy.read_ms, legacy.write_ms, legacy.total_ms,
+        puts [sample, mode == "compare" ? "strict" : "legacy", legacy.read_ms, legacy.write_ms, legacy.total_ms,
               legacy.read_gc_bytes, legacy.total_gc_bytes, legacy.output_bytes].join(',')
-        puts [sample, "columnar", columnar.read_ms, columnar.write_ms, columnar.total_ms,
+        puts [sample, mode == "compare" ? "immutable" : "columnar", columnar.read_ms, columnar.write_ms, columnar.total_ms,
               columnar.read_gc_bytes, columnar.total_gc_bytes, columnar.output_bytes].join(',')
       end
     end
 
     puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,median_read_gc_bytes,median_total_gc_bytes"
-    print_summary("legacy", legacy_samples)
-    print_summary("columnar", columnar_samples)
+    print_summary(mode == "compare" ? "strict" : "legacy", legacy_samples)
+    print_summary(mode == "compare" ? "immutable" : "columnar", columnar_samples)
     nil
   end
 
   def main : Nil
     unless ARGV.size >= 3 && ARGV.size <= 5
-      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped]"
+      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare]"
       exit(2)
     end
     part_path = ARGV[0]

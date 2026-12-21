@@ -930,6 +930,69 @@ The standard layouts improved in six of ten each, with median effects
 changing sign between runs. The standard 64-mark read p95 rose by 5.1%.
 Halving header visits does not establish a general latency improvement.
 
+#### One geometry pass per immutable scan
+
+For an ordinary Compact MRK4 reader opened with `columnar: true`, the
+default remains strict. It reopens the current path and checks live frame
+geometry for each mark. Opt in only when the caller can keep the admitted
+part and its metadata unchanged for the entire call, including callbacks.
+
+```crystal
+reader.each_columnar_mark(0, reader.mark_count, immutable: true) do |mark|
+  mark.write_row_binary(output)
+end
+```
+
+Each nonempty call binds a new read-only mapping to a private copy of the
+admitted frame descriptors. It checks the complete geometry before the
+first callback, even for a subrange. Subsequent marks use that mapping
+without reopening the path. Never truncate or modify a mapped file during
+the scan. Path replacement need not be detected and the mapping provides
+no snapshot isolation. An empty selection opens nothing.
+
+Both modes verify the checksum of each touched frame, including a cached
+boundary frame. Untouched payloads remain lazy. Nested calls have separate
+cursors and share the reader's cumulative transport budget. Returned marks
+own their data beyond the callback. The work probe above checks both modes
+on 15 layouts, including shared frames. It requires one mapping, exact
+file and record charges, the expected LZ4 count and decoded bytes, and
+identical RowBinary.
+
+On the three native 26.12.4.8 parts above, a separately instrumented build
+counted frame-index header reads after admission. The four-mark scan went
+from 32 to 8 header reads and 84 to 60 transport records. Both 64-mark
+scans went from 8,192 to 128 header reads and 9,024 to 960 records.
+Selected checksums stayed at 4, 64 and 64 respectively. The hashes of
+`data.bin`, `data.mrk4` and the RowBinary oracles matched the previous run.
+
+For the uninstrumented comparison, build the release probe above and run
+`compact_columnar_mark_probe PART items ORACLE 20 compare`. It alternates
+strict and immutable on fresh readers after admission. Set
+`PROBE_REVERSE=1` to reverse the initial order. Two runs in opposite layout
+order used five processes each per layout with six warmup pairs and 20
+measured pairs per process (200 samples per mode and layout). Mapping,
+descriptor copy and validation are timed. Boehm remained enabled.
+The server used the same query, settings and HTTP summary timer as above,
+with 20 warmups and 200 measured responses per layout. The last two
+columns compare output-producing paths with different boundaries.
+The server includes SQL execution and the Crystal timer excludes reader
+admission. All timings are p50 / p95 in milliseconds.
+
+| Marks | Strict read | Immutable read | Strict + RowBinary | Immutable + RowBinary | CH SQL + RowBinary |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.314 / 0.360 | 0.256 / 0.292 | 1.103 / 1.187 | 1.043 / 1.115 | 0.749 / 0.946 |
+| 64 | 1.778 / 2.171 | 0.526 / 0.887 | 2.618 / 3.063 | 1.398 / 1.764 | 0.956 / 1.213 |
+| 64 dense | 1.987 / 2.279 | 0.822 / 0.921 | 4.808 / 5.214 | 3.632 / 3.836 | 1.977 / 2.321 |
+
+Read medians improved in all ten processes per layout. Median read
+allocations rose from 310,272 to 311,736 bytes, 705,640 to 713,016 bytes
+and 1,261,536 to 1,270,512 bytes respectively. The immutable path trades
+a scan-local copy of the frame descriptors for fewer path opens and
+geometry checks. It still trails the server on median latency including
+RowBinary on all three layouts. Treat the server gaps as run-specific.
+An earlier control during development had server medians of 1.889, 1.151
+and 1.642 ms, showing substantial host variability.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

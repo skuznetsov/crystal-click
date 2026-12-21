@@ -59,8 +59,9 @@ require "./support/compact_part_writer_w265_fixture"
       expected_source_info : File::Info? = nil,
       retained_mapping : CrystalClick::CompactRetainedDataMapping? = nil,
       guard_source_changes : Bool = false,
+      detach_index : Bool = false,
     )
-      previous_def(context, budget, expected_source_info, retained_mapping, guard_source_changes)
+      previous_def(context, budget, expected_source_info, retained_mapping, guard_source_changes, detach_index)
       @nullable_pair_guard_probe = guard_source_changes
       CompactUInt64ScanImage.nullable_pair_open_count += 1 if @nullable_pair_guard_probe
     end

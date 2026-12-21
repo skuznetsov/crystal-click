@@ -829,6 +829,23 @@ module CrystalClick
       )
     end
 
+    # Preserve the ordinary lane adjacency and range accounting rules while
+    # reading from the scan's validated mapping.
+    protected def read_indexed_columnar_mark_window(
+      column_name : String,
+      mark_index : Int,
+      image : CompactUInt64ScanImage,
+    ) : CompactPartPhysicalWindow
+      unless @mode.mrk4?
+        raise UnsupportedFormatError.new("indexed Compact columnar windows require MRK4 marks")
+      end
+      image.validate_context!(self)
+      unless image.transport_budget.same?(@budget)
+        raise ArgumentError.new("indexed Compact columnar windows require the admitted budget")
+      end
+      read_window_internal(column_name, mark_index, 1, @budget, @mark_index.frame_index, coalesce_all_adjacent_lanes: true, scan_image: image)
+    end
+
     # :nodoc:
     # Exact MRK4 array event reads bind their selected window to the frame
     # geometry admitted with this mark grid. Payload checksums remain lazy and
@@ -1121,7 +1138,10 @@ module CrystalClick
       read_payloads = if range = coalesced_range
                         start, finish = range
                         if image = scan_image
-                          if coalesce_adjacent_event_lane_count == 4 && (cache = image.event_range_cache)
+                          if coalesce_all_adjacent_lanes
+                            budget.reserve_records(ranges.size.to_i64 - 1_i64)
+                            image.read_immutable_columnar_range(start, finish)
+                          elsif coalesce_adjacent_event_lane_count == 4 && (cache = image.event_range_cache)
                             cache.read(first_mark, column_name, start, finish, budget, decode_workspace)
                           else
                             CompressedMarkReader.read_single_range_indexed(
@@ -1152,13 +1172,17 @@ module CrystalClick
                           )
                         end
                       elsif image = scan_image
-                        CompressedMarkReader.read_ranges_indexed(
-                          image.data,
-                          image.frame_index,
-                          ranges,
-                          budget,
-                          workspace: decode_workspace,
-                        )
+                        if coalesce_all_adjacent_lanes
+                          image.read_immutable_columnar_ranges(ranges)
+                        else
+                          CompressedMarkReader.read_ranges_indexed(
+                            image.data,
+                            image.frame_index,
+                            ranges,
+                            budget,
+                            workspace: decode_workspace,
+                          )
+                        end
                       else
                         CompressedMarkReader.read_ranges(
                           @data_input.data_path,

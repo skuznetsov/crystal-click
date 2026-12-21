@@ -59,6 +59,25 @@ module CrystalClick
       @frames = emit_descriptors(data, scan.frame_count)
     end
 
+    private def initialize(index : CompressedFrameIndex)
+      @data_size = index.data_size
+      @logical_size = index.logical_size
+      if index.frames.size.to_i64 > @data_size // CompressedBlock::FRAME_HEADER_SIZE
+        raise CorruptPartError.new("compressed frame index exceeds its data file")
+      end
+      @frames = index.frames.dup
+    end
+
+    # The recipient must validate this detached index against its mapping
+    # before using it for indexed reads.
+    def detached_copy : CompressedFrameIndex
+      self.class.copy_index(self)
+    end
+
+    protected def self.copy_index(index : CompressedFrameIndex) : CompressedFrameIndex
+      new(index)
+    end
+
     private def initialize(data : Bytes, scan : HeaderScan)
       @data_size = data.size.to_i64
       @logical_size = scan.logical_size

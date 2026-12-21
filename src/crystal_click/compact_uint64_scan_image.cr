@@ -1,10 +1,12 @@
 require "./compact_scan_source_stamp"
+require "./compact_scan_frame_decoder"
 
 module CrystalClick
   # One scan-local view of Compact data.bin, with frame descriptors bound to
   # the admitted mark grid. Live mappings check their geometry at open.
   # Snapshot scans borrow bytes whose geometry was checked at capture.
   class CompactUInt64ScanImage
+    include CompactScanFrameDecoder
     getter data : Bytes
     getter frame_index : CompressedFrameIndex
     getter transport_budget : CompressedStreamBudget
@@ -19,6 +21,9 @@ module CrystalClick
     @owned_snapshot : Bool
     @session_cache : CompactArrayNullableUInt64LaneCache | CompactEventSnapshotRangeCache | Nil
     @closed : Bool
+    @sealed_index : CompressedFrameIndex?
+    @fingerprint : CompressedFrameFingerprint? = nil
+    @decoded : Bytes? = nil
 
     def initialize(
       context : CompactPartPhysicalContext,
@@ -26,11 +31,13 @@ module CrystalClick
       expected_source_info : File::Info? = nil,
       retained_mapping : CompactRetainedDataMapping? = nil,
       guard_source_changes : Bool = false,
+      detach_index : Bool = false,
     )
       @context = context
       @data_path = context.data_path
       @data_size = context.data_size
       @transport_budget = budget
+      @sealed_index = detach_index ? context.frame_index.detached_copy : nil
       @frame_index = context.frame_index
       @closed = false
       @owned_snapshot = false
@@ -46,17 +53,17 @@ module CrystalClick
         bytes = owner.checked_data(@data_path, @data_size, expected)
         budget.reserve_file_bytes(@data_size)
         validate_source_stamp! if stamp
-        @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
+        (@sealed_index || @frame_index).validate_data_geometry!(bytes, budget.limits, budget)
         validate_source_stamp! if stamp
         @mapping = nil
         @source_info = owner.source_info
         @data = bytes
       else
-        mapping, source_info = open_mapping(budget, expected_source_info, shared: guard_source_changes)
+        mapping, source_info = open_mapping(budget, expected_source_info, shared: guard_source_changes || detach_index)
         begin
           bytes = mapping.bytes
           validate_source_stamp! if stamp
-          @frame_index.validate_data_geometry!(bytes, budget.limits, budget)
+          (@sealed_index || @frame_index).validate_data_geometry!(bytes, budget.limits, budget)
           validate_source_stamp! if stamp
         rescue ex
           begin
@@ -164,8 +171,29 @@ module CrystalClick
       ensure
         @data = Bytes.empty if @owned_snapshot
         @session_cache = nil
+        @decoded = nil
+        @fingerprint = nil
       end
       nil
+    end
+
+    # Read only through the private, geometry-validated index. The boundary
+    # frame is retained as owned decoded bytes and authenticated on every hit.
+    def read_immutable_columnar_range(start : Int64, finish : Int64) : Bytes
+      index = @sealed_index || raise(ArgumentError.new("Compact image has no sealed index"))
+      raise CorruptPartError.new("Compact scan image is closed") if @closed
+      budget = @transport_budget
+      budget.reserve_records(1_i64)
+      if start < 0 || finish < start || finish > index.logical_size || finish - start > Int32::MAX
+        raise ArgumentError.new("Compact scan range is outside the admitted stream")
+      end
+      read_bound(@data, index, start, finish, budget)
+    end
+
+    def read_immutable_columnar_ranges(ranges : Array({Int64, Int64})) : Array(Bytes)
+      index = @sealed_index || raise(ArgumentError.new("Compact image has no sealed index"))
+      raise CorruptPartError.new("Compact scan image is closed") if @closed
+      CompressedMarkReader.read_ranges_indexed(@data, index, ranges, @transport_budget)
     end
 
     # Serial scans use a lexical image scope so mmap cleanup preserves both
@@ -173,9 +201,10 @@ module CrystalClick
     def self.with_context(
       context : CompactPartPhysicalContext,
       budget : CompressedStreamBudget,
+      detach_index : Bool = false,
       & : CompactUInt64ScanImage -> Nil
     ) : Nil
-      image = new(context, budget)
+      image = new(context, budget, detach_index: detach_index)
       callback_error = nil.as(Exception?)
       begin
         yield image
@@ -247,7 +276,7 @@ module CrystalClick
       else
         # Preserve eager all-UInt64 accounting and mapping behavior.
         budget.reserve_file_bytes(data_size)
-        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes)
+        mapping = MMapDataSource.open_mapped_file(data_path, data_size, budget.limits.max_file_bytes, shared: shared)
         {mapping, info_before}
       end
     end

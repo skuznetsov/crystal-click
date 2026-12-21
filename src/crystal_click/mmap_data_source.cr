@@ -124,7 +124,14 @@ module CrystalClick
           end
           size = expected_size.to_u64
           flags = shared ? LibC::MAP_SHARED : LibC::MAP_PRIVATE
+          {% if flag?(:read_rows_profile) %}
+            started = Time.instant
+          {% end %}
           pointer = LibC.mmap(nil, size, LibC::PROT_READ, flags, file.fd, 0_i64)
+          {% if flag?(:read_rows_profile) %}
+            finished = Time.instant
+            ReadRowsProfile.current_worker?.try &.add_mapping(ReadRowsProfile.elapsed_ns_between(started, finished), size, pointer != LibC::MAP_FAILED)
+          {% end %}
           raise CorruptPartError.new("cannot map data file") if pointer == LibC::MAP_FAILED
           mapped_size = size
           mapped = true

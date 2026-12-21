@@ -51,7 +51,7 @@ module CompactFrameCursorProbe
       [CrystalClick::BinaryDataType.primitive("UInt32"), CrystalClick::BinaryDataType.nullable(CrystalClick::BinaryDataType.primitive("Int32"))],
       ["x", "y"]))
     motif = CompactColumnarMarkFixture.ccm_rows(type)
-    puts "frame_bytes rows marks data_bytes opens mmaps lz4_calls decoded_bytes rowbinary_bytes"
+    puts "frame_bytes rows marks data_bytes opens mmaps lz4_calls decoded_bytes rowbinary_bytes records mode"
     {16384, 65536, 262144}.each do |frame_size|
       [{8192, 4}, {8192, 64}, {8192, 256}, {65536, 64}, {65536, 256}].each do |(n, marks)|
         part = File.join(root, "#{frame_size}-#{n}-#{marks}", "all_1_1_0")
@@ -59,27 +59,37 @@ module CompactFrameCursorProbe
         CompactColumnarMarkFixture.ccm_write_part(part, "items", type, rows,
           rows_per_mark: n // marks, frame_bytes: frame_size)
         size = File.size(File.join(part, "data.bin"))
-        budget = CrystalClick::CompressedStreamBudget.read_default
-        reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type,
-          transport_budget: budget, columnar: true)
-        start = budget.charge_snapshot
-        output = IO::Memory.new
-        seen = 0
-        profile = CrystalClick::ReadRowsProfile::Worker.new(0)
-        CrystalClick::ReadRowsProfile.with_worker(profile) do
-          reader.each_columnar_mark(0, marks) do |mark|
-            raise "wrong batch size" unless mark.row_count == n // marks
-            mark.write_row_binary(output)
-            seen += 1
+        physical_frames = (n // 8 * 191 + frame_size - 1) // frame_size
+        {false, true}.each do |immutable|
+          budget = CrystalClick::CompressedStreamBudget.read_default
+          reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type,
+            transport_budget: budget, columnar: true)
+          start = budget.charge_snapshot
+          output = IO::Memory.new
+          seen = 0
+          profile = CrystalClick::ReadRowsProfile::Worker.new(0)
+          CrystalClick::ReadRowsProfile.with_worker(profile) do
+            reader.each_columnar_mark(0, marks, immutable: immutable) do |mark|
+              raise "wrong batch size" unless mark.row_count == n // marks
+              mark.write_row_binary(output)
+              seen += 1
+            end
           end
+          decoded = budget.decoded_byte_count - start.decoded_bytes
+          records = budget.record_count - start.records
+          puts [frame_size, n, marks, size, profile.file_open_calls, profile.mmap_calls,
+                profile.lz4_calls, decoded, output.size, records, immutable ? "immutable" : "strict"].join(" ")
+          raise "RowBinary mismatch" unless seen == marks && output.to_slice == oracle(n)
+          raise "unexpected mapping count" unless profile.mmap_calls == 1
+          raise "unexpected file opens" unless profile.file_open_calls == (immutable ? 1 : marks)
+          raise "unexpected file charge" unless budget.file_byte_count - start.file_bytes == size
+          count, bytes = selected_frames(n, marks, frame_size)
+          raise "unexpected frame work" unless profile.lz4_calls == count && decoded == bytes
+          # Four physical lanes cost 13 records per mark, plus one
+          # record per header for each full geometry pass.
+          passes = immutable ? 1 : marks
+          raise "unexpected geometry work" unless records == marks * 13 + passes * physical_frames
         end
-        decoded = budget.decoded_byte_count - start.decoded_bytes
-        puts [frame_size, n, marks, size, profile.file_open_calls, profile.mmap_calls,
-              profile.lz4_calls, decoded, output.size].join(" ")
-        raise "RowBinary mismatch" unless seen == marks && output.to_slice == oracle(n)
-        raise "unexpected file charge" unless budget.file_byte_count - start.file_bytes == size
-        count, bytes = selected_frames(n, marks, frame_size)
-        raise "unexpected frame work" unless profile.lz4_calls == count && decoded == bytes
       end
     end
   end

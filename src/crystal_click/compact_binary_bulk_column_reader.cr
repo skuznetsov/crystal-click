@@ -692,20 +692,34 @@ module CrystalClick
       read_columnar_mark_with_cache(mark_index, nil)
     end
 
-    # Reads a selected block of ordinary MRK4 marks through one scoped mapping
-    # cache. Every mark still reopens and checks the current path, scans all
-    # live frame headers, and authenticates touched payloads. Yielded marks own
-    # their normalized lanes and can outlive the cache scope. The reader
-    # charges one retained mapping per scan and only actual frame decodes.
-    # Reentry creates a separate cursor against the same cumulative budget.
+    # Reads ordinary MRK4 marks with a scoped mapping cache. By default each
+    # mark checks the live path and frame geometry. With immutable: true the
+    # caller guarantees data.bin remains immutable throughout the scan, and
+    # geometry is checked once against the retained mapping. Touched payloads
+    # are authenticated in both modes. Yielded marks own their normalized lanes.
+    # Reentry creates a separate scope against the same cumulative budget.
     def each_columnar_mark(
       first_mark : Int,
       mark_count : Int,
+      *,
+      immutable : Bool = false,
       & : CompactColumnarMark ->
     ) : Nil
       validate_selection!(first_mark, mark_count)
       @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       first_index = first_mark.to_i32
+      if immutable
+        # The caller guarantees that data.bin remains immutable for this
+        # lexical scan. Detach the index before validating the mapping so
+        # externally retained index arrays cannot change checked geometry.
+        return nil if mark_count == 0
+        CompactUInt64ScanImage.with_context(@context, @context.transport_budget, detach_index: true) do |image|
+          mark_count.to_i32.times do |offset|
+            yield read_columnar_mark_with_cache(first_index + offset, nil, image)
+          end
+        end
+        return nil
+      end
       cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size, @context.transport_budget, @context.frame_index)
       loop_error = nil.as(Exception?)
       begin
@@ -731,6 +745,7 @@ module CrystalClick
     private def read_columnar_mark_with_cache(
       mark_index : Int,
       retained_mapping_cache : CompactRetainedDataMappingCache?,
+      scan_image : CompactUInt64ScanImage? = nil,
     ) : CompactColumnarMark
       validate_selection!(mark_index, 1)
       plan = @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
@@ -743,6 +758,7 @@ module CrystalClick
         no_workspace_observer,
         retained_mapping_cache: retained_mapping_cache,
         columnar_plan: plan,
+        scan_image: scan_image,
       )
       plan.decode_mark(streams, rows[0], codec_budget)
     end
@@ -1113,11 +1129,15 @@ module CrystalClick
                    retained_mapping_cache: retained_mapping_cache,
                  )
                elsif columnar_plan
-                 @context.read_coalesced_single_mark_window(
-                   @column_name,
-                   first_mark,
-                   retained_mapping_cache: retained_mapping_cache,
-                 )
+                 if image = scan_image
+                   @context.read_indexed_columnar_mark_window(@column_name, first_mark, image)
+                 else
+                   @context.read_coalesced_single_mark_window(
+                     @column_name,
+                     first_mark,
+                     retained_mapping_cache: retained_mapping_cache,
+                   )
+                 end
                else
                  @context.read_window(@column_name, first_mark, mark_count)
                end
