@@ -1063,6 +1063,76 @@ memory and cannot establish cumulative allocation traffic in ClickHouse.
 | 64 | 896,744 / 897,104 | 886,992 / 893,568 | 5,316,844 / 5,316,844 |
 | 64 dense | 1,952,256 / 1,954,640 | 1,948,864 / 1,953,264 | 5,628,031 / 5,628,031 |
 
+#### Prepared RowBinary program and cursors
+
+The reader now compiles the validated schema into a read-only sequence
+once when constructing `CompactColumnarPlan`. Tuple fields appear in
+order without a tuple instruction. A NULL skips the whole child program.
+A nullable numeric leaf combines the flag and conditional scalar write.
+Each array loop uses absolute child offsets and reuses a cursor at its
+nesting depth. Numeric arrays retain the contiguous copy path. Compilation
+walks the schema recursively, while execution iterates over instructions
+without recursive calls per value.
+
+Each call to `write_row_binary` owns its positions and end offsets. They
+are reused across rows and sibling arrays. The first 64 cursor levels fit
+on the stack. Programs requiring more levels use two arrays sized at
+admission and allocated per invocation. A nested write from a synchronous
+IO callback has its own state, and retry starts from the first row. The
+reader still validates hidden children of NULLs and authenticates frames.
+
+The matched release probe above compared `2060b48` with the prepared
+program on Crystal 1.22.3, with Boehm enabled. Both runs used the same
+three native 8,192-row parts, mark files and independent RowBinary bytes
+as the previous measurements. Each layout used two opposite process
+orders with ten alternating process pairs each, six warmups and 20
+measured samples per process. Each arm produced 400 measured outputs per
+layout. Every output matched byte for byte. Times are median / nearest-rank
+p95 in milliseconds. The Crystal total sums immutable read and write time,
+excluding reader admission and sink construction.
+
+| Marks | Write before | Write after | Read + write before | Read + write after | CH SQL + RowBinary |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.557 / 0.595 | 0.265 / 0.287 | 0.812 / 0.884 | 0.519 / 0.579 | 0.763 / 0.908 |
+| 64 | 0.568 / 0.642 | 0.275 / 0.332 | 1.086 / 1.576 | 0.831 / 1.259 | 0.975 / 1.222 |
+| 64 dense | 1.800 / 1.940 | 0.921 / 1.015 | 2.698 / 2.918 | 1.812 / 2.029 | 1.864 / 2.187 |
+
+Write medians improved in all 20 pairs per layout. Total medians improved
+in 20, 15 and 20 pairs respectively. Read p50 moved from 0.256 to 0.259,
+0.505 to 0.545 and 0.852 to 0.877 ms. Compare against the contemporaneous
+baseline because absolute times varied substantially between sessions.
+
+| Marks | Write bytes before → after | Total bytes before | Total bytes after |
+| ---: | ---: | ---: | ---: |
+| 4 | 0 / 48 → 0 / 0 | 490,880 / 497,744 | 489,616 / 497,264 |
+| 64 | 0 / 0 → 0 / 0 | 891,736 / 895,984 | 890,104 / 897,296 |
+| 64 dense | 0 / 48 → 0 / 48 | 1,949,296 / 1,955,136 | 1,950,160 / 1,954,976 |
+
+Boehm allocation deltas include the sink only in the total column.
+The writer reduced execution time with essentially unchanged allocation
+traffic. A separate release control constructed the five-node plan from
+the parsed type with a shared profile and limits. Ten alternating process
+pairs each ran two warmup batches and ten timed batches of 1,000 plans.
+Median construction time rose from 2.57 to 2.93 µs per plan, median
+allocated bytes from 3,008 to 3,248, and the retained workspace census
+from 516 to 636 bytes. This isolates plan construction from opening files.
+
+ClickHouse 26.12.4.8 ran the same one-thread SQL and buffered HTTP
+settings as above with checksum verification. Two runs in opposite layout
+order each used 20 warmups and 200 measured requests per layout. All
+`CHECK TABLE` results passed before and after each run. Reported query
+memory was 5,316,908 bytes for both ordinary layouts and 5,628,159 bytes
+for dense data at both percentiles. This metric is not cumulative allocated
+bytes. Separate strict and immutable scans also matched each oracle.
+
+The pooled Crystal p50 was lower on all three layouts, with a 3% higher
+p95 on 64 ordinary marks. The server's two p50 values were 0.671 and
+0.794 ms, 0.793 and 1.095 ms, and 1.702 and 1.969 ms respectively.
+On both 64-mark layouts the Crystal median falls between the two server
+medians. Only the four-mark advantage survives both comparisons. SQL
+timing includes query execution and formatting. A matched nested C++
+`readRows` measurement is still needed for a storage-only comparison.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

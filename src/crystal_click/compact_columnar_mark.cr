@@ -230,8 +230,17 @@ module CrystalClick
       storage = uninitialized StaticArray(UInt8, CompactColumnarRowBuffer::CAPACITY)
       size = 0_i32
       output = CompactColumnarRowBuffer.new(io, storage.to_unsafe, pointerof(size))
-      @row_count.times do |row|
-        write_node_binary(0_i32, row.to_i32, pointerof(output))
+      # Registers belong to this invocation, including when an IO callback
+      # recursively writes this same mark. Large custom depth limits retain
+      # their full supported domain through the heap-backed slow path.
+      if @plan.row_register_count <= 64
+        registers = uninitialized StaticArray(Int32, 64)
+        ends = uninitialized StaticArray(Int32, 64)
+        execute_row_program(pointerof(output), registers.to_unsafe, ends.to_unsafe)
+      else
+        heap_registers = Array(Int32).new(@plan.row_register_count, 0_i32)
+        heap_ends = Array(Int32).new(@plan.row_register_count, 0_i32)
+        execute_row_program(pointerof(output), heap_registers.to_unsafe, heap_ends.to_unsafe)
       end
       output.flush
       nil
@@ -351,47 +360,71 @@ module CrystalClick
       nil
     end
 
-    private def write_node_binary(node_index : Int32, occurrence_index : Int32, output : Pointer(CompactColumnarRowBuffer)) : Nil
-      node = @plan.node_at(node_index)
-      case node.kind
-      when .array?
-        offsets = @array_offset_starts[node_index]
-        first = @array_offsets[offsets + occurrence_index]
-        finish = @array_offsets[offsets + occurrence_index + 1]
-        output.value.var_uint((finish - first).to_u64)
-        child_index = @plan.child_at(node_index, 0)
-        child = @plan.node_at(child_index)
-        if child.kind.numeric?
-          # Numeric array elements are contiguous in the normalized lane.
-          lane = @lanes[child.data_slot]
-          output.value.copy(lane.to_unsafe + first.to_i64 * child.width, (finish - first) * child.width)
-          return
+    private def execute_row_program(
+      output : Pointer(CompactColumnarRowBuffer),
+      registers : Pointer(Int32),
+      ends : Pointer(Int32),
+    ) : Nil
+      program = @plan.row_program
+      instructions = program.to_unsafe
+      length = program.size
+      @row_count.times do |row|
+        registers.value = row
+        pc = 0_i32
+        while pc < length
+          op = (instructions + pc).value
+          occurrence = (registers + op.register).value
+          case op.op
+          when .numeric?
+            offset = occurrence.to_i64 * op.aux
+            output.value.scalar(@lanes[op.slot].to_unsafe + offset, op.aux)
+          when .string?
+            base = @string_offset_starts[op.slot] + occurrence
+            start = @string_offsets[base]
+            finish = @string_offsets[base + 1]
+            output.value.var_uint((finish - start).to_u64)
+            output.value.copy(@lanes[op.aux].to_unsafe + start, finish - start)
+          when .nullable_numeric?
+            flag = @lanes[op.slot][occurrence]
+            output.value.byte(flag)
+            if flag == 0_u8
+              output.value.scalar(@lanes[op.aux].to_unsafe + occurrence.to_i64 * op.jump, op.jump)
+            end
+          when .nullable?
+            flag = @lanes[op.slot][occurrence]
+            output.value.byte(flag)
+            if flag == 1_u8
+              pc = op.jump
+              next
+            end
+          when .array_start?
+            base = @array_offset_starts[op.slot] + occurrence
+            first = @array_offsets[base]
+            finish = @array_offsets[base + 1]
+            output.value.var_uint((finish - first).to_u64)
+            if first == finish
+              pc = op.jump
+              next
+            end
+            (registers + op.register + 1).value = first
+            (ends + op.register + 1).value = finish
+          when .array_next?
+            cursor = registers + op.register + 1
+            cursor.value += 1
+            if cursor.value < (ends + op.register + 1).value
+              pc = op.jump
+              next
+            end
+          when .numeric_array?
+            base = @array_offset_starts[op.slot] + occurrence
+            first = @array_offsets[base]
+            count = @array_offsets[base + 1] - first
+            child = @plan.node_at(op.aux)
+            output.value.var_uint(count.to_u64)
+            output.value.copy(@lanes[child.data_slot].to_unsafe + first.to_i64 * child.width, count * child.width)
+          end
+          pc += 1
         end
-        child_occurrence = first
-        while child_occurrence < finish
-          write_node_binary(child_index, child_occurrence, output)
-          child_occurrence += 1
-        end
-      when .tuple?
-        node.child_count.times do |index|
-          write_node_binary(@plan.child_at(node_index, index), occurrence_index, output)
-        end
-      when .nullable?
-        if @lanes[node.nulls_slot][occurrence_index] == 1_u8
-          output.value.byte(1_u8)
-        else
-          output.value.byte(0_u8)
-          write_node_binary(@plan.child_at(node_index, 0), occurrence_index, output)
-        end
-      when .string?
-        offsets = @string_offset_starts[node_index]
-        start = @string_offsets[offsets + occurrence_index]
-        finish = @string_offsets[offsets + occurrence_index + 1]
-        output.value.var_uint((finish - start).to_u64)
-        output.value.copy(@lanes[node.data_slot].to_unsafe + start, finish - start)
-      when .numeric?
-        offset = (occurrence_index.to_i64 * node.width).to_i32
-        output.value.scalar(@lanes[node.data_slot].to_unsafe + offset, node.width)
       end
       nil
     end

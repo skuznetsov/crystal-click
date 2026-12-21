@@ -7,6 +7,32 @@ module CrystalClick
     String
   end
 
+  # A linear RowBinary program. Tuple nodes emit no instructions.
+  enum CompactRowOp
+    Numeric
+    String
+    Nullable
+    NullableNumeric
+    ArrayStart
+    ArrayNext
+    NumericArray
+  end
+
+  # Each instruction addresses the occurrence at its array nesting level.
+  # Numeric uses (lane, width), String uses (node, lane), and NumericArray
+  # uses (array node, child node). NullableNumeric stores its null and data
+  # lanes in slot and aux, reusing the otherwise unused jump for the width.
+  struct CompactRowInstruction
+    getter op : CompactRowOp
+    getter slot : Int32
+    getter aux : Int32
+    getter register : Int32
+    getter jump : Int32
+
+    def initialize(@op, @slot, @aux, @register, @jump = 0_i32)
+    end
+  end
+
   # Bound role layout for one deliberately narrow recursive Compact columnar
   # profile. Nodes and role indexes are built once and are immutable after
   # construction; per-mark decode never renders child paths or builds a role
@@ -42,6 +68,8 @@ module CrystalClick
     @nodes : Array(CompactColumnarPlanNode)
     @children : Array(Int32)
     @roles : Array(String)
+    @row_program : Array(CompactRowInstruction)
+    @row_register_count : Int32
     @minimum_nodes_per_row : UInt64
     @minimum_edges_per_row : UInt64
 
@@ -71,9 +99,20 @@ module CrystalClick
       @nodes = [] of CompactColumnarPlanNode
       @children = [] of Int32
       append_node(@type, "root", role_slots, bound_roles)
+      @row_program = [] of CompactRowInstruction
+      @row_register_count = 1_i32
+      compile_row_node(0_i32, 0_i32)
       unless bound_roles.all?
         raise UnsupportedFormatError.new("Compact columnar descriptor does not bind every planned role")
       end
+    end
+
+    protected def row_program : Slice(CompactRowInstruction)
+      Slice.new(@row_program.to_unsafe, @row_program.size, read_only: true)
+    end
+
+    protected def row_register_count : Int32
+      @row_register_count
     end
 
     def node_count : Int32
@@ -106,6 +145,8 @@ module CrystalClick
     # Retained plan census excludes the shared schema/profile/limits owners.
     protected def retained_workspace_bytes : UInt64
       bytes = instance_sizeof(CompactColumnarPlan).to_u64
+      bytes = checked_add(bytes, instance_sizeof(Array(CompactRowInstruction)).to_u64)
+      bytes = checked_add(bytes, checked_multiply(@row_program.size.to_u64, sizeof(CompactRowInstruction).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(CompactColumnarPlanNode)).to_u64)
       bytes = checked_add(bytes, checked_multiply(@nodes.size.to_u64, sizeof(CompactColumnarPlanNode).to_u64))
       bytes = checked_add(bytes, instance_sizeof(Array(Int32)).to_u64)
@@ -142,6 +183,46 @@ module CrystalClick
       budget : BinaryCodecBudget,
     ) : CompactColumnarMark
       CompactColumnarMark.new(self, streams, row_count, budget)
+    end
+
+    private def compile_row_node(index : Int32, register : Int32) : Nil
+      node = @nodes[index]
+      case node.kind
+      when .tuple?
+        node.child_count.times do |i|
+          compile_row_node(@children[node.child_start + i], register)
+        end
+      when .nullable?
+        child_index = @children[node.child_start]
+        child = @nodes[child_index]
+        if child.kind.numeric?
+          @row_program << CompactRowInstruction.new(CompactRowOp::NullableNumeric, node.nulls_slot, child.data_slot, register, child.width)
+          return
+        end
+        at = @row_program.size
+        @row_program << CompactRowInstruction.new(CompactRowOp::Nullable, node.nulls_slot, 0_i32, register)
+        compile_row_node(@children[node.child_start], register)
+        @row_program[at] = CompactRowInstruction.new(CompactRowOp::Nullable, node.nulls_slot, 0_i32, register, @row_program.size)
+      when .array?
+        child_index = @children[node.child_start]
+        child = @nodes[child_index]
+        if child.kind.numeric?
+          # The entire numeric child span is contiguous in its lane.
+          @row_program << CompactRowInstruction.new(CompactRowOp::NumericArray, index, child_index, register)
+        else
+          at = @row_program.size
+          @row_program << CompactRowInstruction.new(CompactRowOp::ArrayStart, index, 0_i32, register)
+          @row_register_count = Math.max(@row_register_count, register + 2)
+          compile_row_node(child_index, register + 1)
+          @row_program << CompactRowInstruction.new(CompactRowOp::ArrayNext, 0_i32, 0_i32, register, at + 1)
+          @row_program[at] = CompactRowInstruction.new(CompactRowOp::ArrayStart, index, 0_i32, register, @row_program.size)
+        end
+      when .string?
+        @row_program << CompactRowInstruction.new(CompactRowOp::String, index, node.data_slot, register)
+      when .numeric?
+        @row_program << CompactRowInstruction.new(CompactRowOp::Numeric, node.data_slot, node.width, register)
+      end
+      nil
     end
 
     private def validate_type_tree! : Nil
