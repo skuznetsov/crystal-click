@@ -118,9 +118,30 @@ module CrystalClick
     # mapped file still has the exact geometry admitted with its mark grid.
     # Payload checksums remain lazy and are verified immediately before decode.
     def validate_data_geometry!(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget) : Nil
+      validate_data_geometry(data, limits, budget, false)
+      nil
+    end
+
+    # A cursor can admit changed geometry without charging the matching prefix
+    # twice. Only the checked prefix and the first changed header are prepaid.
+    # :nodoc:
+    def refresh_for_cursor(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget) : CompressedFrameIndex
+      self.class.refresh_index_for_cursor(self, data, limits, budget)
+    end
+
+    # :nodoc:
+    def self.refresh_index_for_cursor(index : CompressedFrameIndex, data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget) : CompressedFrameIndex
+      prepaid = index.validate_data_geometry(data, limits, budget, true)
+      return index if prepaid < 0
+      scan = scan_headers_impl(data, data.size.to_i64, limits, budget, nil, prepaid)
+      new(data, scan)
+    end
+
+    protected def validate_data_geometry(data : Bytes, limits : CompressedStreamLimits, budget : CompressedStreamBudget, allow_refresh : Bool) : Int32
       budget.ensure_direction(false)
       unless data.size.to_i64 == @data_size && @data_size > 0 &&
              @data_size <= Int32::MAX && @data_size <= limits.max_file_bytes
+        return 0 if allow_refresh
         raise CorruptPartError.new("compressed data file size changed since frame-index admission")
       end
 
@@ -136,6 +157,7 @@ module CrystalClick
       budget.each_charged_record(@frames.size.to_i32) do |frame_index|
         frame = @frames[frame_index]
         if offset > data_size - CompressedBlock::FRAME_HEADER_SIZE
+          return frame_index + 1 if allow_refresh
           raise CorruptPartError.new("compressed frame header is truncated")
         end
 
@@ -166,8 +188,17 @@ module CrystalClick
            )
           offset = frame.end_offset
           logical_offset = frame.logical_end
+          # A caller can append descriptors to the public array. Do not
+          # charge a record beyond the live EOF when refreshing a cursor.
+          if allow_refresh && offset == data_size && frame_index + 1 < @frames.size
+            return frame_index + 1
+          end
           next
         end
+
+        # The ordered fresh scan will diagnose this header, or admit its new
+        # geometry. The current record was charged before inspecting it.
+        return frame_index + 1 if allow_refresh
 
         if compressed_size < CompressedBlock::HEADER_SIZE || compressed_size > compressed_size_limit
           raise CorruptPartError.new("compressed frame size is invalid")
@@ -214,9 +245,10 @@ module CrystalClick
       end
 
       unless offset == @data_size && logical_offset == @logical_size
+        return @frames.size if allow_refresh
         raise CorruptPartError.new("compressed data frame geometry changed since Compact mark-grid admission")
       end
-      nil
+      -1
     end
 
     private def live_header_matches_frame?(
@@ -338,6 +370,17 @@ module CrystalClick
       budget : CompressedStreamBudget,
       range : {Int64, Int64}? = nil,
     ) : HeaderScan
+      scan_headers_impl(data, data_size, limits, budget, range, 0)
+    end
+
+    private def self.scan_headers_impl(
+      data : Bytes,
+      data_size : Int64,
+      limits : CompressedStreamLimits,
+      budget : CompressedStreamBudget,
+      range : {Int64, Int64}?,
+      prepaid : Int32,
+    ) : HeaderScan
       raise CorruptPartError.new("compressed stream is empty") if data.empty?
 
       offset = 0_i64
@@ -345,7 +388,7 @@ module CrystalClick
       frame_count = 0_i64
       single_whole_supported_frame = nil.as({Int64, Int64, Int64, Int64, UInt8}?)
       while offset < data_size
-        budget.reserve_records(1_i64)
+        budget.reserve_records(1_i64) if frame_count >= prepaid
         if offset > data_size - CompressedBlock::FRAME_HEADER_SIZE
           raise CorruptPartError.new("compressed frame header is truncated")
         end

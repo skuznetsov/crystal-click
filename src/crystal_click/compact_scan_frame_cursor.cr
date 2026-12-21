@@ -7,8 +7,7 @@ module CrystalClick
     @fingerprint : CompressedFrameFingerprint?
     @decoded : Bytes?
 
-    def initialize(@budget : CompressedStreamBudget)
-      @index = nil
+    def initialize(@budget : CompressedStreamBudget, @index : CompressedFrameIndex? = nil)
       @fingerprint = nil
       @decoded = nil
     end
@@ -19,25 +18,12 @@ module CrystalClick
       unless @budget.same?(budget)
         raise ArgumentError.new("Compact scan frame cursor requires its original transport budget")
       end
-      previous = @index
-      same_geometry = if previous
-                        begin
-                          previous.validate_data_geometry_readonly!(data, budget.limits)
-                          true
-                        rescue CorruptPartError
-                          false
-                        end
-                      else
-                        false
-                      end
-      index = if previous && same_geometry
-                previous.validate_data_geometry!(data, budget.limits, budget)
-                previous
+      index = if previous = @index
+                previous.refresh_for_cursor(data, budget.limits, budget)
               else
-                fresh = CompressedFrameIndex.new(data, budget.limits, budget)
-                @index = fresh
-                fresh
+                CompressedFrameIndex.new(data, budget.limits, budget)
               end
+      @index = index
       if finish > index.logical_size
         raise ArgumentError.new("logical range is outside the decompressed stream")
       end

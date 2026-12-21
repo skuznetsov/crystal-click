@@ -14,12 +14,12 @@ module CrystalClick
 
     # A scan budget charges the opened data source once while its mapping is
     # retained. Ordinary mapping caches keep the existing per-read charge.
-    def initialize(@data_path : String, @data_size : Int64, @scan_budget : CompressedStreamBudget? = nil)
+    def initialize(@data_path : String, @data_size : Int64, @scan_budget : CompressedStreamBudget? = nil, frame_index : CompressedFrameIndex? = nil)
       @mapping = nil
       @data = nil
       @source_info = nil
       @reuse_enabled = true
-      @frame_cursor = @scan_budget.try { |budget| CompactScanFrameCursor.new(budget) }
+      @frame_cursor = @scan_budget.try { |budget| CompactScanFrameCursor.new(budget, frame_index) }
     end
 
     def scan_budget?(budget : CompressedStreamBudget) : Bool

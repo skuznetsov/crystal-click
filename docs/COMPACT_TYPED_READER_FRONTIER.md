@@ -870,9 +870,65 @@ isolate the C++ storage reader.
 The standard four-mark control regressed in this run. At 64 marks the
 standard read median moved by less than 1%. Median read allocations rose
 from 307,464 to 309,704 bytes, 703,136 to 708,320 bytes and 1,261,400 to
-1,268,648 bytes respectively. The stable cursor still checks geometry twice
+1,268,648 bytes respectively. In that version the cursor checked geometry twice
 to distinguish an index refresh from a charged validation. Rechecking a
 shared payload after every callback also remains part of this API.
+
+#### One live header pass per mark
+
+The scoped MRK4 reader seeds the cursor with the frame index admitted at
+open. Each coalesced mark validates the live headers against that index in
+one charged pass, starting with the first mark. The cursor reuses the index
+only on a complete match. It never modifies the reader's admitted index.
+The strict validator for callers that require a particular geometry still
+rejects mismatches.
+
+On a mismatch the cursor rebuilds its own index from the live mapping.
+This exceptional path can revisit headers. The records already inspected
+through the first mismatch count once, unused reservations are returned,
+and the fresh scan charges any remaining headers in order. Custom frame
+sizes outside the packed descriptor range also use the rebuild path.
+A successful header check does not replace the checksum of a selected frame.
+
+A separate instrumented build counted frame-index header reads during
+`each_columnar_mark` against `fd0f603`, excluding reader admission and
+codec-internal reads. All three scans matched their RowBinary oracles.
+
+| Marks | Physical frames | Header reads before → after | Selected checksums, both | Transport records, both |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 8 | 64 → 32 | 4 | 84 |
+| 64 | 128 | 16,384 → 8,192 | 64 | 9,024 |
+| 64 dense | 128 | 16,384 → 8,192 | 64 | 9,024 |
+
+A differential check compared the original and updated cursor on six
+literal LZ4 frames. It varied the record limit from 6 through 14, testing
+the unchanged stream, four changed layouts and a one-byte mutation at
+each of 186 offsets. All 1,719 cases matched on output or exception class
+and message, consumed records, decoded bytes and result bytes.
+`spec/compact_scan_frame_cursor_spec.cr` covers the budget boundary,
+replacement geometry, a malformed later header and mutated seed descriptors.
+
+The uninstrumented release runs used the three 26.12.4.8 layouts and
+timer boundaries above. The second run reversed layout order and initial
+arm. Each run had five alternating process pairs per layout, six warmups
+and 20 measured samples per process. The table pools 200 samples per
+Crystal arm and layout. The server used the same data and marks, compared
+byte for byte. The server run used a persistent HTTP connection, 20
+warmups and 200 measured queries per layout. Every response matched the
+oracle. Timings are milliseconds, p50 / p95.
+
+| Marks | Crystal read before → after | Crystal read + RowBinary before → after | CH SQL + RowBinary |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.312 / 0.411 → 0.306 / 0.371 | 0.963 / 1.163 → 0.952 / 1.060 | 0.733 / 0.900 |
+| 64 | 1.411 / 1.597 → 1.380 / 1.678 | 2.068 / 2.277 → 2.037 / 2.467 | 0.819 / 0.962 |
+| 64 dense | 1.811 / 2.152 → 1.743 / 2.058 | 4.094 / 4.752 → 4.033 / 4.752 | 1.563 / 1.738 |
+
+Median read allocations fell from 311,024 to 307,784 bytes at four marks,
+708,424 to 703,584 bytes at 64 marks and 1,267,536 to 1,262,632 bytes on
+the dense part. Dense read medians improved in nine of ten process pairs.
+The standard layouts improved in six of ten each, with median effects
+changing sign between runs. The standard 64-mark read p95 rose by 5.1%.
+Halving header visits does not establish a general latency improvement.
 
 ## Target contract and composition laws
 

@@ -706,7 +706,7 @@ module CrystalClick
       validate_selection!(first_mark, mark_count)
       @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       first_index = first_mark.to_i32
-      cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size, @context.transport_budget)
+      cache = CompactRetainedDataMappingCache.new(@context.data_path, @context.data_size, @context.transport_budget, @context.frame_index)
       loop_error = nil.as(Exception?)
       begin
         mark_count.to_i32.times do |offset|
