@@ -149,7 +149,7 @@ def controls(args, part, oracle, count, runners=(crystal, native)):
             runner(args, part, wrong, count, error="rowbinary differs" if runner is native else "rowbinary output differs")
 
 
-def validate_profiles(series, layout, marks):
+def validate_profiles(series, layout, marks, require_disjoint_padded=False):
     # The pinned LZ4 layout alternates pk and items frames. Only the latter
     # should be decoded. Derive physical extents independently of the probes.
     elements = sum(i % 5 + 8 if layout == "dense64" else i % 6 for i in range(8192))
@@ -163,6 +163,9 @@ def validate_profiles(series, layout, marks):
             require(p["lz4_calls"] == p["checksum_calls"] == marks and p["lz4_bytes"] == items,
                     f"{arm}: unexpected decoded frames or physical bytes")
             require(p["lz4_ns"] > 0 and p["checksum_ns"] > 0, f"{arm}: missing codec or hash timer")
+            if require_disjoint_padded and arm == "profile_crystal":
+                require(p.get("disjoint_padded_calls") == marks,
+                        f"{arm}: expected every selected frame to use disjoint padded decoding")
             if arm != "profile_cpp":
                 require(p["offset_bytes"] == 2 * 8192 * 8 and p["null_bytes"] == elements
                         and p["physical_bytes"] == items and p["physical_calls"] == marks
@@ -196,12 +199,16 @@ def main():
     parser.add_argument("--profile-cpp", type=Path)
     parser.add_argument("--baseline-crystal", type=Path)
     parser.add_argument("--baseline-profile-crystal", type=Path)
+    parser.add_argument("--require-disjoint-padded", action="store_true",
+                        help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--samples", type=int, default=20)
     args = parser.parse_args()
     require(20 <= args.samples <= 10000 and args.pairs >= 2 and args.pairs % 2 == 0,
             "use 20..10000 samples and an even number of process pairs")
+    require(not args.require_disjoint_padded or args.profile_crystal,
+            "padded decoding verification requires a profiled candidate")
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
               "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {}}
@@ -247,7 +254,7 @@ def main():
             series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
         require(layout_files(args.fixtures, name) == (part, oracle, hashes), "fixture changed")
         if args.profile_crystal:
-            validate_profiles(series, name, count)
+            validate_profiles(series, name, count, args.require_disjoint_padded)
         stats = {label: summarize(samples) for label, samples in series.items()}
         print(name, json.dumps(stats), flush=True)
         result["layouts"][name] = dict(sha256=hashes, summary=stats, samples=series)

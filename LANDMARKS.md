@@ -24,6 +24,10 @@
   improves median read time on these layouts while retaining the 0x22 path.
   Keep the 64-mark tail and dense codec repeat as regression controls.
   Recheck after compiler or workload changes.
+  [Disjoint padded decoding](docs/COMPACT_TYPED_READER_FRONTIER.md#disjoint-padded-lz4-decoding)
+  relies on a fresh owner and ascending frame order. Keep the extra seven
+  bytes private, check each frame and rerun the guard and retained-mark
+  tests before changing ownership or parallelizing within one output.
 
 ## Compact event scan follow-ups
 

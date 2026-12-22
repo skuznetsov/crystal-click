@@ -10,6 +10,9 @@ module CrystalClick
     private struct PaddedOutput
     end
 
+    private struct DisjointPaddedOutput
+    end
+
     def self.decode(input : Bytes, expected_size : Int) : Bytes
       raise CorruptPartError.new("negative LZ4 output size") if expected_size < 0
       output = Bytes.new(expected_size)
@@ -34,8 +37,32 @@ module CrystalClick
       decode_into_impl(PaddedOutput, input, output, expected_size)
     end
 
+    # Internal transport path. Input and output must be disjoint. The caller
+    # supplies seven writable padding bytes. Bytes after the logical result
+    # may change, and malformed input can leave speculative output writes.
+    # :nodoc:
+    def self.decode_into_disjoint_padded(input : Bytes, output : Bytes, expected_size : Int) : Bytes
+      raise CorruptPartError.new("negative LZ4 output size") if expected_size < 0
+      if output.size < expected_size || output.size - expected_size < PADDING_SIZE
+        raise CorruptPartError.new("LZ4 padded destination is too small")
+      end
+      raise BoundsError.new("LZ4 destination must be writable") if output.read_only?
+      raise BoundsError.new("LZ4 input and destination must be disjoint") if overlapping_buffers?(input, output)
+      decode_into_impl(DisjointPaddedOutput, input, output, expected_size)
+    end
+
+    # :nodoc:
+    @[AlwaysInline]
+    def self.overlapping_buffers?(input : Bytes, output : Bytes) : Bool
+      return false if input.empty? || output.empty?
+      source = input.to_unsafe.address
+      target = output.to_unsafe.address
+      # Subtract the lower address to avoid overflowing an end pointer.
+      source <= target ? target - source < input.size.to_u : source - target < output.size.to_u
+    end
+
     private def self.decode_into_impl(mode : T.class, input : Bytes, output : Bytes, expected_size : Int) : Bytes forall T
-      {% unless T == PaddedOutput %}
+      {% unless T == PaddedOutput || T == DisjointPaddedOutput %}
         output = output[0, expected_size]
       {% end %}
       input_index = 0
@@ -48,11 +75,17 @@ module CrystalClick
 
       {% if flag?(:nested_columnar_profile) %}
         prof_started = Time.instant
+        {% if T == DisjointPaddedOutput %}
+          if prof = NestedColumnarProfile.current?
+            prof.disjoint_padded_calls += 1
+          end
+        {% end %}
       {% end %}
 
-      # Exact-output re-entry path. Padded output keeps the stock loop below,
-      # including its wildcard partial-write behavior on malformed input.
-      {% if T == ExactOutput %}
+      # The original padded API keeps the stock loop, including its
+      # partial-write behavior on malformed input. Both fast paths need
+      # at most 1 + 14 + 2 input bytes and 14 + 18 logical output bytes.
+      {% if T == ExactOutput || T == DisjointPaddedOutput %}
         input_pointer = input.to_unsafe
         fast_input_end = input.size &- FAST_INPUT_MARGIN
         fast_output_enabled = expected_size >= FAST_OUTPUT_MARGIN
@@ -60,6 +93,31 @@ module CrystalClick
         fast_output_end = expected_size &- FAST_OUTPUT_MARGIN if fast_output_enabled
       {% end %}
       while input_index < input.size
+        {% if T == DisjointPaddedOutput %}
+          if input_index <= fast_input_end && fast_output_enabled && output_index <= fast_output_end
+            token = input_pointer[input_index]
+            literal_length = token >> 4
+            match_nibble = token & 0x0f
+            if literal_length < 15 && match_nibble < 15
+              distance_offset = input_index &+ literal_length &+ 1
+              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
+              # The fast margins cover the full literal loads and stores.
+              # Disjoint input permits speculative stores and early distance loads.
+              if literal_length >= 8
+                (input_pointer + input_index + 1).copy_to(output.to_unsafe + output_index, 16)
+              elsif literal_length > 0
+                (input_pointer + input_index + 1).copy_to(output.to_unsafe + output_index, 8)
+              end
+              input_index = distance_offset &+ 2
+              output_index = output_index &+ literal_length
+              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
+              match_length = match_nibble.to_i32 &+ 4
+              copy_match_disjoint(output, output_index, distance, match_length)
+              output_index = output_index &+ match_length
+              next
+            end
+          end
+        {% end %}
         {% if T == ExactOutput %}
           if input_index <= fast_input_end && fast_output_enabled && output_index <= fast_output_end
             token = input_pointer[input_index]
@@ -124,7 +182,7 @@ module CrystalClick
         literal_length, input_index = length(input, input_index, token >> 4)
         ensure_input(input_index, literal_length, input.size)
         ensure_output(output_index, literal_length, expected_size)
-        {% if T == PaddedOutput %}
+        {% if T == PaddedOutput || T == DisjointPaddedOutput %}
           copy_literals_padded(input, input_index, output, output_index, literal_length)
         {% else %}
           copy_literals(input, input_index, output, output_index, literal_length)
@@ -142,7 +200,9 @@ module CrystalClick
         match_length, input_index = length(input, input_index, token & 0x0f)
         match_length += 4
         ensure_output(output_index, match_length, expected_size)
-        {% if T == PaddedOutput %}
+        {% if T == DisjointPaddedOutput %}
+          copy_match_disjoint(output, output_index, distance, match_length)
+        {% elsif T == PaddedOutput %}
           copy_match_padded(output, output_index, distance, match_length)
         {% else %}
           copy_match_exact(output, output_index, distance, match_length)
@@ -162,7 +222,7 @@ module CrystalClick
         end
       {% end %}
       raise CorruptPartError.new("LZ4 output size mismatch") unless output_index == expected_size
-      {% if T == PaddedOutput %}
+      {% if T == PaddedOutput || T == DisjointPaddedOutput %}
         output[0, expected_size]
       {% else %}
         output
@@ -201,6 +261,27 @@ module CrystalClick
         (input.to_unsafe + input_index).copy_to(output.to_unsafe + output_index, 8)
       else
         copy_literals(input, input_index, output, output_index, length)
+      end
+      nil
+    end
+
+    @[AlwaysInline]
+    private def self.copy_match_disjoint(output : Bytes, output_index : Int32, distance : Int32, match_length : Int32) : Nil
+      if distance >= 8
+        destination = output.to_unsafe + output_index
+        source = destination - distance
+        remaining = match_length
+        while remaining > 8
+          source.copy_to(destination, 8)
+          source += 8
+          destination += 8
+          remaining -= 8
+        end
+        # Each eight-byte source is initialized and disjoint. The final
+        # store may use at most seven bytes of the caller's padding.
+        source.copy_to(destination, 8)
+      else
+        copy_match_exact(output, output_index, distance, match_length)
       end
       nil
     end

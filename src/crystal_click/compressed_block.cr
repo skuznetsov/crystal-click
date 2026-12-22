@@ -116,6 +116,19 @@ module CrystalClick
       decode_frame_into_buffers(data, offset, nil, destination, max_compressed_size, max_decompressed_size)
     end
 
+    # Internal path for a freshly allocated, disjoint destination with writable
+    # padding. Only LZ4 accepts this destination contract.
+    # :nodoc:
+    def self.decode_frame_into_disjoint_padded_destination(
+      data : Bytes,
+      offset : Int64,
+      destination : Bytes,
+      max_compressed_size : Int64 = DEFAULT_MAX_FRAME,
+      max_decompressed_size : Int64 = DEFAULT_MAX_FRAME,
+    ) : Frame
+      decode_frame_into_buffers(data, offset, nil, destination, max_compressed_size, max_decompressed_size, true)
+    end
+
     private def self.decode_frame_into_buffers(
       data : Bytes,
       offset : Int64,
@@ -123,6 +136,7 @@ module CrystalClick
       destination : Bytes?,
       max_compressed_size : Int64,
       max_decompressed_size : Int64,
+      disjoint_padded : Bool = false,
     ) : Frame
       raise CorruptPartError.new("invalid compressed frame limit") if max_compressed_size < HEADER_SIZE
       raise CorruptPartError.new("invalid decompressed frame limit") if max_decompressed_size <= 0
@@ -135,9 +149,22 @@ module CrystalClick
       raise CorruptPartError.new("compressed frame size is invalid") if compressed_size < HEADER_SIZE || compressed_size > max_compressed_size
       raise CorruptPartError.new("decompressed frame size is invalid") if decompressed_size <= 0 || decompressed_size > max_decompressed_size
 
-      if exact_destination = destination
-        raise CorruptPartError.new("compressed frame destination size mismatch") unless exact_destination.size.to_i64 == decompressed_size
-        raise BoundsError.new("compressed frame destination must be writable") if exact_destination.read_only?
+      if target = destination
+        if disjoint_padded && method != METHOD_LZ4
+          raise UnsupportedFormatError.new("disjoint padded frame decoding requires LZ4")
+        end
+        padding = disjoint_padded ? LZ4::PADDING_SIZE : 0
+        unless target.size.to_i64 - padding == decompressed_size
+          raise CorruptPartError.new("compressed frame destination size mismatch")
+        end
+        raise BoundsError.new("compressed frame destination must be writable") if target.read_only?
+        if disjoint_padded
+          # Protect the entire source, including this frame's header and any
+          # following frames, from writes into the destination's padding.
+          if LZ4.overlapping_buffers?(data, target)
+            raise BoundsError.new("compressed frame source and destination must be disjoint")
+          end
+        end
       end
 
       remaining = data.size.to_i64 - offset - CHECKSUM_SIZE
@@ -147,14 +174,18 @@ module CrystalClick
       payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]
       output = case method
                when METHOD_LZ4
-                 if exact_destination = destination
-                   LZ4.decode_into(payload, exact_destination, decompressed_size.to_i)
+                 if target = destination
+                   if disjoint_padded
+                     LZ4.decode_into_disjoint_padded(payload, target, decompressed_size.to_i)
+                   else
+                     LZ4.decode_into(payload, target, decompressed_size.to_i)
+                   end
                  else
                    workspace.not_nil!.decode_lz4(payload, decompressed_size.to_i)
                  end
                when METHOD_ZSTD
-                 if exact_destination = destination
-                   ZSTD.decode_into(payload, exact_destination, decompressed_size.to_i, max_decompressed_size)
+                 if target = destination
+                   ZSTD.decode_into(payload, target, decompressed_size.to_i, max_decompressed_size)
                  else
                    ZSTD.decode_into(payload, workspace.not_nil!.buffer_for(decompressed_size.to_i), decompressed_size.to_i, max_decompressed_size)
                  end

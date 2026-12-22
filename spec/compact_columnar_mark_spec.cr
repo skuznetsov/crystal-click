@@ -1285,3 +1285,76 @@ describe "Compact columnar MRK4 marks" do
     extent_error.message.not_nil!.should contain("numeric lane extent")
   end
 end
+
+{% if flag?(:nested_columnar_profile) %}
+  describe "Compact disjoint padded columnar scan" do
+    it "decodes owned complete LZ4 frames without changing retained marks" do
+      root = File.tempname("crystal-click-columnar-padded-")
+      part = File.join(root, "all_1_1_0")
+      begin
+        Dir.mkdir(root)
+        t = CrystalClick::BinaryDataType
+        element = t.primitive("UInt64")
+        type = t.array(element)
+        rows = Array.new(12) do |row|
+          CrystalClick::BinaryValue.array(type, Array.new(8) do |i|
+            CrystalClick::BinaryValue.uint64((row * 8 + i).to_u64)
+          end)
+        end
+        ccm_write_part(part, "items", type, rows, frame_bytes: 16)
+        [false, true].each do |immutable|
+          reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, columnar: true)
+          expected = IO::Memory.new
+          reader.read_columnar_mark(0).write_row_binary(expected)
+          retained = [] of CrystalClick::CompactColumnarMark
+          CrystalClick::NestedColumnarProfile.start
+          begin
+            reader.each_columnar_mark(0, 2, immutable: immutable) { |mark| retained << mark }
+            CrystalClick::NestedColumnarProfile.current?.not_nil!.disjoint_padded_calls.should be > 0
+          ensure
+            CrystalClick::NestedColumnarProfile.finish
+          end
+          actual = IO::Memory.new
+          retained[0].write_row_binary(actual)
+          actual.to_slice.should eq(expected.to_slice)
+        end
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+{% end %}
+
+describe "Disjoint padded compressed frame destination" do
+  it "rejects invalid destinations and non-LZ4 frames before decoding" do
+    payload = IO::Memory.new
+    payload.write_byte(CrystalClick::CompressedBlock::METHOD_LZ4)
+    payload.write_bytes(16_u32, IO::ByteFormat::LittleEndian)
+    payload.write_bytes(6_u32, IO::ByteFormat::LittleEndian)
+    payload.write_byte(0x60_u8)
+    payload.write("abcdef".to_slice)
+    frame = IO::Memory.new
+    CrystalClick::CityHashV1.hash128(payload.to_slice).each do |word|
+      frame.write_bytes(word, IO::ByteFormat::LittleEndian)
+    end
+    frame.write(payload.to_slice)
+    data = Bytes.new(frame.size + 32)
+    frame.to_slice.copy_to(data)
+    target = Bytes.new(6 + CrystalClick::LZ4::PADDING_SIZE)
+    decode = ->(destination : Bytes) do
+      CrystalClick::CompressedBlock.decode_frame_into_disjoint_padded_destination(data, 0_i64, destination)
+    end
+    decode.call(target).output.should eq("abcdef".to_slice)
+    expect_raises(CrystalClick::CorruptPartError, /destination size mismatch/) { decode.call(target[0, 12]) }
+    expect_raises(CrystalClick::BoundsError, /writable/) { decode.call(".............".to_slice) }
+    expect_raises(CrystalClick::BoundsError, /disjoint/) { decode.call(data[25, 13]) }
+    expect_raises(CrystalClick::BoundsError, /disjoint/) { decode.call(data[0, 13]) }
+    shared = Bytes.new(frame.size + 6)
+    frame.to_slice.copy_to(shared[6, frame.size])
+    expect_raises(CrystalClick::BoundsError, /disjoint/) do
+      CrystalClick::CompressedBlock.decode_frame_into_disjoint_padded_destination(shared[6, frame.size], 0_i64, shared[0, 13])
+    end
+    data[CrystalClick::CompressedBlock::CHECKSUM_SIZE] = CrystalClick::CompressedBlock::METHOD_ZSTD
+    expect_raises(CrystalClick::UnsupportedFormatError, /requires LZ4/) { decode.call(target) }
+  end
+end

@@ -60,6 +60,95 @@ module LZ4SpecFixture
 end
 
 describe CrystalClick::LZ4 do
+  it "checks disjoint fast tokens across literal, distance and margin boundaries" do
+    (0..14).each do |literal_count|
+      {1, 4, 7, 8, 16}.each do |distance|
+        {4, 7, 8, 18}.each do |match_length|
+          {0, 8, 40}.each do |tail_length|
+            seed = Bytes.new(12) { |i| (0x20 + i).to_u8 }
+            literals = Bytes.new(literal_count) { |i| (0x50 + i).to_u8 }
+            tail = Bytes.new(tail_length) { |i| (0x80 + i).to_u8 }
+            encoded = Bytes[0xc0] + seed + Bytes[12, 0, ((literal_count << 4) | (match_length - 4)).to_u8] +
+                      literals + Bytes[distance.to_u8, 0]
+            encoded += Bytes[(tail_length << 4).to_u8] + tail if tail_length > 0 && tail_length < 15
+            encoded += Bytes[0xf0, (tail_length - 15).to_u8] + tail if tail_length >= 15
+            size = 16 + literal_count + match_length + tail_length
+            expected = CrystalClick::LZ4.decode(encoded, size)
+            storage = Bytes.new(size + 9, 0xee_u8)
+            result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, size + 7], size)
+            result.should eq(expected)
+            storage[0].should eq(0xee_u8)
+            storage[-1].should eq(0xee_u8)
+          end
+        end
+      end
+    end
+  end
+
+  it "decodes disjoint padded short and overlapping matches within its padding" do
+    (1..16).each do |distance|
+      {4, 5, 6, 7, 8, 9, 18, 19, 73}.each do |length|
+        seed = Bytes.new(16) { |i| (i + 0x20).to_u8 }
+        tail = Bytes.new(40) { |i| (i + 0x60).to_u8 }
+        encoded = LZ4SpecFixture.match_block(seed, distance, length, tail)
+        expected = CrystalClick::LZ4.decode(encoded, seed.size + length + tail.size)
+        storage = Bytes.new(expected.size + CrystalClick::LZ4::PADDING_SIZE + 2, 0xee_u8)
+        destination = storage[1, expected.size + CrystalClick::LZ4::PADDING_SIZE]
+        result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, destination, expected.size)
+        result.to_unsafe.should eq(destination.to_unsafe)
+        result.should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
+  it "bounds the final wild copy for extended matches without trailing literals" do
+    seed = Bytes.new(17) { |i| (i + 1).to_u8 }
+    {7, 8, 9, 16, 17}.each do |distance|
+      (273..281).each do |length|
+        encoded = LZ4SpecFixture.match_block(seed, distance, length)
+        expected = LZ4SpecFixture.expected_match(seed, distance, length)
+        size = expected.size + CrystalClick::LZ4::PADDING_SIZE
+        storage = Bytes.new(size + 2, 0xee_u8)
+        result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, size], expected.size)
+        result.should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
+  it "checks disjoint padded capacity and rejects malformed input within bounds" do
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::LZ4.decode_into_disjoint_padded(Bytes.empty, Bytes.new(7), -1)
+    end
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::LZ4.decode_into_disjoint_padded(Bytes.empty, Bytes.new(7), 1)
+    end
+    read_only_storage = Bytes.new(8)
+    read_only = Bytes.new(read_only_storage.to_unsafe, 8, read_only: true)
+    expect_raises(CrystalClick::BoundsError) do
+      CrystalClick::LZ4.decode_into_disjoint_padded(Bytes.empty, read_only, 1)
+    end
+    shared = Bytes.new(20)
+    expect_raises(CrystalClick::BoundsError, "LZ4 input and destination must be disjoint") do
+      CrystalClick::LZ4.decode_into_disjoint_padded(shared[0, 2], shared[1, 8], 1)
+    end
+    expect_raises(CrystalClick::BoundsError, "LZ4 input and destination must be disjoint") do
+      CrystalClick::LZ4.decode_into_disjoint_padded(shared[2, 2], shared[0, 8], 1)
+    end
+    {Bytes[0x20], Bytes[0xf0], Bytes[0x10, 0x41, 0x01],
+     Bytes[0x10, 0x41, 0x00, 0x00], Bytes[0x1f, 0x41, 0x01, 0x00]}.each do |encoded|
+      storage = Bytes.new(49, 0xee_u8)
+      expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, 47], 40)
+      end
+      storage[0].should eq(0xee_u8)
+      storage[-1].should eq(0xee_u8)
+    end
+  end
+
   it "copies zero-literal short matches exactly at overlapping and disjoint distances" do
     {4, 8}.each do |length|
       (1..16).each do |distance|

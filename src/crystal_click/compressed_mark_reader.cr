@@ -1354,8 +1354,17 @@ module CrystalClick
       workspace : CompressedBlock::DecodeWorkspace?,
       limits : CompressedStreamLimits,
       destination : Bytes? = nil,
+      disjoint_padded : Bool = false,
     ) : Bytes
-      decoded = if destination
+      decoded = if destination && disjoint_padded
+                  CompressedBlock.decode_frame_into_disjoint_padded_destination(
+                    data,
+                    frame.compressed_offset,
+                    destination,
+                    limits.max_frame_compressed_bytes,
+                    limits.max_frame_decompressed_bytes,
+                  )
+                elsif destination
                   CompressedBlock.decode_frame_into_destination(
                     data,
                     frame.compressed_offset,

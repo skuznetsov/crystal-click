@@ -156,3 +156,20 @@ compare_decoders --fixtures "$work/parts" --output "$work/primary.json"
 bash scripts/generate_compact_nested_readrows_fixtures.sh "$clickhouse" "$work/replay"
 compare_decoders --fixtures "$work/replay" --reverse-layouts --output "$work/repeat.json"
 ```
+
+## Disjoint padded decoder replay
+
+Use the six-arm procedure above with `git archive 37eca55` for the baseline
+and add `--require-disjoint-padded` to the driver invocation. The candidate
+profile must report one disjoint padded decode per selected frame. The
+baseline predates the counter. The existing checks on direct frame bytes,
+checksum calls, zero interval copies and ordered RowBinary still apply.
+
+For a separate padding-only control, copy the candidate sources to a scratch
+tree. In `compressed_block.cr` change only the LZ4 dispatch in the padded
+destination branch from `decode_into_disjoint_padded` to `decode_into_padded`.
+Build a third plain release probe there. Compare the three Crystal binaries
+in all six process orders, four cycles, with identical warmups, corruption
+controls and byte comparisons. This separates the effect of supplying a
+padded buffer to the previous decoder from the new short-token and match
+loops. Do not use the control in the six-arm comparison with ClickHouse.

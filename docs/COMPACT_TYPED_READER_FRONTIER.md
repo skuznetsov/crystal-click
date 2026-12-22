@@ -1342,6 +1342,63 @@ in the repeat. Dense LZ4 median was effectively unchanged in that run.
 Timing a different binary cannot attribute all read gains to the codec.
 Recheck after compiler, CPU, workload, decoder or reader changes.
 
+#### Disjoint padded LZ4 decoding
+
+The Compact scan cursor can reserve seven private bytes at the end of
+a fresh result allocation when it owns at least one complete uncached
+LZ4 frame. Read frames in ascending order. Any speculative writes into
+the next frame must be overwritten before publication. Publish only the
+logical slice and keep charging logical result and decoded frame sizes.
+Partial frames, cached intervals, other codecs and ranges too large for
+the extra capacity follow their existing paths. The public exact decoder
+still permits aliased input and leaves the output tail untouched.
+
+The [replay](../benchmarks/clickhouse_read_rows/NESTED.md#disjoint-padded-decoder-replay)
+uses the same immutable single-reader boundary and hardware as above.
+Compare `37eca55` with the new cursor and pinned CH 26.12.4.8 `readRows`.
+Two independent fixture sets from 26.12.4.11 matched all nine hashes,
+with reversed layout order on repeat. Each row uses 24 balanced rounds
+of 20 samples per arm after six warmups per process. Checksums are timed.
+Open, RowBinary serialization and full byte comparison are outside read
+time. All six binaries rejected both corruption controls. CHECK TABLE
+and all hashes passed after both runs.
+
+Plain read p50 / p95 in microseconds, with Boehm enabled.
+
+| Run | Marks | Exact | Disjoint padded | CH |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 169.27 / 197.00 | 151.54 / 177.71 | 119.35 / 154.71 |
+| First | 64 | 227.77 / 273.21 | 207.00 / 252.33 | 240.65 / 268.88 |
+| First | 64 dense | 485.46 / 560.21 | 454.65 / 532.38 | 372.88 / 470.42 |
+| Repeat | 4 | 167.81 / 193.79 | 150.75 / 173.67 | 119.21 / 138.04 |
+| Repeat | 64 | 229.08 / 278.62 | 205.40 / 248.38 | 241.42 / 300.46 |
+| Repeat | 64 dense | 486.88 / 564.04 | 459.71 / 551.54 | 378.71 / 473.33 |
+
+Profiled LZ4 p50 / p95 in microseconds, separate binaries.
+
+| Run | Marks | Exact | Disjoint padded | CH |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 91.08 / 99.96 | 66.46 / 72.25 | 43.88 / 50.54 |
+| First | 64 | 101.10 / 111.63 | 71.73 / 80.50 | 44.87 / 51.25 |
+| First | 64 dense | 297.44 / 329.83 | 250.04 / 274.75 | 135.83 / 150.50 |
+| Repeat | 4 | 91.12 / 100.54 | 66.37 / 74.04 | 43.71 / 49.13 |
+| Repeat | 64 | 100.87 / 112.75 | 72.21 / 80.42 | 45.27 / 53.71 |
+| Repeat | 64 dense | 300.79 / 325.55 | 251.67 / 269.96 | 138.54 / 151.46 |
+
+Every candidate profile reports one padded decode and checksum per mark,
+with zero interval copies. Crystal median read allocation changes were
+under 1 KiB in either direction. Plain read medians beat the exact baseline
+in 48/48, 47/48 and 46/48 rounds respectively. On ordinary 64 marks both
+Crystal versions already had lower aggregate medians than CH in this run.
+The candidate beat CH in 48/48 rounds on this layout and 0/48 on each
+other layout. CH's isolated codec remained faster on all three.
+
+A separate Crystal-only control kept the new destination handling and
+switched to the pre-existing padded decoder. Its read medians were
+172.90, 231.54 and 535.63 microseconds against 160.38, 210.21 and 454.31
+for the new decoder in that series. Refresh after changes to frame
+ordering, allocation ownership, codec, compiler, hardware or layout.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

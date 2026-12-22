@@ -19,11 +19,16 @@ module CrystalClick
       end
 
       decoded_work = 0_i64
+      padded_destination = false
       frame_index = bounds[0]
       while frame_index < bounds[1]
         frame = index.frames[frame_index]
         unless hit && frame_index == bounds[0]
           decoded_work = CompressedMarkReader.checked_add(decoded_work, frame.decompressed_size, "decoded work")
+          if frame.method == CompressedBlock::METHOD_LZ4 &&
+             frame.logical_start >= start && frame.logical_end <= finish
+            padded_destination = true
+          end
           if frame.method == CompressedBlock::METHOD_MULTIPLE
             nested = CompressedMarkReader.multiple_nested_size(data, frame, budget.limits)
             decoded_work = CompressedMarkReader.checked_add(decoded_work, nested, "nested decoded work")
@@ -33,7 +38,12 @@ module CrystalClick
       end
       budget.reserve_decoded_bytes(decoded_work)
       budget.reserve_result_bytes(finish - start)
-      result = Bytes.new((finish - start).to_i)
+      size = (finish - start).to_i
+      # The transport charges logical result bytes. The extra seven private
+      # bytes are physical padding, allocated only for eligible LZ4 frames.
+      padded_destination = false if size > Int32::MAX - LZ4::PADDING_SIZE
+      storage = Bytes.new(size + (padded_destination ? LZ4::PADDING_SIZE : 0))
+      result = storage[0, size]
       next_fingerprint = nil.as(CompressedFrameFingerprint?)
       next_decoded = nil.as(Bytes?)
       keep_previous = false
@@ -61,7 +71,19 @@ module CrystalClick
                 prof.direct_decode_bytes += frame.decompressed_size
               end
             {% end %}
-            CompressedMarkReader.decode_indexed_frame(data, frame, nil, budget.limits, result[(frame.logical_start - start).to_i, frame.decompressed_size.to_i])
+            offset = (frame.logical_start - start).to_i
+            frame_size = frame.decompressed_size.to_i
+            if padded_destination && frame.method == CompressedBlock::METHOD_LZ4
+              # The fresh owner cannot alias the mapped input. Frames are
+              # visited in ascending order, so any padding within the result
+              # is overwritten by subsequent frames before publication.
+              CompressedMarkReader.decode_indexed_frame(
+                data, frame, nil, budget.limits, storage[offset, frame_size + LZ4::PADDING_SIZE],
+                disjoint_padded: true,
+              )
+            else
+              CompressedMarkReader.decode_indexed_frame(data, frame, nil, budget.limits, result[offset, frame_size])
+            end
           else
             workspace ||= CompressedBlock::DecodeWorkspace.new
             decoded = CompressedMarkReader.decode_indexed_frame(data, frame, workspace, budget.limits)
