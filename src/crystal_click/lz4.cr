@@ -87,51 +87,69 @@ module CrystalClick
       # at most 1 + 14 + 2 input bytes and 14 + 18 logical output bytes.
       {% if T == ExactOutput || T == DisjointPaddedOutput %}
         input_pointer = input.to_unsafe
+      {% end %}
+      {% if T == ExactOutput %}
         fast_input_end = input.size &- FAST_INPUT_MARGIN
         fast_output_enabled = expected_size >= FAST_OUTPUT_MARGIN
         fast_output_end = expected_size
         fast_output_end = expected_size &- FAST_OUTPUT_MARGIN if fast_output_enabled
       {% end %}
+      {% if T == DisjointPaddedOutput %}
+        output_pointer = output.to_unsafe
+        # Cursor limits are formed only when both margins fit in the slices.
+        fast_enabled = input.size >= FAST_INPUT_MARGIN && expected_size >= FAST_OUTPUT_MARGIN
+        input_limit = input_pointer
+        output_limit = output_pointer
+        if fast_enabled
+          input_limit = input_pointer + (input.size - FAST_INPUT_MARGIN)
+          output_limit = output_pointer + (expected_size.to_i32 - FAST_OUTPUT_MARGIN)
+        end
+      {% end %}
       while input_index < input.size
         {% if T == DisjointPaddedOutput %}
-          if input_index <= fast_input_end && fast_output_enabled && output_index <= fast_output_end
-            token = input_pointer[input_index]
-            literal_length = token >> 4
-            match_nibble = token & 0x0f
-            # Without literals the distance follows the token directly.
-            # A nibble of 15 still needs the checked length extension below.
-            if literal_length == 0 && match_nibble < 15
-              distance_offset = input_index &+ 1
-              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
-              input_index = distance_offset &+ 2
-              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
-              if token == 0
-                copy_match_four(output, output_index, distance)
-                output_index = output_index &+ 4
-              else
+          if fast_enabled
+            input_cursor = input_pointer + input_index
+            output_cursor = output_pointer + output_index
+            while input_cursor <= input_limit && output_cursor <= output_limit
+              token = input_cursor.value
+              literal_length = token >> 4
+              match_nibble = token & 0x0f
+              # Margins cover 17 input bytes and 14 + 18 output bytes.
+              # The 16-byte literal load stays within the input slice.
+              # The checked Int32 output limit and fast margin bound the cursor
+              # difference to 0..expected_size throughout this loop.
+              if token < 15
+                distance = (input_cursor + 1).value.to_i | ((input_cursor + 2).value.to_i << 8)
+                input_cursor += 3
+                produced = (output_cursor - output_pointer).to_i32!
+                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
+                if token == 0
+                  copy_match_four(output, produced, distance)
+                  output_cursor += 4
+                else
+                  match_length = match_nibble.to_i32 &+ 4
+                  copy_match_disjoint(output, produced, distance, match_length)
+                  output_cursor += match_length
+                end
+              elsif literal_length < 15 && match_nibble < 15
+                distance = (input_cursor + 1 + literal_length).value.to_i |
+                           ((input_cursor + 2 + literal_length).value.to_i << 8)
+                (input_cursor + 1).copy_to(output_cursor, 16)
+                input_cursor += 3 + literal_length
+                output_cursor += literal_length.to_i32
+                produced = (output_cursor - output_pointer).to_i32!
+                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
                 match_length = match_nibble.to_i32 &+ 4
-                copy_match_disjoint(output, output_index, distance, match_length)
-                output_index = output_index &+ match_length
+                copy_match_disjoint(output, produced, distance, match_length)
+                output_cursor += match_length
+              else
+                # Leave the extension token for the checked path.
+                break
               end
-              next
-            elsif literal_length < 15 && match_nibble < 15
-              distance_offset = input_index &+ literal_length &+ 1
-              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
-              # The fast margins cover the full literal loads and stores.
-              # Disjoint input permits speculative stores and early distance loads.
-              if literal_length >= 8
-                (input_pointer + input_index + 1).copy_to(output.to_unsafe + output_index, 16)
-              elsif literal_length > 0
-                (input_pointer + input_index + 1).copy_to(output.to_unsafe + output_index, 8)
-              end
-              input_index = distance_offset &+ 2
-              output_index = output_index &+ literal_length
-              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
-              match_length = match_nibble.to_i32 &+ 4
-              copy_match_disjoint(output, output_index, distance, match_length)
-              output_index = output_index &+ match_length
-              next
             end
+            input_index = (input_cursor - input_pointer).to_i32
+            output_index = (output_cursor - output_pointer).to_i32
+            break if input_index == input.size
           end
         {% end %}
         {% if T == ExactOutput %}

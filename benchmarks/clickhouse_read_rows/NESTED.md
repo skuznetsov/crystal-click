@@ -389,3 +389,27 @@ both checksum halves before timing. The three layouts select 4, 64 and
 scan. Recompute those counts if the fixture pins change.
 See the [CityHash128 measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#cityhash128-on-compact-frames)
 for the inlining controls and the full reader comparison.
+
+## Comparing the disjoint LZ4 loop
+
+Use `f4c4491` as the baseline in the
+[scoped comparison](#comparing-scoped-descriptor-reuse). Keep both
+readers in `reused-slab` mode and pass `--require-disjoint-padded`.
+Use the [structural profile](#short-distance-and-overlap-replay) to
+check the sequence mix outside timing. On each scan the expected
+counts for the selected `items` frames are as follows.
+
+| Layout | Checksums and decodes each | Bytes hashed | Bytes expanded |
+| --- | ---: | ---: | ---: |
+| marks4 | 4 | 92,646 | 249,820 |
+| marks64 | 64 | 98,632 | 249,820 |
+| dense64 | 64 | 259,363 | 802,789 |
+
+Compare `read_ms` from plain builds and `profile_lz4_ns` from separate
+instrumented builds. Check `profile_lz4_calls` and
+`profile_checksum_calls` on both sides. In Crystal require one direct
+disjoint padded decode per frame, without mapping or slice copies
+during the read. Keep the corrupted checksum and incorrect RowBinary
+controls for all six arms. See the
+[decoder measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#disjoint-lz4-cursors-on-compact-frames)
+for the observed scope and limitations.

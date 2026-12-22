@@ -60,6 +60,49 @@ module LZ4SpecFixture
 end
 
 describe CrystalClick::LZ4 do
+  it "resumes the disjoint fast loop after a checked extension and overwrites speculative literals" do
+    tail = Bytes.new(40) { |i| (0x80 + i).to_u8 }
+    encoded = Bytes[0x40, 0x31, 0x42, 0x53, 0x64, 0x04, 0x00,
+      0x22, 0xa1, 0xb2, 0x06, 0x00,
+      0x0f, 0x04, 0x00, 0x00,
+      0x22, 0xc3, 0xd4, 0x06, 0x00, 0xf0, 0x19] + tail
+    expected = [0x31_u8, 0x42_u8, 0x53_u8, 0x64_u8]
+    4.times { expected << expected[expected.size - 4] }
+    expected << 0xa1_u8 << 0xb2_u8
+    6.times { expected << expected[expected.size - 6] }
+    19.times { expected << expected[expected.size - 4] }
+    expected << 0xc3_u8 << 0xd4_u8
+    6.times { expected << expected[expected.size - 6] }
+    tail.each { |byte| expected << byte }
+    oracle = Bytes.new(expected.size) { |i| expected[i] }
+
+    {oracle.size, oracle.size.to_i64, oracle.size.to_u32, oracle.size.to_u64}.each do |size|
+      storage = Bytes.new(oracle.size + 9, 0xee_u8)
+      result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, oracle.size + 7], size)
+      result.should eq(oracle)
+      storage[0].should eq(0xee_u8)
+      storage[-1].should eq(0xee_u8)
+    end
+    expect_raises(CrystalClick::CorruptPartError) do
+      CrystalClick::LZ4.decode_into_disjoint_padded(encoded, Bytes.new(90), UInt64::MAX)
+    end
+    CrystalClick::LZ4.decode_into_disjoint_padded(Bytes.empty, Bytes.new(7), 0_u64).size.should eq(0)
+  end
+
+  it "rejects invalid distances after a fast short match without crossing destination guards" do
+    tail = Bytes[0xf0, 0x19] + Bytes.new(40, 0x41_u8)
+    {0, 9, 65535}.each do |distance|
+      encoded = Bytes[0x40, 0x31, 0x42, 0x53, 0x64, 0x04, 0x00,
+        0x00, (distance & 255).to_u8, (distance >> 8).to_u8] + tail
+      storage = Bytes.new(89, 0xee_u8)
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, 87], 80)
+      end
+      storage[0].should eq(0xee_u8)
+      storage[-1].should eq(0xee_u8)
+    end
+  end
+
   it "checks fast zero tokens at short distances and rejects invalid distances" do
     seed = Bytes.new(16) { |i| (i + 0x40).to_u8 }
     tail = Bytes.new(40) { |i| (i + 0x80).to_u8 }

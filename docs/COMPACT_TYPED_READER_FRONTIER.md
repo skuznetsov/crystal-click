@@ -2117,6 +2117,150 @@ ClickHouse profile. It accounts for a larger remaining stage difference
 than hashing. Repeat the comparison for other CPUs, compilers, layouts
 or concurrency levels before transferring these results.
 
+#### Disjoint LZ4 cursors on Compact frames
+
+On the dense part, 62,752 of 70,970 matches fit the short-token
+margins. Of those, 52,528 have no literals and 34,589 are four-byte
+matches with no literals (token zero). Only 1,986 of all matches have
+a distance below eight. Matches starting in the two value streams
+account for 24,302 in `x` and 45,625 in `y`. These counts come from the
+compressed bytes, independently checked against MRK4 and liblz4.
+They describe the workload. They do not attribute time to individual
+tokens.
+
+The [ClickHouse decoder](https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Compression/LZ4_decompress_faster.cpp#L462-L527)
+uses advancing input and output pointers. At default settings the
+two 64-mark parts select its eight-byte loop, which skips the literal
+copy for zero lengths. The four-mark frames exceed 32 KiB and use
+adaptive dispatch. The old Crystal loop returned to the general
+index and margin checks after every short match. In the ARM64
+`decode_indexed_frame` binary this included rebuilding the input
+address and reading two bounds-related values from the stack.
+
+The [disjoint padded decoder](../src/crystal_click/lz4.cr) now keeps
+cursors across short matches. Its back edge compares them to two
+precomputed limits, one of them still loaded from the stack in the
+plain ARM64 reader. Zero-literal tokens below 15 go straight to the
+distance check. For one to fourteen literals the decoder copies 16
+bytes, advances by the actual count and validates the distance
+against the logical prefix. The cursors start in range and the maximum
+advance fits inside the prevalidated Int32-sized destination. This
+lets the two distance checks use a bounded cursor difference without
+a checked narrowing conversion at every match. Extension tokens
+stay unconsumed for the checked loop.
+
+**Isolated decoder.** To separate the loop change from the literal
+copy width, the first cursor version kept checked Int32 conversions.
+Each cell is median µs per scan of the selected frames into reusable
+destinations. Each of the two fixture sets ran all 24 process orders,
+with 20 warmups and 80 samples per process. Split copies use eight
+or sixteen bytes depending on literal length.
+
+| Marks | Indices, split | Indices, 16 B | Cursors, split | Cursors, 16 B |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 49.21 | 49.83 | 40.08 | 37.08 |
+| 64 | 54.29 | 54.50 | 45.42 | 42.00 |
+| 64 dense | 159.33 | 159.79 | 152.42 | 151.33 |
+
+A fixed literal copy alone did not help. Changing loop form with the
+old copy width reduced the dense median by 4.34%. The combined change
+reduced it by 5.02%. Most eligible dense matches skip literals entirely.
+
+In a separate 20-round reader screen, using the bounded conversion
+reduced dense LZ4 p50 from 160.14 to 151.56 µs. Forcing the decoder
+out of line gave 153.00 µs. Passing output pointers through the copy
+helpers gave 155.75 µs and raised LZ4 p50 on both ordinary layouts.
+The selected variant keeps the existing helpers and inlining policy.
+The screen is excluded from the reader results below.
+
+A second isolated test used the final decoder and the pinned C++
+`decompressImpl<8>` through FFI. For dense arrays the median fell
+from 154.09 to 143.22 µs versus 131.78 µs in C++. This test reused
+one destination and timed groups of eight scans. It checked output
+against liblz4. Inlining, buffer reuse and dispatch differ from the
+full reader, especially on the four-mark part.
+
+**Reader comparison.** The [replay procedure](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-the-disjoint-lz4-loop)
+compares `f4c4491` with this revision on an Apple M2 Max, Crystal
+1.22.3 and LLVM 23.1.8. The only changed reader source is `lz4.cr`.
+The C++ reader was rebuilt at `4eee6cbf676d`, the source revision
+of ClickHouse 26.12.4.8 (local CMake version 26.12.4.1). ClickHouse
+26.12.3.7 generated two sets of the same three Compact parts. All
+nine data, MRK4 and independent RowBinary hashes matched in each set.
+
+Each table reports p50 / p95 in µs for 1,920 scans per cell, with
+48 balanced process rounds per run, six warmups and 20 timed scans
+per process. The replay reversed the layout order. Each scan read
+8,192 rows of `items Array(Tuple(x UInt32, y Nullable(Int32)))`
+with one worker. Crystal reused its reader, mapping and slabs with
+Boehm enabled. ClickHouse prepared a reader per scan on a loaded
+part. Plain read includes checksum verification, decoding and scoped
+release. It excludes reader preparation, forced pre-scan collection,
+serialization and byte comparison. Separate profile builds timed LZ4
+inside each reader. Both readers verified the row grid and byte-exact
+RowBinary. The profile recorded one checksum and one decode per
+selected frame, with no remap or slice copy in Crystal.
+
+| Marks | LZ4 before, µs p50 / p95 | After | CH LZ4 | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 47.13 / 54.63 | 41.50 / 48.92 | 43.13 / 49.79 | −11.94% / −10.45% | −3.77% / −1.76% |
+| 64 | 50.79 / 59.71 | 44.21 / 52.84 | 44.71 / 50.88 | −12.95% / −11.50% | −1.10% / +3.86% |
+| 64 dense | 162.75 / 181.88 | 148.10 / 168.04 | 133.55 / 147.12 | −9.00% / −7.61% | +10.90% / +14.22% |
+
+| Marks | Read before, µs p50 / p95 | After | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 79.75 / 93.33 | 76.75 / 91.46 | 117.50 / 131.92 | −3.76% / −2.01% | −34.68% / −30.67% |
+| 64 | 108.96 / 128.71 | 105.38 / 124.92 | 236.25 / 260.13 | −3.29% / −2.95% | −55.40% / −51.98% |
+| 64 dense | 228.46 / 258.92 | 219.58 / 251.79 | 356.83 / 400.04 | −3.88% / −2.75% | −38.46% / −37.06% |
+
+The dense LZ4 median fell in 95 of 96 paired process rounds. Its
+gap to ClickHouse narrowed from 21.87% to 10.90%. The gap remains
+in both runs and in the standalone test. On 64 ordinary marks, the
+median difference from ClickHouse changed sign between runs
+(+0.28% and −1.75%). Its p95 remained higher. On four marks the
+95% interval for the p95 change against ClickHouse includes zero.
+
+Plain read medians improved in 80, 84 and 90 of 96 paired rounds
+respectively. Resampling 2,000 sets of paired 20-scan processes
+within each run gave 95% intervals for the p95 change from baseline
+of −4.43% to −0.32%, −5.04% to −0.88% and −4.87% to −0.81%.
+The median Boehm byte count per read went from 3,376 to 3,648 on
+four marks and stayed at 31,280 on both larger layouts. The read
+timer excludes RowBinary serialization. Including it changes the
+dense median from 935.38 to 927.56 µs (−0.84%) versus 1,124.35 µs
+in ClickHouse. The two ordinary layouts changed by less than 0.4%
+at p50 with serialization included.
+
+A separate repeat of the full matrix with the same binaries gave
+dense LZ4 p50 / p95 of 165.66 / 184.21 µs before, 150.21 / 168.25 µs
+after and 135.16 / 146.09 µs in ClickHouse. Dense read time fell
+from 232.35 / 265.29 to 223.08 / 253.46 µs versus 363.10 / 414.88 µs.
+In this repeat both four-mark arms recorded a median of 3,648
+Boehm bytes per read. The repeat is excluded from the tables.
+
+One remaining difference is how the decoders finish short matches.
+The ClickHouse eight-byte loop issues a second copy unconditionally.
+Crystal branches on length and specializes four-byte matches. These
+measurements do not isolate the cost of that choice.
+
+**Safety and scope.** The inner loop requires disjoint buffers,
+18 bytes of actual input and 32 bytes of logical output remaining.
+A short sequence consumes at most 17 input bytes and produces at
+most 14 + 18 output bytes. Match copies retain the existing seven
+writable padding bytes. The exact-output and original padded APIs
+keep their existing decoding paths.
+
+The release differential tests used 264 native frames, 33,792 frame
+mutations, 200,000 generated cases, 32,346 guard-page cases and
+137,984 combinations of tokens, distances and capacities. The suite
+also caught three injected errors in length extensions, literal
+copies and distance checks. On both fixture sets, changing either
+checksum half or a payload byte in the last selected frame rejected
+the scan before publication. The same mapping could still read the
+intact prefix. The x86-64 probes under Rosetta covered the frame,
+mutation, generated and guard-page cases only. Remeasure on native
+Intel hardware, other compression mixes or different compiler builds.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

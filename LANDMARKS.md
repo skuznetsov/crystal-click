@@ -61,6 +61,13 @@
   chaining. Recheck guard pages, both checksum halves and RowBinary when
   changing loads. Measure the checksum and full read separately. The
   checksum p95 still exceeded ClickHouse on this ARM64 run.
+  [Disjoint LZ4 cursors](docs/COMPACT_TYPED_READER_FRONTIER.md#disjoint-lz4-cursors-on-compact-frames)
+  require 18 readable bytes, 32 logical output bytes and seven writable
+  padding bytes. Keep offsets relative to the produced prefix. Recheck
+  extensions, forward overlap, guard pages and late checksum failures
+  after loop changes. Compare plain reads and instrumented decode on
+  all three layouts. A fixed literal width alone did not accelerate
+  the dense layout.
 
 ## Compact event scan follow-ups
 
