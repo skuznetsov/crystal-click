@@ -2,6 +2,10 @@ module CrystalClick
   # :nodoc:
   # Shared boundary-frame decoder. Callers supply their checked index.
   module CompactScanFrameDecoder
+    private def result_storage(size : Int32) : Bytes
+      Bytes.new(size)
+    end
+
     private def read_bound(data : Bytes, index : CompressedFrameIndex, start : Int64, finish : Int64, budget : CompressedStreamBudget) : Bytes
       if finish > index.logical_size
         raise ArgumentError.new("logical range is outside the decompressed stream")
@@ -45,7 +49,7 @@ module CrystalClick
       {% if flag?(:nested_columnar_profile) %}
         storage_started = Time.instant
       {% end %}
-      storage = Bytes.new(size + (padded_destination ? LZ4::PADDING_SIZE : 0))
+      storage = result_storage(size + (padded_destination ? LZ4::PADDING_SIZE : 0))
       {% if flag?(:nested_columnar_profile) %}
         if prof = NestedColumnarProfile.current?
           prof.storage_ns += NestedColumnarProfile.elapsed(storage_started)
@@ -83,7 +87,7 @@ module CrystalClick
             offset = (frame.logical_start - start).to_i
             frame_size = frame.decompressed_size.to_i
             if padded_destination && frame.method == CompressedBlock::METHOD_LZ4
-              # The fresh owner cannot alias the mapped input. Frames are
+              # The private extent cannot alias the mapped input. Frames are
               # visited in ascending order, so any padding within the result
               # is overwritten by subsequent frames before publication.
               CompressedMarkReader.decode_indexed_frame(

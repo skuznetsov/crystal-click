@@ -4,7 +4,7 @@ module CrystalClick
   private struct CompactColumnarRowBuffer
     CAPACITY = 4096
 
-    def initialize(@io : IO, @buffer : Pointer(UInt8), @size : Pointer(Int32))
+    def initialize(@io : IO, @buffer : Pointer(UInt8), @size : Pointer(Int32), @isolate_lanes : Bool = false)
     end
 
     @[AlwaysInline]
@@ -52,7 +52,8 @@ module CrystalClick
       return if count == 0
       if count >= CAPACITY
         flush
-        @io.write(Bytes.new(source, count, read_only: true))
+        bytes = Bytes.new(source, count, read_only: true)
+        @io.write(@isolate_lanes ? bytes.dup : bytes)
         return
       end
       pos = @size.value

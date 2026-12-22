@@ -23,7 +23,7 @@ class ReusedProbeTests(unittest.TestCase):
             "reader_open_scope=one_reader_per_process,columnar:true,descriptor_preparation_excluded",
             "mapping_scope=one_prepared_mapping_per_process,fresh_scan_per_sample",
             "transport_budget_operations=28", "preparation_ms=1.0", "preparation_gc_bytes=42",
-            "first_scan_read_ms=2.0", "preparation_profile=" + json.dumps(self.prep),
+            "first_scan_read_ms=2.0", "first_scan_read_gc_bytes=64", "preparation_profile=" + json.dumps(self.prep),
         ]
         self.lines.extend(["scan_profile=" + json.dumps(self.scan)] * probe.WARMUPS)
         for i in range(20):
@@ -62,6 +62,16 @@ class ReusedProbeTests(unittest.TestCase):
 
     def test_missing_preparation_rejected(self):
         self.lines.remove("preparation_ms=1.0")
+        with self.assertRaises(ValueError):
+            self.parse()
+
+    def test_slab_requires_first_scan_allocation(self):
+        self.args.crystal_mode = "reused-slab"
+        self.args.require_first_scan_bytes = True
+        self.lines = [line.replace("columnar_physical_mode=reused", "columnar_physical_mode=reused-slab")
+                      .replace(",reused,", ",reused-slab,") for line in self.lines]
+        self.assertEqual(self.parse().preparation["first_scan_read_gc_bytes"], 64)
+        self.lines.remove("first_scan_read_gc_bytes=64")
         with self.assertRaises(ValueError):
             self.parse()
 

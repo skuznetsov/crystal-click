@@ -1,3 +1,5 @@
+require "./compact_columnar_reusable_bytes"
+
 module CrystalClick
   # A retained, disjoint interval in an integer slab. The owner is explicit so
   # a detached mark remains valid after the scan workspace advances or dies.
@@ -30,18 +32,29 @@ module CrystalClick
     end
   end
 
-  # Scan-local append-only storage. Published intervals are never recycled.
-  # Large requests get exact-sized owners and do not enlarge the active slab.
+  # Append-only within a scan. Only opaque scoped scans may reuse the
+  # storage after the callback. Published mark intervals stay detached.
   class CompactColumnarIntSlab
-    MAX_SLAB = 32768
+    MAX_SLAB          =     32768
+    MAX_RETAINED_INTS = 1_048_576
     @slab : Array(Int32)
     @used : Int32
     @next_size : Int32
 
-    def initialize(@pooled : Bool = true)
+    def initialize(@pooled : Bool = true, @reusable : Bool = false)
+      @blocks = @reusable ? ([] of Array(Int32)) : nil
+      @block_index = 0
+      @retained = 0
       @slab = [] of Int32
       @used = 0
       @next_size = 1024
+    end
+
+    # Only the private scoped reader may reset slabs. No published view
+    # may outlive that scope.
+    protected def reset! : Nil
+      @used = 0
+      @block_index = 0
     end
 
     def reserve(size : Int32) : CompactColumnarIntSpan
@@ -49,6 +62,7 @@ module CrystalClick
       if size == 0
         return CompactColumnarIntSpan.empty
       end
+      return reserve_reusable(size) if @reusable
       if !@pooled || size > MAX_SLAB
         return CompactColumnarIntSpan.new(Array(Int32).new(size, 0_i32), 0_i32, size)
       end
@@ -65,14 +79,48 @@ module CrystalClick
       @used += size
       span
     end
+
+    # Scoped scans may recycle blocks after all their views have expired.
+    # Requests beyond the retention bound keep their own exact owner.
+    private def reserve_reusable(size : Int32) : CompactColumnarIntSpan
+      if size > MAX_RETAINED_INTS
+        return CompactColumnarIntSpan.new(Array(Int32).new(size, 0_i32), 0_i32, size)
+      end
+      blocks = @blocks.not_nil!
+      while @block_index < blocks.size
+        block = blocks[@block_index]
+        if size <= block.size - @used
+          span = CompactColumnarIntSpan.new(block, @used, size)
+          @used += size
+          return span
+        end
+        @block_index += 1
+        @used = 0
+      end
+      capacity = Math.max(1024, size)
+      if capacity <= MAX_RETAINED_INTS - @retained
+        block = Array(Int32).new(capacity, 0_i32)
+        blocks << block
+        @retained += capacity
+        @used = size
+        return CompactColumnarIntSpan.new(block, 0_i32, size)
+      end
+      CompactColumnarIntSpan.new(Array(Int32).new(size, 0_i32), 0_i32, size)
+    end
   end
 
   # Metadata and offsets use separate slabs so small schema records do not
   # fragment the larger, often similarly sized, offset tables.
   class CompactColumnarScanWorkspace
-    def initialize(pooled : Bool = true)
-      @metadata = CompactColumnarIntSlab.new(pooled)
-      @offsets = CompactColumnarIntSlab.new(pooled)
+    def initialize(pooled : Bool = true, reusable : Bool = false)
+      @metadata = CompactColumnarIntSlab.new(pooled, reusable)
+      @offsets = CompactColumnarIntSlab.new(pooled, reusable)
+    end
+
+    protected def reset! : Nil
+      @metadata.reset!
+      @offsets.reset!
+      nil
     end
 
     def reserve(size : Int32) : CompactColumnarIntSpan

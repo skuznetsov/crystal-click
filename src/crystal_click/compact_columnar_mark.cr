@@ -247,15 +247,25 @@ module CrystalClick
     # child of a NULL Nullable while validation above has still consumed and
     # checked every corresponding physical child lane.
     def write_row_binary(io : IO) : Nil
+      write_row_binary_internal(io, false)
+    end
+
+    # Scoped readers must not pass reusable lane storage to external IO.
+    protected def write_row_binary_isolated(io : IO) : Nil
+      write_row_binary_internal(io, true)
+    end
+
+    private def write_row_binary_internal(io : IO, isolate_lanes : Bool) : Nil
       return if @row_count == 0
       root = @plan.node_at(0_i32)
       if root.kind.numeric?
-        io.write(@lanes[root.data_slot])
+        lane = @lanes[root.data_slot]
+        io.write(isolate_lanes ? lane.dup : lane)
         return
       end
       storage = uninitialized StaticArray(UInt8, CompactColumnarRowBuffer::CAPACITY)
       size = 0_i32
-      output = CompactColumnarRowBuffer.new(io, storage.to_unsafe, pointerof(size))
+      output = CompactColumnarRowBuffer.new(io, storage.to_unsafe, pointerof(size), isolate_lanes)
       # Registers belong to this invocation, including when an IO callback
       # recursively writes this same mark. Large custom depth limits retain
       # their full supported domain through the heap-backed slow path.

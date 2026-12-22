@@ -3,7 +3,7 @@
 # ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
 # preparation are outside each paired timer.
 #
-#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable|reused]
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable|reused|reused-slab]
 #
 # Both routes use the same explicit `columnar: true` open admission so this
 # held-out type is accepted and its descriptor is prepared before timing.
@@ -210,6 +210,50 @@ module CompactColumnarMarkProbe
     end
   end
 
+  # The callback keeps the borrowed lanes alive through serialization.
+  # Scan admission, decoding and the final source stamp check are timed.
+  private def timed_reused_slab(reader, session, oracle : Bytes, grid : Array(UInt64)) : Sample
+    GC.collect
+    allocation_start = GC.stats.total_bytes
+    scan_started = Time.instant
+    read_ms = 0.0
+    write_ms = 0.0
+    read_gc_bytes = 0_u64
+    write_gc_bytes = 0_u64
+    total_gc_bytes = 0_u64
+    output_bytes = 0
+    release_started = Time.instant
+    release_gc_start = 0_u64
+    session.with_reusable_columnar_scan(0, reader.mark_count) do |scan|
+      read_ms = (Time.instant - scan_started).total_milliseconds
+      read_gc_bytes = GC.stats.total_bytes - allocation_start
+      unless scan.mark_count == grid.size && scan.row_count == reader.row_count &&
+             grid.each_with_index.all? { |rows, index| scan.mark_row_count(index).to_u64 == rows }
+        raise CrystalClick::CorruptPartError.new("columnar scan row count differs from the selected part")
+      end
+      output = IO::Memory.new(oracle.size)
+      write_allocation_start = GC.stats.total_bytes
+      write_started = Time.instant
+      scan.write_row_binary(output)
+      write_ms = (Time.instant - write_started).total_milliseconds
+      write_gc_bytes = GC.stats.total_bytes - write_allocation_start
+      total_gc_bytes = GC.stats.total_bytes - allocation_start
+      result = output.to_slice
+      unless result.size == oracle.size && result == oracle
+        raise CrystalClick::CorruptPartError.new("columnar Compact RowBinary output differs from the independent oracle")
+      end
+      output_bytes = result.size
+      release_gc_start = GC.stats.total_bytes
+      release_started = Time.instant
+    end
+    release_ms = (Time.instant - release_started).total_milliseconds
+    release_gc_bytes = GC.stats.total_bytes - release_gc_start
+    read_ms += release_ms
+    read_gc_bytes += release_gc_bytes
+    total_gc_bytes += release_gc_bytes
+    Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, write_gc_bytes, total_gc_bytes, output_bytes)
+  end
+
   private def percentile(values : Array(Float64), percent : Float64) : Float64
     ordered = values.sort
     percent_hundredths = (percent * 100.0).to_i32
@@ -265,8 +309,8 @@ module CompactColumnarMarkProbe
     unless sample_count >= 20 && sample_count <= 10_000
       raise ArgumentError.new("sample count must be between 20 and 10000")
     end
-    unless mode == "independent" || mode == "scoped" || mode == "compare" || mode == "immutable" || mode == "reused"
-      raise ArgumentError.new("columnar mode must be independent, scoped, compare, immutable or reused")
+    unless mode == "independent" || mode == "scoped" || mode == "compare" || mode == "immutable" || mode == "reused" || mode == "reused-slab"
+      raise ArgumentError.new("columnar mode must be independent, scoped, compare, immutable, reused or reused-slab")
     end
     oracle_text = File.read(oracle_path)
     oracle = oracle_text.to_slice
@@ -302,9 +346,9 @@ module CompactColumnarMarkProbe
     puts "oracle_bytes=#{oracle.size}"
     puts "limits=max_depth:#{limits.max_depth},max_nodes:#{limits.max_nodes},max_elements:#{limits.max_elements},max_bytes:#{limits.max_bytes}"
     puts "columnar_physical_mode=#{mode}"
-    if mode == "immutable" || mode == "reused"
+    if mode == "immutable" || mode == "reused" || mode == "reused-slab"
       puts "measured_samples=#{sample_count} warmup_samples=#{WARMUP_PAIRS}"
-      if mode == "reused"
+      if mode == "reused" || mode == "reused-slab"
         puts "reader_open_scope=one_reader_per_process,columnar:true,descriptor_preparation_excluded"
         puts "mapping_scope=one_prepared_mapping_per_process,fresh_scan_per_sample"
       else
@@ -319,9 +363,9 @@ module CompactColumnarMarkProbe
     puts "read_scope=all_positive_marks_and_materialized_mark_results"
     puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
     puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
-    puts(mode == "immutable" || mode == "reused" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes")
+    puts(mode == "immutable" || mode == "reused" || mode == "reused-slab" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,output_bytes")
 
-    if mode == "reused"
+    if mode == "reused" || mode == "reused-slab"
       # Each scan retains its ordinary cumulative charges. Scale only the
       # benchmark's transport ceilings by the bounded number of operations.
       operations = sample_count.to_i64 + WARMUP_PAIRS + 2
@@ -358,15 +402,24 @@ module CompactColumnarMarkProbe
           {% if flag?(:nested_columnar_profile) %}
             CrystalClick::NestedColumnarProfile.start
           {% end %}
-          sample = timed_reused(reader, session, oracle, grid)
+          sample = if mode == "reused-slab"
+                     if session.responds_to?(:with_reusable_columnar_scan)
+                       timed_reused_slab(reader, session, oracle, grid)
+                     else
+                       raise ArgumentError.new("reused-slab is unavailable in this reader")
+                     end
+                   else
+                     timed_reused(reader, session, oracle, grid)
+                   end
           puts "first_scan_read_ms=#{sample.read_ms}" if index == 0
+          puts "first_scan_read_gc_bytes=#{sample.read_gc_bytes}" if index == 0
           {% if flag?(:nested_columnar_profile) %}
             profile = CrystalClick::NestedColumnarProfile.finish
             puts "scan_profile=#{profile}" if index < WARMUP_PAIRS
           {% end %}
           if index >= WARMUP_PAIRS
             samples << sample
-            puts [index - WARMUP_PAIRS, "reused", sample.read_ms, sample.write_ms, sample.total_ms,
+            puts [index - WARMUP_PAIRS, mode, sample.read_ms, sample.write_ms, sample.total_ms,
                   sample.read_gc_bytes, sample.write_gc_bytes, sample.total_gc_bytes, sample.output_bytes].join(',')
             {% if flag?(:nested_columnar_profile) %}
               puts "profile=#{profile}"
@@ -375,7 +428,7 @@ module CompactColumnarMarkProbe
         end
       end
       puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,p50_read_gc_bytes,p95_read_gc_bytes,p50_write_gc_bytes,p95_write_gc_bytes,p50_total_gc_bytes,p95_total_gc_bytes"
-      print_summary("reused", samples, true)
+      print_summary(mode, samples, true)
       return
     end
 

@@ -45,6 +45,11 @@
   path after checking context identity and keep the session's final
   file stamp check. Compare both builds with `--reuse-mapping` and
   `--baseline-reuse-mapping`. Revisit first-read costs separately.
+  [Scoped scan storage](docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-decoded-storage-between-scans)
+  can be recycled only after the opaque scan expires. Keep ordinary marks
+  detached, including across nested scopes and GC. Recheck large direct
+  writes to custom IO, late checksum failure, mixed ranges, first read and
+  retained capacity when changing slab ownership or the serializer.
 
 ## Compact event scan follow-ups
 

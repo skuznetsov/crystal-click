@@ -88,7 +88,7 @@ def crystal(args, part, oracle, count, error=None):
                   f"measured_samples={args.samples} warmup_samples={WARMUPS}"):
         require(entry in lines, f"unexpected Crystal probe metadata: {entry}")
     preparation = {}
-    if expected_mode == "reused":
+    if expected_mode in ("reused", "reused-slab"):
         require("mapping_scope=one_prepared_mapping_per_process,fresh_scan_per_sample" in lines
                 and "reader_open_scope=one_reader_per_process,columnar:true,descriptor_preparation_excluded" in lines,
                 "missing reusable mapping scope")
@@ -101,6 +101,13 @@ def crystal(args, part, oracle, count, error=None):
             value = parse(values[0])
             require(math.isfinite(value) and value > 0, f"invalid {key}")
             preparation[key] = value
+        first_bytes = [line.split("=", 1)[1] for line in lines if line.startswith("first_scan_read_gc_bytes=")]
+        require(len(first_bytes) <= 1 and (not first_bytes or int(first_bytes[0]) >= 0),
+                "invalid first scan allocation")
+        require(first_bytes or not getattr(args, "require_first_scan_bytes", False),
+                "missing first scan allocation")
+        if first_bytes:
+            preparation["first_scan_read_gc_bytes"] = int(first_bytes[0])
         prep_profiles = [json.loads(line[len("preparation_profile="):]) for line in lines
                          if line.startswith("preparation_profile=")]
         require(len(prep_profiles) == int(args.profile), "unexpected preparation profile count")
@@ -126,7 +133,7 @@ def crystal(args, part, oracle, count, error=None):
     require(len(samples) == args.samples, "incomplete Crystal series")
     profiles = [json.loads(line[len("profile="):]) for line in lines if line.startswith("profile=")]
     require(len(profiles) == (args.samples if args.profile else 0), "unexpected Crystal profile count")
-    if expected_mode == "reused":
+    if expected_mode in ("reused", "reused-slab"):
         warm = [json.loads(line[len("scan_profile="):]) for line in lines if line.startswith("scan_profile=")]
         require(len(warm) == (WARMUPS if args.profile else 0), "unexpected warmup profile count")
         if args.profile:
@@ -282,6 +289,8 @@ def main():
                         help="use one prepared immutable mapping for candidate Crystal scans")
     parser.add_argument("--baseline-reuse-mapping", action="store_true",
                         help="also reuse the baseline mapping across scans")
+    parser.add_argument("--candidate-slab", action="store_true",
+                        help="use the candidate's scoped reusable columnar scan")
     parser.add_argument("--require-disjoint-padded", action="store_true",
                         help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
@@ -296,12 +305,15 @@ def main():
             "mapping reuse requires profiled candidate and native arms")
     require(not args.baseline_reuse_mapping or (args.reuse_mapping and args.baseline_crystal
             and args.baseline_profile_crystal), "baseline mapping reuse requires paired reuse and baseline arms")
+    require(not args.candidate_slab or (args.reuse_mapping and args.baseline_reuse_mapping),
+            "candidate slab comparison requires reused mapping on both Crystal arms")
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
               "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {},
-              "crystal_mode": "reused" if args.reuse_mapping else "immutable"}
+              "crystal_mode": "reused-slab" if args.candidate_slab else "reused" if args.reuse_mapping else "immutable"}
     args.profile = False
-    args.crystal_mode = "reused" if args.reuse_mapping else "immutable"
+    args.require_first_scan_bytes = args.candidate_slab
+    args.crystal_mode = result["crystal_mode"]
     arms = [("crystal", crystal, args), ("cpp", native, args)]
     if args.profile_crystal or args.profile_cpp:
         require(args.profile_crystal and args.profile_cpp,

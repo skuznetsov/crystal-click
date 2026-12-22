@@ -4,6 +4,39 @@ require "../scripts/support/compact_columnar_mark_fixture"
 
 include CompactColumnarMarkFixture
 
+private class RetainingCompactLaneIO < IO
+  getter chunks = [] of Bytes
+
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("write-only")
+  end
+
+  def write(slice : Bytes) : Nil
+    # Skip the synchronous serializer's 4 KiB stack buffer.
+    @chunks << slice if slice.size > 4096
+  end
+end
+
+private class TestReusableBytes < CrystalClick::CompactColumnarReusableBytes
+  def take(size : Int32) : Bytes
+    reserve(size)
+  end
+
+  def rewind : Nil
+    reset!
+  end
+end
+
+private class TestReusableInts < CrystalClick::CompactColumnarIntSlab
+  def initialize
+    super(reusable: true)
+  end
+
+  def rewind : Nil
+    reset!
+  end
+end
+
 private def first_reused_mark(session : CrystalClick::CompactColumnarMMapSession) : Int32
   session.each_columnar_mark(0, 2) do |mark|
     return mark.row_count
@@ -140,6 +173,174 @@ describe "Compact columnar mmap sessions" do
         end
       ensure
         mapping.close
+      end
+    end
+  end
+
+  it "reuses private scan storage without exposing marks or extending its lifetime" do
+    with_reused_mmap_fixture do |reader, budget, part, type, rows|
+      reference_budget = CrystalClick::CompressedStreamBudget.new
+      reference = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, transport_budget: reference_budget, columnar: true)
+      escaped = nil.as(CrystalClick::CompactReusableColumnarScan?)
+      expected = IO::Memory.new
+      rows.each { |row| expected.write(CrystalClick::BinaryValueCodec.encode_value(row)) }
+      reader.with_reused_columnar_mmap do |session|
+        3.times do
+          reference.each_columnar_mark(0, reader.mark_count, immutable: true) { |_| }
+          session.with_reusable_columnar_scan(0, reader.mark_count) do |scan|
+            escaped = scan.dup
+            scan.mark_count.should eq(reader.mark_count)
+            scan.mark_row_count(0).should eq(2)
+            expect_raises(IndexError) { scan.mark_row_count(reader.mark_count) }
+            scan.row_count.should eq(rows.size.to_u64)
+            output = IO::Memory.new
+            scan.write_row_binary(output)
+            output.to_slice.should eq(expected.to_slice)
+            expect_raises(ArgumentError, /already scanning/) { session.each_columnar_mark(0, 1) { |_| } }
+            done = Channel(Bool).new
+            spawn do
+              begin
+                scan.row_count
+                done.send(false)
+              rescue ArgumentError
+                done.send(true)
+              end
+            end
+            done.receive.should be_true
+          end
+          budget.charge_snapshot.should eq(reference_budget.charge_snapshot)
+          expect_raises(ArgumentError, /closed/) { escaped.not_nil!.write_row_binary(IO::Memory.new) }
+        end
+        expect_raises(Exception, "callback failed") do
+          session.with_reusable_columnar_scan(0, 1) { |_| raise "callback failed" }
+        end
+        session.with_reusable_columnar_scan(reader.mark_count, 0) do |scan|
+          scan.mark_count.should eq(0)
+          scan.row_count.should eq(0_u64)
+        end
+        budget.reserve_result_bytes(budget.limits.max_result_bytes - budget.result_byte_count)
+        expect_raises(CrystalClick::CorruptPartError, /result-byte limit/) do
+          session.with_reusable_columnar_scan(0, 1) { |_| raise "over-budget scan yielded" }
+        end
+      end
+      expect_raises(ArgumentError, /closed/) { escaped.not_nil!.row_count }
+    end
+  end
+
+  {% unless flag?(:gc_none) || flag?(:wasm32) %}
+    it "stops allocating whole decoded lanes on warm scoped scans" do
+      root = File.tempname("compact-warm-slab-")
+      begin
+        Dir.mkdir(root)
+        part = File.join(root, "all_1_1_0")
+        type = CrystalClick::BinaryDataType.primitive("UInt64")
+        rows = Array.new(4096) { |i| CrystalClick::BinaryValue.uint64(i.to_u64) }
+        # Each pk and items lane fills a frame. No boundary copy is needed.
+        ccm_write_part(part, "items", type, rows, rows_per_mark: 2048, frame_bytes: 16384)
+        reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, columnar: true)
+        reader.with_reused_columnar_mmap do |session|
+          session.with_reusable_columnar_scan(0, 2) { |scan| scan.row_count.should eq(4096) }
+          GC.collect
+          before = GC.stats.total_bytes
+          16.times { session.with_reusable_columnar_scan(0, 2) { |scan| scan.row_count } }
+          warm_bytes = GC.stats.total_bytes - before
+          GC.collect
+          before = GC.stats.total_bytes
+          16.times { session.each_columnar_mark(0, 2) { |mark| mark.row_count } }
+          owned_bytes = GC.stats.total_bytes - before
+          warm_bytes.should be < owned_bytes // 2
+        end
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  {% end %}
+
+  it "reuses retained blocks after oversized requests" do
+    bytes = TestReusableBytes.new
+    first = bytes.take(32)
+    first[0] = 42_u8
+    bytes.rewind
+    bytes.take(CrystalClick::CompactColumnarReusableBytes::MAX_RETAINED + 1)
+    second = bytes.take(32)
+    second.to_unsafe.should eq(first.to_unsafe)
+    second[0].should eq(42_u8)
+
+    ints = TestReusableInts.new
+    span = ints.reserve(32)
+    span[0] = 42
+    ints.rewind
+    ints.reserve(CrystalClick::CompactColumnarIntSlab::MAX_RETAINED_INTS + 1)
+    ints.reserve(32)[0].should eq(42)
+  end
+
+  it "keeps large serialized lane writes detached from reused slabs" do
+    root = File.tempname("compact-reusable-string-")
+    begin
+      Dir.mkdir(root)
+      part = File.join(root, "all_1_1_0")
+      type = CrystalClick::BinaryDataType.array(CrystalClick::BinaryDataType.primitive("String"))
+      rows = (0...8).map do |i|
+        CrystalClick::BinaryValue.array(type, [CrystalClick::BinaryValue.string((65 + i).chr.to_s * 5000)])
+      end.to_a
+      ccm_write_part(part, "items", type, rows, profile: CrystalClick::BinaryBulkProfile.with_size_stream)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, columnar: true)
+      retained = RetainingCompactLaneIO.new
+      reader.with_reused_columnar_mmap do |session|
+        session.with_reusable_columnar_scan(0, 1) { |scan| scan.write_row_binary(retained) }
+        retained.chunks.size.should be > 0
+        snapshots = retained.chunks.map(&.dup)
+        session.with_reusable_columnar_scan(1, 1) { |scan| scan.write_row_binary(IO::Memory.new) }
+        retained.chunks.should eq(snapshots)
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "isolates numeric lane writes and recovers from a failed sink" do
+    root = File.tempname("compact-reusable-numeric-")
+    begin
+      Dir.mkdir(root)
+      part = File.join(root, "all_1_1_0")
+      type = CrystalClick::BinaryDataType.primitive("UInt64")
+      rows = Array.new(1026) { |i| CrystalClick::BinaryValue.uint64(i.to_u64) }
+      ccm_write_part(part, "items", type, rows, rows_per_mark: 513, frame_bytes: 8192)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, columnar: true)
+      retained = RetainingCompactLaneIO.new
+      expected = IO::Memory.new
+      513.times { |i| expected.write_bytes(i.to_u64, IO::ByteFormat::LittleEndian) }
+      reader.with_reused_columnar_mmap do |session|
+        session.with_reusable_columnar_scan(0, 1) do |scan|
+          broken = IO::Memory.new
+          broken.close
+          expect_raises(IO::Error) { scan.write_row_binary(broken) }
+          scan.write_row_binary(retained)
+          retained.chunks.should eq([expected.to_slice])
+          expect_raises(IndexError) { scan.mark_row_count(-1) }
+          expect_raises(IndexError) { scan.mark_row_count(1) }
+        end
+        session.with_reusable_columnar_scan(1, 1) { |scan| scan.write_row_binary(IO::Memory.new) }
+        retained.chunks.should eq([expected.to_slice])
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
+  it "checks the source on nonlocal exit from a scoped callback" do
+    with_reused_mmap_fixture do |reader, _, part|
+      reader.with_reused_columnar_mmap do |session|
+        expect_raises(CrystalClick::CorruptPartError, /changed/) do
+          session.with_reusable_columnar_scan(0, 1) do |_|
+            File.open(File.join(part, "data.bin"), "r+") do |file|
+              byte = file.read_byte || raise "missing checksum"
+              file.rewind
+              file.write_byte(byte ^ 1_u8)
+            end
+            break
+          end
+        end
       end
     end
   end

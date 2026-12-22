@@ -314,3 +314,36 @@ Path length changes the allocation size of a copied string. Counters
 instrumented inside Crystal's allocation functions can isolate the
 request size and frequency but these builds must stay out of the
 latency comparison.
+
+## Comparing scoped slab reuse
+
+Use the [two-revision procedure](#comparing-two-crystal-decoder-revisions)
+with `a445b32` as the baseline and 48 rounds. Copy the candidate probe
+into the baseline checkout before building both plain and profiled
+executables. This gives both arms the same first-read allocation counter.
+The probe checks for the scoped API at compile time, so the baseline can
+run its existing `reused` mode. Keep the C++ build, pinned inputs and
+independent reverse-order replay from that procedure. Add these flags
+to both driver invocations.
+
+```sh
+--reuse-mapping --baseline-reuse-mapping --candidate-slab --require-disjoint-padded
+```
+
+Both versions keep a single reader and mapping open. The `reused-slab`
+candidate retains private storage across complete scans. Each scan must
+authenticate every selected frame, retain the entire mark range through
+serialization, match the per-mark row grid and produce byte-identical
+RowBinary. The opaque scan is valid only during its callback. The read
+timer includes acquisition, reset, decode and release, including the
+file stamp checks before and after the callback. The serializer has its
+own timer. Building the sink, checking rows, comparing bytes and forcing
+a Boehm collection before each read are outside both timers.
+
+The first of six warmups allocates the slabs on demand. Compare
+`first_scan_read_ms` and `first_scan_read_gc_bytes` separately from mapping
+preparation and the 20 steady-state samples per process. Profile
+`storage_calls` counts logical destination requests, including slices of
+existing blocks. Use plain `read_bytes` for Boehm allocation volume.
+The [scoped scan results](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-decoded-storage-between-scans)
+also report the unrounded requests from a separate allocation probe.

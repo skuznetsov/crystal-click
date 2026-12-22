@@ -24,6 +24,7 @@ module CrystalClick
     @sealed_index : CompressedFrameIndex?
     @fingerprint : CompressedFrameFingerprint? = nil
     @decoded : Bytes? = nil
+    @reusable_bytes : CompactColumnarReusableBytes? = nil
 
     def initialize(
       context : CompactPartPhysicalContext,
@@ -139,6 +140,24 @@ module CrystalClick
       {{ flag?(:unix) }}
     end
 
+    # :nodoc:
+    # Only the opaque scoped reader may bind reusable storage. Ordinary marks
+    # retain their detached result owners.
+    protected def bind_reusable_bytes!(storage : CompactColumnarReusableBytes) : Nil
+      raise ArgumentError.new("Compact scan image is closed") if @closed
+      raise ArgumentError.new("Compact scan image storage already bound") if @reusable_bytes
+      @reusable_bytes = storage
+      nil
+    end
+
+    private def result_storage(size : Int32) : Bytes
+      if storage = @reusable_bytes
+        storage.reserve(size)
+      else
+        Bytes.new(size)
+      end
+    end
+
     # A worker checks before using the mapping. The ordered consumer checks
     # again before handing off a prefetched batch. Touched frame checksums
     # are still authenticated by the decoder.
@@ -185,6 +204,7 @@ module CrystalClick
       ensure
         @data = Bytes.empty if @owned_snapshot
         @session_cache = nil
+        @reusable_bytes = nil
         @decoded = nil
         @fingerprint = nil
       end
