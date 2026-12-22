@@ -1399,6 +1399,57 @@ switched to the pre-existing padded decoder. Its read medians were
 for the new decoder in that series. Refresh after changes to frame
 ordering, allocation ownership, codec, compiler, hardware or layout.
 
+#### Four-byte LZ4 matches and short overlaps
+
+The [items-only profile](../benchmarks/clickhouse_read_rows/NESTED.md#short-distance-and-overlap-replay)
+found 70,970 matches in 64 dense frames. Only 1,986 had distance below
+eight, including 1,624 zero tokens at distance one. At any distance,
+3,475 overlapping matches accounted for 215,000 of 765,488 match bytes.
+The padded fast loop could handle 34,589 zero tokens (no literals, four
+match bytes). Specialize that token and share the four-byte primitive with
+the exact loop. Copy four bytes directly at distances of at least four.
+At distances one through three, each forward load can see prior stores.
+Longer matches retain the existing algorithms.
+
+Apple M2 Max, Crystal 1.22.3 release with Boehm, baseline `447e58b`,
+CH 26.12.4.8 direct readRows and two 26.12.4.11 fixture sets. Use the
+same single-reader, warm-cache, six-arm protocol as above. Each cell
+reports p50 / p95 in microseconds over 24 rounds of 20 samples after
+six warmups per process. Read includes checksum and excludes open and
+RowBinary. Every scan compared ordered RowBinary bytes. Both corruption
+controls passed for all six arms. CHECK TABLE and all nine fixture hashes
+passed again for each set after measurement.
+
+| Run | Marks | Baseline read | New read | CH readRows |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 155.17 / 177.42 | 139.83 / 159.33 | 118.31 / 135.04 |
+| First | 64 | 208.46 / 254.83 | 195.19 / 233.46 | 242.92 / 293.96 |
+| First | 64 dense | 459.06 / 532.04 | 377.44 / 460.71 | 381.96 / 535.67 |
+| Reverse | 4 | 155.62 / 177.96 | 140.58 / 160.96 | 119.71 / 150.54 |
+| Reverse | 64 | 206.56 / 250.58 | 194.00 / 238.25 | 244.94 / 292.04 |
+| Reverse | 64 dense | 458.42 / 531.21 | 380.21 / 441.54 | 380.00 / 501.75 |
+
+| Run | Marks | Baseline LZ4 | New LZ4 | CH LZ4 |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 67.75 / 71.04 | 54.92 / 57.62 | 45.00 / 49.12 |
+| First | 64 | 73.25 / 80.62 | 60.65 / 69.17 | 45.75 / 51.34 |
+| First | 64 dense | 250.42 / 270.75 | 180.17 / 197.41 | 136.06 / 149.42 |
+| Reverse | 4 | 68.38 / 73.42 | 55.21 / 58.54 | 45.00 / 48.83 |
+| Reverse | 64 | 73.94 / 80.75 | 60.75 / 68.22 | 46.04 / 51.37 |
+| Reverse | 64 dense | 251.87 / 269.46 | 180.86 / 197.29 | 139.00 / 154.13 |
+
+The new dense reader beat baseline in 48/48 rounds and CH in 25/48.
+The dense median tie with CH does not establish a repeatable lead.
+Ordinary 64 marks beat CH in 48/48 rounds, four marks in 0/48.
+CH retained a lower median for the isolated codec on every layout.
+
+A separate 24-round three-arm run isolated the overlap change. Dense read
+medians were 455.77 µs at baseline, 386.38 µs with zero-token dispatch
+alone and 378.96 µs with forward stores (17/24 wins over dispatch alone).
+The last step changed ordinary read medians by less than 0.5 µs in either
+direction. Most of the gain came from zero-token dispatch. Repeat after
+changes to compiler, hardware, match mix, frame boundaries or decoder.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

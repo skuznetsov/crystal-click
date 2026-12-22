@@ -173,3 +173,29 @@ in all six process orders, four cycles, with identical warmups, corruption
 controls and byte comparisons. This separates the effect of supplying a
 padded buffer to the previous decoder from the new short-token and match
 loops. Do not use the control in the six-arm comparison with ClickHouse.
+
+## Short-distance and overlap replay
+
+Use the six-arm procedure with baseline `447e58b` and
+`--require-disjoint-padded`. Both Crystal revisions have the same padding
+contract. Run the structural profile separately from the timed binaries.
+
+```sh
+for layout in marks4 marks64 dense64; do
+  part=$(cat "$work/parts/$layout/part.path")
+  records=65
+  if [ "$layout" = marks4 ]; then records=5; fi
+  python3 -B scripts/profile_compact_lz4_sequences.py "$part/data.bin" \
+    --marks "$part/data.mrk4" --records "$records" > "$work/$layout.json"
+done
+```
+
+The record count includes the terminal mark. The script follows the MRK4
+coordinates from the first items slot to the next primary key and requires
+one complete LZ4 frame per items interval. It skips primary key frames.
+`overlapping_match_bytes` counts the entire length of each match longer
+than its distance. `overlap_bytes` counts only the excess over that
+distance. `fast_token_00` applies the decoder's 18-byte input and 32-byte
+output margins. Refresh those predicates if the fast loop changes.
+These counts describe the input distribution. Use the native probe for
+checksums, ordered RowBinary equivalence and elapsed time.

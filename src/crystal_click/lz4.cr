@@ -98,7 +98,15 @@ module CrystalClick
             token = input_pointer[input_index]
             literal_length = token >> 4
             match_nibble = token & 0x0f
-            if literal_length < 15 && match_nibble < 15
+            if token == 0
+              distance_offset = input_index &+ 1
+              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
+              input_index = distance_offset &+ 2
+              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
+              copy_match_four(output, output_index, distance)
+              output_index = output_index &+ 4
+              next
+            elsif literal_length < 15 && match_nibble < 15
               distance_offset = input_index &+ literal_length &+ 1
               distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
               # The fast margins cover the full literal loads and stores.
@@ -150,12 +158,7 @@ module CrystalClick
               distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
               input_index = distance_offset &+ 2
               raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
-              if distance >= 4
-                pointer = output.to_unsafe
-                (pointer + output_index - distance).copy_to(pointer + output_index, 4)
-              else
-                copy_match_exact(output, output_index, distance, 4)
-              end
+              copy_match_four(output, output_index, distance)
               output_index = output_index &+ 4
               next
             elsif literal_length < 15 && match_nibble < 15
@@ -261,6 +264,23 @@ module CrystalClick
         (input.to_unsafe + input_index).copy_to(output.to_unsafe + output_index, 8)
       else
         copy_literals(input, input_index, output, output_index, length)
+      end
+      nil
+    end
+
+    @[AlwaysInline]
+    private def self.copy_match_four(output : Bytes, output_index : Int32, distance : Int32) : Nil
+      if distance >= 4
+        destination = output.to_unsafe + output_index
+        (destination - distance).copy_to(destination, 4)
+      else
+        destination = output.to_unsafe + output_index
+        source = destination - distance
+        # Forward assignments allow each byte to read bytes written earlier.
+        destination[0] = source[0]
+        destination[1] = source[1]
+        destination[2] = source[2]
+        destination[3] = source[3]
       end
       nil
     end

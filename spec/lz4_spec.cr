@@ -60,6 +60,41 @@ module LZ4SpecFixture
 end
 
 describe CrystalClick::LZ4 do
+  it "checks fast zero tokens at short distances and rejects invalid distances" do
+    seed = Bytes.new(16) { |i| (i + 0x40).to_u8 }
+    tail = Bytes.new(40) { |i| (i + 0x80).to_u8 }
+    (1..4).each do |distance|
+      encoded = Bytes[0xf0, 1] + seed + Bytes[16, 0, 0, distance.to_u8, 0, 0xf0, 25] + tail
+      prefix = LZ4SpecFixture.expected_match(seed, 16, 4)
+      expected = LZ4SpecFixture.expected_match(prefix, distance, 4) + tail
+      storage = Bytes.new(73, 0xee_u8)
+      CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, 71], 64).should eq(expected)
+      storage[0].should eq(0xee_u8)
+      storage[-1].should eq(0xee_u8)
+    end
+    {0, 65535}.each do |distance|
+      encoded = Bytes[0xf0, 1] + seed + Bytes[16, 0, 0, (distance & 255).to_u8, (distance >> 8).to_u8, 0xf0, 25] + tail
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, Bytes.new(71), 64)
+      end
+    end
+  end
+
+  it "expands each short distance across wild-copy boundaries" do
+    (1..7).each do |distance|
+      seed = Bytes.new(17) { |i| (i * 13 + 3).to_u8 }
+      (4..48).each do |length|
+        encoded = LZ4SpecFixture.match_block(seed, distance, length)
+        expected = LZ4SpecFixture.expected_match(seed, distance, length)
+        storage = Bytes.new(expected.size + CrystalClick::LZ4::PADDING_SIZE + 2, 0xee_u8)
+        result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 7], expected.size)
+        result.should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
   it "checks disjoint fast tokens across literal, distance and margin boundaries" do
     (0..14).each do |literal_count|
       {1, 4, 7, 8, 16}.each do |distance|
