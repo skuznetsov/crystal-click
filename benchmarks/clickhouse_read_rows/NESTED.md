@@ -347,3 +347,26 @@ preparation and the 20 steady-state samples per process. Profile
 existing blocks. Use plain `read_bytes` for Boehm allocation volume.
 The [scoped scan results](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-decoded-storage-between-scans)
 also report the unrounded requests from a separate allocation probe.
+
+## Comparing scoped descriptor reuse
+
+To isolate descriptor and lane binding costs, use `ecddf3f` as the
+baseline in the [two-revision procedure](#comparing-two-crystal-decoder-revisions).
+Both revisions must support `with_reusable_columnar_scan`. Build them with
+the same probe and pass these flags for both fixture sets.
+
+```sh
+--pairs 48 --samples 20 --reuse-mapping --baseline-reuse-mapping \
+  --candidate-slab --baseline-slab --require-disjoint-padded
+```
+
+Use `--reverse-layouts` for the second set. Check that both
+`baseline_crystal_mode` and `crystal_mode` are `reused-slab` in the
+result. Omitting `--baseline-slab` measures the older owned-mark path
+against the scoped candidate and includes the effects of slab reuse.
+The read interval includes clearing any retained lane bindings on exit.
+Check the first read separately because it grows the descriptor pool.
+Compare plain latencies and Boehm bytes across revisions. Use the profile
+arms to check the number of bindings, decoded bytes and checksums.
+The [scoped descriptor measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-scoped-mark-descriptors-and-lane-bindings)
+include a separate comparison of packed, 16-byte and 64-byte placement.

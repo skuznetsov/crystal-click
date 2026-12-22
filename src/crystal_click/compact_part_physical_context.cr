@@ -846,6 +846,74 @@ module CrystalClick
       read_window_internal(column_name, mark_index, 1, @budget, @mark_index.frame_index, coalesce_all_adjacent_lanes: true, scan_image: image)
     end
 
+    # Scoped scans bind adjacent indexed payloads without constructing a
+    # physical window. Nonadjacent rosters use the ordinary window reader.
+    protected def read_indexed_columnar_lanes(
+      column_name : String, mark : Int32, image : CompactUInt64ScanImage,
+      callbacks : Array(String), role_slots : Array(Int32), lanes : Array(Bytes),
+    ) : {Bytes, UInt64}?
+      unless @mode.mrk4? && image.transport_budget.same?(@budget)
+        raise ArgumentError.new("indexed Compact lanes require the admitted image budget")
+      end
+      image.validate_context!(self)
+      unless mark >= 0 && mark < @mark_index.mark_count
+        raise ArgumentError.new("Compact mark selection is outside the grid")
+      end
+      slots = @columns_substreams.slots_for_physical_reader(column_name)
+      return nil if slots.empty?
+      first = @mark_index.position_at(mark, slots[0].index)
+      finish = first
+      slots.each do |slot|
+        start, last = columnar_slot_range(mark, slot.index)
+        raise CorruptPartError.new("Compact slot interval has descending logical coordinates") if last < start
+        return nil unless start == finish
+        finish = last
+      end
+      return nil if finish - first > Int32::MAX
+      count = slots.size.to_i64
+      @budget.preflight_records(1_i64 + 3_i64 * count)
+      @budget.reserve_records(1_i64 + 2_i64 * count)
+      @budget.reserve_records(count - 1_i64)
+      payload = image.read_immutable_columnar_range(first, finish)
+      {% if flag?(:nested_columnar_profile) %}
+        binding_started = Time.instant
+      {% end %}
+      offset = @mark_index.row_offset_at(mark)
+      rows = @mark_index.row_count_at(mark)
+      if rows > UInt64::MAX - offset
+        raise CorruptPartError.new("Compact window row offset overflows")
+      end
+      if rows > Int32::MAX.to_u64
+        raise CorruptPartError.new("Compact parent rows exceed the BinaryBulk in-memory domain")
+      end
+      unless slots.size == callbacks.size && lanes.size == role_slots.size && slots.size == lanes.size
+        raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+      end
+      slots.each_with_index do |slot, index|
+        unless slot.stream_name == callbacks[index]
+          raise CorruptPartError.new("Compact mrk4 callbacks differ from the selected serializer roster")
+        end
+        start, last = columnar_slot_range(mark, slot.index)
+        lanes[role_slots[index]] = coalesced_event_lane_view(payload, start, last, first)
+      end
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.physical_ns += NestedColumnarProfile.elapsed(binding_started)
+        end
+      {% end %}
+      {payload, rows}
+    end
+
+    private def columnar_slot_range(mark : Int32, slot : Int32) : {Int64, Int64}
+      start = @mark_index.position_at(mark, slot)
+      finish = if slot + 1 < @mark_index.slot_count
+                 @mark_index.position_at(mark, slot + 1)
+               else
+                 @mark_index.position_at(mark + 1, 0)
+               end
+      {start, finish}
+    end
+
     # :nodoc:
     # Exact MRK4 array event reads bind their selected window to the frame
     # geometry admitted with this mark grid. Payload checksums remain lazy and

@@ -267,10 +267,16 @@ def summarize(rows):
     return result
 
 
+def crystal_mode(reuse_mapping, slab):
+    if slab:
+        return "reused-slab"
+    return "reused" if reuse_mapping else "immutable"
+
+
 def baseline_options(args, profiled):
     baseline = argparse.Namespace(**vars(args))
     baseline.crystal = args.baseline_crystal
-    baseline.crystal_mode = "reused" if args.baseline_reuse_mapping else "immutable"
+    baseline.crystal_mode = crystal_mode(args.baseline_reuse_mapping, args.baseline_slab)
     baseline_profile = argparse.Namespace(**vars(profiled))
     baseline_profile.crystal = args.baseline_profile_crystal
     baseline_profile.crystal_mode = baseline.crystal_mode
@@ -291,6 +297,8 @@ def main():
                         help="also reuse the baseline mapping across scans")
     parser.add_argument("--candidate-slab", action="store_true",
                         help="use the candidate's scoped reusable columnar scan")
+    parser.add_argument("--baseline-slab", action="store_true",
+                        help="use the same scoped scan on both Crystal builds")
     parser.add_argument("--require-disjoint-padded", action="store_true",
                         help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
@@ -307,10 +315,12 @@ def main():
             and args.baseline_profile_crystal), "baseline mapping reuse requires paired reuse and baseline arms")
     require(not args.candidate_slab or (args.reuse_mapping and args.baseline_reuse_mapping),
             "candidate slab comparison requires reused mapping on both Crystal arms")
+    require(not args.baseline_slab or args.candidate_slab,
+            "baseline slab comparison requires a scoped candidate")
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
               "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {},
-              "crystal_mode": "reused-slab" if args.candidate_slab else "reused" if args.reuse_mapping else "immutable"}
+              "crystal_mode": crystal_mode(args.reuse_mapping, args.candidate_slab)}
     args.profile = False
     args.require_first_scan_bytes = args.candidate_slab
     args.crystal_mode = result["crystal_mode"]

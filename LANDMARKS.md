@@ -50,6 +50,11 @@
   detached, including across nested scopes and GC. Recheck large direct
   writes to custom IO, late checksum failure, mixed ranges, first read and
   retained capacity when changing slab ownership or the serializer.
+  [Scoped descriptor reuse](docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-scoped-mark-descriptors-and-lane-bindings)
+  binds adjacent MRK4 lanes to a capped session pool. Clear payloads and
+  offsets on every exit. Recheck mixed ranges, budget parity and late
+  corruption with both arms in scoped mode. Forced LZ4 alignment showed
+  no repeatable gain on the two 64-mark layouts on Apple M2 Max.
 
 ## Compact event scan follow-ups
 

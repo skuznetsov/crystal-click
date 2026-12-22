@@ -188,7 +188,7 @@ module CrystalClick
 
     protected def decode_mark(
       lanes : Array(Bytes),
-      owner : CompactPartPhysicalWindow,
+      owner : CompactPartPhysicalWindow | CompactColumnarLaneRoster,
       row_count : UInt64,
       budget : BinaryCodecBudget,
       workspace : CompactColumnarScanWorkspace? = nil,

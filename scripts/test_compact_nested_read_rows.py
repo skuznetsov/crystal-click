@@ -77,14 +77,28 @@ class ReusedProbeTests(unittest.TestCase):
 
     def test_baseline_options_follow_reuse_flag(self):
         args = argparse.Namespace(baseline_crystal="base", baseline_profile_crystal="base-profile",
-                                  baseline_reuse_mapping=False, crystal_mode="reused")
+                                  baseline_reuse_mapping=False, baseline_slab=False, crystal_mode="reused")
         profiled = argparse.Namespace(crystal="candidate-profile", profile=True)
-        for reuse, mode in ((False, "immutable"), (True, "reused")):
+        for reuse, slab, mode in ((False, False, "immutable"), (True, False, "reused"),
+                                 (True, True, "reused-slab")):
             args.baseline_reuse_mapping = reuse
+            args.baseline_slab = slab
             plain, profile = probe.baseline_options(args, profiled)
             self.assertEqual((plain.crystal, profile.crystal), ("base", "base-profile"))
             self.assertEqual((plain.crystal_mode, profile.crystal_mode), (mode, mode))
             self.assertTrue(profile.profile)
+
+    def test_baseline_slab_requires_candidate_slab(self):
+        argv = ["probe", "--crystal", "crystal", "--cpp", "cpp", "--fixtures", "parts",
+                "--scratch", "tmp", "--output", "unused", "--baseline-slab"]
+        with patch("sys.argv", argv), self.assertRaisesRegex(ValueError, "requires a scoped candidate"):
+            probe.main()
+
+    def test_owned_samples_rejected_in_slab_comparison(self):
+        self.args.crystal_mode = "reused-slab"
+        self.lines[2] = "columnar_physical_mode=reused-slab"
+        with self.assertRaisesRegex(ValueError, "invalid Crystal sample"):
+            self.parse()
 
     def test_both_reused_profile_mapping_counts(self):
         elements = sum(i % 6 for i in range(8192))

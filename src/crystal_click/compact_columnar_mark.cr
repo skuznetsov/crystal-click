@@ -2,13 +2,13 @@ require "./compact_columnar_row_buffer"
 require "./compact_columnar_scan_workspace"
 
 module CrystalClick
-  # A mark retains its physical window or normalized streams so read-only
-  # slices remain live across later scans and garbage collections.
+  # An owned mark retains its physical window or normalized streams. Scoped
+  # marks retain a lane roster whose payload lives until the scan ends.
   class CompactColumnarMark
     getter row_count : Int32
 
     @plan : CompactColumnarPlan
-    @owner : BinaryBulkStreams | CompactPartPhysicalWindow
+    @owner : BinaryBulkStreams | CompactPartPhysicalWindow | CompactColumnarLaneRoster
     @lanes : Array(Bytes)
     @node_counts : CompactColumnarIntSpan
     @array_offset_starts : CompactColumnarIntSpan
@@ -16,14 +16,60 @@ module CrystalClick
     @string_offset_starts : CompactColumnarIntSpan
     @string_offsets : CompactColumnarIntSpan
 
+    private EMPTY_LANES = [] of Bytes
+
     protected def initialize(
       @plan : CompactColumnarPlan,
       source : BinaryBulkStreams | Array(Bytes),
       row_count : UInt64,
       budget : BinaryCodecBudget,
-      owner : CompactPartPhysicalWindow? = nil,
+      owner : CompactPartPhysicalWindow | CompactColumnarLaneRoster | Nil = nil,
       workspace : CompactColumnarScanWorkspace? = nil,
     )
+      @owner = source.is_a?(BinaryBulkStreams) ? source : (owner || raise ArgumentError.new("authenticated columnar lanes require their window owner"))
+      @lanes = source.is_a?(Array(Bytes)) ? source : EMPTY_LANES
+      @row_count = 0_i32
+      @node_counts = CompactColumnarIntSpan.empty
+      @array_offset_starts = CompactColumnarIntSpan.empty
+      @array_offsets = CompactColumnarIntSpan.empty
+      @string_offset_starts = CompactColumnarIntSpan.empty
+      @string_offsets = CompactColumnarIntSpan.empty
+      @logical_value_nodes = 0_u64
+      @logical_child_edges = 0_u64
+      @array_offset_entry_count = 0_u64
+      @string_offset_entry_count = 0_u64
+      decode!(source, row_count, budget, workspace)
+    end
+
+    # Only a scoped roster may reuse its own mark. Every invocation repeats
+    # the same validation and charges as construction.
+    protected def decode_scoped!(roster : CompactColumnarLaneRoster, rows : UInt64, budget : BinaryCodecBudget, workspace : CompactColumnarScanWorkspace) : Nil
+      unless @owner.same?(roster) && @lanes.same?(roster.lanes)
+        raise ArgumentError.new("Compact scoped mark does not match its roster")
+      end
+      decode!(roster.lanes, rows, budget, workspace)
+    end
+
+    protected def release_scoped!(roster : CompactColumnarLaneRoster) : Nil
+      raise ArgumentError.new("Compact scoped mark does not match its roster") unless @owner.same?(roster)
+      @node_counts = CompactColumnarIntSpan.empty
+      @array_offset_starts = CompactColumnarIntSpan.empty
+      @array_offsets = CompactColumnarIntSpan.empty
+      @string_offset_starts = CompactColumnarIntSpan.empty
+      @string_offsets = CompactColumnarIntSpan.empty
+      @row_count = 0_i32
+    end
+
+    protected def matches_plan?(plan : CompactColumnarPlan) : Bool
+      @plan.same?(plan)
+    end
+
+    private def decode!(
+      source : BinaryBulkStreams | Array(Bytes),
+      row_count : UInt64,
+      budget : BinaryCodecBudget,
+      workspace : CompactColumnarScanWorkspace?,
+    ) : Nil
       if budget.writing?
         raise ArgumentError.new("Compact columnar decode requires a read-direction budget")
       end
@@ -52,7 +98,6 @@ module CrystalClick
 
       total_wire_bytes = 0_u64
       if source.is_a?(BinaryBulkStreams)
-        @owner = source
         unless source.mark_count == 1 && source.role_count == @plan.role_count
           raise CorruptPartError.new("Compact columnar normalized role grid is not one complete mark")
         end
@@ -73,11 +118,9 @@ module CrystalClick
           total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
         end
       else
-        @owner = owner || raise ArgumentError.new("authenticated columnar lanes require their window owner")
         unless source.size == @plan.role_count
           raise CorruptPartError.new("Compact columnar authenticated role grid is incomplete")
         end
-        @lanes = source
         @lanes.each do |lane|
           total_wire_bytes = checked_add(total_wire_bytes, lane.size.to_u64)
         end

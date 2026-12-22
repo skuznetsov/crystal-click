@@ -813,6 +813,18 @@ module CrystalClick
       plan = @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       codec_budget = @codec_budget || BinaryCodecBudget.new(@limits)
       mark_index = mark_index.to_i32
+      if scan_image && workspace && workspace.reusable?
+        roster = workspace.reserve_lanes(plan.role_count)
+        lanes = roster.lanes
+        if result = @normalizer.bind_reusable_columnar_mark(@context, @column_name, mark_index, scan_image, codec_budget, plan, lanes)
+          payload, rows = result
+          roster.payload = payload
+          unless rows == @mark_row_counts[mark_index]
+            raise CorruptPartError.new("Compact normalized parent grid differs from the validated mark grid")
+          end
+          return roster.decode(plan, rows, codec_budget, workspace)
+        end
+      end
       window = if image = scan_image
                  @context.read_indexed_columnar_mark_window(@column_name, mark_index, image)
                else

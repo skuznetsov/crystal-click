@@ -92,6 +92,7 @@ module CrystalClick
           @state.finish_scan.not_nil!.call unless callback_error
         end
       ensure
+        @state.reusable_workspace.try(&.release_lanes!)
         @state.scanning = false
       end
     end

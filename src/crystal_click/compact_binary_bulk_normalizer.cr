@@ -561,6 +561,56 @@ module CrystalClick
 
     # Bind authenticated MRK4 payloads directly to the prepared role slots.
     # The returned slices borrow only from the retained physical window.
+    protected def bind_reusable_columnar_mark(
+      context : CompactPartPhysicalContext, column : String, index : Int32,
+      image : CompactUInt64ScanImage, budget : BinaryCodecBudget,
+      plan : CompactColumnarPlan, lanes : Array(Bytes),
+    ) : {Bytes, UInt64}?
+      setup = prepared_columnar_setup_for(plan) ||
+              raise(ArgumentError.new("Compact columnar binding requires the reader's prepared plan"))
+      unless !budget.writing? && same_limits?(budget.limits, @limits) && column == @column
+        raise ArgumentError.new("Compact columnar binding requires one matching MRK4 window")
+      end
+      result = context.read_indexed_columnar_lanes(
+        column, index, image, setup.expected_callbacks, setup.callback_role_slots, lanes,
+      )
+      return nil unless result
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
+      charge_columnar_records!(plan, budget)
+      charge_columnar_lanes!(lanes, budget)
+      {% if flag?(:nested_columnar_profile) %}
+        record_columnar_binding(lanes, prof_started)
+      {% end %}
+      result
+    end
+
+    private def charge_columnar_records!(plan : CompactColumnarPlan, budget : BinaryCodecBudget) : Nil
+      traversal = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
+      traversal.validate_type_tree(@type)
+      records = multiply_checked(plan.role_count.to_u64, 2_u64)
+      budget.preflight_children(records)
+      records.times { budget.charge_node }
+    end
+
+    private def charge_columnar_lanes!(lanes : Array(Bytes), budget : BinaryCodecBudget) : Nil
+      lanes.each do |lane|
+        budget.ensure_wire_bytes(lane.size.to_u64)
+        budget.charge_wire_bytes(lane.size.to_u64)
+      end
+    end
+
+    {% if flag?(:nested_columnar_profile) %}
+      private def record_columnar_binding(lanes : Array(Bytes), started : Time::Instant) : Nil
+        if prof = NestedColumnarProfile.current?
+          prof.physical_ns += NestedColumnarProfile.elapsed(started)
+          prof.physical_calls += 1
+          lanes.each { |lane| prof.physical_bytes += lane.size }
+        end
+      end
+    {% end %}
+
     protected def bind_columnar_mark(
       window : CompactPartPhysicalWindow,
       budget : BinaryCodecBudget,
@@ -576,11 +626,7 @@ module CrystalClick
         raise ArgumentError.new("Compact columnar binding requires one matching MRK4 window")
       end
 
-      traversal = BinaryCodecContext.new(@limits, nil, false, budget, false, false)
-      traversal.validate_type_tree(@type)
-      records = multiply_checked(plan.role_count.to_u64, 2_u64)
-      budget.preflight_children(records)
-      records.times { budget.charge_node }
+      charge_columnar_records!(plan, budget)
 
       granule = window.retained_granule_at(window.first_mark)
       if granule.row_count > Int32::MAX.to_u64
@@ -599,16 +645,9 @@ module CrystalClick
         lane = Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
         lanes[setup.callback_role_slots[index]] = lane
       end
-      lanes.each do |lane|
-        budget.ensure_wire_bytes(lane.size.to_u64)
-        budget.charge_wire_bytes(lane.size.to_u64)
-      end
+      charge_columnar_lanes!(lanes, budget)
       {% if flag?(:nested_columnar_profile) %}
-        if prof = NestedColumnarProfile.current?
-          prof.physical_ns += NestedColumnarProfile.elapsed(prof_started)
-          prof.physical_calls += 1
-          lanes.each { |lane| prof.physical_bytes += lane.size }
-        end
+        record_columnar_binding(lanes, prof_started)
       {% end %}
       {lanes, granule.row_count}
     end

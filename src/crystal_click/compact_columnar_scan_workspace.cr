@@ -1,4 +1,5 @@
 require "./compact_columnar_reusable_bytes"
+require "./compact_columnar_lane_roster"
 
 module CrystalClick
   # A retained, disjoint interval in an integer slab. The owner is explicit so
@@ -112,14 +113,52 @@ module CrystalClick
   # Metadata and offsets use separate slabs so small schema records do not
   # fragment the larger, often similarly sized, offset tables.
   class CompactColumnarScanWorkspace
+    MAX_RETAINED_MARKS =   4096
+    MAX_RETAINED_LANES = 65_536
+
+    getter? reusable : Bool
+
     def initialize(pooled : Bool = true, reusable : Bool = false)
       @metadata = CompactColumnarIntSlab.new(pooled, reusable)
       @offsets = CompactColumnarIntSlab.new(pooled, reusable)
+      @lane_rosters = reusable ? ([] of CompactColumnarLaneRoster) : nil
+      @lane_index = 0
+      @retained_lane_slots = 0
+      @reusable = reusable
     end
 
     protected def reset! : Nil
+      release_lanes!
       @metadata.reset!
       @offsets.reset!
+      nil
+    end
+
+    # Only scoped scans may recycle these arrays. Release every payload
+    # reference even if decoding or the consumer fails.
+    protected def reserve_lanes(size : Int32) : CompactColumnarLaneRoster
+      return CompactColumnarLaneRoster.new(size) unless @reusable
+      rosters = @lane_rosters.not_nil!
+      if roster = rosters[@lane_index]?
+        if roster.lanes.size == size
+          @lane_index += 1
+          return roster
+        end
+      end
+      roster = CompactColumnarLaneRoster.new(size)
+      if @lane_index == rosters.size && rosters.size < MAX_RETAINED_MARKS && size <= MAX_RETAINED_LANES - @retained_lane_slots
+        rosters << roster
+        @retained_lane_slots += size
+        @lane_index += 1
+      end
+      roster
+    end
+
+    protected def release_lanes! : Nil
+      @lane_index.times do |index|
+        @lane_rosters.not_nil![index].release!
+      end
+      @lane_index = 0
       nil
     end
 

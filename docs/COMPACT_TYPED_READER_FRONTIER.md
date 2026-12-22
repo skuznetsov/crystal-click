@@ -1839,8 +1839,8 @@ layouts. Both 64-mark scans had the following warm allocation profile.
 
 The two largest stages account for 76% of requests and 55% of bytes.
 For these layouts the remaining cost scales with the number of marks
-even when the element count quadruples. A future optimization can test
-reusing the per-mark descriptors under the same lifetime restrictions.
+even when the element count quadruples. The next comparison tests descriptor
+reuse under the same lifetime restrictions.
 
 The [scoped comparison](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-scoped-slab-reuse)
 used one worker on an Apple M2 Max, Crystal 1.22.3 in release mode and
@@ -1891,6 +1891,125 @@ All profiled arms checked and decoded every selected frame. Crystal
 mapped once per session and performed zero remaps during reads. Each
 successful scan matched the complete RowBinary oracle. All six binaries
 rejected both a bad final frame checksum and a changed final oracle byte.
+
+#### Reusing scoped mark descriptors and lane bindings
+
+The scoped reader now keeps one descriptor per active mark position and
+an array of read-only lane views in the session workspace. The descriptor
+is tied to its original plan and lane array. The next scan can select a
+different range, so each use binds the current absolute mark, checks the
+callback order, reloads the row count and rebuilds its offsets. Adjacent
+MRK4 lanes borrow from one checked payload. This avoids constructing a
+physical window and detached shards. A range that cannot use one
+contiguous payload falls back to the window reader.
+
+The pool retains at most 4,096 descriptors and 65,536 lane slots per
+session. Larger scans can use temporary owners. On success, decode failure
+or callback failure, the workspace drops references to the payload, lane
+slices and all five metadata and offset spans. Ordinary marks still own
+their data and may outlive the session. Transport records, type traversal,
+wire bytes and logical values are charged on each use. The
+[descriptor specs](../spec/compact_columnar_descriptor_reuse_spec.cr)
+compare overlapping ranges against ordinary marks, including an uneven
+last mark and a failed NULL-map validation between good reads.
+
+Two release diagnostics measured pre-rounding requests at the Crystal
+GC entry points. One grouped requests by size and a second instrumented
+the reader stages. Their totals matched on the primary set. Both builds
+used scoped slabs and a retained mapping. The baseline was `ecddf3f`.
+
+| Marks | Warm requests before → after | Warm requested bytes before → after | First read requested bytes before → after |
+| --- | ---: | ---: | ---: |
+| 4 | 114 → 30 | 5,903 → 2,475 | 305,559 → 303,523 |
+| 64 | 1,674 → 330 | 82,284 → 27,436 | 390,356 → 357,540 |
+| 64 dense | 1,674 → 330 | 82,284 → 27,436 | 980,756 → 947,940 |
+
+The second fixture path adds one byte to each full read. The warm totals
+repeated after empty, single-mark, prefix, suffix and interior selections.
+Ordinary scans requested 16 additional bytes for the workspace, with the
+same number of requests. On 64 marks the scoped scan removed 31,808 bytes
+of window and shard construction, 11,776 bytes of mark objects, 5,632
+bytes of ranges and 5,632 bytes of binding allocations. The remaining
+27,436 bytes split across binding and mark setup (7,680 each), reader
+dispatch and budget creation (5,632), scan image and geometry (5,308)
+and other scan state (1,136).
+
+The [two-revision run](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-scoped-descriptor-reuse)
+used one worker, an Apple M2 Max, Crystal 1.22.3 release with Boehm and
+direct ClickHouse 26.12 `readRows` at `4eee6cbf67`. Both Crystal arms
+used `with_reusable_columnar_scan`. Each read traversed all 8,192 rows
+of `Array(Tuple(x UInt32, y Nullable(Int32)))` on the same warm part.
+Two independently generated sets from ClickHouse 26.12.3.7 passed
+`CHECK TABLE` and reproduced all nine data, MRK4 and RowBinary hashes.
+The second set reversed layout order. Each set ran 48 balanced rounds,
+six warmups and 20 measured reads per process. The table pools 1,920
+unprofiled reads per cell. It gives medians and nearest-rank p95 in µs.
+
+| Marks | Before p50 / p95 | After p50 / p95 | CH p50 / p95 | Change vs before | Change vs CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 90.876 / 101.375 | 88.875 / 99.208 | 116.083 / 123.000 | −2.20% / −2.14% | −23.44% / −19.34% |
+| 64 | 130.395 / 144.958 | 118.167 / 132.292 | 231.605 / 239.167 | −9.38% / −8.74% | −48.98% / −44.69% |
+| 64 dense | 259.750 / 280.750 | 247.729 / 267.626 | 351.792 / 364.166 | −4.63% / −4.67% | −29.58% / −26.51% |
+
+Read time covers scan reset, acquisition, validation, decode and scoped
+release. Reader preparation, forced pre-read collection, sink setup,
+serialization and oracle comparison are separate. C++ has a loaded part
+and creates a reader per scan. Crystal keeps its reader and mapping open.
+With serialization included, median latency before / after / CH was
+294.67 / 292.46 / 329.38 µs for 4 marks, 335.90 / 322.75 / 460.25 µs
+for 64 and 941.96 / 927.58 / 1,108.46 µs for dense arrays. These are
+storage measurements on one selected column. They exclude SQL execution.
+
+| Marks | Warm Boehm bytes before → after | CH requests / requested bytes | Setup p50 after, µs | First read p50 before → after, µs | First read Boehm bytes after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 7,120 → 3,648 | 256 / 731,455 | 37.27 | 122.17 → 120.88 | 302,232 |
+| 64 | 100,896 → 31,280 | 2,537 / 752,581 | 34.67 | 171.02 → 159.71 | 374,304 |
+| 64 dense | 100,896 → 31,280 | 2,537 / 1,674,566 | 36.04 | 604.92 → 565.81 | 965,040 |
+
+Allocation columns are medians. Boehm counts include allocator rounding.
+CH uses a separate system allocator pass on macOS. The counters have
+different coverage and cannot establish a ratio of live memory or RSS.
+The scoped candidate won 82, 96 and 96 of 96 paired process medians
+against the baseline. Resampling paired processes within each fixture
+set (2,000 draws) gave 95% intervals for relative p95 changes of
+[−3.39%, −0.83%], [−9.54%, −7.48%] and [−5.66%, −3.81%].
+A separate run of both APIs in each plain executable (960 reads per
+layout and mode) reproduced the 64-mark scoped gains within 0.4
+percentage points. On four marks it found only −0.53% / −0.13%.
+Ordinary p50 and p95 changed by less than 1% in either direction.
+
+All six arms rejected a bad last checksum and a changed final oracle byte.
+Each successful read reproduced the complete RowBinary output. Profiles
+recorded one LZ4 decode and checksum per mark, direct padded destinations,
+zero Crystal slice copies and no remaps. A separate late-corruption check
+failed twice before any callback and then reread the intact prefix.
+Removing scope cleanup or the split transport record charge in isolation
+failed the corresponding tests.
+
+**LZ4 alignment.** A diagnostic build placed the first full-frame
+destination in each slab slice at its packed address or on a 16- or
+64-byte boundary. It kept seven private tail bytes per frame. The four
+large destinations were already 64-byte aligned. On the two 64-mark
+layouts 5 and 13 packed destinations were 64-byte aligned. Forcing
+16-byte alignment added 540 and 193 bytes. Forcing 64-byte alignment
+added 2,140 and 1,649 bytes. Block capacities stayed at 262,144 bytes
+for ordinary parts and 851,968 bytes for dense arrays.
+
+| Fixture | Packed p50 / p95, µs | 16-byte p50 / p95, µs | 64-byte p50 / p95, µs |
+| --- | ---: | ---: | ---: |
+| 64 | 121.77 / 132.50 | 122.02 / 136.63 | 122.58 / 134.83 |
+| 64 replay | 121.27 / 132.79 | 120.63 / 132.71 | 119.77 / 130.50 |
+| 64 dense | 250.63 / 281.13 | 252.04 / 295.29 | 251.92 / 308.88 |
+| 64 dense replay | 250.79 / 269.13 | 250.69 / 270.38 | 251.83 / 270.67 |
+
+The placement comparison used the same executable for all three modes
+and stopped at callback entry. Each cell has 24 balanced rounds of five
+plain reads. All 95% bootstrap intervals for paired median differences
+included zero. Retain packed storage. Recheck alignment on other CPUs,
+frame sizes and codecs before generalizing. In the separate main profiles
+dense LZ4 still took 157.48 µs in Crystal and 132.96 µs in CH at p50.
+Checksum medians were 38.80 and 13.75 µs. These stages remain candidates
+for further work even though the complete Crystal read was faster.
 
 ## Target contract and composition laws
 
