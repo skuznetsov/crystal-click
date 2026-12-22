@@ -131,7 +131,15 @@ module CrystalClick
         def close : Nil
           return nil if @closed
           @closed = true
-          if LibC.munmap(@pointer, @size) != 0
+          {% if flag?(:read_rows_profile) %}
+            started = Time.instant
+          {% end %}
+          result = LibC.munmap(@pointer, @size)
+          {% if flag?(:read_rows_profile) %}
+            finished = Time.instant
+            ReadRowsProfile.current_worker?.try &.add_unmapping(ReadRowsProfile.elapsed_ns_between(started, finished))
+          {% end %}
+          if result != 0
             raise CorruptPartError.new("cannot unmap data file")
           end
           nil

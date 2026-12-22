@@ -1,3 +1,5 @@
+require "./compact_columnar_mmap_session"
+
 module CrystalClick
   # Binds one selected Compact physical column to normalized BinaryBulk lanes.
   # A caller can read owned values or an admitted columnar mark.
@@ -741,6 +743,63 @@ module CrystalClick
         end
       end
       nil
+    end
+
+    # Reuse one read-only mapping for serial scans of an immutable data.bin.
+    # The source must remain immutable throughout the scope. Each scan binds
+    # fresh geometry and authenticates touched frames with its own workspace.
+    def with_reused_columnar_mmap(& : CompactColumnarMMapSession -> T) : T forall T
+      @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
+      context = @context
+      budget = context.transport_budget
+      stamp = CompactScanSourceStamp.read(context.data_path)
+      {% if flag?(:nested_columnar_profile) %}
+        mapping_started = Time.instant
+      {% end %}
+      mapping = CompactRetainedDataMapping.new(context.data_path, context.data_size, budget, without_following: true)
+      original_error = nil.as(Exception?)
+      begin
+        {% if flag?(:nested_columnar_profile) %}
+          if prof = NestedColumnarProfile.current?
+            prof.mapping_ns += NestedColumnarProfile.elapsed(mapping_started)
+            prof.mapping_calls += 1
+          end
+        {% end %}
+        unless stamp.matches?(CompactScanSourceStamp.read(context.data_path))
+          raise CorruptPartError.new("Compact data source changed while opening mmap session")
+        end
+        open_scan = ->(first : Int32, count : Int32) do
+          validate_selection!(first, count)
+          if count > 0
+            CompactUInt64ScanImage.new(context, budget, expected_source_info: stamp.info,
+              retained_mapping: mapping, detach_index: true, expected_source_stamp: stamp)
+          else
+            nil
+          end
+        end
+        read_mark = ->(index : Int32, image : CompactUInt64ScanImage, workspace : CompactColumnarScanWorkspace) do
+          read_columnar_mark_with_cache(index, nil, image, workspace)
+        end
+        finish_scan = -> do
+          unless stamp.matches?(CompactScanSourceStamp.read(context.data_path))
+            raise CorruptPartError.new("Compact data source changed during mmap session")
+          end
+          nil
+        end
+        CompactColumnarMMapSession.with_scan(open_scan, read_mark, finish_scan) { |session| yield session }
+      rescue ex
+        original_error = ex
+        raise ex
+      ensure
+        begin
+          mapping.close
+        rescue cleanup_error : Error
+          if original = original_error
+            raise MMapCleanupError.new(original, cleanup_error)
+          end
+          raise cleanup_error
+        end
+      end
     end
 
     private def read_columnar_mark_with_cache(

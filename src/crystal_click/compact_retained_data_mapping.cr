@@ -20,6 +20,7 @@ module CrystalClick
       data_size : Int64,
       budget : CompressedStreamBudget,
       charge_once_per_scan : Bool = false,
+      without_following : Bool = false,
     )
       @data_path = String.new(data_path.to_slice)
       @data_size = data_size
@@ -33,24 +34,25 @@ module CrystalClick
         raise CorruptPartError.new("Compact data file size changed")
       end
 
-      descriptor_info = nil.as(File::Info?)
-      mapping = MMapDataSource.open_mapped_file(
-        @data_path,
-        @data_size,
-        budget.limits.max_file_bytes,
-        shared: true,
-      ) do |opened_info|
+      bind_descriptor = ->(opened_info : File::Info) do
         unless same_source?(info_before, opened_info)
           raise CorruptPartError.new("Compact data source changed before retained mmap")
         end
-        descriptor_info = opened_info
         nil
       end
+      mapping = if without_following
+                  {% if flag?(:unix) %}
+                    MMapDataSource.open_mapped_file_without_following(@data_path, @data_size, budget.limits.max_file_bytes, &bind_descriptor)
+                  {% else %}
+                    raise UnsupportedFormatError.new("Compact no-follow mmap requires Unix")
+                  {% end %}
+                else
+                  MMapDataSource.open_mapped_file(@data_path, @data_size, budget.limits.max_file_bytes, shared: true, &bind_descriptor)
+                end
       @mapping = mapping
 
       source_info, mapped_bytes = begin
-        opened_source = descriptor_info ||
-                        raise(CorruptPartError.new("Compact retained mmap lost its opened descriptor identity"))
+        opened_source = info_before
         current_info = current_source_info
         unless same_source?(opened_source, current_info) && current_info.size == @data_size
           raise CorruptPartError.new("Compact data source changed while opening retained mmap")
@@ -118,9 +120,17 @@ module CrystalClick
 
     # Bind each physical transport access to the source identity and size
     # before exposing bytes to a decoder.
-    def checked_data(data_path : String, data_size : Int64, expected_info : File::Info? = nil) : Bytes
+    def checked_data(data_path : String, data_size : Int64, expected_info : File::Info? = nil, expected_stamp : CompactScanSourceStamp? = nil) : Bytes
       validate_context!(data_path, data_size)
-      current_info = current_source_info
+      current_info = if stamp = expected_stamp
+                       current_stamp = CompactScanSourceStamp.read(data_path)
+                       unless stamp.matches?(current_stamp)
+                         raise CorruptPartError.new("Compact data source changed during retained mmap use")
+                       end
+                       current_stamp.info
+                     else
+                       current_source_info
+                     end
       unless same_source?(@source_info, current_info) && current_info.size == @data_size
         raise CorruptPartError.new("Compact data source changed during retained mmap use")
       end

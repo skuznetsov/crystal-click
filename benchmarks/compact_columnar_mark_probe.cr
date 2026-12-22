@@ -3,7 +3,7 @@
 # ClickHouse RowBinary oracle. Reader opens and columnar admission/plan
 # preparation are outside each paired timer.
 #
-#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable]
+#   compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable|reused]
 #
 # Both routes use the same explicit `columnar: true` open admission so this
 # held-out type is accepted and its descriptor is prepared before timing.
@@ -13,6 +13,7 @@
 # The optional scoped mode runs the columnar route through one mapping scope.
 # Compare mode pairs strict scoped and immutable scoped columnar reads.
 # Immutable mode measures one reader per sample and isolates write allocations.
+# Reused mode holds one mapping for all immutable scans and reports preparation separately.
 # The wider logical codec limits admit both the four- and 64-mark layouts.
 require "../src/crystal_click"
 
@@ -90,8 +91,9 @@ module CompactColumnarMarkProbe
     column_name : String,
     type : CrystalClick::BinaryDataType,
     limits : CrystalClick::BinaryCodecLimits,
+    transport_limits : CrystalClick::CompressedStreamLimits = CrystalClick::CompressedStreamLimits.new,
   ) : CrystalClick::CompactBinaryBulkColumnReader
-    CrystalClick::CompactBinaryBulkColumnReader.open(part_path, column_name, type, limits, columnar: true)
+    CrystalClick::CompactBinaryBulkColumnReader.open(part_path, column_name, type, limits, transport_limits, columnar: true)
   end
 
   private def read_legacy(reader : CrystalClick::CompactBinaryBulkColumnReader) : Array(Array(CrystalClick::BinaryValue))
@@ -171,13 +173,18 @@ module CompactColumnarMarkProbe
     oracle : Bytes,
     mode : String,
   ) : Sample
+    timed_columnar_scan(reader, oracle, reader.mark_row_counts) { read_columnar(reader, mode) }
+  end
+
+  private def timed_columnar_scan(reader, oracle : Bytes, grid : Array(UInt64), & : -> Array(CrystalClick::CompactColumnarMark)) : Sample
     GC.collect
     allocation_start = GC.stats.total_bytes
     scan_started = Time.instant
-    marks = read_columnar(reader, mode)
+    marks = yield
     read_ms = (Time.instant - scan_started).total_milliseconds
     read_gc_bytes = GC.stats.total_bytes - allocation_start
-    unless columnar_row_count(marks) == reader.row_count.to_i64
+    unless marks.size == grid.size && marks.each_with_index.all? { |mark, index| mark.row_count.to_u64 == grid[index] } &&
+           columnar_row_count(marks) == reader.row_count.to_i64
       raise CrystalClick::CorruptPartError.new("columnar scan row count differs from the selected part")
     end
 
@@ -193,6 +200,14 @@ module CompactColumnarMarkProbe
       raise CrystalClick::CorruptPartError.new("columnar Compact RowBinary output differs from the independent oracle")
     end
     Sample.new(read_ms, write_ms, read_ms + write_ms, read_gc_bytes, write_gc_bytes, total_gc_bytes, result.size)
+  end
+
+  private def timed_reused(reader, session, oracle : Bytes, grid : Array(UInt64)) : Sample
+    timed_columnar_scan(reader, oracle, grid) do
+      marks = Array(CrystalClick::CompactColumnarMark).new(reader.mark_count)
+      session.each_columnar_mark(0, reader.mark_count) { |mark| marks << mark }
+      marks
+    end
   end
 
   private def percentile(values : Array(Float64), percent : Float64) : Float64
@@ -250,8 +265,8 @@ module CompactColumnarMarkProbe
     unless sample_count >= 20 && sample_count <= 10_000
       raise ArgumentError.new("sample count must be between 20 and 10000")
     end
-    unless mode == "independent" || mode == "scoped" || mode == "compare" || mode == "immutable"
-      raise ArgumentError.new("columnar mode must be independent, scoped, compare or immutable")
+    unless mode == "independent" || mode == "scoped" || mode == "compare" || mode == "immutable" || mode == "reused"
+      raise ArgumentError.new("columnar mode must be independent, scoped, compare, immutable or reused")
     end
     oracle_text = File.read(oracle_path)
     oracle = oracle_text.to_slice
@@ -287,9 +302,14 @@ module CompactColumnarMarkProbe
     puts "oracle_bytes=#{oracle.size}"
     puts "limits=max_depth:#{limits.max_depth},max_nodes:#{limits.max_nodes},max_elements:#{limits.max_elements},max_bytes:#{limits.max_bytes}"
     puts "columnar_physical_mode=#{mode}"
-    if mode == "immutable"
+    if mode == "immutable" || mode == "reused"
       puts "measured_samples=#{sample_count} warmup_samples=#{WARMUP_PAIRS}"
-      puts "reader_open_scope=one_fresh_reader_per_sample_outside_timers,columnar:true,descriptor_preparation_excluded"
+      if mode == "reused"
+        puts "reader_open_scope=one_reader_per_process,columnar:true,descriptor_preparation_excluded"
+        puts "mapping_scope=one_prepared_mapping_per_process,fresh_scan_per_sample"
+      else
+        puts "reader_open_scope=one_fresh_reader_per_sample_outside_timers,columnar:true,descriptor_preparation_excluded"
+      end
       puts "write_gc_scope=serialize_only_excluding_sink"
     else
       puts "measured_pairs=#{sample_count} warmup_pairs=#{WARMUP_PAIRS}"
@@ -299,7 +319,65 @@ module CompactColumnarMarkProbe
     puts "read_scope=all_positive_marks_and_materialized_mark_results"
     puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
     puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
-    puts(mode == "immutable" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes")
+    puts(mode == "immutable" || mode == "reused" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,total_gc_bytes,output_bytes")
+
+    if mode == "reused"
+      # Each scan retains its ordinary cumulative charges. Scale only the
+      # benchmark's transport ceilings by the bounded number of operations.
+      operations = sample_count.to_i64 + WARMUP_PAIRS + 2
+      defaults = CrystalClick::CompressedStreamLimits.new
+      transport = CrystalClick::CompressedStreamLimits.new(
+        max_file_bytes: defaults.max_file_bytes * operations,
+        max_records: defaults.max_records * operations,
+        max_decoded_bytes: defaults.max_decoded_bytes * operations,
+        max_result_bytes: defaults.max_result_bytes * operations,
+      )
+      puts "transport_budget_operations=#{operations}"
+      reader = open_reader(part_path, column_name, type, limits, transport)
+      unless reader.mark_count == physical.granule_count && reader.row_count == physical.row_count
+        raise CrystalClick::CorruptPartError.new("reader disagrees with admitted part")
+      end
+      grid = reader.mark_row_counts
+      samples = [] of Sample
+      GC.collect
+      prep_alloc = GC.stats.total_bytes
+      prep_started = Time.instant
+      {% if flag?(:nested_columnar_profile) %}
+        CrystalClick::NestedColumnarProfile.start
+      {% end %}
+      reader.with_reused_columnar_mmap do |session|
+        prep_ms = (Time.instant - prep_started).total_milliseconds
+        prep_bytes = GC.stats.total_bytes - prep_alloc
+        {% if flag?(:nested_columnar_profile) %}
+          prep_profile = CrystalClick::NestedColumnarProfile.finish
+          puts "preparation_profile=#{prep_profile}"
+        {% end %}
+        puts "preparation_ms=#{prep_ms}"
+        puts "preparation_gc_bytes=#{prep_bytes}"
+        (WARMUP_PAIRS + sample_count).times do |index|
+          {% if flag?(:nested_columnar_profile) %}
+            CrystalClick::NestedColumnarProfile.start
+          {% end %}
+          sample = timed_reused(reader, session, oracle, grid)
+          puts "first_scan_read_ms=#{sample.read_ms}" if index == 0
+          {% if flag?(:nested_columnar_profile) %}
+            profile = CrystalClick::NestedColumnarProfile.finish
+            puts "scan_profile=#{profile}" if index < WARMUP_PAIRS
+          {% end %}
+          if index >= WARMUP_PAIRS
+            samples << sample
+            puts [index - WARMUP_PAIRS, "reused", sample.read_ms, sample.write_ms, sample.total_ms,
+                  sample.read_gc_bytes, sample.write_gc_bytes, sample.total_gc_bytes, sample.output_bytes].join(',')
+            {% if flag?(:nested_columnar_profile) %}
+              puts "profile=#{profile}"
+            {% end %}
+          end
+        end
+      end
+      puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,p50_read_gc_bytes,p95_read_gc_bytes,p50_write_gc_bytes,p95_write_gc_bytes,p50_total_gc_bytes,p95_total_gc_bytes"
+      print_summary("reused", samples, true)
+      return
+    end
 
     if mode == "immutable"
       samples = [] of Sample
@@ -387,7 +465,7 @@ module CompactColumnarMarkProbe
 
   def main : Nil
     unless ARGV.size >= 3 && ARGV.size <= 5
-      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable]"
+      STDERR.puts "usage: compact_columnar_mark_probe PART COLUMN ROWBINARY_ORACLE [SAMPLES] [independent|scoped|compare|immutable|reused]"
       exit(2)
     end
     part_path = ARGV[0]

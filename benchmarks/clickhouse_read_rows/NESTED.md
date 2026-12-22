@@ -112,8 +112,8 @@ The additional native allocation replay uses the plain binary.
   Index detachment, geometry checks and munmap are outside that interval.
   The storage timer covers allocation of each detached output buffer with
   its private padding. It excludes decompression and metadata slabs.
-  On these parts the driver expects one mapping and one output allocation
-  per selected mark. Older profiles omit both counters.
+  On these parts the default Crystal scan maps once per scan and allocates
+  one output buffer per selected mark. Older profiles omit both counters.
 * **Copies.** Crystal counts copies of decoded frame intervals and tracks
   complete frames decoded directly into the destination. The profile specs
   exercise aligned, partial and disjoint intervals. C++ times buffered
@@ -262,3 +262,30 @@ For each profile and layout, sort scans by total read time. Compare mean
 stage times on scans in the 45–55% and 92.5–97.5% rank bands. Adding
 individual stage p95 values mixes different scans. Keep mapping separate
 from output allocation and from work outside the measured intervals.
+
+## Repeated immutable mapping replay
+
+Use the six-arm procedure above with baseline `23aa30d`, 48 rounds and
+20 samples. Add `--reuse-mapping --require-disjoint-padded` to both
+invocations. Generate the second set independently and reverse layout
+order. The baseline still runs `immutable` on a fresh reader per sample.
+The candidate runs `reused` with one reader and a single read-only mapping
+per process. Both open their readers outside the read timer. The candidate
+also opens and closes its mapping outside that timer. C++ keeps the part
+loaded and prepares the reader before each timed read.
+
+Each Crystal process forces a Boehm collection before every scan. The
+reused probe scales the cumulative transport ceilings by the number of
+warmups and samples plus two for preparation. Library defaults stay
+unchanged. A separate profile checks for exactly one mapping during
+preparation, no frame decoding during setup and zero remaps across all
+warmups and timed scans. Each read must still authenticate and decompress
+all selected frames and match the entire ordered RowBinary oracle.
+
+For each layout, `process_preparations` records `preparation_ms`,
+`preparation_gc_bytes` and `first_scan_read_ms` per candidate process.
+The first scan is also the first of six warmups. It can fault in pages of
+the new mapping even when the OS page cache is warm. Use the plain runs
+for comparisons and report these costs separately from steady-state reads.
+The [results](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping)
+also compare both mapping policies with the same reader lifetime.

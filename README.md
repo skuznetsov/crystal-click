@@ -264,6 +264,23 @@ The [nested Compact benchmark](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-nest
 compares reading and RowBinary serialization separately with ClickHouse
 26.12 `readRows` on the same parts.
 
+For repeated reads of the same immutable part on Unix, keep one mapping
+open for the duration of the block. Here `reader` was opened with
+`columnar: true` and `io` is the RowBinary destination.
+
+```crystal
+reader.with_reused_columnar_mmap do |session|
+  session.each_columnar_mark(0, 1) { |mark| puts mark.row_count }
+  session.each_columnar_mark(0, reader.mark_count) { |mark| mark.write_row_binary(io) }
+end
+```
+
+Keep the part unchanged for the whole block and run one scan at a time
+on the calling fiber. Each nonempty scan checks the frame layout, charges
+the reader's cumulative transport budget and verifies the checksums of the
+frames it reads. The session expires at block exit. Retained marks stay
+valid. See [mapping lifetime and measurements](docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping).
+
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
 `scan_typed_parallel` on it again. It reuses the admitted metadata and mark

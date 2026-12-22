@@ -77,17 +77,7 @@ module CrystalClick
         @mapping = nil
         @data = nil
         @source_info = nil
-        {% if flag?(:read_rows_profile) %}
-          unmap_started = Time.instant
-        {% end %}
-        begin
-          mapping.close
-        ensure
-          {% if flag?(:read_rows_profile) %}
-            unmap_finished = Time.instant
-            ReadRowsProfile.current_worker?.try &.add_unmapping(ReadRowsProfile.elapsed_ns_between(unmap_started, unmap_finished))
-          {% end %}
-        end
+        mapping.close
       end
       nil
     end

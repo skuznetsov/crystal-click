@@ -32,6 +32,7 @@ module CrystalClick
       retained_mapping : CompactRetainedDataMapping? = nil,
       guard_source_changes : Bool = false,
       detach_index : Bool = false,
+      expected_source_stamp : CompactScanSourceStamp? = nil,
     )
       @context = context
       @data_path = context.data_path
@@ -50,7 +51,7 @@ module CrystalClick
       if owner = retained_mapping
         expected = expected_source_info ||
                    raise(CorruptPartError.new("Compact retained scan image requires an expected source identity"))
-        bytes = owner.checked_data(@data_path, @data_size, expected)
+        bytes = owner.checked_data(@data_path, @data_size, expected, expected_source_stamp)
         budget.reserve_file_bytes(@data_size)
         validate_source_stamp! if stamp
         (@sealed_index || @frame_index).validate_data_geometry!(bytes, budget.limits, budget)

@@ -15,6 +15,27 @@ LAYOUTS = {"marks4": 4, "marks64": 64, "dense64": 64}
 WARMUPS = 6
 # system.build_options VERSION_GITHASH from the official 26.12.4.8 binary.
 SOURCE_REVISION = "4eee6cbf676da4861116da8b739389ae5e73c9a6"
+REUSED_PROFILE_KEYS = {
+    "mapping_ns", "mapping_calls", "storage_ns", "storage_calls", "lz4_ns", "lz4_calls",
+    "disjoint_padded_calls", "lz4_bytes", "checksum_ns", "checksum_calls", "checksum_bytes",
+    "direct_decode_calls", "direct_decode_bytes", "slice_copy_ns", "slice_copy_calls",
+    "slice_copy_bytes", "offset_ns", "offset_calls", "offset_bytes", "null_ns",
+    "null_calls", "null_bytes", "physical_ns", "physical_calls", "physical_bytes",
+}
+
+
+def validate_reused_profile(counters):
+    require(isinstance(counters, dict) and REUSED_PROFILE_KEYS <= counters.keys()
+            and all(type(v) is int and v >= 0 for v in counters.values()),
+            "missing or invalid reusable mapping profile counters")
+
+
+class ScanSamples(list):
+    """Samples with separately reported per-process preparation measurements."""
+
+    def __init__(self):
+        super().__init__()
+        self.preparation = {}
 
 
 def require(condition, reason):
@@ -58,19 +79,46 @@ def add_profile(sample, counters):
 
 
 def crystal(args, part, oracle, count, error=None):
-    lines = checked_run([args.crystal, part, "items", oracle, str(args.samples), "immutable"], error=error)
+    expected_mode = getattr(args, "crystal_mode", "immutable")
+    lines = checked_run([args.crystal, part, "items", oracle, str(args.samples), expected_mode], error=error)
     if error:
         return
     for entry in ("release_build=true", "gc=default Boehm via GC.stats.total_bytes",
-                  "columnar_physical_mode=immutable", "rows=8192", f"positive_marks={count}",
+                  f"columnar_physical_mode={expected_mode}", "rows=8192", f"positive_marks={count}",
                   f"measured_samples={args.samples} warmup_samples={WARMUPS}"):
         require(entry in lines, f"unexpected Crystal probe metadata: {entry}")
-    samples = []
+    preparation = {}
+    if expected_mode == "reused":
+        require("mapping_scope=one_prepared_mapping_per_process,fresh_scan_per_sample" in lines
+                and "reader_open_scope=one_reader_per_process,columnar:true,descriptor_preparation_excluded" in lines,
+                "missing reusable mapping scope")
+        require(f"transport_budget_operations={args.samples + WARMUPS + 2}" in lines,
+                "missing bounded transport budget")
+        for key, parse in (("preparation_ms", float), ("preparation_gc_bytes", int),
+                           ("first_scan_read_ms", float)):
+            values = [line.split("=", 1)[1] for line in lines if line.startswith(key + "=")]
+            require(len(values) == 1, f"missing or duplicate {key}")
+            value = parse(values[0])
+            require(math.isfinite(value) and value > 0, f"invalid {key}")
+            preparation[key] = value
+        prep_profiles = [json.loads(line[len("preparation_profile="):]) for line in lines
+                         if line.startswith("preparation_profile=")]
+        require(len(prep_profiles) == int(args.profile), "unexpected preparation profile count")
+        if args.profile:
+            prep = prep_profiles[0]
+            validate_reused_profile(prep)
+            require(prep["mapping_calls"] == 1 and prep["mapping_ns"] > 0
+                    and prep["lz4_calls"] == prep["checksum_calls"] == prep["physical_calls"]
+                    == prep["storage_calls"] == 0 and prep["checksum_bytes"] == 0,
+                    "invalid mapping preparation profile")
+            preparation["profile"] = prep
+    samples = ScanSamples()
+    samples.preparation = preparation
     for record in csv.reader(lines):
         if not record or not record[0].isdigit():
             continue
         index, mode, read, write, total, rb, wb, tb, size = record
-        require(int(index) == len(samples) and mode == "immutable" and int(size) == oracle.stat().st_size,
+        require(int(index) == len(samples) and record[1] == expected_mode and int(size) == oracle.stat().st_size,
                 "invalid Crystal sample order or length")
         require(math.isclose(float(read) + float(write), float(total)), "inconsistent Crystal timer")
         samples.append(dict(read_ms=float(read), write_ms=float(write), total_ms=float(total),
@@ -78,6 +126,18 @@ def crystal(args, part, oracle, count, error=None):
     require(len(samples) == args.samples, "incomplete Crystal series")
     profiles = [json.loads(line[len("profile="):]) for line in lines if line.startswith("profile=")]
     require(len(profiles) == (args.samples if args.profile else 0), "unexpected Crystal profile count")
+    if expected_mode == "reused":
+        warm = [json.loads(line[len("scan_profile="):]) for line in lines if line.startswith("scan_profile=")]
+        require(len(warm) == (WARMUPS if args.profile else 0), "unexpected warmup profile count")
+        if args.profile:
+            for counters in warm + profiles:
+                validate_reused_profile(counters)
+                require(counters["mapping_calls"] == counters["mapping_ns"] == 0,
+                        "reused scan remapped data")
+                require(counters["checksum_calls"] == counters["lz4_calls"] == counters["physical_calls"]
+                        == counters["storage_calls"] == counters["direct_decode_calls"] == count
+                        and counters["checksum_bytes"] > 0 and counters["lz4_bytes"] > 0,
+                        "reused scan has incomplete checksum, decode or storage work")
     for sample, counters in zip(samples, profiles):
         add_profile(sample, counters)
     return samples
@@ -149,7 +209,7 @@ def controls(args, part, oracle, count, runners=(crystal, native)):
             runner(args, part, wrong, count, error="rowbinary differs" if runner is native else "rowbinary output differs")
 
 
-def validate_profiles(series, layout, marks, require_disjoint_padded=False):
+def validate_profiles(series, layout, marks, require_disjoint_padded=False, reuse_mapping=False):
     # The pinned LZ4 layout alternates pk and items frames. Only the latter
     # should be decoded. Derive physical extents independently of the probes.
     elements = sum(i % 5 + 8 if layout == "dense64" else i % 6 for i in range(8192))
@@ -169,7 +229,8 @@ def validate_profiles(series, layout, marks, require_disjoint_padded=False):
             if arm != "profile_cpp":
                 # Earlier Crystal baselines predate these two intervals.
                 if any(k in p for k in ("mapping_ns", "mapping_calls", "storage_ns", "storage_calls")):
-                    require(p.get("mapping_calls") == 1 and p.get("storage_calls") == marks
+                    expected_mappings = 0 if reuse_mapping and arm == "profile_crystal" else 1
+                    require(p.get("mapping_calls") == expected_mappings and p.get("storage_calls") == marks
                             and "mapping_ns" in p and "storage_ns" in p,
                             f"{arm}: unexpected mapping or output allocation count")
                 require(p["offset_bytes"] == 2 * 8192 * 8 and p["null_bytes"] == elements
@@ -204,6 +265,8 @@ def main():
     parser.add_argument("--profile-cpp", type=Path)
     parser.add_argument("--baseline-crystal", type=Path)
     parser.add_argument("--baseline-profile-crystal", type=Path)
+    parser.add_argument("--reuse-mapping", action="store_true",
+                        help="use one prepared immutable mapping for candidate Crystal scans")
     parser.add_argument("--require-disjoint-padded", action="store_true",
                         help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
@@ -214,10 +277,13 @@ def main():
             "use 20..10000 samples and an even number of process pairs")
     require(not args.require_disjoint_padded or args.profile_crystal,
             "padded decoding verification requires a profiled candidate")
+    require(not args.reuse_mapping or (args.profile_crystal and args.profile_cpp),
+            "mapping reuse requires profiled candidate and native arms")
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
               "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {}}
     args.profile = False
+    args.crystal_mode = "reused" if args.reuse_mapping else "immutable"
     arms = [("crystal", crystal, args), ("cpp", native, args)]
     if args.profile_crystal or args.profile_cpp:
         require(args.profile_crystal and args.profile_cpp,
@@ -232,8 +298,10 @@ def main():
                 "baseline comparison requires plain and profiled versions of both readers")
         baseline = argparse.Namespace(**vars(args))
         baseline.crystal = args.baseline_crystal
+        baseline.crystal_mode = "immutable"
         baseline_profile = argparse.Namespace(**vars(profiled))
         baseline_profile.crystal = args.baseline_profile_crystal
+        baseline_profile.crystal_mode = "immutable"
         arms.extend([("baseline", crystal, baseline), ("profile_baseline", crystal, baseline_profile)])
         result.update(baseline_sha256=digest(baseline.crystal), profile_baseline_sha256=digest(baseline_profile.crystal))
     # Each arm appears in every position and follows every other arm once per cycle.
@@ -251,18 +319,24 @@ def main():
             controls(baseline_profile, part, oracle, count, (crystal,))
         series = {label: [] for label, _, _ in arms}
         series["cpp_allocations"] = []
+        preparations = {}
         for pair in range(args.pairs):
             for index in orders[pair % len(orders)]:
                 label, runner, options = arms[index]
-                series[label].extend(runner(options, part, oracle, count))
+                samples = runner(options, part, oracle, count)
+                series[label].extend(samples)
+                if isinstance(samples, ScanSamples) and samples.preparation:
+                    preparations.setdefault(label, []).append(samples.preparation)
         for _ in range(args.pairs):
             series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
         require(layout_files(args.fixtures, name) == (part, oracle, hashes), "fixture changed")
         if args.profile_crystal:
-            validate_profiles(series, name, count, args.require_disjoint_padded)
+            validate_profiles(series, name, count, args.require_disjoint_padded, args.reuse_mapping)
         stats = {label: summarize(samples) for label, samples in series.items()}
         print(name, json.dumps(stats), flush=True)
         result["layouts"][name] = dict(sha256=hashes, summary=stats, samples=series)
+        if preparations:
+            result["layouts"][name]["process_preparations"] = preparations
     with args.output.open("x") as output:
         json.dump(result, output, indent=2)
         output.write("\n")

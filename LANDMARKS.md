@@ -35,6 +35,12 @@
   isolates NULL validation, opening a checked descriptor and allocating
   detached output. Keep full 0/1 checks, file budgets and retained marks.
   Recheck the four-mark tail and dense GC overlap before changing lifetimes.
+  [Repeated immutable scans](docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping)
+  may keep a single Unix mapping inside `with_reused_columnar_mmap`.
+  Keep the part immutable for the whole block and use one fiber. Recheck
+  geometry, budgets and selected checksums on each scan. Compare both
+  modes with one open reader before attributing gains to mapping lifetime.
+  Revisit first-read costs and the extra Boehm bytes on 64-mark scans.
 
 ## Compact event scan follow-ups
 

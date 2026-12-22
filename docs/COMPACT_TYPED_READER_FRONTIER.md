@@ -1583,6 +1583,106 @@ slowest 24 reads. These counts do not measure pauses or establish a
 reduction in GC frequency. Recheck the tail after changing file lifetime,
 allocation policy, reader preparation or the frame distribution.
 
+#### Reusing a Compact mapping
+
+For a reader opened with `columnar: true`, use
+`reader.with_reused_columnar_mmap { |session| ... }` for repeated scans
+of a single immutable MRK4 part on Unix. Inside that block,
+`session.each_columnar_mark(first, count)` accepts a contiguous range.
+The session allows one active scan on the creating fiber. A captured
+session or a copy expires at block exit. Retained marks own their output
+lanes and survive both unmapping and collection.
+
+The caller must exclude writes, replacement and truncation for the whole
+scope. The reader opens a regular file through a no-follow descriptor,
+checks its identity, size and modification time, maps it read-only and
+closes the descriptor. It checks the live source stamp, including change
+time, before reading and on normal scan exit. These checks cannot make
+concurrent truncation safe. The mapping is released on every exit,
+including a callback exception.
+
+Each nonempty scan rechecks full frame geometry against its own detached
+index, charges the same cumulative transport budget as
+`each_columnar_mark(immutable: true)` and authenticates the selected
+frames. A scan starts with fresh cursors and workspaces. No decoded
+frames or successful checksum decisions are reused across scans. The
+per-mark strict reader and single-scan immutable API remain available.
+
+The [replay](../benchmarks/clickhouse_read_rows/NESTED.md#repeated-immutable-mapping-replay)
+uses `items Array(Tuple(x UInt32, y Nullable(Int32)))` on the same three
+native parts as the preceding study. The baseline is `23aa30d`.
+The direct C++ comparator uses `4eee6cbf`, the source revision of
+ClickHouse 26.12.4.8. The local CMake build identifies as 26.12.4.1.
+The official 26.12.3.7 executable generated two sets of pinned fixtures
+and RowBinary. On Apple M2 Max with Crystal 1.22.3 release and Boehm, a
+single reader visits 8,192 rows in order with warm pages. Both readers
+retain every mark until serialization. The read timer includes checksum
+and excludes reader admission, serialization, byte comparison and SQL.
+The baseline includes mapping and unmapping per read. The candidate
+prepares the mapping once before the first warmup and closes it after
+the last sample. C++ keeps the part loaded and prepares its reader
+outside the timed interval.
+
+Pooled p50 / nearest-rank p95 in µs for plain reads after six warmups.
+Each cell has 1,920 scans across two runs in opposite layout order,
+48 balanced process rounds per run and 20 measured scans per process.
+Each Crystal sample follows a forced Boehm collection outside the timer.
+Negative changes mean lower latency.
+
+| Marks | Fresh mapping | Reused mapping | CH readRows | Change vs fresh | Change vs CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 120.04 / 152.71 | 93.42 / 109.88 | 119.42 / 145.17 | −22.18% / −28.05% | −21.77% / −24.31% |
+| 64 | 169.92 / 215.62 | 140.23 / 162.71 | 237.88 / 278.00 | −17.47% / −24.54% | −41.05% / −41.47% |
+| 64 dense | 323.98 / 422.42 | 286.54 / 337.62 | 365.46 / 426.21 | −11.56% / −20.07% | −21.59% / −20.78% |
+
+On every layout the session had a lower median and p95 than both
+comparators in all 96 paired rounds. Resampling matched 20-scan rounds
+within each run (2,000 draws) gave 95% intervals for p95 change vs CH
+of [−26.81%, −21.59%], [−43.36%, −40.18%] and [−23.31%, −18.76%],
+respectively. These intervals describe this warm-page workload on one
+host. Refresh them after changing the reader lifetime, OS, compiler,
+data distribution or granule size.
+
+Preparation and first use are separate costs. The first read below
+is the first warmup in each process. It includes any initial page faults
+and allocation costs. Its latency varied by executable and reader state.
+
+| Marks | Session setup p50 / p95, µs | First read p50 / p95, µs | Median Boehm bytes per warm read, fresh → reused |
+| --- | ---: | ---: | ---: |
+| 4 | 36.46 / 56.25 | 120.75 / 143.17 | 298,144 → 294,280 |
+| 64 | 33.46 / 58.71 | 399.08 / 511.17 | 416,256 → 438,304 |
+| 64 dense | 33.04 / 68.62 | 620.90 / 717.67 | 969,960 → 990,784 |
+
+The main baseline opens a fresh reader outside each sample. To isolate
+mapping lifetime, a second release executable opened one reader per
+process in **both** modes and used default transport limits. The two
+modes alternated order for another 96 process pairs per layout with
+the same parts, warmups, GC policy and byte checks.
+
+| Marks | Remap p50 / p95, µs | Reuse p50 / p95, µs | Change p50 / p95 | Median Boehm bytes, remap → reuse |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 120.67 / 157.33 | 96.12 / 115.71 | −20.34% / −26.46% | 294,992 → 297,360 |
+| 64 | 172.48 / 213.38 | 149.62 / 178.92 | −13.25% / −16.15% | 416,560 → 435,192 |
+| 64 dense | 328.92 / 429.21 | 298.73 / 357.42 | −9.18% / −16.73% | 969,472 → 988,080 |
+
+For one scan, prefer the existing immutable call. In the same-reader
+control, adding setup and eventual teardown to the first read increased
+median cost by 12.01%, 10.58% and 4.05%. Across the first four reads
+the corresponding median totals fell by 11.95%, 8.08% and 5.36%.
+These are estimates using the actual teardown after scan 26. They
+exclude serialization and the forced collections between scans. The
+64-mark controls used about 18 KiB more Boehm bytes per scan with reuse.
+The source of the increase remains open.
+
+Both fixture sets passed CHECK TABLE and matched all nine pinned hashes.
+All six executables rejected a damaged last checksum and a changed
+last oracle byte. Every successful scan matched the entire RowBinary
+oracle. The candidate profiles recorded one mapping at setup, zero
+remaps during scans, and 4 or 64 checksum and LZ4 calls per read.
+Separate lifecycle probes checked exactly one mmap and munmap per
+session, repeated rejection of a bad final frame and ordered output
+from retained marks after session exit and collection.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce
