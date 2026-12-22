@@ -2011,6 +2011,112 @@ dense LZ4 still took 157.48 µs in Crystal and 132.96 µs in CH at p50.
 Checksum medians were 38.80 and 13.75 µs. These stages remain candidates
 for further work even though the complete Crystal read was faster.
 
+#### CityHash128 on Compact frames
+
+The previous dense scan spent 38.80 µs in the Crystal checksum timer
+and 13.75 µs in ClickHouse. The baseline built a checked eight-byte
+slice for each word. Its ARM64 reader had four calls to the 32-byte
+helper per full 128-byte block and another call site in the tail.
+Each helper repeated index normalization, overflow and range checks.
+
+[CityHashV1](../src/crystal_click/city_hash_v1.cr) now checks the entire
+long input span once, then loads eight bytes at a time through byte
+pointers. The first 16 bytes supply the seed for the unseeded entry
+point, so its long path begins at 144 bytes. The seeded path starts at
+128. Each complete block is in range. A partial tail reads 32-byte
+windows back from the end, overlapping the preceding complete block
+by at most 31 bytes. No padding or word alignment is required. Short
+inputs still use checked loads. LLVM emitted eight paired loads and
+one loop branch for each full block in both reader builds.
+
+**Isolated control.** The table shows median µs per scan over 24
+processes per cell. Each process checked both checksum halves, warmed
+up 20 times and timed 1,000 scans of the compressed `items` frames.
+The selected bytes were cross-checked from the MRK4 substream offsets.
+All five arms used the same loop and accumulated both halves. The C++
+control calls the pinned CityHash v1.0.2 implementation through FFI.
+
+| Marks | Baseline | Force inline only | One span, no inline | One span | C++ via FFI |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 13.933 | 11.636 | 5.310 | 4.429 | 4.554 |
+| 64 | 15.835 | 13.386 | 6.115 | 5.191 | 5.076 |
+| 64 dense | 40.242 | 33.466 | 15.738 | 13.025 | 13.125 |
+
+The median of paired speedups was 1.18–1.20× with forced inlining
+alone, 2.56–2.60× with one checked span and the helper kept out of
+line, and 3.07–3.16× with both changes. Applying the span change
+removed most of the cost even with calls still present. Changing
+the load representation also enables LLVM to reuse and pair loads.
+These measurements do not assign an independent cost to each branch.
+
+**Storage comparison.** The [replay procedure](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-cityhash128-loads)
+uses the same plain and instrumented ClickHouse 26.12.4.8 readers
+(`4eee6cbf676d`) and the same data, marks and RowBinary hashes as the
+descriptor comparison. Both fixture sets were generated independently
+with ClickHouse 26.12.3.7. Each part contains 8,192 rows of
+`items Array(Tuple(x UInt32, y Nullable(Int32)))`. Only the hash
+implementation changed between the two Crystal reader builds, from
+`e72e975` to this revision, on an Apple M2 Max with Crystal 1.22.3
+and LLVM 23.1.8.
+
+Each cell pools 1,920 measured scans from two runs of 48 balanced
+process rounds with six warmups and 20 samples per process. The replay
+reversed layout order. The single-worker plain read includes scoped
+cleanup. Reader preparation, forced pre-read Boehm collection, sink
+creation, serialization and the byte comparison are separate. Crystal
+retains its reader, mapping and slabs. ClickHouse prepares a reader on
+a loaded part for each scan. This measures storage reads without SQL.
+
+| Marks | Read before, µs p50 / p95 | Read after | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 89.87 / 105.75 | 80.96 / 95.75 | 118.04 / 135.75 | −9.92% / −9.46% | −31.42% / −29.47% |
+| 64 | 119.88 / 140.17 | 109.73 / 130.29 | 237.21 / 278.29 | −8.46% / −7.05% | −53.74% / −53.18% |
+| 64 dense | 257.65 / 296.50 | 229.83 / 267.25 | 364.23 / 419.00 | −10.79% / −9.87% | −36.90% / −36.22% |
+
+Crystal improved the median read in 95, 95 and 96 of 96 paired process
+rounds respectively. Resampling whole paired processes within each run
+gave 95% intervals for the p95 change of −11.62% to −7.71%, −9.02% to
+−5.80% and −10.69% to −8.30% against the baseline. With RowBinary
+serialization included, median times fell by 3.51%, 4.07% and 3.16%.
+Median Boehm read bytes went from 3,296 to 3,648 for four marks and
+remained 31,280 on both larger layouts. The change targets CPU work.
+
+| Marks | Checksum before, µs p50 / p95 | Checksum after | CH checksum | p50 speedup over baseline |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 14.75 / 17.58 | 5.08 / 5.71 | 4.71 / 5.17 | 2.90× |
+| 64 | 16.67 / 20.37 | 5.83 / 7.67 | 5.92 / 6.41 | 2.86× |
+| 64 dense | 40.29 / 48.79 | 13.91 / 19.71 | 13.80 / 15.25 | 2.90× |
+
+Separate profile builds timed hashing inside the reader. The checksum
+median improved in all 96 paired rounds on each layout. Relative to
+ClickHouse the new medians were +7.92%, −1.45% and +0.84%. The
+instrumented checksum p95 was still 10.51%, 19.57% and 29.27% higher.
+In particular, on 64 marks the new checksum p95 was 6.63 µs in the
+first run and 9.26 µs in the replay. Profile timers, cache state and
+interleaving with decode differ from the isolated loop.
+
+A separate confirmation repeated both runs with the same binaries and
+part files. It is excluded from the tables. Plain read p50 fell 10.72%,
+8.23% and 10.21% against the baseline, and p95 fell 9.24%, 7.48% and
+10.23%. Checksum p95 remained above ClickHouse by 11.34%, 14.42% and
+23.39%. The direction repeated, but the magnitude varied.
+
+**Checks and remaining work.** Each scan verified the frame checksums,
+row grid and byte-exact RowBinary. Each selected frame was hashed and
+decoded once. Both runs used 92,646, 98,632 and 259,363 checksum bytes
+per Crystal scan, with no remap or slice copy. Independent C++ comparisons
+covered 17,404 read-only guarded slices with both boundaries and all 64
+address residues, seeded and unseeded hashing, 2,048-byte chaining and
+1,994 split-update cases. Wrong seed and tail offsets failed fixed
+ClickHouse vectors. Flipping either half of the last stored checksum
+or its final payload byte rejected each damaged scan before the callback.
+The same session could read the valid prefix after each failure.
+
+On dense arrays, LZ4 took 164.13 µs at p50 versus 135.04 µs in the
+ClickHouse profile. It accounts for a larger remaining stage difference
+than hashing. Repeat the comparison for other CPUs, compilers, layouts
+or concurrency levels before transferring these results.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

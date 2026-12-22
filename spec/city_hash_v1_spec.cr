@@ -84,6 +84,10 @@ describe CrystalClick::CityHashV1 do
       127 => {0xc244dc8a06ce8c41_u64, 0xf30e2cf6b33629a6_u64},
       128 => {0xba863c0c70f32346_u64, 0x24b156fc6f3c170a_u64},
       129 => {0x238598064c8ee2f1_u64, 0x6c89b9263ef7410b_u64},
+      # The unseeded entry point consumes a 16-byte seed before the long path.
+      143 => {0x59abee69ce16e6a3_u64, 0x83e91d7a8903bfbe_u64},
+      144 => {0x2ca82631884c46a7_u64, 0x71edb8d50338bb1f_u64},
+      145 => {0x9ccb0be2ac158b86_u64, 0x027659f0bca6350e_u64},
     }
     expected.each do |length, hash|
       CrystalClick::CityHashV1.hash128(city_hash_spec_pattern(length)).should eq(hash)
@@ -126,6 +130,25 @@ describe CrystalClick::CityHashV1 do
       )
       storage[0].should eq(0xee_u8)
       storage[-1].should eq(0xee_u8)
+    end
+  end
+
+  it "preserves frame, seeded and file hashes across all long tails at unaligned offsets" do
+    lengths = (0..288).to_a + [2047, 2048, 2049, 4095, 4096, 4097]
+    lengths.each do |length|
+      expected_bytes = city_hash_spec_pattern(length)
+      seed = 0x123456789abcdef0_u64 ^ length.to_u64
+      expected_frame = CrystalClick::CityHashV1.hash128(expected_bytes)
+      expected = CrystalClick::CityHashV1.hash128_with_seed(expected_bytes, seed, ~seed)
+      expected_file = CrystalClick::CityHashV1.file_hash(expected_bytes)
+      1.upto(15) do |offset|
+        storage = Bytes.new(length + 16, 0xee_u8)
+        storage[offset, length].copy_from(expected_bytes) unless length == 0
+        span = storage[offset, length]
+        CrystalClick::CityHashV1.hash128(span).should eq(expected_frame)
+        CrystalClick::CityHashV1.hash128_with_seed(span, seed, ~seed).should eq(expected)
+        CrystalClick::CityHashV1.file_hash(span).should eq(expected_file)
+      end
     end
   end
 

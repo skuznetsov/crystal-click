@@ -55,6 +55,12 @@
   offsets on every exit. Recheck mixed ranges, budget parity and late
   corruption with both arms in scoped mode. Forced LZ4 alignment showed
   no repeatable gain on the two 64-mark layouts on Apple M2 Max.
+  [CityHash128 on Compact frames](docs/COMPACT_TYPED_READER_FRONTIER.md#cityhash128-on-compact-frames)
+  checks one long input span before unaligned byte-copy loads. Preserve
+  the 16-byte seed displacement, overlapping tail windows and file hash
+  chaining. Recheck guard pages, both checksum halves and RowBinary when
+  changing loads. Measure the checksum and full read separately. The
+  checksum p95 still exceeded ClickHouse on this ARM64 run.
 
 ## Compact event scan follow-ups
 

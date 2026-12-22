@@ -370,3 +370,22 @@ Compare plain latencies and Boehm bytes across revisions. Use the profile
 arms to check the number of bindings, decoded bytes and checksums.
 The [scoped descriptor measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-scoped-mark-descriptors-and-lane-bindings)
 include a separate comparison of packed, 16-byte and 64-byte placement.
+
+## Comparing CityHash128 loads
+
+Repeat the [scoped comparison](#comparing-scoped-descriptor-reuse) with
+`e72e975` as the baseline. Both builds already reuse descriptors. Use
+plain `read_ms` for scan latency and separate `profile_checksum_ns`
+samples for time spent hashing. Both checksum timers stop before the
+comparison with the stored 128-bit value. Keep checksum verification
+enabled on every scan.
+
+For a hash-only control, follow the `items` offsets in `data.mrk4`.
+Each positive mark in these fixtures has four substreams in one frame.
+Hash the nine-byte codec header and compressed payload once per frame.
+Skip the preceding 16-byte checksum and the separate `pk` frames. Match
+both checksum halves before timing. The three layouts select 4, 64 and
+64 frames with respectively 92,646, 98,632 and 259,363 bytes hashed per
+scan. Recompute those counts if the fixture pins change.
+See the [CityHash128 measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#cityhash128-on-compact-frames)
+for the inlining controls and the full reader comparison.

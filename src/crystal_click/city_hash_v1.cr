@@ -122,34 +122,37 @@ module CrystalClick
     ) : {UInt64, UInt64}
       return city_murmur(bytes, offset, length, seed_low, seed_high) if length < 128
 
+      # Check the complete span before the long-path loop. Tail loads may
+      # overlap the preceding block but never precede the start of this span.
+      data = bytes[offset, length].to_unsafe
       x = seed_low
       y = seed_high
       z = length.to_u64 &* K1
-      v_first = rotate(y ^ K1, 49) &* K1 &+ fetch64(bytes, offset)
-      v_second = rotate(v_first, 42) &* K1 &+ fetch64(bytes, offset + 8)
+      v_first = rotate(y ^ K1, 49) &* K1 &+ load64(data, 0)
+      v_second = rotate(v_first, 42) &* K1 &+ load64(data, 8)
       w_first = rotate(y &+ z, 35) &* K1 &+ x
-      w_second = rotate(x &+ fetch64(bytes, offset + 88), 53) &* K1
+      w_second = rotate(x &+ load64(data, 88), 53) &* K1
 
       remaining = length
-      cursor = offset
+      cursor = 0
       loop do
-        x = rotate(x &+ y &+ v_first &+ fetch64(bytes, cursor + 16), 37) &* K1
-        y = rotate(y &+ v_second &+ fetch64(bytes, cursor + 48), 42) &* K1
+        x = rotate(x &+ y &+ v_first &+ load64(data, cursor + 16), 37) &* K1
+        y = rotate(y &+ v_second &+ load64(data, cursor + 48), 42) &* K1
         x ^= w_second
         y ^= v_first
         z = rotate(z ^ w_first, 33)
-        v_first, v_second = weak_hash_len32_with_seeds(bytes, cursor, v_second &* K1, x &+ w_first)
-        w_first, w_second = weak_hash_len32_with_seeds(bytes, cursor + 32, z &+ w_second, y)
+        v_first, v_second = weak_hash_len32_with_seeds(data, cursor, v_second &* K1, x &+ w_first)
+        w_first, w_second = weak_hash_len32_with_seeds(data, cursor + 32, z &+ w_second, y)
         z, x = x, z
         cursor += 64
 
-        x = rotate(x &+ y &+ v_first &+ fetch64(bytes, cursor + 16), 37) &* K1
-        y = rotate(y &+ v_second &+ fetch64(bytes, cursor + 48), 42) &* K1
+        x = rotate(x &+ y &+ v_first &+ load64(data, cursor + 16), 37) &* K1
+        y = rotate(y &+ v_second &+ load64(data, cursor + 48), 42) &* K1
         x ^= w_second
         y ^= v_first
         z = rotate(z ^ w_first, 33)
-        v_first, v_second = weak_hash_len32_with_seeds(bytes, cursor, v_second &* K1, x &+ w_first)
-        w_first, w_second = weak_hash_len32_with_seeds(bytes, cursor + 32, z &+ w_second, y)
+        v_first, v_second = weak_hash_len32_with_seeds(data, cursor, v_second &* K1, x &+ w_first)
+        w_first, w_second = weak_hash_len32_with_seeds(data, cursor + 32, z &+ w_second, y)
         z, x = x, z
         cursor += 64
         remaining -= 128
@@ -162,10 +165,10 @@ module CrystalClick
       while tail_done < remaining
         tail_done += 32
         y = rotate(y &- x, 42) &* K0 &+ v_second
-        w_first = w_first &+ fetch64(bytes, cursor + remaining - tail_done + 16)
+        w_first = w_first &+ load64(data, cursor + remaining - tail_done + 16)
         x = rotate(x, 49) &* K0 &+ w_first
         w_first = w_first &+ v_first
-        v_first, v_second = weak_hash_len32_with_seeds(bytes, cursor + remaining - tail_done, v_first, v_second)
+        v_first, v_second = weak_hash_len32_with_seeds(data, cursor + remaining - tail_done, v_first, v_second)
       end
 
       x = hash_len16(x, v_first)
@@ -240,15 +243,15 @@ module CrystalClick
     end
 
     private def self.weak_hash_len32_with_seeds(
-      bytes : Bytes,
+      data : UInt8*,
       offset : Int,
       a : UInt64,
       b : UInt64,
     ) : {UInt64, UInt64}
-      w = fetch64(bytes, offset)
-      x = fetch64(bytes, offset + 8)
-      y = fetch64(bytes, offset + 16)
-      z = fetch64(bytes, offset + 24)
+      w = load64(data, offset)
+      x = load64(data, offset + 8)
+      y = load64(data, offset + 16)
+      z = load64(data, offset + 24)
       a = a &+ w
       b = rotate(b &+ a &+ z, 21)
       c = a
@@ -265,16 +268,23 @@ module CrystalClick
       value ^ (value >> 47)
     end
 
+    # The long path checks its complete span before entering the loop. Copy
+    # through bytes so loads remain valid for arbitrary alignment and endianness.
     @[AlwaysInline]
-    private def self.fetch64(bytes : Bytes, offset : Int) : UInt64
-      span = bytes[offset, sizeof(UInt64)]
+    private def self.load64(data : UInt8*, offset : Int) : UInt64
       value = 0_u64
-      span.to_unsafe.copy_to(pointerof(value).as(UInt8*), sizeof(UInt64))
+      (data + offset).copy_to(pointerof(value).as(UInt8*), sizeof(UInt64))
       {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
         value
       {% else %}
         value.byte_swap
       {% end %}
+    end
+
+    @[AlwaysInline]
+    private def self.fetch64(bytes : Bytes, offset : Int) : UInt64
+      span = bytes[offset, sizeof(UInt64)]
+      load64(span.to_unsafe, 0)
     end
 
     @[AlwaysInline]
