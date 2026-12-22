@@ -65,6 +65,39 @@ class ReusedProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse()
 
+    def test_baseline_options_follow_reuse_flag(self):
+        args = argparse.Namespace(baseline_crystal="base", baseline_profile_crystal="base-profile",
+                                  baseline_reuse_mapping=False, crystal_mode="reused")
+        profiled = argparse.Namespace(crystal="candidate-profile", profile=True)
+        for reuse, mode in ((False, "immutable"), (True, "reused")):
+            args.baseline_reuse_mapping = reuse
+            plain, profile = probe.baseline_options(args, profiled)
+            self.assertEqual((plain.crystal, profile.crystal), ("base", "base-profile"))
+            self.assertEqual((plain.crystal_mode, profile.crystal_mode), (mode, mode))
+            self.assertTrue(profile.profile)
+
+    def test_both_reused_profile_mapping_counts(self):
+        elements = sum(i % 6 for i in range(8192))
+        size = 8192 * 8 + elements * 9
+        base = dict(lz4_calls=4, checksum_calls=4, lz4_bytes=size, lz4_ns=1, checksum_ns=1,
+                    mapping_calls=0, mapping_ns=0, storage_calls=4, storage_ns=1,
+                    offset_bytes=2 * 8192 * 8, null_bytes=elements, physical_bytes=size,
+                    physical_calls=4, direct_decode_bytes=size, direct_decode_calls=4,
+                    slice_copy_bytes=0, slice_copy_calls=0)
+        native = dict(lz4_calls=4, checksum_calls=4, lz4_bytes=size, lz4_ns=1, checksum_ns=1,
+                      payload_copy_bytes=elements * 9, array_offsets_calls=4,
+                      tuple_validate_calls=4, nullable_validate_calls=8)
+        def row(counters):
+            return dict(read_ms=1, **{"profile_" + k: v for k, v in counters.items()})
+        series = {"profile_crystal": [row(base)], "profile_baseline": [row(base)],
+                  "profile_cpp": [row(native)]}
+        probe.validate_profiles(series, "marks4", 4, reuse_mapping=True, baseline_reuse_mapping=True)
+        with self.assertRaises(ValueError):
+            probe.validate_profiles(series, "marks4", 4, reuse_mapping=True)
+        series["profile_baseline"] = [row(dict(base, mapping_calls=1))]
+        with self.assertRaises(ValueError):
+            probe.validate_profiles(series, "marks4", 4, reuse_mapping=True, baseline_reuse_mapping=True)
+
 
 if __name__ == "__main__":
     unittest.main()

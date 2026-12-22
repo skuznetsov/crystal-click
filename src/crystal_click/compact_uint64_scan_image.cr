@@ -168,8 +168,12 @@ module CrystalClick
       unless context.same?(@context)
         raise CorruptPartError.new("Compact scan image does not match its admitted part context")
       end
-      @retained_mapping.try(&.validate_context!(context.data_path, context.data_size))
-      @retained_mapping.try(&.validate_expected_source_info!(@source_info))
+      if mapping = @retained_mapping
+        # The context is the admitted owner above. Its public path accessor
+        # copies the String, so use the detached path captured at image open.
+        mapping.validate_context!(@data_path, @data_size)
+        mapping.validate_expected_source_info!(@source_info)
+      end
       nil
     end
 

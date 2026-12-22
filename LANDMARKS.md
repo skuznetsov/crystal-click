@@ -40,7 +40,11 @@
   Keep the part immutable for the whole block and use one fiber. Recheck
   geometry, budgets and selected checksums on each scan. Compare both
   modes with one open reader before attributing gains to mapping lifetime.
-  Revisit first-read costs and the extra Boehm bytes on 64-mark scans.
+  [Retained mapping path allocations](docs/COMPACT_TYPED_READER_FRONTIER.md#retained-mapping-path-allocations)
+  accounted for the extra 18 KiB on 64 marks. Use the image's detached
+  path after checking context identity and keep the session's final
+  file stamp check. Compare both builds with `--reuse-mapping` and
+  `--baseline-reuse-mapping`. Revisit first-read costs separately.
 
 ## Compact event scan follow-ups
 

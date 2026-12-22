@@ -289,3 +289,28 @@ the new mapping even when the OS page cache is warm. Use the plain runs
 for comparisons and report these costs separately from steady-state reads.
 The [results](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping)
 also compare both mapping policies with the same reader lifetime.
+
+## Comparing two versions with mapping reuse
+
+To isolate the [path allocation change](../../docs/COMPACT_TYPED_READER_FRONTIER.md#retained-mapping-path-allocations),
+build the plain and profiled baseline from `25a0df5`. Use the same
+six-arm commands, 48 rounds and two fixture sets as above. Add all
+three flags to both invocations.
+
+```sh
+--reuse-mapping --baseline-reuse-mapping --require-disjoint-padded
+```
+
+Both Crystal versions then prepare one reader and mapping per process.
+The driver records `crystal_mode` and `baseline_crystal_mode` as `reused`
+and checks preparation and every scan in both profiled versions.
+Omit `--baseline-reuse-mapping` to keep the older fresh-mapping control.
+The driver rejects baseline reuse without a matching reused candidate
+and a complete set of plain and profiled binaries.
+
+Compare `read_bytes` in the plain Crystal runs with identical paths.
+This is Boehm's allocation counter, which includes allocator rounding.
+Path length changes the allocation size of a copied string. Counters
+instrumented inside Crystal's allocation functions can isolate the
+request size and frequency but these builds must stay out of the
+latency comparison.

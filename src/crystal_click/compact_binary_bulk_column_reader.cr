@@ -752,11 +752,12 @@ module CrystalClick
       @columnar_plan || raise(UnsupportedFormatError.new("reader was not opened for columnar marks"))
       context = @context
       budget = context.transport_budget
-      stamp = CompactScanSourceStamp.read(context.data_path)
+      data_path = context.data_path
+      stamp = CompactScanSourceStamp.read(data_path)
       {% if flag?(:nested_columnar_profile) %}
         mapping_started = Time.instant
       {% end %}
-      mapping = CompactRetainedDataMapping.new(context.data_path, context.data_size, budget, without_following: true)
+      mapping = CompactRetainedDataMapping.new(data_path, context.data_size, budget, without_following: true)
       original_error = nil.as(Exception?)
       begin
         {% if flag?(:nested_columnar_profile) %}
@@ -765,7 +766,7 @@ module CrystalClick
             prof.mapping_calls += 1
           end
         {% end %}
-        unless stamp.matches?(CompactScanSourceStamp.read(context.data_path))
+        unless stamp.matches?(CompactScanSourceStamp.read(data_path))
           raise CorruptPartError.new("Compact data source changed while opening mmap session")
         end
         open_scan = ->(first : Int32, count : Int32) do
@@ -781,7 +782,7 @@ module CrystalClick
           read_columnar_mark_with_cache(index, nil, image, workspace)
         end
         finish_scan = -> do
-          unless stamp.matches?(CompactScanSourceStamp.read(context.data_path))
+          unless stamp.matches?(CompactScanSourceStamp.read(data_path))
             raise CorruptPartError.new("Compact data source changed during mmap session")
           end
           nil

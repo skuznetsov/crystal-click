@@ -99,6 +99,51 @@ describe "Compact columnar mmap sessions" do
     end
   end
 
+  it "validates a retained context without copying its private path per mark" do
+    with_reused_mmap_fixture do |_, budget, part|
+      context = CrystalClick::CompactPartPhysicalContext.open(part, budget)
+      # The public accessor must continue to return detached strings.
+      context.data_path.same?(context.data_path).should be_false
+      mapping = CrystalClick::CompactRetainedDataMapping.new(
+        context.data_path, context.data_size, budget, without_following: true)
+      begin
+        image = CrystalClick::CompactUInt64ScanImage.new(
+          context, budget, expected_source_info: mapping.source_info,
+          retained_mapping: mapping, detach_index: true,
+        )
+        begin
+          other_context = CrystalClick::CompactPartPhysicalContext.open(part, budget)
+          expect_raises(CrystalClick::CorruptPartError, /admitted part context/) do
+            image.validate_context!(other_context)
+          end
+          image.validate_context!(context)
+          {% unless flag?(:gc_none) || flag?(:wasm32) %}
+            # Compare against the same number of public path copies. This avoids
+            # tying the test to Boehm's allocation size classes.
+            GC.collect
+            before = GC.stats.total_bytes
+            1000.times { image.validate_context!(context) }
+            validation_bytes = GC.stats.total_bytes - before
+            GC.collect
+            before = GC.stats.total_bytes
+            path_bytes = 0
+            1000.times { path_bytes += context.data_path.bytesize }
+            copy_bytes = GC.stats.total_bytes - before
+            path_bytes.should be > 0
+            copy_bytes.should be > 0
+            validation_bytes.should be < copy_bytes // 4
+          {% end %}
+          mapping.close
+          expect_raises(CrystalClick::CorruptPartError, /closed/) { image.validate_context!(context) }
+        ensure
+          image.close
+        end
+      ensure
+        mapping.close
+      end
+    end
+  end
+
   it "checks geometry beyond the requested range before delivering a mark" do
     with_reused_mmap_fixture(frame_bytes: 32) do |reader, _, part|
       physical = CrystalClick::CompactPartPhysicalContext.open(part)
@@ -133,6 +178,22 @@ describe "Compact columnar mmap sessions" do
         File.symlink(path + ".old", path)
         expect_raises(CrystalClick::CorruptPartError, /regular file/) do
           session.each_columnar_mark(0, 1) { raise "symlink source yielded" }
+        end
+      end
+    end
+  end
+
+  it "rechecks the path after the last callback even for a byte-identical replacement" do
+    with_reused_mmap_fixture do |reader, _, part|
+      path = File.join(part, "data.bin")
+      replacement = path + ".replacement"
+      File.copy(path, replacement)
+      reader.with_reused_columnar_mmap do |session|
+        expect_raises(CrystalClick::CorruptPartError, /changed during mmap session/) do
+          session.each_columnar_mark(0, 1) { |_| File.rename(replacement, path) }
+        end
+        expect_raises(CrystalClick::CorruptPartError, /changed/) do
+          session.each_columnar_mark(0, 1) { |_| raise "replacement yielded" }
         end
       end
     end

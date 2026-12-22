@@ -1672,7 +1672,8 @@ the corresponding median totals fell by 11.95%, 8.08% and 5.36%.
 These are estimates using the actual teardown after scan 26. They
 exclude serialization and the forced collections between scans. The
 64-mark controls used about 18 KiB more Boehm bytes per scan with reuse.
-The source of the increase remains open.
+The [allocation follow-up](#retained-mapping-path-allocations) traces
+this increase to detached path strings.
 
 Both fixture sets passed CHECK TABLE and matched all nine pinned hashes.
 All six executables rejected a damaged last checksum and a changed
@@ -1682,6 +1683,81 @@ remaps during scans, and 4 or 64 checksum and LZ4 calls per read.
 Separate lifecycle probes checked exactly one mmap and munmap per
 session, repeated rejection of a bad final frame and ordered output
 from retained marks after session exit and collection.
+
+#### Retained mapping path allocations
+
+`CompactPartPhysicalContext#data_path` intentionally returns a fresh
+string so callers cannot modify the admitted path. In `25a0df5` the
+retained image requested it twice per selected mark on these MRK4
+parts. The end-of-scan stamp check requested it once more. The image
+already owns a detached path and size bound to the physical context.
+After the context identity check, validate the retained mapping against
+that pair. The session now captures its own path once and still reads a
+fresh file stamp on completion. A regression test replaces `data.bin`
+with an identical copy in the final callback and requires rejection
+both on return and on the next scan.
+
+A separate diagnostic counted Crystal allocation requests before Boehm
+rounding. Across prefix and suffix ranges, the removed string count was
+`2 × selected marks + 1`, including one for an empty range. The two
+64-mark layouts had 120-byte paths in the first set and 121-byte paths
+in the replay. Path allocations fell from 130 to one per full scan,
+saving 17,157 and 17,286 requested bytes respectively. The remaining
+copy belongs to the scan image. Varying the path length from
+83 to 234 bytes moved the affected allocation size from 96 to 247 bytes
+with the same count reduction. Occasional separate 40-byte requests
+also appeared in the remapping controls. These diagnostic builds were
+excluded from timing.
+
+The [matched reuse comparison](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-two-versions-with-mapping-reuse)
+ran the old and new release builds with identical reader and mapping
+lifetimes. On an Apple M2 Max with Crystal 1.22.3, each process read
+`items Array(Tuple(x UInt32, y Nullable(Int32)))` from 8,192 rows on one
+worker. The C++ arm used ClickHouse 26.12 `readRows` at `4eee6cbf67`.
+Both sets of generated parts passed CHECK TABLE and matched the nine
+pinned hashes for data, MRK4 marks and RowBinary. Two runs in opposite
+layout order each used 48 balanced process rounds, six warmups and 20
+timed scans per process. This gives 1,920 plain reads per cell. Boehm
+stayed enabled, with a forced collection before each Crystal read.
+Preparation, collection, serialization and byte comparison are outside
+the read timer. The C++ part was already loaded.
+
+| Marks | Old reuse p50 / p95, µs | New reuse p50 / p95, µs | CH p50 / p95, µs | Change vs old | Change vs CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 96.29 / 115.33 | 95.63 / 112.83 | 119.38 / 142.21 | −0.69% / −2.17% | −19.90% / −20.66% |
+| 64 | 153.79 / 181.33 | 152.10 / 177.67 | 238.92 / 279.00 | −1.10% / −2.02% | −36.34% / −36.32% |
+| 64 dense | 321.81 / 367.63 | 319.83 / 362.46 | 363.75 / 419.29 | −0.61% / −1.41% | −12.07% / −13.55% |
+
+Median setup costs for the new mapping were 40.25, 40.52 and 42.85 µs.
+First reads took 128.29, 191.17 and 684.92 µs respectively. Each
+profiled Crystal process mapped once and recorded zero remaps in scans.
+All profiled readers checked and decoded 4 or 64 selected frames per
+scan. All six binaries rejected a bad last checksum and a changed last
+oracle byte. Every successful scan matched the full RowBinary oracle.
+
+The latency effect of removing these allocations was small. The new
+build won 49, 64 and 62 of 96 paired process medians against the old
+one. Resampling matched rounds within each run (2,000 draws) gave 95%
+intervals for the p95 change of [−4.16%, −0.44%], [−3.34%, −0.62%]
+and [−2.84%, −0.17%]. These estimates apply to warm repeated reads
+on this host. Repeat after changing the compiler, allocator, file
+layout or reader lifetime.
+
+Median Boehm bytes per plain read are shown below. The separate
+four-arm control kept a single reader open with default transport
+limits for both mapping policies on each build. It used the same
+number of samples and balanced all four execution orders. Deltas in
+the last two columns are reuse minus remap within that control.
+
+| Marks | Main comparison, old → new | Control, old → new reuse | Old delta | New delta |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 294,112 → 293,584 | 297,360 → 294,992 | +2,368 | 0 |
+| 64 | 435,904 → 415,104 | 435,176 → 416,432 | +18,600 | −144 |
+| 64 dense | 990,784 → 969,984 | 988,064 → 969,240 | +18,616 | −200 |
+
+The 64-mark excess disappeared in both controls. Small residuals vary
+with allocator size classes and process state. The path request counts
+above isolate the mechanism independently of these byte counters.
 
 ## Target contract and composition laws
 

@@ -209,7 +209,8 @@ def controls(args, part, oracle, count, runners=(crystal, native)):
             runner(args, part, wrong, count, error="rowbinary differs" if runner is native else "rowbinary output differs")
 
 
-def validate_profiles(series, layout, marks, require_disjoint_padded=False, reuse_mapping=False):
+def validate_profiles(series, layout, marks, require_disjoint_padded=False, reuse_mapping=False,
+                      baseline_reuse_mapping=False):
     # The pinned LZ4 layout alternates pk and items frames. Only the latter
     # should be decoded. Derive physical extents independently of the probes.
     elements = sum(i % 5 + 8 if layout == "dense64" else i % 6 for i in range(8192))
@@ -229,7 +230,9 @@ def validate_profiles(series, layout, marks, require_disjoint_padded=False, reus
             if arm != "profile_cpp":
                 # Earlier Crystal baselines predate these two intervals.
                 if any(k in p for k in ("mapping_ns", "mapping_calls", "storage_ns", "storage_calls")):
-                    expected_mappings = 0 if reuse_mapping and arm == "profile_crystal" else 1
+                    reused = ((reuse_mapping and arm == "profile_crystal")
+                              or (baseline_reuse_mapping and arm == "profile_baseline"))
+                    expected_mappings = 0 if reused else 1
                     require(p.get("mapping_calls") == expected_mappings and p.get("storage_calls") == marks
                             and "mapping_ns" in p and "storage_ns" in p,
                             f"{arm}: unexpected mapping or output allocation count")
@@ -257,6 +260,16 @@ def summarize(rows):
     return result
 
 
+def baseline_options(args, profiled):
+    baseline = argparse.Namespace(**vars(args))
+    baseline.crystal = args.baseline_crystal
+    baseline.crystal_mode = "reused" if args.baseline_reuse_mapping else "immutable"
+    baseline_profile = argparse.Namespace(**vars(profiled))
+    baseline_profile.crystal = args.baseline_profile_crystal
+    baseline_profile.crystal_mode = baseline.crystal_mode
+    return baseline, baseline_profile
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("crystal", "cpp", "fixtures", "scratch", "output"):
@@ -267,6 +280,8 @@ def main():
     parser.add_argument("--baseline-profile-crystal", type=Path)
     parser.add_argument("--reuse-mapping", action="store_true",
                         help="use one prepared immutable mapping for candidate Crystal scans")
+    parser.add_argument("--baseline-reuse-mapping", action="store_true",
+                        help="also reuse the baseline mapping across scans")
     parser.add_argument("--require-disjoint-padded", action="store_true",
                         help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
@@ -279,9 +294,12 @@ def main():
             "padded decoding verification requires a profiled candidate")
     require(not args.reuse_mapping or (args.profile_crystal and args.profile_cpp),
             "mapping reuse requires profiled candidate and native arms")
+    require(not args.baseline_reuse_mapping or (args.reuse_mapping and args.baseline_crystal
+            and args.baseline_profile_crystal), "baseline mapping reuse requires paired reuse and baseline arms")
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
-              "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {}}
+              "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {},
+              "crystal_mode": "reused" if args.reuse_mapping else "immutable"}
     args.profile = False
     args.crystal_mode = "reused" if args.reuse_mapping else "immutable"
     arms = [("crystal", crystal, args), ("cpp", native, args)]
@@ -296,14 +314,10 @@ def main():
     if args.baseline_crystal or args.baseline_profile_crystal:
         require(args.baseline_crystal and args.baseline_profile_crystal and args.profile_crystal,
                 "baseline comparison requires plain and profiled versions of both readers")
-        baseline = argparse.Namespace(**vars(args))
-        baseline.crystal = args.baseline_crystal
-        baseline.crystal_mode = "immutable"
-        baseline_profile = argparse.Namespace(**vars(profiled))
-        baseline_profile.crystal = args.baseline_profile_crystal
-        baseline_profile.crystal_mode = "immutable"
+        baseline, baseline_profile = baseline_options(args, profiled)
         arms.extend([("baseline", crystal, baseline), ("profile_baseline", crystal, baseline_profile)])
         result.update(baseline_sha256=digest(baseline.crystal), profile_baseline_sha256=digest(baseline_profile.crystal))
+        result["baseline_crystal_mode"] = baseline.crystal_mode
     # Each arm appears in every position and follows every other arm once per cycle.
     first = {2: (0, 1), 4: (0, 1, 3, 2), 6: (0, 1, 5, 2, 4, 3)}[len(arms)]
     orders = [[(i + shift) % len(arms) for i in first] for shift in range(len(arms))]
@@ -331,7 +345,8 @@ def main():
             series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
         require(layout_files(args.fixtures, name) == (part, oracle, hashes), "fixture changed")
         if args.profile_crystal:
-            validate_profiles(series, name, count, args.require_disjoint_padded, args.reuse_mapping)
+            validate_profiles(series, name, count, args.require_disjoint_padded, args.reuse_mapping,
+                              args.baseline_reuse_mapping)
         stats = {label: summarize(samples) for label, samples in series.items()}
         print(name, json.dumps(stats), flush=True)
         result["layouts"][name] = dict(sha256=hashes, summary=stats, samples=series)
