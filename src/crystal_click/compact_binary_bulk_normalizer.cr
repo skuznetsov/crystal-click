@@ -566,6 +566,9 @@ module CrystalClick
       budget : BinaryCodecBudget,
       plan : CompactColumnarPlan,
     ) : {Array(Bytes), UInt64}
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
       setup = prepared_columnar_setup_for(plan) ||
               raise(ArgumentError.new("Compact columnar binding requires the reader's prepared plan"))
       unless !budget.writing? && same_limits?(budget.limits, @limits) &&
@@ -600,6 +603,13 @@ module CrystalClick
         budget.ensure_wire_bytes(lane.size.to_u64)
         budget.charge_wire_bytes(lane.size.to_u64)
       end
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.physical_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.physical_calls += 1
+          lanes.each { |lane| prof.physical_bytes += lane.size }
+        end
+      {% end %}
       {lanes, granule.row_count}
     end
 

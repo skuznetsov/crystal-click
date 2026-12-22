@@ -680,6 +680,12 @@ module CrystalClick
            supports_frame_destination?(frame)
           offset = (frame.logical_start - span.start).to_i
           destination = output[span.output_index][offset, frame.decompressed_size.to_i]
+          {% if flag?(:nested_columnar_profile) %}
+            if prof = NestedColumnarProfile.current?
+              prof.direct_decode_calls += 1
+              prof.direct_decode_bytes += frame.decompressed_size
+            end
+          {% end %}
           decode_touched_frame(data, frame, frame_workspace, budget.limits, authenticated_frames, destination)
         else
           decoded = decode_touched_frame(data, frame, frame_workspace, budget.limits, authenticated_frames)
@@ -950,6 +956,12 @@ module CrystalClick
         if whole_frame && supports_frame_destination?(frame)
           destination_offset = (frame.logical_start - start).to_i
           frame_size = frame.decompressed_size.to_i
+          {% if flag?(:nested_columnar_profile) %}
+            if prof = NestedColumnarProfile.current?
+              prof.direct_decode_calls += 1
+              prof.direct_decode_bytes += frame.decompressed_size
+            end
+          {% end %}
           decode_indexed_frame(data, frame, workspace, budget.limits, destination[destination_offset, frame_size])
         else
           # Complete supported frames decode directly into the detached result
@@ -1025,7 +1037,17 @@ module CrystalClick
       source_offset = (start - frame.logical_start).to_i
       destination_offset = (start - span.start).to_i
       size = (finish - start).to_i
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
       decoded[source_offset, size].copy_to(destination[destination_offset, size])
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.slice_copy_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.slice_copy_calls += 1
+          prof.slice_copy_bytes += size.to_i64
+        end
+      {% end %}
     end
 
     private def self.read_marks(
@@ -1294,7 +1316,17 @@ module CrystalClick
       source_offset = (start - frame.logical_start).to_i
       target_offset = (start + destination_bias).to_i
       size = (finish - start).to_i
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
       decoded[source_offset, size].copy_to(destination[target_offset, size])
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.slice_copy_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.slice_copy_calls += 1
+          prof.slice_copy_bytes += size.to_i64
+        end
+      {% end %}
     end
 
     private def self.decode_touched_frame(
@@ -1349,7 +1381,17 @@ module CrystalClick
     # :nodoc:
     def self.verify_frame_checksum!(data : Bytes, frame : CompressedFrameDescriptor) : {UInt64, UInt64}
       offset = frame.compressed_offset.to_i
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
       actual = CityHashV1.hash128(data[offset + CompressedBlock::CHECKSUM_SIZE, frame.compressed_size.to_i])
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.checksum_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.checksum_calls += 1
+          prof.checksum_bytes += frame.compressed_size
+        end
+      {% end %}
       expected_low = read_u64(data, offset)
       expected_high = read_u64(data, offset + 8)
       unless actual[0] == expected_low && actual[1] == expected_high

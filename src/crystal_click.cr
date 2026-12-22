@@ -1,6 +1,9 @@
 require "file_utils"
 
 require "./crystal_click/errors"
+{% if flag?(:nested_columnar_profile) %}
+  require "./crystal_click/nested_columnar_profile"
+{% end %}
 {% if flag?(:read_rows_profile) %}
   require "./crystal_click/read_rows_profile"
 {% end %}

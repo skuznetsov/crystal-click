@@ -1237,6 +1237,69 @@ before changing serialization. This comparison covers warm single-reader,
 one-call-per-mark scans of this schema. It does not predict larger native
 batches, concurrent scans or query latency.
 
+#### Nested Compact stage profile
+
+The [profiling procedure](../benchmarks/clickhouse_read_rows/NESTED.md#stage-profiling)
+keeps the single-reader contract above. The 26.12.4.10 fixture generator
+reproduced all nine hashes from 26.12.4.8. Both C++ builds use the same
+26.12.4.8 source pin as the direct comparison. Two independent sets of
+parts ran in opposite layout order. Each run had 20 balanced rounds and
+400 measured scans per binary per layout on an Apple M2 Max. Background
+CPU load varied. Compare within rounds, especially for ordinary 64 marks.
+
+Read p50 / p95 in **microseconds**. Plain runs establish relative latency.
+Profile runs expose the cost of instrumentation and code layout changes.
+
+| Marks | Crystal plain | CH plain | Crystal profiled | CH profiled |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 259.88 / 292.33 | 172.60 / 230.42 | 258.02 / 293.83 | 173.15 / 219.88 |
+| 64 | 431.33 / 534.71 | 461.73 / 646.83 | 448.94 / 575.50 | 471.96 / 612.54 |
+| 64 dense | 838.69 / 1047.04 | 631.88 / 858.42 | 868.33 / 1127.96 | 679.98 / 902.58 |
+
+Profiled stage p50 / p95 in microseconds, first run. Row medians are
+computed independently. The residual is calculated per sample.
+
+| Stage | 4 | 64 | 64 dense |
+| --- | ---: | ---: | ---: |
+| Crystal LZ4 | 136.77 / 151.29 | 189.42 / 251.21 | 521.08 / 689.04 |
+| Crystal CityHash128 | 22.21 / 27.29 | 31.08 / 41.09 | 73.15 / 96.54 |
+| Crystal interval copies | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Crystal size checks and offsets | 25.12 / 27.96 | 34.02 / 45.67 | 33.26 / 45.09 |
+| Crystal NULL flag checks | 9.29 / 10.17 | 14.50 / 18.25 | 45.87 / 62.12 |
+| Crystal physical lane binding | 1.04 / 4.17 | 14.46 / 22.84 | 14.50 / 23.46 |
+| Crystal residual | 60.27 / 83.42 | 157.45 / 216.13 | 183.63 / 265.16 |
+| CH LZ4 | 62.71 / 71.25 | 80.44 / 104.83 | 232.08 / 287.71 |
+| CH CityHash128 | 6.87 / 7.50 | 10.42 / 13.88 | 23.83 / 28.92 |
+| CH buffered numeric copies | 3.58 / 4.42 | 9.54 / 13.88 | 31.69 / 76.83 |
+| CH array sizes and offsets | 34.63 / 46.33 | 81.57 / 108.25 | 96.04 / 135.49 |
+| CH Tuple size checks | 0.12 / 0.17 | 2.20 / 2.71 | 2.04 / 2.67 |
+| CH Nullable probes and sizes | 0.21 / 0.29 | 4.34 / 5.46 | 4.05 / 4.96 |
+| CH residual | 61.92 / 97.04 | 280.04 / 370.30 | 283.08 / 379.54 |
+
+* Crystal decoded all 249,820, 249,820 and 802,789 bytes directly into
+  result buffers. No partial interval copies occurred. The C++ buffered
+  numeric transfers covered 184,284, 184,284 and 737,253 bytes. Array
+  sizes account for the other 65,536 bytes per scan.
+* All 120 paired process medians favored ClickHouse for both LZ4 and
+  CityHash128. Across both runs Crystal took 2.18–2.35 times as long for
+  LZ4 and 2.89–3.39 times as long for hashing. The largest measured
+  absolute gap is LZ4. Investigate the exact-output decoder on these
+  frame payloads first, keeping the same checksum and bounds checks.
+* The validation scopes differ. Crystal checks every NULL flag. ClickHouse
+  checks for an all-zero map and compares sizes. Its array timer includes
+  scalar size reads. Non-position-independent offset validation was inactive.
+  Crystal's lower residual on 64 marks offsets much of its codec cost.
+  The residual alone cannot distinguish allocation, dispatch and I/O.
+* The second run reproduced the plain read median deficits on 4 marks
+  (+49.3%) and dense 64 (+34.0%). Ordinary 64 moved from −6.6% to −0.5%
+  and Crystal won only 23 of 40 paired process medians. Avoid a general
+  speed claim. Profiled read medians differed from plain by −0.7% to
+  +7.6% across these runs.
+* All four binaries rejected corrupted checksums and incorrect final oracle
+  bytes on both fixture sets. Every scan matched ordered RowBinary and
+  post-run file hashes and table checks passed. Refresh the profile after
+  changing codecs, frame boundaries, ownership or validation.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

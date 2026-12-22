@@ -308,11 +308,20 @@ module CompactColumnarMarkProbe
         unless reader.mark_count == physical.granule_count && reader.row_count == physical.row_count
           raise CrystalClick::CorruptPartError.new("reader disagrees with admitted part")
         end
+        {% if flag?(:nested_columnar_profile) %}
+          CrystalClick::NestedColumnarProfile.start
+        {% end %}
         sample = timed_columnar(reader, oracle, "immutable")
+        {% if flag?(:nested_columnar_profile) %}
+          profile = CrystalClick::NestedColumnarProfile.finish
+        {% end %}
         if index >= WARMUP_PAIRS
           samples << sample
           puts [index - WARMUP_PAIRS, "immutable", sample.read_ms, sample.write_ms, sample.total_ms,
                 sample.read_gc_bytes, sample.write_gc_bytes, sample.total_gc_bytes, sample.output_bytes].join(',')
+          {% if flag?(:nested_columnar_profile) %}
+            puts "profile=#{profile}"
+          {% end %}
         end
       end
       puts "summary_header,route,p50_read_ms,p95_read_ms,p50_write_ms,p95_write_ms,p50_total_ms,p95_total_ms,p50_read_gc_bytes,p95_read_gc_bytes,p50_write_gc_bytes,p95_write_gc_bytes,p50_total_gc_bytes,p95_total_gc_bytes"

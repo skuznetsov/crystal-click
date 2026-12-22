@@ -50,6 +50,13 @@ def checked_run(cmd, stdin="", error=None, expected_status=None):
     return result.stdout.splitlines()
 
 
+def add_profile(sample, counters):
+    require(isinstance(counters, dict) and counters, "missing stage profile")
+    for key, value in counters.items():
+        require(type(value) is int and value >= 0, f"invalid profile counter {key}")
+        sample["profile_" + key] = value
+
+
 def crystal(args, part, oracle, count, error=None):
     lines = checked_run([args.crystal, part, "items", oracle, str(args.samples), "immutable"], error=error)
     if error:
@@ -69,6 +76,10 @@ def crystal(args, part, oracle, count, error=None):
         samples.append(dict(read_ms=float(read), write_ms=float(write), total_ms=float(total),
                             read_bytes=int(rb), write_bytes=int(wb), total_bytes=int(tb)))
     require(len(samples) == args.samples, "incomplete Crystal series")
+    profiles = [json.loads(line[len("profile="):]) for line in lines if line.startswith("profile=")]
+    require(len(profiles) == (args.samples if args.profile else 0), "unexpected Crystal profile count")
+    for sample, counters in zip(samples, profiles):
+        add_profile(sample, counters)
     return samples
 
 
@@ -107,6 +118,9 @@ def native(args, part, oracle, count, allocations=False, error=None):
                 require("native_read_requested_bytes" not in row, "allocation logger distorted timing")
                 sample = dict(prepare_ms=row["prepare_ns"] / 1e6, read_ms=row["read_ns"] / 1e6, write_ms=row["write_ns"] / 1e6,
                               total_ms=(row["read_ns"] + row["write_ns"]) / 1e6)
+            require(("profile" in row) == args.profile, "unexpected native profile mode")
+            if args.profile:
+                add_profile(sample, row["profile"])
             samples.append(sample)
         return samples[WARMUPS:]
 
@@ -135,8 +149,36 @@ def controls(args, part, oracle, count):
             runner(args, part, wrong, count, error="rowbinary differs" if runner is native else "rowbinary output differs")
 
 
+def validate_profiles(series, layout, marks):
+    # The pinned LZ4 layout alternates pk and items frames. Only the latter
+    # should be decoded. Derive physical extents independently of the probes.
+    elements = sum(i % 5 + 8 if layout == "dense64" else i % 6 for i in range(8192))
+    payload = elements * 9
+    items = 8192 * 8 + payload
+    for arm in ("profile_crystal", "profile_cpp"):
+        for row in series[arm]:
+            p = {k[8:]: v for k, v in row.items() if k.startswith("profile_")}
+            require(p["lz4_calls"] == p["checksum_calls"] == marks and p["lz4_bytes"] == items,
+                    f"{arm}: unexpected decoded frames or physical bytes")
+            require(p["lz4_ns"] > 0 and p["checksum_ns"] > 0, f"{arm}: missing codec or hash timer")
+            if arm == "profile_crystal":
+                require(p["offset_bytes"] == 2 * 8192 * 8 and p["null_bytes"] == elements
+                        and p["physical_bytes"] == items and p["physical_calls"] == marks
+                        and p["direct_decode_bytes"] == items and p["direct_decode_calls"] == marks
+                        and p["slice_copy_bytes"] == p["slice_copy_calls"] == 0,
+                        "incomplete Crystal validation profile")
+            else:
+                require(p["payload_copy_bytes"] == payload and p["array_offsets_calls"] == marks
+                        and p["tuple_validate_calls"] == marks and p["nullable_validate_calls"] == 2 * marks,
+                        f"incomplete ClickHouse payload or nested profile: {p}")
+            duration = sum(value for key, value in p.items() if key.endswith("_ns"))
+            require(duration <= round(row["read_ms"] * 1e6), f"{arm}: stage time exceeds read time")
+            row["unattributed_ns"] = round(row["read_ms"] * 1e6) - duration
+
+
 def summarize(rows):
     result = {}
+    require(all(row.keys() == rows[0].keys() for row in rows), "inconsistent sample keys")
     for key in rows[0]:
         values = sorted(row[key] for row in rows)
         require(all(math.isfinite(v) and v >= 0 for v in values), "invalid metric")
@@ -148,6 +190,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("crystal", "cpp", "fixtures", "scratch", "output"):
         parser.add_argument("--" + field, required=True, type=Path)
+    parser.add_argument("--profile-crystal", type=Path)
+    parser.add_argument("--profile-cpp", type=Path)
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--samples", type=int, default=20)
     args = parser.parse_args()
@@ -156,17 +200,34 @@ def main():
     require(not args.output.exists(), "output already exists")
     result = {"source_revision": SOURCE_REVISION, "crystal_sha256": digest(args.crystal), "cpp_sha256": digest(args.cpp),
               "pairs": args.pairs, "warmups": WARMUPS, "samples": args.samples, "layouts": {}}
+    args.profile = False
+    arms = [("crystal", crystal, args), ("cpp", native, args)]
+    if args.profile_crystal or args.profile_cpp:
+        require(args.profile_crystal and args.profile_cpp and args.pairs % 4 == 0,
+                "provide both profile binaries and use a multiple of four pairs")
+        profiled = argparse.Namespace(**vars(args))
+        profiled.profile = True
+        profiled.crystal, profiled.cpp = args.profile_crystal, args.profile_cpp
+        arms.extend([("profile_crystal", crystal, profiled), ("profile_cpp", native, profiled)])
+        result.update(profile_crystal_sha256=digest(profiled.crystal), profile_cpp_sha256=digest(profiled.cpp))
     for name, count in LAYOUTS.items():
         part, oracle, hashes = layout_files(args.fixtures, name)
         controls(args, part, oracle, count)
-        series = {"crystal": [], "cpp": [], "cpp_allocations": []}
+        if args.profile_crystal:
+            controls(profiled, part, oracle, count)
+        series = {label: [] for label, _, _ in arms}
+        series["cpp_allocations"] = []
+        # Balance position and predecessor across four processes per round.
+        orders = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1)) if args.profile_crystal else ((0, 1), (1, 0))
         for pair in range(args.pairs):
-            arms = [("crystal", crystal), ("cpp", native)]
-            for label, runner in (arms if pair % 2 == 0 else reversed(arms)):
-                series[label].extend(runner(args, part, oracle, count))
+            for index in orders[pair % len(orders)]:
+                label, runner, options = arms[index]
+                series[label].extend(runner(options, part, oracle, count))
         for _ in range(args.pairs):
             series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
         require(layout_files(args.fixtures, name) == (part, oracle, hashes), "fixture changed")
+        if args.profile_crystal:
+            validate_profiles(series, name, count)
         stats = {label: summarize(samples) for label, samples in series.items()}
         print(name, json.dumps(stats), flush=True)
         result["layouts"][name] = dict(sha256=hashes, summary=stats, samples=series)

@@ -1305,6 +1305,11 @@ void scanNestedOnce(const Options & options, const NativeTable & table,
     for (auto & columns : materialized)
         columns.resize(1);
     DB::Columns shared_scratch(1);
+#ifdef CLICKHOUSE_READ_ROWS_PROFILE
+    DB::ReadRowsProfile::WorkerCounters nested_profile;
+    {
+    DB::ReadRowsProfile::WorkerScope profile_scope(nested_profile, read_started);
+#endif
     for (size_t index = 0; index < options.marks.size(); ++index)
     {
         auto & columns = materialized[index];
@@ -1314,6 +1319,9 @@ void scanNestedOnce(const Options & options, const NativeTable & table,
             || columns[0]->size() != rows)
             fail("nested readRows returned an unexpected mark shape");
     }
+#ifdef CLICKHOUSE_READ_ROWS_PROFILE
+    }
+#endif
     const UInt64 read_ns = elapsedNanoseconds(read_started);
     const auto read_after = allocations.snapshot();
 
@@ -1347,6 +1355,24 @@ void scanNestedOnce(const Options & options, const NativeTable & table,
         std::cout << options.marks[index];
     }
     std::cout << "]],\"rowbinary_bytes\":" << rowbinary.size() << ",\"rowbinary_file\":\"rowbinary.bin\"";
+#ifdef CLICKHOUSE_READ_ROWS_PROFILE
+    std::cout << ",\"profile\":{\"checksum_ns\":" << nested_profile.checksum_ns
+              << ",\"checksum_calls\":" << nested_profile.checksum_calls
+              << ",\"lz4_ns\":" << nested_profile.lz4_ns
+              << ",\"lz4_calls\":" << nested_profile.lz4_calls
+              << ",\"lz4_bytes\":" << nested_profile.lz4_bytes
+              << ",\"payload_copy_ns\":" << nested_profile.payload_copy_ns
+              << ",\"payload_copy_calls\":" << nested_profile.payload_copy_calls
+              << ",\"payload_copy_bytes\":" << nested_profile.payload_copy_bytes
+              << ",\"array_offsets_ns\":" << nested_profile.array_offsets_ns
+              << ",\"array_offsets_calls\":" << nested_profile.array_offsets_calls
+              << ",\"array_validate_ns\":" << nested_profile.array_validate_ns
+              << ",\"array_validate_calls\":" << nested_profile.array_validate_calls
+              << ",\"tuple_validate_ns\":" << nested_profile.tuple_validate_ns
+              << ",\"tuple_validate_calls\":" << nested_profile.tuple_validate_calls
+              << ",\"nullable_validate_ns\":" << nested_profile.nullable_validate_ns
+              << ",\"nullable_validate_calls\":" << nested_profile.nullable_validate_calls << '}';
+#endif
     if (options.native_read_allocations)
         std::cout << ",\"native_read_allocation_requests\":" << read_after.requests - read_before.requests
                   << ",\"native_read_requested_bytes\":" << read_after.bytes - read_before.bytes

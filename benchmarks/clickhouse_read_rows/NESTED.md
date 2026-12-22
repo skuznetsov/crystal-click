@@ -8,9 +8,10 @@ The dense case changes both the element count and the frame layout.
 
 ## Reproduce
 
-Use the official ClickHouse 26.12.4.8 executable for fixture generation.
+Use the official ClickHouse 26.12.4.8 or 26.12.4.10 executable for
+fixture generation. Both must reproduce the same nine pinned hashes.
 For the C++ side use a disposable source checkout with its dependencies
-at the exact `VERSION_GITHASH` from that release. Release packaging can
+at the exact `VERSION_GITHASH` from 26.12.4.8. Release packaging can
 change the last version component in the source tree. The driver checks
 the compiled source revision as well as the 26.12 series. Reconfigure
 after changing revisions. Use a clean source tree for the reader code.
@@ -71,3 +72,56 @@ and nearest-rank p95 values. Use `--pairs 2` for a smoke test.
   include the output sink. These counters have different coverage and
   rounding. Neither measures peak live memory or RSS. Avoid interpreting
   the byte ratio as a memory footprint ratio.
+
+## Stage profiling
+
+Start with the plain build and fixtures above. Keep a copy of the plain
+executable before instrumenting the disposable checkout. The nested patch
+is specific to the pinned 26.12 revision. Use a separate checkout for the
+older UInt64 profile patch.
+
+```sh
+cp "$work/build/read_rows/clickhouse-read-rows" "$work/plain-cpp"
+python3 -B benchmarks/clickhouse_read_rows/apply_profile_patch.py --nested "$ch_src"
+cmake -S "$ch_src" -B "$work/build" -DCLICKHOUSE_READ_ROWS_PROFILE=ON
+cmake --build "$work/build" --target clickhouse-read-rows --parallel 10
+crystal spec -Dnested_columnar_profile spec/nested_columnar_profile_spec.cr
+crystal build --release -Dnested_columnar_profile benchmarks/compact_columnar_mark_probe.cr \
+  -o "$work/profile-crystal"
+python3 -B scripts/compact_nested_read_rows.py --crystal "$work/probe" \
+  --cpp "$work/plain-cpp" --profile-crystal "$work/profile-crystal" \
+  --profile-cpp "$work/build/read_rows/clickhouse-read-rows" \
+  --fixtures "$work/parts" --scratch "$work/tmp" --output "$work/profile.json"
+```
+
+Run a multiple of four rounds to balance process position and the preceding
+implementation. Each round includes both plain and profiled executables.
+Use the plain runs for latency comparisons. Profile counters cover only the
+selected single-reader case. The Crystal counters are process-global. Both
+sets of timers perturb the measured work, especially short calls. Counters
+are emitted after timing. The driver rejects missing counters, unexpected
+frame counts or payload sizes, and summed stage times exceeding read time.
+The additional native allocation replay uses the plain binary.
+
+* **Codec and checksum.** Time the LZ4 decoder and CityHash128 separately.
+  The driver checks the decoded size against one UInt64 size per row plus
+  nine bytes per nested tuple. A frame for the primary key would violate
+  the expected count and size.
+* **Copies.** Crystal counts copies of decoded frame intervals and tracks
+  complete frames decoded directly into the destination. The profile specs
+  exercise aligned, partial and disjoint intervals. C++ times buffered
+  `readBig` transfers from the decompressed frame to numeric columns,
+  including the NULL map. Scalar reads of array sizes are in offset time.
+  No counter claims to cover all process-wide memory traffic.
+* **Validation and offsets.** Crystal times array size validation and
+  prefix construction, a full 0/1 NULL flag check, and binding borrowed
+  lanes with budget checks. ClickHouse times position-independent size
+  reads and prefix construction, including allocation and any untimed
+  refill work. It subtracts nested checksum, LZ4 and buffered copy scopes.
+  Separate timers cover Tuple size consistency, the Nullable all-zero
+  probe and size consistency. The all-zero test can stop early. It does
+  not enforce Crystal's per-byte invariant.
+* **Residual.** Subtract the disjoint measured intervals from each profiled
+  read before computing percentiles. Remaining time includes allocation,
+  dispatch, uninstrumented checks, buffer setup, I/O and timer overhead.
+  A difference in residuals cannot identify any one of those costs.

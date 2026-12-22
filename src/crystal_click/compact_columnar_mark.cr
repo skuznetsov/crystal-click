@@ -289,6 +289,9 @@ module CrystalClick
           raise CorruptPartError.new("Compact columnar Array size lane extent differs from its occurrence grid")
         end
         child_occurrences = 0_u64
+        {% if flag?(:nested_columnar_profile) %}
+          prof_started = Time.instant
+        {% end %}
         occurrences.to_i.times do |index|
           count = read_u64_le(lane, index * sizeof(UInt64))
           if count > Int32::MAX.to_u64
@@ -299,6 +302,13 @@ module CrystalClick
             raise CorruptPartError.new("Compact columnar flattened Array count exceeds Int32")
           end
         end
+        {% if flag?(:nested_columnar_profile) %}
+          if prof = NestedColumnarProfile.current?
+            prof.offset_ns += NestedColumnarProfile.elapsed(prof_started)
+            prof.offset_calls += 1
+            prof.offset_bytes += size_bytes.to_i64
+          end
+        {% end %}
         @logical_child_edges = checked_add(@logical_child_edges, child_occurrences)
         @array_offset_entry_count = checked_offset_entry_count(@array_offset_entry_count, occurrences)
         measure_node(@plan.child_at(node_index, 0), child_occurrences)
@@ -313,12 +323,22 @@ module CrystalClick
         unless lane.size.to_u64 == occurrences
           raise CorruptPartError.new("Compact columnar Nullable lane extent differs from its occurrence grid")
         end
+        {% if flag?(:nested_columnar_profile) %}
+          prof_started = Time.instant
+        {% end %}
         occurrences.to_i.times do |index|
           flag = lane[index]
           unless flag == 0_u8 || flag == 1_u8
             raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
           end
         end
+        {% if flag?(:nested_columnar_profile) %}
+          if prof = NestedColumnarProfile.current?
+            prof.null_ns += NestedColumnarProfile.elapsed(prof_started)
+            prof.null_calls += 1
+            prof.null_bytes += occurrences.to_i64
+          end
+        {% end %}
         @logical_child_edges = checked_add(@logical_child_edges, occurrences)
         measure_node(@plan.child_at(node_index, 0), occurrences)
       when .numeric?
@@ -333,12 +353,22 @@ module CrystalClick
           raise CorruptPartError.new("Compact columnar String size lane extent differs from its occurrence grid")
         end
         byte_count = 0_u64
+        {% if flag?(:nested_columnar_profile) %}
+          prof_started = Time.instant
+        {% end %}
         occurrences.to_i.times do |index|
           byte_count = checked_add(byte_count, read_u64_le(size_lane, index * sizeof(UInt64)))
           if byte_count > Int32::MAX.to_u64
             raise CorruptPartError.new("Compact columnar String payload exceeds its supported in-memory domain")
           end
         end
+        {% if flag?(:nested_columnar_profile) %}
+          if prof = NestedColumnarProfile.current?
+            prof.offset_ns += NestedColumnarProfile.elapsed(prof_started)
+            prof.offset_calls += 1
+            prof.offset_bytes += size_bytes.to_i64
+          end
+        {% end %}
         actual_bytes = @lanes[node.data_slot].size.to_u64
         if actual_bytes < byte_count
           raise CorruptPartError.new("Compact callback tape is truncated")
@@ -351,6 +381,10 @@ module CrystalClick
     end
 
     private def build_offsets! : Nil
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
+      offset_read_bytes = 0_i64
       array_position = 0_i32
       string_position = 0_i32
       @plan.node_count.times do |node_index|
@@ -361,6 +395,9 @@ module CrystalClick
           @array_offsets[array_position] = 0_i32
           array_position += 1
           lane = @lanes[node.sizes_slot]
+          {% if flag?(:nested_columnar_profile) %}
+            offset_read_bytes += lane.size
+          {% end %}
           cumulative = 0_u64
           @node_counts[node_index].times do |index|
             cumulative = checked_add(cumulative, read_u64_le(lane, index * sizeof(UInt64)))
@@ -375,6 +412,9 @@ module CrystalClick
           @string_offsets[string_position] = 0_i32
           string_position += 1
           lane = @lanes[node.string_sizes_slot]
+          {% if flag?(:nested_columnar_profile) %}
+            offset_read_bytes += lane.size
+          {% end %}
           cumulative = 0_u64
           @node_counts[node_index].times do |index|
             cumulative = checked_add(cumulative, read_u64_le(lane, index * sizeof(UInt64)))
@@ -388,6 +428,13 @@ module CrystalClick
           nil
         end
       end
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.offset_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.offset_calls += 1
+          prof.offset_bytes += offset_read_bytes
+        end
+      {% end %}
       unless array_position.to_u64 == @array_offset_entry_count &&
              string_position.to_u64 == @string_offset_entry_count
         raise CorruptPartError.new("Compact columnar offset owner differs from its validated extent")

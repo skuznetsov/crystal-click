@@ -46,6 +46,10 @@ module CrystalClick
         lz4_started = Time.instant
       {% end %}
 
+      {% if flag?(:nested_columnar_profile) %}
+        prof_started = Time.instant
+      {% end %}
+
       # Exact-output re-entry path. Padded output keeps the stock loop below,
       # including its wildcard partial-write behavior on malformed input.
       {% if T == ExactOutput %}
@@ -136,6 +140,13 @@ module CrystalClick
         ReadRowsProfile.current_worker?.try &.add_lz4(ReadRowsProfile.elapsed_ns_between(lz4_started, lz4_finished))
       {% end %}
 
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.lz4_ns += NestedColumnarProfile.elapsed(prof_started)
+          prof.lz4_calls += 1
+          prof.lz4_bytes += expected_size.to_i64
+        end
+      {% end %}
       raise CorruptPartError.new("LZ4 output size mismatch") unless output_index == expected_size
       {% if T == PaddedOutput %}
         output[0, expected_size]

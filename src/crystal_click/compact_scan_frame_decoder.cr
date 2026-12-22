@@ -55,6 +55,12 @@ module CrystalClick
             next_fingerprint = fingerprint
             next_decoded = decoded
           elsif frame.logical_start >= start && frame.logical_end <= finish && CompressedMarkReader.supports_frame_destination?(frame)
+            {% if flag?(:nested_columnar_profile) %}
+              if prof = NestedColumnarProfile.current?
+                prof.direct_decode_calls += 1
+                prof.direct_decode_bytes += frame.decompressed_size
+              end
+            {% end %}
             CompressedMarkReader.decode_indexed_frame(data, frame, nil, budget.limits, result[(frame.logical_start - start).to_i, frame.decompressed_size.to_i])
           else
             workspace ||= CompressedBlock::DecodeWorkspace.new

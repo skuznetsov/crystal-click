@@ -1,0 +1,224 @@
+diff --git a/src/Compression/CompressedReadBufferBase.cpp b/src/Compression/CompressedReadBufferBase.cpp
+index b7e86ac..abd3eb3 100644
+--- a/src/Compression/CompressedReadBufferBase.cpp
++++ b/src/Compression/CompressedReadBufferBase.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+ #include <Compression/CompressedReadBufferBase.h>
+
+ #include <bit>
+@@ -90,7 +94,13 @@ CompressedReadBufferBase::Checksum CompressedReadBufferBase::readChecksum(const
+
+ void CompressedReadBufferBase::validateChecksum(const char * data, size_t size, const Checksum expected_checksum, bool external_data)
+ {
+-    auto calculated_checksum = CityHash_v1_0_2::CityHash128(data, size);
++    auto calculated_checksum = [&]
++    {
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++        ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::Checksum);
++#endif
++        return CityHash_v1_0_2::CityHash128(data, size);
++    }();
+     if (expected_checksum == calculated_checksum)
+         return;
+
+diff --git a/src/Compression/CompressedReadBufferFromFile.cpp b/src/Compression/CompressedReadBufferFromFile.cpp
+index 3524e8c..d19269a 100644
+--- a/src/Compression/CompressedReadBufferFromFile.cpp
++++ b/src/Compression/CompressedReadBufferFromFile.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+
+ #include <Compression/CompressedReadBufferFromFile.h>
+
+@@ -124,10 +128,23 @@ size_t CompressedReadBufferFromFile::readBig(char * to, size_t n)
+     try
+     {
+         size_t bytes_read = 0;
++        auto copy_buffered = [this](char * destination, size_t length)
++        {
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++            // Only time reads guaranteed to stay in the current buffer.
++            if (length <= static_cast<size_t>(working_buffer.end() - pos))
++            {
++                ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::PayloadCopy);
++                ReadRowsProfile::addPayloadCopyBytes(length);
++                return read(destination, length);
++            }
++#endif
++            return read(destination, length);
++        };
+
+         /// If there are unread bytes in the buffer, then we copy needed to `to`.
+         if (pos < working_buffer.end())
+-            bytes_read += read(to, std::min(static_cast<size_t>(working_buffer.end() - pos), n));
++            bytes_read += copy_buffered(to, std::min(static_cast<size_t>(working_buffer.end() - pos), n));
+
+         /// If you need to read more - we will, if possible, decompress at once to `to`.
+         while (bytes_read < n)
+@@ -194,7 +211,7 @@ size_t CompressedReadBufferFromFile::readBig(char * to, size_t n)
+                 size_t size_partial = std::min((size_decompressed - nextimpl_working_buffer_offset),(n - bytes_read));
+                 pos = working_buffer.begin() + nextimpl_working_buffer_offset;
+                 nextimpl_working_buffer_offset = 0;
+-                bytes_read += read(to + bytes_read, size_partial);
++                bytes_read += copy_buffered(to + bytes_read, size_partial);
+             }
+             else
+             {
+@@ -209,7 +226,7 @@ size_t CompressedReadBufferFromFile::readBig(char * to, size_t n)
+
+                 /// Read partial data from last block.
+                 pos = working_buffer.begin();
+-                bytes_read += read(to + bytes_read, n - bytes_read);
++                bytes_read += copy_buffered(to + bytes_read, n - bytes_read);
+                 break;
+             }
+         }
+diff --git a/src/Compression/CompressionCodecLZ4.cpp b/src/Compression/CompressionCodecLZ4.cpp
+index 249f614..f318e2b 100644
+--- a/src/Compression/CompressionCodecLZ4.cpp
++++ b/src/Compression/CompressionCodecLZ4.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+ #include <lz4.h>
+ #include <lz4hc.h>
+
+@@ -178,7 +182,16 @@ UInt32 CompressionCodecLZ4::doDecompressData(const char * source, UInt32 source_
+         if (source_size > std::numeric_limits<int>::max() || uncompressed_size > std::numeric_limits<int>::max())
+             throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "LZ4 block size exceeds the library decoder limit");
+
+-        const int decoded_size = LZ4_decompress_safe(source, dest, static_cast<int>(source_size), static_cast<int>(uncompressed_size));
++        int decoded_size;
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++        {
++            ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::LZ4);
++            ReadRowsProfile::addLZ4Bytes(uncompressed_size);
++#endif
++            decoded_size = LZ4_decompress_safe(source, dest, static_cast<int>(source_size), static_cast<int>(uncompressed_size));
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++        }
++#endif
+         if (decoded_size < 0 || static_cast<UInt32>(decoded_size) != uncompressed_size)
+             throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "Cannot decompress LZ4-encoded data");
+
+@@ -206,7 +219,16 @@ UInt32 CompressionCodecLZ4::doDecompressData(const char * source, UInt32 source_
+         std::copy(std::begin(lz4_stat.data), std::end(lz4_stat.data), before);
+     }
+
+-    bool success = LZ4::decompress(source, dest, source_size, uncompressed_size, lz4_stat);
++    bool success;
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++    {
++        ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::LZ4);
++        ReadRowsProfile::addLZ4Bytes(uncompressed_size);
++#endif
++        success = LZ4::decompress(source, dest, source_size, uncompressed_size, lz4_stat);
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++    }
++#endif
+
+     if (!success)
+         throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "Cannot decompress LZ4-encoded data");
+diff --git a/src/DataTypes/Serializations/SerializationArray.cpp b/src/DataTypes/Serializations/SerializationArray.cpp
+index 3aee3f9..888b8c9 100644
+--- a/src/DataTypes/Serializations/SerializationArray.cpp
++++ b/src/DataTypes/Serializations/SerializationArray.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+ #include <Common/SipHash.h>
+ #include <DataTypes/Serializations/SerializationArray.h>
+ #include <DataTypes/Serializations/SerializationNullable.h>
+@@ -186,6 +190,9 @@ namespace
+
+     void deserializeArraySizesPositionIndependent(IColumn & offsets_column, ReadBuffer & istr, UInt64 limit)
+     {
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++        ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::ArrayOffsets);
++#endif
+         ColumnArray::Offsets & offset_values = assert_cast<ColumnArray::ColumnOffsets &>(offsets_column).getData();
+         size_t initial_size = offset_values.size();
+         offset_values.resize(initial_size + limit);
+@@ -434,6 +441,9 @@ bool SerializationArray::deserializeOffsetsBinaryBulk(
+         /// comparison across the range boundary.
+         if (!settings.position_independent_encoding)
+         {
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++            ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::ArrayValidate);
++#endif
+             const auto & offsets = assert_cast<const ColumnArray::ColumnOffsets &>(offsets_column).getData();
+             const auto * const scan_begin = offsets.begin() + (prev_size ? prev_size - 1 : 0);
+             const auto * const it = std::adjacent_find(scan_begin, offsets.end(), std::greater<>());
+diff --git a/src/DataTypes/Serializations/SerializationNullable.cpp b/src/DataTypes/Serializations/SerializationNullable.cpp
+index 6b984c7..b966bc1 100644
+--- a/src/DataTypes/Serializations/SerializationNullable.cpp
++++ b/src/DataTypes/Serializations/SerializationNullable.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+ #include <Common/SipHash.h>
+ #include <DataTypes/Serializations/SerializationNullable.h>
+ #include <DataTypes/Serializations/SerializationNumber.h>
+@@ -224,7 +228,16 @@ void SerializationNullable::deserializeBinaryBulkWithMultipleStreams(
+                 addColumnWithNumReadRowsToSubstreamsCache(cache, settings.path, null_map->getPtr(), null_map->size());
+             }
+
+-            if (memoryIsZero(null_map->getData().data(), 0, null_map->size()))
++            bool all_zero;
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++            {
++                ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::NullableValidate);
++#endif
++                all_zero = memoryIsZero(null_map->getData().data(), 0, null_map->size());
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++            }
++#endif
++            if (all_zero)
+             {
+                 num_rows_without_null_map = null_map->size();
+             }
+@@ -252,6 +265,9 @@ void SerializationNullable::deserializeBinaryBulkWithMultipleStreams(
+     if (use_default_null_map && col.hasNullMap())
+         col.getNullMapData().resize_fill(nested_column.size());
+
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++    ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::NullableValidate);
++#endif
+     size_t null_map_size = 0;
+     if (const auto * null_map = col.tryGetNullMapColumn())
+         null_map_size = null_map->size();
+diff --git a/src/DataTypes/Serializations/SerializationTuple.cpp b/src/DataTypes/Serializations/SerializationTuple.cpp
+index e9b4d63..27cf7e3 100644
+--- a/src/DataTypes/Serializations/SerializationTuple.cpp
++++ b/src/DataTypes/Serializations/SerializationTuple.cpp
+@@ -1,3 +1,7 @@
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++#include <ReadRowsProfile.h>
++#endif
++
+ #include <Common/SipHash.h>
+ #include <DataTypes/Serializations/SerializationTuple.h>
+ #include <DataTypes/Serializations/SerializationNullable.h>
+@@ -927,6 +931,9 @@ void SerializationTuple::deserializeBinaryBulkWithMultipleStreams(
+     /// to avoid `chassert(use_count() == 1)` in `assumeMutableRef` — after the recursive deserialize,
+     /// the substream cache may hold references to the inner subcolumns, so non-const `getColumn(i)`
+     /// would trip the assertion.
++#ifdef CLICKHOUSE_READ_ROWS_PROFILE
++    ReadRowsProfile::Timer timer(ReadRowsProfile::Operation::TupleValidate);
++#endif
+     const auto & const_column_tuple = std::as_const(column_tuple);
+     size_t expected_size = const_column_tuple.getColumn(0).size();
+     for (size_t i = 1; i < elems.size(); ++i)

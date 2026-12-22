@@ -38,7 +38,10 @@ if (CLICKHOUSE_READ_ROWS_PROFILE)
         "${CMAKE_SOURCE_DIR}/src/IO/OpenedFile.cpp"
         "${CMAKE_SOURCE_DIR}/src/Compression/CompressedReadBufferBase.cpp"
         "${CMAKE_SOURCE_DIR}/src/Compression/CompressedReadBufferFromFile.cpp"
-        "${CMAKE_SOURCE_DIR}/src/Compression/CompressionCodecLZ4.cpp")
+        "${CMAKE_SOURCE_DIR}/src/Compression/CompressionCodecLZ4.cpp"
+        "${CMAKE_SOURCE_DIR}/src/DataTypes/Serializations/SerializationArray.cpp"
+        "${CMAKE_SOURCE_DIR}/src/DataTypes/Serializations/SerializationTuple.cpp"
+        "${CMAKE_SOURCE_DIR}/src/DataTypes/Serializations/SerializationNullable.cpp")
 
     foreach(profile_source IN LISTS clickhouse_read_rows_profile_sources)
         set_property(SOURCE "${profile_source}" TARGET_DIRECTORY dbms APPEND

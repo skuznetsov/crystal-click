@@ -17,6 +17,9 @@
   disjoint across marks and isolate nested scans. The [nested readRows baseline](docs/COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison)
   covers one reader on three layouts. Recheck both ordinary and dense
   parts before generalizing the small median advantage on ordinary 64 marks.
+  The [stage profile](docs/COMPACT_TYPED_READER_FRONTIER.md#nested-compact-stage-profile)
+  found direct decode on all selected frames. Recheck LZ4 and CityHash128
+  first on these layouts. Partial intervals have separate copy controls.
 
 ## Compact event scan follow-ups
 
