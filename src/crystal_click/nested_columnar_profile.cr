@@ -4,6 +4,10 @@ module CrystalClick
   # Serial benchmark counters. Only compiled with -Dnested_columnar_profile.
   module NestedColumnarProfile
     class Counters
+      property mapping_ns : Int64 = 0_i64
+      property mapping_calls : Int64 = 0_i64
+      property storage_ns : Int64 = 0_i64
+      property storage_calls : Int64 = 0_i64
       property lz4_ns : Int64 = 0_i64
       property lz4_calls : Int64 = 0_i64
       property disjoint_padded_calls : Int64 = 0_i64
@@ -41,6 +45,10 @@ module CrystalClick
       counters = @@current || raise "profile not started"
       @@current = nil
       {
+        mapping_ns:            counters.mapping_ns,
+        mapping_calls:         counters.mapping_calls,
+        storage_ns:            counters.storage_ns,
+        storage_calls:         counters.storage_calls,
         lz4_ns:                counters.lz4_ns,
         lz4_calls:             counters.lz4_calls,
         disjoint_padded_calls: counters.disjoint_padded_calls,

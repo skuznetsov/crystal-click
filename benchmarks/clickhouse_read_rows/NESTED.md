@@ -8,7 +8,7 @@ The dense case changes both the element count and the frame layout.
 
 ## Reproduce
 
-Use the official ClickHouse 26.12.4.8, 26.12.4.10, 26.12.4.11 or 26.12.4.12 executable
+Use the official ClickHouse 26.12.3.7, 26.12.4.8, 26.12.4.10, 26.12.4.11 or 26.12.4.12 executable
 for fixture generation. Each must reproduce the same nine pinned hashes.
 For the C++ side use a disposable source checkout with its dependencies
 at the exact `VERSION_GITHASH` from 26.12.4.8. Release packaging can
@@ -107,6 +107,13 @@ The additional native allocation replay uses the plain binary.
   The driver checks the decoded size against one UInt64 size per row plus
   nine bytes per nested tuple. A frame for the primary key would violate
   the expected count and size.
+* **Mapping and storage.** Crystal times opening the scan image, including
+  path and descriptor checks, the file budget, mmap and descriptor close.
+  Index detachment, geometry checks and munmap are outside that interval.
+  The storage timer covers allocation of each detached output buffer with
+  its private padding. It excludes decompression and metadata slabs.
+  On these parts the driver expects one mapping and one output allocation
+  per selected mark. Older profiles omit both counters.
 * **Copies.** Crystal counts copies of decoded frame intervals and tracks
   complete frames decoded directly into the destination. The profile specs
   exercise aligned, partial and disjoint intervals. C++ times buffered
@@ -234,3 +241,24 @@ Record the host CPU and executable architectures alongside the results.
 executables under Rosetta can check correctness and generated code.
 Measure on native x86-64 hardware before drawing conclusions about Intel
 latency.
+
+## Compact read tail replay
+
+Use the six-arm procedure with baseline `bf1f86b`, `--pairs 48 --samples 20`
+and `--require-disjoint-padded`. Generate the second fixture set separately
+and replay with `--reverse-layouts`. Check each run on its own before pooling
+the 1,920 timed reads per arm and layout. For uncertainty estimates resample
+matched process rounds within each run, keeping each group of 20 scans intact.
+
+To isolate the two changes, build two more plain probes from the baseline.
+For one, take only `compact_columnar_mark.cr` from the candidate. For the
+other, take only `compact_uint64_scan_image.cr` and `mmap_data_source.cr`.
+Run all 24 orders of these probes, baseline and candidate twice with the
+same controls. Use separate instrumented builds for attribution. To compare
+mapping and storage directly, backport only those timers and their counters
+to a disposable baseline tree.
+
+For each profile and layout, sort scans by total read time. Compare mean
+stage times on scans in the 45–55% and 92.5–97.5% rank bands. Adding
+individual stage p95 values mixes different scans. Keep mapping separate
+from output allocation and from work outside the measured intervals.

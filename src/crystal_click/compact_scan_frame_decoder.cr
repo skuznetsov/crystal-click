@@ -42,7 +42,16 @@ module CrystalClick
       # The transport charges logical result bytes. The extra seven private
       # bytes are physical padding, allocated only for eligible LZ4 frames.
       padded_destination = false if size > Int32::MAX - LZ4::PADDING_SIZE
+      {% if flag?(:nested_columnar_profile) %}
+        storage_started = Time.instant
+      {% end %}
       storage = Bytes.new(size + (padded_destination ? LZ4::PADDING_SIZE : 0))
+      {% if flag?(:nested_columnar_profile) %}
+        if prof = NestedColumnarProfile.current?
+          prof.storage_ns += NestedColumnarProfile.elapsed(storage_started)
+          prof.storage_calls += 1
+        end
+      {% end %}
       result = storage[0, size]
       next_fingerprint = nil.as(CompressedFrameFingerprint?)
       next_decoded = nil.as(Bytes?)

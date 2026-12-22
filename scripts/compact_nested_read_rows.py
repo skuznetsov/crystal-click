@@ -167,6 +167,11 @@ def validate_profiles(series, layout, marks, require_disjoint_padded=False):
                 require(p.get("disjoint_padded_calls") == marks,
                         f"{arm}: expected every selected frame to use disjoint padded decoding")
             if arm != "profile_cpp":
+                # Earlier Crystal baselines predate these two intervals.
+                if any(k in p for k in ("mapping_ns", "mapping_calls", "storage_ns", "storage_calls")):
+                    require(p.get("mapping_calls") == 1 and p.get("storage_calls") == marks
+                            and "mapping_ns" in p and "storage_ns" in p,
+                            f"{arm}: unexpected mapping or output allocation count")
                 require(p["offset_bytes"] == 2 * 8192 * 8 and p["null_bytes"] == elements
                         and p["physical_bytes"] == items and p["physical_calls"] == marks
                         and p["direct_decode_bytes"] == items and p["direct_decode_calls"] == marks

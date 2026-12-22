@@ -326,11 +326,8 @@ module CrystalClick
         {% if flag?(:nested_columnar_profile) %}
           prof_started = Time.instant
         {% end %}
-        occurrences.to_i.times do |index|
-          flag = lane[index]
-          unless flag == 0_u8 || flag == 1_u8
-            raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
-          end
+        unless valid_null_map?(lane)
+          raise CorruptPartError.new("Nullable bulk null-map flag must be zero or one")
         end
         {% if flag?(:nested_columnar_profile) %}
           if prof = NestedColumnarProfile.current?
@@ -378,6 +375,13 @@ module CrystalClick
         @string_offset_entry_count = checked_offset_entry_count(@string_offset_entry_count, occurrences)
       end
       nil
+    end
+
+    # OR preserves every set bit. A valid map can only set bit zero.
+    private def valid_null_map?(lane : Bytes) : Bool
+      bits = 0_u8
+      lane.each { |byte| bits |= byte }
+      bits <= 1_u8
     end
 
     private def build_offsets! : Nil

@@ -1514,6 +1514,75 @@ Paired x86-64 probes under Rosetta changed median read time by +1.42% /
 −0.45% / −0.26% versus baseline. Native Intel performance remains open.
 Repeat on the target hardware after compiler, match mix or layout changes.
 
+#### Compact read latency outside LZ4
+
+The recursive reader checks the exact NULL lane length, then ORs all
+bytes and accepts only a result of zero or one. Any invalid byte sets
+at least one higher bit, even in the last partial vector. The release
+ARM64 reader used paired vector loads and `orr.16b`. Child validation
+still runs under NULL. For immutable Unix scans without a prior source
+identity, use one lstat and open a no-follow descriptor. Check its
+identity, size and modification time before mapping that same descriptor.
+Close it before exposing the mapping. Keep the existing budget, geometry,
+frame checksums and detached result ownership. The caller must still
+prevent in-place writes and truncation while an immutable scan is live.
+
+The [tail replay](../benchmarks/clickhouse_read_rows/NESTED.md#compact-read-tail-replay)
+compared `bf1f86b` and this change with CH 26.12.4.8 `readRows`
+(`4eee6cbf`) on an Apple M2 Max, Crystal 1.22.3 release with Boehm.
+The 26.12.3.7 executable generated two sets of the same three pinned
+parts and independent RowBinary. Both sets passed CHECK TABLE and all
+nine file hashes matched. Each of the six binaries rejected a damaged
+final checksum and a changed oracle. Every scan matched every output byte.
+Each profiled read verified 4 or 64 frames and both Crystal revisions
+decoded directly into the padded destination with zero interval copies.
+
+Times are pooled p50 / nearest-rank p95 in µs for 1,920 reads per cell,
+two runs of 48 balanced rounds × 20 scans in opposite layout order.
+One prepared reader scanned 8,192 rows with warm pages. The read timer
+includes opening the Crystal scan mapping and retaining all marks. It
+excludes reader preparation, the forced collection before each Crystal
+sample, serialization, oracle comparison and SQL. The C++ part remains
+loaded. Plain binaries supply the timings below.
+
+| Marks | Baseline | Crystal | CH readRows | p95 vs baseline | p95 vs CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 127.79 / 160.92 | 119.77 / 153.79 | 119.27 / 139.67 | −4.43% | +10.11% |
+| 64 | 179.79 / 221.29 | 170.81 / 211.50 | 237.04 / 272.54 | −4.42% | −22.40% |
+| 64 dense | 354.04 / 426.17 | 326.94 / 399.38 | 362.38 / 428.13 | −6.29% | −6.72% |
+
+Crystal improved on baseline p95 in both runs on all three parts.
+Resampling matched 20-scan process rounds within each run (2,000 draws)
+gave 95% intervals of [−8.32%, +3.26%], [−8.07%, −0.79%] and
+[−8.57%, −3.65%] for the p95 change against baseline. Four marks remain
+inconclusive. The dense comparison with CH changed sign across runs
+(435.79 vs 424.50 µs, then 382.17 vs 430.71 µs). Remeasure on the target
+machine before generalizing the pooled result.
+
+NULL validation accounted for most of the reproducible gain. Its profiled
+median fell from 6.04 / 7.25 / 25.00 µs to 0.42 / 1.04 / 1.91 µs on
+4 / 64 / 64 dense marks. LZ4 medians changed by at most 0.3%. Median
+Boehm bytes per read changed by less than 0.1% on each part. In a separate
+48-round comparison of all four combinations, dense p95 was 470.79 µs
+at baseline, 484.67 with just the mapping change, 449.75 with just the
+NULL change and 448.46 with both. Mapping alone has no consistent tail win.
+
+In the candidate profiles, comparing the same scans by total read rank
+(45–55% vs 92.5–97.5%), the mean read grew by 42.76 / 50.47 / 78.95 µs.
+Of that increase, opening the scan mapping accounted for 21.39 / 18.68 /
+29.09 µs, allocating output buffers for 0.74 / 2.86 / 14.87 µs, and LZ4
+for 5.07 / 6.77 / 7.81 µs. The mapping interval includes path and
+descriptor operations. These observations do not isolate kernel mmap
+time.
+
+A separate diagnostic sampled Boehm's collection number across each
+read, with 480 measured reads per revision and layout. Neither ordinary
+part recorded a change. On dense arrays 22 baseline reads and 12 new
+reads overlapped a collection. Respectively 19 and 12 were in the
+slowest 24 reads. These counts do not measure pauses or establish a
+reduction in GC frequency. Recheck the tail after changing file lifetime,
+allocation policy, reader preparation or the frame distribution.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

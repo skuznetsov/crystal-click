@@ -31,6 +31,10 @@
   [Wide LZ4 copies](docs/COMPACT_TYPED_READER_FRONTIER.md#extended-lz4-matches-and-zero-literal-tokens)
   require length ≥ 19 and distance ≥ 16. Keep the zero-literal fast path
   separate. Remeasure the tail and run native x86-64 before claiming Intel gains.
+  The [Compact tail replay](docs/COMPACT_TYPED_READER_FRONTIER.md#compact-read-latency-outside-lz4)
+  isolates NULL validation, opening a checked descriptor and allocating
+  detached output. Keep full 0/1 checks, file budgets and retained marks.
+  Recheck the four-mark tail and dense GC overlap before changing lifetimes.
 
 ## Compact event scan follow-ups
 

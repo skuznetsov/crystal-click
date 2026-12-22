@@ -40,6 +40,46 @@ module CrystalClick
 
       alias OpenDescriptor = IO::FileDescriptor | ScopedDescriptor
 
+      # :nodoc:
+      # Map the checked no-follow descriptor for an immutable Compact scan.
+      def self.open_mapped_file_without_following(
+        path : String, expected_size : Int64, max_size : Int64,
+        & : File::Info -> Nil
+      ) : MappedFile
+        file, opened_info = open_regular_file_without_following(path, expected_size, max_size)
+        mapping = nil.as(MappedFile?)
+        callback_error = nil.as(Exception?)
+        begin
+          begin
+            yield opened_info
+            mapping = map_shared_file(file, expected_size) || raise(CorruptPartError.new("cannot map data file"))
+          rescue ex
+            callback_error = ex
+            raise ex
+          ensure
+            begin
+              file.close
+            rescue ex : IO::Error
+              cleanup_error = CorruptPartError.new(ex.message || "cannot close mapped data file")
+              if original = callback_error
+                raise MMapCleanupError.new(original, cleanup_error)
+              end
+              raise cleanup_error
+            end
+          end
+          mapping.not_nil!
+        rescue ex
+          if owned = mapping
+            begin
+              owned.close
+            rescue cleanup_error : Error
+              raise MMapCleanupError.new(ex, cleanup_error)
+            end
+          end
+          raise ex
+        end
+      end
+
       private struct NativeBackend
         def map(file : OpenDescriptor, size : UInt64, offset : Int64) : Pointer(Void)
           {% if flag?(:read_rows_profile) %}

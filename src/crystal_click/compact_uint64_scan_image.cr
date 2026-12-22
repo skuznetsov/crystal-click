@@ -59,8 +59,17 @@ module CrystalClick
         @source_info = owner.source_info
         @data = bytes
       else
-        mapping, source_info = open_mapping(budget, expected_source_info, shared: guard_source_changes || detach_index)
+        {% if flag?(:nested_columnar_profile) %}
+          mapping_started = Time.instant
+        {% end %}
+        mapping, source_info = open_mapping(budget, expected_source_info, shared: guard_source_changes || detach_index, immutable_scan: detach_index)
         begin
+          {% if flag?(:nested_columnar_profile) %}
+            if prof = NestedColumnarProfile.current?
+              prof.mapping_ns += NestedColumnarProfile.elapsed(mapping_started)
+              prof.mapping_calls += 1
+            end
+          {% end %}
           bytes = mapping.bytes
           validate_source_stamp! if stamp
           (@sealed_index || @frame_index).validate_data_geometry!(bytes, budget.limits, budget)
@@ -235,11 +244,25 @@ module CrystalClick
       budget : CompressedStreamBudget,
       expected_source_info : File::Info?,
       shared : Bool,
+      immutable_scan : Bool = false,
     ) : {MMapDataSource::MappedFile, File::Info}
       data_path = @data_path
       data_size = @data_size
-      info_before = source_info(data_path)
+      use_scoped_descriptor = immutable_scan && expected_source_info.nil?
+      info_before = source_info(data_path, single_stat: use_scoped_descriptor)
       raise CorruptPartError.new("Compact data file size changed") unless info_before.size == data_size
+      {% if flag?(:unix) %}
+        if use_scoped_descriptor
+          budget.reserve_file_bytes(data_size)
+          mapping = MMapDataSource.open_mapped_file_without_following(data_path, data_size, budget.limits.max_file_bytes) do |opened_info|
+            unless same_source?(info_before, opened_info)
+              raise CorruptPartError.new("Compact data source changed before scan image mmap")
+            end
+            nil
+          end
+          return {mapping, info_before}
+        end
+      {% end %}
       if expected = expected_source_info
         unless same_source?(expected, info_before)
           raise CorruptPartError.new("Compact data source changed before scan image open")
@@ -289,10 +312,13 @@ module CrystalClick
       nil
     end
 
-    private def source_info(data_path : String) : File::Info
+    private def source_info(data_path : String, single_stat : Bool = false) : File::Info
       info = File.info?(data_path, follow_symlinks: false) ||
              raise(CorruptPartError.new("Compact data file is missing or inaccessible"))
-      raise CorruptPartError.new("Compact data file must not be a symbolic link") if File.symlink?(data_path)
+      # The immutable path also opens with O_NOFOLLOW and checks the descriptor
+      # against this lstat. Other live paths keep their existing second lookup.
+      symlink = single_stat ? info.type.symlink? : File.symlink?(data_path)
+      raise CorruptPartError.new("Compact data file must not be a symbolic link") if symlink
       raise CorruptPartError.new("Compact data file is not a regular file") unless info.type.file?
       info
     rescue ex : IO::Error

@@ -1,6 +1,9 @@
 require "./spec_helper"
 
 {% if flag?(:nested_columnar_profile) %}
+  require "file_utils"
+  require "../scripts/support/compact_columnar_mark_fixture"
+
   # Exercise the same indexed decoder used by the immutable scan.
   private class ProfileScanDecoder
     include CrystalClick::CompactScanFrameDecoder
@@ -29,6 +32,30 @@ require "./spec_helper"
   end
 
   describe "nested columnar profile" do
+    it "counts one immutable mapping and a separate output allocation per mark" do
+      root = File.tempname("compact-profile-")
+      begin
+        Dir.mkdir(root)
+        path = File.join(root, "all_1_1_0")
+        type = CrystalClick::BinaryDataType.primitive("UInt64")
+        rows = (1_u64..8_u64).map { |i| CrystalClick::BinaryValue.uint64(i) }.to_a
+        CompactColumnarMarkFixture.ccm_write_part(path, "items", type, rows, frame_bytes: 4096)
+        reader = CrystalClick::CompactBinaryBulkColumnReader.open(path, "items", type, columnar: true)
+        CrystalClick::NestedColumnarProfile.start
+        begin
+          reader.each_columnar_mark(0, 4, immutable: true) { |_| }
+          counters = CrystalClick::NestedColumnarProfile.current?.not_nil!
+          counters.mapping_calls.should eq(1)
+          counters.storage_calls.should eq(4)
+          counters.checksum_calls.should eq(4)
+        ensure
+          CrystalClick::NestedColumnarProfile.finish
+        end
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
     it "counts copies for disjoint ranges in the same frame" do
       data = profile_literal_frame("abcdef".to_slice)
       budget = CrystalClick::CompressedStreamBudget.read_default
@@ -51,6 +78,8 @@ require "./spec_helper"
       CrystalClick::NestedColumnarProfile.start
       ProfileScanDecoder.new.read(data, index, 1_i64, 4_i64, budget).should eq("bcd".to_slice)
       partial = CrystalClick::NestedColumnarProfile.current?.not_nil!
+      partial.storage_calls.should eq(1)
+      partial.mapping_calls.should eq(0)
       partial.slice_copy_calls.should eq(1)
       partial.slice_copy_bytes.should eq(3)
       partial.direct_decode_calls.should eq(0)
@@ -62,6 +91,8 @@ require "./spec_helper"
       CrystalClick::NestedColumnarProfile.start
       ProfileScanDecoder.new.read(data, index, 0_i64, 6_i64, budget).should eq("abcdef".to_slice)
       aligned = CrystalClick::NestedColumnarProfile.current?.not_nil!
+      aligned.storage_calls.should eq(1)
+      aligned.mapping_calls.should eq(0)
       aligned.slice_copy_calls.should eq(0)
       aligned.slice_copy_bytes.should eq(0)
       aligned.direct_decode_calls.should eq(1)
