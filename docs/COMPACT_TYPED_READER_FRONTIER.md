@@ -2238,10 +2238,10 @@ from 232.35 / 265.29 to 223.08 / 253.46 µs versus 363.10 / 414.88 µs.
 In this repeat both four-mark arms recorded a median of 3,648
 Boehm bytes per read. The repeat is excluded from the tables.
 
-One remaining difference is how the decoders finish short matches.
-The ClickHouse eight-byte loop issues a second copy unconditionally.
-Crystal branches on length and specializes four-byte matches. These
-measurements do not isolate the cost of that choice.
+At this revision Crystal still branched on length and specialized
+four-byte matches. The ClickHouse eight-byte loop issues a second
+copy unconditionally. The [follow-up experiment](#short-lz4-match-copies-on-compact-frames)
+tests these choices separately.
 
 **Safety and scope.** The inner loop requires disjoint buffers,
 18 bytes of actual input and 32 bytes of logical output remaining.
@@ -2260,6 +2260,155 @@ the scan before publication. The same mapping could still read the
 intact prefix. The x86-64 probes under Rosetta covered the frame,
 mutation, generated and guard-page cases only. Remeasure on native
 Intel hardware, other compression mixes or different compiler builds.
+
+#### Short LZ4 match copies on Compact frames
+
+The [ClickHouse 26.12 decoder](https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Compression/LZ4_decompress_faster.cpp#L645-L666)
+copies two eight-byte words before checking for a longer match in
+its eight-byte loop. A [separate short-pair path](https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Compression/LZ4_decompress_faster.cpp#L495-L518)
+copies 8 + 8 + 2 bytes unconditionally. Under the default dispatch
+rules the selected frames on both 64-mark parts use the first loop.
+The four-mark frames use adaptive dispatch.
+
+On the dense part, 50,694 short matches have no literals, distance
+at least eight and enough input and output for the disjoint fast loop.
+Of those, 32,877 have length four and none exceed 16. On the regular
+64-mark part, four such matches have length 17 or 18. The comparison
+therefore includes synthetic cases for the whole range. A scalar
+walk of the marked frames verified the expanded bytes with liblz4.
+
+The baseline special-cases token zero and otherwise loops in eight-byte
+steps. For the 50,694 matches above, it requests 354,700 bytes of
+match stores. Two unconditional words would request 811,104 bytes,
+and always appending two bytes would raise this to 912,492. These
+counts include speculative writes to future output. They describe
+the source operations. Physical memory traffic was not measured.
+
+**Which branches to keep.** Each row below gives the plain reader
+p50 in µs over 24 balanced rounds of 20 scans. The two experiments
+had separate controls. An additional decoder-only replay on both
+fixture sets found the same ranking for the fixed word copies.
+
+| Short match policy | 4 marks | 64 marks | 64 dense |
+| --- | ---: | ---: | ---: |
+| First control, separate four-byte case | 76.27 | 106.42 | 221.60 |
+| Drop that case, retain the word loop | 74.21 | 105.88 | 218.13 |
+| Always copy 8 + 8, then check the tail | 78.58 | 109.21 | 230.62 |
+| Always copy 8 + 8 + 2 | 77.77 | 109.29 | 224.85 |
+| Share the 8 + 8 loop with literal pairs | 94.19 | 124.25 | 284.02 |
+| Share 8 + 8 + 2 with literal pairs | 96.21 | 124.81 | 284.46 |
+| Second control, separate four-byte case | 76.92 | 109.77 | 231.31 |
+| Drop that case, retain the word loop | 74.29 | 108.17 | 225.73 |
+| Also fill 18 bytes at distance one | 72.77 | 105.14 | 227.77 |
+| Also fill the logical length at distance one | 79.06 | 110.83 | 240.73 |
+
+The fixed word copies apply at distances of at least eight. Only
+the two shared versions change pairs with literals. The shared
+versions still skip the literal copy when the literal length is zero.
+The regressions rule out replacing this loop wholesale on these parts.
+They do not isolate branch prediction from the cost of extra stores.
+
+Among the dense short matches without literals, 1,631 have distance
+one, including 1,624 four-byte matches. Removing the token-zero
+shortcut sends them through a growing overlap copy. A fixed fill
+avoids that loop. It lowered the ordinary read medians in the second
+experiment. The dense median was slightly higher than with the
+shortcut removal alone. The comparison below tests the combined
+change against the original reader.
+
+**Bounds.** Only the disjoint padded loop changes. Check the distance
+against the produced prefix before loading the previous byte. With
+zero literals and a match nibble below 15, the maximum length is 18.
+The 32-byte logical output margin covers the entire fill, even without
+padding. Advance by the logical length. Future matches cannot refer to
+speculative bytes. For other distances the existing copier preserves
+forward overlap and its seven-byte padding limit. Extended lengths,
+the exact-output API and the original padded API are unchanged.
+
+**Reader comparison.** The baseline is `f437d5d` on Apple M2 Max,
+Crystal 1.22.3 and LLVM 23.1.8. The C++ arms use the pinned
+`4eee6cbf676d` ClickHouse 26.12 source and separate plain and
+profiled `readRows` binaries. This is the 26.12.4.8 source revision.
+The checkout reports 26.12.4.1. Both rebuilt executables match the
+previous SHA-256 digests. ClickHouse 26.12.3.7 generated both
+fixture sets. All nine hashes per set match the previous test.
+
+Each measurement covers 8,192 rows of
+`Array(Tuple(x UInt32, y Nullable(Int32)))` with one worker.
+Crystal reuses its mapping, reader and slabs with Boehm enabled.
+ClickHouse opens a reader per scan on a loaded part. The plain read
+includes frame checksums, decoding and, in Crystal, scoped release.
+It excludes preparation, forced pre-scan collection, RowBinary
+output and byte comparison.
+Both sides check ordered RowBinary against the oracle on every scan.
+Separate profiled builds measure LZ4. Each frame must be checked and
+decoded once. The Crystal path must use direct disjoint decode with
+no remapping or slice copies.
+
+The tables show p50 / p95 in µs. Each cell pools two runs of 48
+balanced rounds with six warmups and 20 timed scans per process,
+for 1,920 observations per cell. The second run reverses layout
+order on a separately generated copy. The exploratory samples above
+are excluded.
+
+| Marks | LZ4 before, µs p50 / p95 | After | CH LZ4 | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 40.92 / 79.63 | 37.13 / 75.29 | 45.17 / 57.29 | −9.27% / −5.44% | −17.81% / +31.42% |
+| 64 | 45.56 / 59.17 | 40.92 / 54.54 | 46.21 / 60.00 | −10.20% / −7.82% | −11.46% / −9.10% |
+| 64 dense | 152.87 / 170.96 | 150.27 / 167.96 | 139.08 / 151.58 | −1.70% / −1.75% | +8.04% / +10.81% |
+
+| Marks | Read before, µs p50 / p95 | After | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 77.71 / 148.71 | 74.12 / 148.67 | 125.25 / 199.04 | −4.61% / −0.03% | −40.82% / −25.31% |
+| 64 | 107.00 / 139.75 | 102.48 / 134.63 | 247.83 / 334.21 | −4.23% / −3.67% | −58.65% / −59.72% |
+| 64 dense | 225.10 / 260.71 | 220.75 / 253.50 | 379.56 / 504.50 | −1.93% / −2.76% | −41.84% / −49.75% |
+
+Read p50 fell on all three layouts in all four runs, including a
+second complete pair of runs excluded from the tables. In that
+repeat, read p50 / p95 changed by −3.00% / +3.54% on four marks,
+−4.71% / −2.79% on 64 marks and −2.04% / −0.59% on dense marks.
+On dense frames the repeat measured LZ4 at 152.73 / 192.34 µs
+versus 140.29 / 168.13 µs in ClickHouse. Crystal still spends more
+time decompressing these frames even though the complete read is
+faster. These measurements cover a warm, single-column storage scan.
+They do not predict SQL query performance.
+
+Only the ordinary 64-mark read showed a consistent p95 reduction.
+Resampling paired processes within each run 2,000 times gave 95%
+intervals of −6.11% to −1.14% and −5.46% to −0.66% for that layout.
+The other read p95 intervals included zero. In the first half of
+the repeat, dense read p95 rose from 298.71 to 459.62 µs. In the
+reverse half it went from 254.92 to 254.21 µs. All 51 of the 960
+candidate reads above 1.75 times the median in the slower run fell
+in nine consecutive processes. Their median RowBinary write time
+also rose from 787 µs overall to 1,854 µs. The cause is unresolved.
+All samples are retained.
+
+Median Boehm bytes per read were unchanged at 3,648 and 31,280 on
+the ordinary layouts. On dense marks they went from 31,952 to 31,488,
+then stayed at 31,280 for both builds in the repeat. The main dense
+read plus RowBinary median changed by only −0.09% (982.73 to
+981.81 µs, versus 1,165.15 µs in ClickHouse). On four marks the
+combined p95 was 738.00 µs against 445.21 µs in ClickHouse.
+
+**Checks and limits.** The compiled ARM64 reader uses a byte broadcast
+and 16-byte and two-byte stores for the distance-one fill. The two
+final builds and their corresponding screening builds have identical
+instructions in the function containing the decoder. The new test
+covers lengths 4 through 18 and distances 1 through 18 with a second
+dependent match at the two fast-loop margins. It rejected five injected
+errors covering cursor advance, source advance, final word copy,
+repeat byte and fill length.
+
+The selected path passed differential checks on 264 native frames,
+33,792 frame mutations, 200,000 generated cases, 32,346 guard-page
+cases and 137,984 token, distance and capacity combinations. Repeating
+the frame, mutation, generated and guard-page probes under Rosetta
+checked x86-64 correctness only. Corrupting either half of the checksum
+or the last frame's payload prevented batch publication on both sets.
+The same mapping still served the intact prefix. The comparison also
+rejected an incorrect RowBinary oracle in every arm. Remeasure after
+changes to compiler, CPU, match distribution, padding or scan lifetime.
 
 ## Target contract and composition laws
 

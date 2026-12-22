@@ -68,6 +68,13 @@
   after loop changes. Compare plain reads and instrumented decode on
   all three layouts. A fixed literal width alone did not accelerate
   the dense layout.
+  [Short LZ4 matches](docs/COMPACT_TYPED_READER_FRONTIER.md#short-lz4-match-copies-on-compact-frames)
+  use the 32-byte disjoint loop margin for a fixed 18-byte fill only
+  at distance one with no literals and no length extension. Check the
+  distance first and advance by the logical length. Unconditional
+  second-word copies for larger distances regressed all three median
+  reads on M2 Max. Recheck the match mix and the paired reader before
+  changing the copy width or restoring the token-zero shortcut.
 
 ## Compact event scan follow-ups
 

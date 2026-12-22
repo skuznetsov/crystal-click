@@ -103,6 +103,30 @@ describe CrystalClick::LZ4 do
     end
   end
 
+  it "copies dependent short matches in order at both disjoint fast margins" do
+    seed = Bytes.new(16) { |i| (0x30 + i).to_u8 }
+    start = LZ4SpecFixture.match_block(seed, 16, 4)
+    prefix = LZ4SpecFixture.expected_match(seed, 16, 4)
+    tail = Bytes.new(14) { |i| (0x90 + i).to_u8 }
+
+    # The last match has exactly 18 input and 32 output bytes left.
+    # Distance one repeats the last byte. At distances 8..17 the
+    # last match must read bytes written by earlier word copies.
+    (1..18).each do |distance|
+      (4..18).each do |length|
+        encoded = start + Bytes[(length - 4).to_u8, distance.to_u8, 0,
+          0x0e, distance.to_u8, 0, 0xe0] + tail
+        first = LZ4SpecFixture.expected_match(prefix, distance, length)
+        expected = LZ4SpecFixture.expected_match(first, distance, 18) + tail
+        storage = Bytes.new(expected.size + 9, 0xee_u8)
+        result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 7], expected.size)
+        result.should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
   it "checks fast zero tokens at short distances and rejects invalid distances" do
     seed = Bytes.new(16) { |i| (i + 0x40).to_u8 }
     tail = Bytes.new(40) { |i| (i + 0x80).to_u8 }

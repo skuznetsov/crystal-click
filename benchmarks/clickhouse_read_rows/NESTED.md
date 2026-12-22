@@ -413,3 +413,13 @@ during the read. Keep the corrupted checksum and incorrect RowBinary
 controls for all six arms. See the
 [decoder measurements](../../docs/COMPACT_TYPED_READER_FRONTIER.md#disjoint-lz4-cursors-on-compact-frames)
 for the observed scope and limitations.
+
+### Short match copy policies
+
+For the [short match comparison](../../docs/COMPACT_TYPED_READER_FRONTIER.md#short-lz4-match-copies-on-compact-frames)
+use `f437d5d` as the baseline with the same flags and counters above.
+Separate matches without literals by actual distance. Count distance
+one separately from word copies at distance eight or more. Check
+lengths 4 through 18, forward dependencies and the logical cursor at
+the fast-loop margins. Use the plain reader to select the copy policy.
+Keep the instrumented decode times and the bytewise RowBinary check.

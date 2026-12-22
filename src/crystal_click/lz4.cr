@@ -123,14 +123,16 @@ module CrystalClick
                 input_cursor += 3
                 produced = (output_cursor - output_pointer).to_i32!
                 raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
-                if token == 0
-                  copy_match_four(output, produced, distance)
-                  output_cursor += 4
+                match_length = match_nibble.to_i32 &+ 4
+                if distance == 1
+                  # A single byte repeats for the whole match. The 32-byte
+                  # margin covers all 18 possible bytes. Only match_length
+                  # bytes become history for the next token.
+                  output_cursor.fill(18, (output_cursor - 1).value)
                 else
-                  match_length = match_nibble.to_i32 &+ 4
                   copy_match_disjoint(output, produced, distance, match_length)
-                  output_cursor += match_length
                 end
+                output_cursor += match_length
               elsif literal_length < 15 && match_nibble < 15
                 distance = (input_cursor + 1 + literal_length).value.to_i |
                            ((input_cursor + 2 + literal_length).value.to_i << 8)
