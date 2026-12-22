@@ -14,7 +14,7 @@ if [[ -e "$run" ]]; then
   exit 2
 fi
 version=$("$clickhouse" local --query 'SELECT version()')
-[[ "$version" == "26.12.4.8" || "$version" == "26.12.4.10" ]] || { echo "unexpected ClickHouse version: $version" >&2; exit 1; }
+[[ "$version" == "26.12.4.8" || "$version" == "26.12.4.10" || "$version" == "26.12.4.11" ]] || { echo "unexpected ClickHouse version: $version" >&2; exit 1; }
 mkdir -p "$run"
 for layout in marks4 marks64 dense64; do
   case "$layout" in

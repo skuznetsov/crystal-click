@@ -20,6 +20,10 @@
   The [stage profile](docs/COMPACT_TYPED_READER_FRONTIER.md#nested-compact-stage-profile)
   found direct decode on all selected frames. Recheck LZ4 and CityHash128
   first on these layouts. Partial intervals have separate copy controls.
+  The [exact-output replay](docs/COMPACT_TYPED_READER_FRONTIER.md#exact-lz4-short-matches)
+  improves median read time on these layouts while retaining the 0x22 path.
+  Keep the 64-mark tail and dense codec repeat as regression controls.
+  Recheck after compiler or workload changes.
 
 ## Compact event scan follow-ups
 

@@ -8,8 +8,8 @@ The dense case changes both the element count and the frame layout.
 
 ## Reproduce
 
-Use the official ClickHouse 26.12.4.8 or 26.12.4.10 executable for
-fixture generation. Both must reproduce the same nine pinned hashes.
+Use the official ClickHouse 26.12.4.8, 26.12.4.10 or 26.12.4.11 executable
+for fixture generation. Each must reproduce the same nine pinned hashes.
 For the C++ side use a disposable source checkout with its dependencies
 at the exact `VERSION_GITHASH` from 26.12.4.8. Release packaging can
 change the last version component in the source tree. The driver checks
@@ -125,3 +125,34 @@ The additional native allocation replay uses the plain binary.
   read before computing percentiles. Remaining time includes allocation,
   dispatch, uninstrumented checks, buffer setup, I/O and timer overhead.
   A difference in residuals cannot identify any one of those costs.
+
+## Comparing two Crystal decoder revisions
+
+For the exact-output experiment build the two Crystal probes above from
+the candidate and build a second pair from the baseline with the same
+compiler. Keep the C++ binaries fixed. Run the six arms in a multiple of
+six rounds. Each arm occupies each position and follows every other arm
+once per cycle. Use the three uninstrumented binaries for read latency
+and the other three for attribution. Each binary must reject both corrupt
+controls before sampling. The allocation replay remains separate.
+
+```sh
+mkdir "$work/base"
+git archive ea825fc src benchmarks/compact_columnar_mark_probe.cr | tar -x -C "$work/base"
+(
+  cd "$work/base"
+  crystal build --release benchmarks/compact_columnar_mark_probe.cr -o "$work/plain-base"
+  crystal build --release -Dnested_columnar_profile benchmarks/compact_columnar_mark_probe.cr \
+    -o "$work/profile-base"
+)
+compare_decoders() {
+  python3 -B scripts/compact_nested_read_rows.py --pairs 24 --samples 20 \
+    --crystal "$work/probe" --profile-crystal "$work/profile-crystal" \
+    --baseline-crystal "$work/plain-base" --baseline-profile-crystal "$work/profile-base" \
+    --cpp "$work/plain-cpp" --profile-cpp "$work/build/read_rows/clickhouse-read-rows" \
+    --scratch "$work/tmp" "$@"
+}
+compare_decoders --fixtures "$work/parts" --output "$work/primary.json"
+bash scripts/generate_compact_nested_readrows_fixtures.sh "$clickhouse" "$work/replay"
+compare_decoders --fixtures "$work/replay" --reverse-layouts --output "$work/repeat.json"
+```

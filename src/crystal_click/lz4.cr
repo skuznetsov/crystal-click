@@ -86,6 +86,20 @@ module CrystalClick
               end
               output_index = output_index &+ 6
               next
+            elsif token == 0_u8
+              # No literals precede this four-byte match.
+              distance_offset = input_index &+ 1
+              distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
+              input_index = distance_offset &+ 2
+              raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
+              if distance >= 4
+                pointer = output.to_unsafe
+                (pointer + output_index - distance).copy_to(pointer + output_index, 4)
+              else
+                copy_match_exact(output, output_index, distance, 4)
+              end
+              output_index = output_index &+ 4
+              next
             elsif literal_length < 15 && match_nibble < 15
               # Keep the stock copy primitive and operation order: copy literals
               # before reading a possibly aliased distance field.
@@ -214,7 +228,11 @@ module CrystalClick
       match_destination = output_pointer + output_index
 
       if distance >= match_length
-        if match_length <= 7
+        if match_length == 4
+          match_source.copy_to(match_destination, 4)
+        elsif match_length == 8
+          match_source.copy_to(match_destination, 8)
+        elsif match_length <= 7
           # Both four-byte copies stay within this non-overlapping match.
           match_source.copy_to(match_destination, 4)
           tail_offset = match_length - 4

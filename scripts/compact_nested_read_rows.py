@@ -125,7 +125,7 @@ def native(args, part, oracle, count, allocations=False, error=None):
         return samples[WARMUPS:]
 
 
-def controls(args, part, oracle, count):
+def controls(args, part, oracle, count, runners=(crystal, native)):
     # Flip only the checksum of the last frame (items, not the leading pk).
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp:
         bad = Path(tmp) / part.relative_to(part.parents[3])
@@ -144,7 +144,7 @@ def controls(args, part, oracle, count):
         wire = bytearray(oracle.read_bytes())
         wire[-1] ^= 1
         wrong.write_bytes(wire)
-        for runner in (crystal, native):
+        for runner in runners:
             runner(args, bad, oracle, count, error="checksum mismatch")
             runner(args, part, wrong, count, error="rowbinary differs" if runner is native else "rowbinary output differs")
 
@@ -155,13 +155,15 @@ def validate_profiles(series, layout, marks):
     elements = sum(i % 5 + 8 if layout == "dense64" else i % 6 for i in range(8192))
     payload = elements * 9
     items = 8192 * 8 + payload
-    for arm in ("profile_crystal", "profile_cpp"):
+    for arm in ("profile_crystal", "profile_cpp", "profile_baseline"):
+        if arm == "profile_baseline" and arm not in series:
+            continue
         for row in series[arm]:
             p = {k[8:]: v for k, v in row.items() if k.startswith("profile_")}
             require(p["lz4_calls"] == p["checksum_calls"] == marks and p["lz4_bytes"] == items,
                     f"{arm}: unexpected decoded frames or physical bytes")
             require(p["lz4_ns"] > 0 and p["checksum_ns"] > 0, f"{arm}: missing codec or hash timer")
-            if arm == "profile_crystal":
+            if arm != "profile_cpp":
                 require(p["offset_bytes"] == 2 * 8192 * 8 and p["null_bytes"] == elements
                         and p["physical_bytes"] == items and p["physical_calls"] == marks
                         and p["direct_decode_bytes"] == items and p["direct_decode_calls"] == marks
@@ -192,6 +194,9 @@ def main():
         parser.add_argument("--" + field, required=True, type=Path)
     parser.add_argument("--profile-crystal", type=Path)
     parser.add_argument("--profile-cpp", type=Path)
+    parser.add_argument("--baseline-crystal", type=Path)
+    parser.add_argument("--baseline-profile-crystal", type=Path)
+    parser.add_argument("--reverse-layouts", action="store_true")
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--samples", type=int, default=20)
     args = parser.parse_args()
@@ -203,22 +208,37 @@ def main():
     args.profile = False
     arms = [("crystal", crystal, args), ("cpp", native, args)]
     if args.profile_crystal or args.profile_cpp:
-        require(args.profile_crystal and args.profile_cpp and args.pairs % 4 == 0,
-                "provide both profile binaries and use a multiple of four pairs")
+        require(args.profile_crystal and args.profile_cpp,
+                "provide both profile binaries")
         profiled = argparse.Namespace(**vars(args))
         profiled.profile = True
         profiled.crystal, profiled.cpp = args.profile_crystal, args.profile_cpp
         arms.extend([("profile_crystal", crystal, profiled), ("profile_cpp", native, profiled)])
         result.update(profile_crystal_sha256=digest(profiled.crystal), profile_cpp_sha256=digest(profiled.cpp))
-    for name, count in LAYOUTS.items():
+    if args.baseline_crystal or args.baseline_profile_crystal:
+        require(args.baseline_crystal and args.baseline_profile_crystal and args.profile_crystal,
+                "baseline comparison requires plain and profiled versions of both readers")
+        baseline = argparse.Namespace(**vars(args))
+        baseline.crystal = args.baseline_crystal
+        baseline_profile = argparse.Namespace(**vars(profiled))
+        baseline_profile.crystal = args.baseline_profile_crystal
+        arms.extend([("baseline", crystal, baseline), ("profile_baseline", crystal, baseline_profile)])
+        result.update(baseline_sha256=digest(baseline.crystal), profile_baseline_sha256=digest(baseline_profile.crystal))
+    # Each arm appears in every position and follows every other arm once per cycle.
+    first = {2: (0, 1), 4: (0, 1, 3, 2), 6: (0, 1, 5, 2, 4, 3)}[len(arms)]
+    orders = [[(i + shift) % len(arms) for i in first] for shift in range(len(arms))]
+    require(args.pairs % len(arms) == 0, f"use a multiple of {len(arms)} rounds")
+    result["orders"] = [[arms[i][0] for i in order] for order in orders]
+    for name, count in (reversed(LAYOUTS.items()) if args.reverse_layouts else LAYOUTS.items()):
         part, oracle, hashes = layout_files(args.fixtures, name)
         controls(args, part, oracle, count)
         if args.profile_crystal:
             controls(profiled, part, oracle, count)
+        if args.baseline_crystal:
+            controls(baseline, part, oracle, count, (crystal,))
+            controls(baseline_profile, part, oracle, count, (crystal,))
         series = {label: [] for label, _, _ in arms}
         series["cpp_allocations"] = []
-        # Balance position and predecessor across four processes per round.
-        orders = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1)) if args.profile_crystal else ((0, 1), (1, 0))
         for pair in range(args.pairs):
             for index in orders[pair % len(orders)]:
                 label, runner, options = arms[index]

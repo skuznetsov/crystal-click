@@ -60,6 +60,39 @@ module LZ4SpecFixture
 end
 
 describe CrystalClick::LZ4 do
+  it "copies zero-literal short matches exactly at overlapping and disjoint distances" do
+    {4, 8}.each do |length|
+      (1..16).each do |distance|
+        tail = Bytes.new(40) { |i| (i + 0x40).to_u8 }
+        seed = Bytes.new(12) { |i| (i + 0x20).to_u8 }
+        encoded = Bytes[0xc0] + seed + Bytes[0x0c, 0x00, (length - 4).to_u8,
+          distance.to_u8, 0x00, 0xf0, 0x19] + tail
+        expected = Bytes.new(16 + length + tail.size)
+        expected[0, 12].copy_from(seed)
+        expected[12, 4].copy_from(seed[0, 4])
+        length.times { |i| expected[16 + i] = expected[16 + i - distance] }
+        expected[16 + length, tail.size].copy_from(tail)
+        storage = Bytes.new(expected.size + 2, 0xee_u8)
+        CrystalClick::LZ4.decode_into(encoded, storage[1, expected.size], expected.size).should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
+  it "retains prior writes when a zero-literal match has an invalid distance" do
+    {0, 6}.each do |distance|
+      encoded = Bytes[0x10, 0x61, 0x01, 0x00, 0x00, distance.to_u8, 0x00,
+        0xf0, 0x19] + Bytes.new(40)
+      storage = Bytes.new(51, 0xee_u8)
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        CrystalClick::LZ4.decode_into(encoded, storage[1, 49], 49)
+      end
+      storage[1, 5].should eq(Bytes.new(5, 0x61_u8))
+      storage[6, 45].should eq(Bytes.new(45, 0xee_u8))
+    end
+  end
+
   it "decodes literals and overlapping matches" do
     # Token: one literal ('a'), one match of length 6 at distance 1.
     input = Bytes[0x12, 0x61, 0x01, 0x00]

@@ -1300,6 +1300,48 @@ computed independently. The residual is calculated per sample.
   post-run file hashes and table checks passed. Refresh the profile after
   changing codecs, frame boundaries, ownership or validation.
 
+#### Exact LZ4 short matches
+
+The [six-arm replay](../benchmarks/clickhouse_read_rows/NESTED.md#comparing-two-crystal-decoder-revisions)
+compares `ea825fc`, the [exact decoder](../benchmarks/clickhouse_read_rows/LZ4_CODEGEN.md)
+and direct ClickHouse 26.12.4.8 `readRows` on an Apple M2 Max. The
+26.12.4.11 generator reproduced the nine pinned hashes twice. Each set
+ran 24 balanced rounds with six warmups and 20 measured scans per process
+(480 samples per arm and layout). The repeat reversed layout order. Boehm
+stayed enabled. The single-reader immutable scan includes frame checksums
+and excludes open, RowBinary serialization and byte comparison. Every scan
+had to match the complete oracle. Every binary rejected a corrupt last
+checksum and a changed oracle. Both fixture sets passed CHECK TABLE and
+all hashes after timing.
+
+Plain read p50 / p95 in microseconds. Compare within each row.
+
+| Run | Marks | Baseline | Exact short matches | CH |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 203.65 / 312.29 | 195.75 / 275.92 | 130.46 / 157.42 |
+| First | 64 | 288.33 / 368.92 | 278.44 / 360.42 | 271.54 / 319.79 |
+| First | 64 dense | 627.58 / 884.92 | 595.52 / 851.83 | 440.33 / 687.54 |
+| Repeat | 4 | 203.44 / 259.25 | 192.00 / 249.46 | 130.23 / 157.08 |
+| Repeat | 64 | 300.56 / 358.17 | 291.96 / 366.83 | 291.65 / 360.46 |
+| Repeat | 64 dense | 569.15 / 727.46 | 553.08 / 699.46 | 401.17 / 537.33 |
+
+Profiled LZ4 p50 / p95 in microseconds, from separate binaries.
+
+| Run | Marks | Baseline | Exact short matches | CH |
+| --- | --- | ---: | ---: | ---: |
+| First | 4 | 104.27 / 129.62 | 99.77 / 122.13 | 49.54 / 58.37 |
+| First | 64 | 119.38 / 139.54 | 115.07 / 132.33 | 50.86 / 60.00 |
+| First | 64 dense | 365.64 / 532.58 | 358.92 / 499.05 | 165.96 / 241.04 |
+| Repeat | 4 | 104.48 / 119.50 | 100.19 / 116.21 | 48.92 / 56.12 |
+| Repeat | 64 | 127.16 / 146.75 | 122.67 / 151.70 | 55.13 / 67.38 |
+| Repeat | 64 dense | 328.42 / 383.38 | 328.41 / 370.46 | 150.44 / 173.59 |
+
+Plain read medians improved in 37, 37 and 36 of 48 paired rounds for
+4, 64 and dense 64 marks respectively. Ordinary 64-mark p95 rose 2.4%
+in the repeat. Dense LZ4 median was effectively unchanged in that run.
+Timing a different binary cannot attribute all read gains to the codec.
+Recheck after compiler, CPU, workload, decoder or reader changes.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce
