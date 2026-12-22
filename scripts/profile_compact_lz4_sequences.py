@@ -57,6 +57,25 @@ def sequences(payload, expected):
         raise ValueError("decoded size mismatch")
 
 
+def count_match_width(counts, distance, match):
+    if distance >= 16 and match >= 19:
+        # A final 9..15 byte remainder also permits a 16-byte store.
+        counts["padded16_matches"] += 1
+        counts["padded16_stores"] += (match + 7) // 16
+    if match < 16:
+        return
+    distance_class = "lt8" if distance < 8 else "8_15" if distance < 16 else "ge16"
+    counts[f"long16_{distance_class}_matches"] += 1
+    counts[f"long16_{distance_class}_bytes"] += match
+    counts[f"long16_{distance_class}_overlap_matches"] += distance < match
+    if distance >= 16:
+        # Each full 16-byte load follows the preceding store. Whole-match
+        # overlap is safe when the distance is at least the chunk width.
+        counts["long16_safe_full16_chunks"] += match // 16
+        length_class = "16_31" if match < 32 else "32_63" if match < 64 else "ge64"
+        counts[f"long16_ge16_length_{length_class}"] += 1
+
+
 def profile(data, marks, records):
     grid = marks.read_bytes()
     if records < 2 or len(grid) % records:
@@ -113,6 +132,7 @@ def profile(data, marks, records):
                 counts["overlapping_match_bytes"] += match if dist < match else 0
                 counts["overlap_bytes"] += max(0, match - dist)
                 hist["match_lengths"][match] += 1
+                count_match_width(counts, dist, match)
                 if dist < 8:
                     counts["distance_lt8"] += 1
                     counts["distance_lt8_overlap"] += dist < match
@@ -123,6 +143,7 @@ def profile(data, marks, records):
                         and out <= expected - 32 and token >> 4 < 15 and token & 15 < 15)
                 counts["fast_path_eligible"] += fast
                 counts["fast_short_distance"] += fast and dist < 8
+                counts["fast_zero_literal_matches"] += fast and lit == 0
                 counts["fast_token_00"] += fast and token == 0
                 counts["fast_token_22"] += fast and token == 0x22
     if counts["literal_bytes"] + counts["match_bytes"] != counts["decoded_bytes"]:
@@ -134,6 +155,30 @@ def self_test():
     rows = list(sequences(b"\x10A\x01\x00\x50BBBBB", 10))
     if rows[0][2:4] != (1, 4) or len(rows) != 2:
         raise AssertionError("distance-one control failed")
+    counts = Counter()
+    count_match_width(counts, 16, 18)
+    count_match_width(counts, 15, 19)
+    if counts["padded16_matches"] or counts["padded16_stores"]:
+        raise AssertionError("unsafe wide store counted")
+    counts.clear()
+    for size in (19, 23, 24, 25):
+        count_match_width(counts, 16, size)
+    if (counts["padded16_matches"], counts["padded16_stores"], counts["long16_ge16_matches"]) != (4, 5, 4):
+        raise AssertionError("padded match controls failed")
+    counts.clear()
+    count_match_width(counts, 15, 16)
+    count_match_width(counts, 7, 16)
+    count_match_width(counts, 16, 16)
+    count_match_width(counts, 16, 33)
+    count_match_width(counts, 64, 64)
+    if (counts["long16_lt8_overlap_matches"] != 1
+            or counts["long16_8_15_overlap_matches"] != 1
+            or counts["long16_ge16_overlap_matches"] != 1
+            or counts["long16_safe_full16_chunks"] != 7
+            or counts["long16_ge16_length_16_31"] != 1
+            or counts["long16_ge16_length_32_63"] != 1
+            or counts["long16_ge16_length_ge64"] != 1):
+        raise AssertionError("long match controls failed")
     try:
         list(sequences(b"\x10A\x01", 5))
     except ValueError:

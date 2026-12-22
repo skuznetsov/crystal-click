@@ -1450,6 +1450,70 @@ The last step changed ordinary read medians by less than 0.5 µs in either
 direction. Most of the gain came from zero-token dispatch. Repeat after
 changes to compiler, hardware, match mix, frame boundaries or decoder.
 
+#### Extended LZ4 matches and zero-literal tokens
+
+The disjoint padded decoder now reads the distance immediately for
+zero-literal matches of 4 through 18 bytes inside the fast margins.
+Length 19 and above requires the extension bytes. After validating the
+distance and decoded length, copy extended matches at distance ≥ 16 in
+16-byte steps while more than eight bytes remain. Finish a positive
+remainder with an eight-byte copy. Each load ends before its own store
+begins, even when the full match overlaps. Both stores can use up to
+seven bytes of padding. The exact and original padded APIs are unchanged.
+
+The [structural profile and replay](../benchmarks/clickhouse_read_rows/NESTED.md#sixteen-byte-match-replay)
+counted 10,714 / 11,121 / 52,528 eligible zero-literal matches on 4 / 64 /
+64 dense marks. Only 8 / 132 / 7,950 matches entered the wide loop.
+In a separate four-way comparison using all 24 process orders twice,
+extending wide copies to short matches as well increased median read time
+by 3.59% / 2.26% / 0.62% versus zero-literal dispatch alone. Restricting
+wide copies to extended matches changed it by +0.69% / +0.10% / −2.22%.
+The restricted version won 24 / 24 / 35 of 48 rounds against dispatch
+alone. Only the dense part showed a repeatable gain from widening.
+
+Apple M2 Max, Crystal 1.22.3 release with Boehm, baseline `9e78e2a`,
+direct CH 26.12.4.8 `readRows` at `4eee6cbf`. The 26.12.4.12 executable
+generated two copies of the three pinned parts and ordered RowBinary.
+Each cell is a pooled p50 / nearest-rank p95 in microseconds over 960
+scans per arm and layout. Each run used 24 balanced rounds of six arms
+with six warmups and 20 measured reads per process. The second run
+reversed layout order. One prepared reader scanned 8,192 rows in order
+with warm pages. Reads include checksum and exclude open and RowBinary.
+Codec timings came from separate instrumented builds.
+
+| Marks | Baseline read | New read | CH readRows | New p50 vs CH |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 133.48 / 208.17 | 123.96 / 176.79 | 116.63 / 122.46 | +6.29% |
+| 64 | 183.75 / 263.83 | 173.67 / 259.29 | 231.58 / 240.21 | −25.01% |
+| 64 dense | 357.33 / 502.58 | 342.61 / 480.42 | 351.54 / 365.08 | −2.54% |
+
+| Marks | Baseline LZ4 | New LZ4 | CH LZ4 |
+| --- | ---: | ---: | ---: |
+| 4 | 50.13 / 53.92 | 42.21 / 46.25 | 43.08 / 45.08 |
+| 64 | 54.98 / 61.25 | 45.92 / 51.12 | 44.11 / 45.46 |
+| 64 dense | 164.27 / 179.67 | 153.67 / 167.87 | 132.91 / 136.30 |
+
+The new reader beat baseline in 46 / 45 / 45 of 48 rounds and CH in
+3 / 48 / 44. Both runs put the dense median below CH, by 2.65% and 2.41%.
+CH had lower pooled read p95 on every part. Tail latency varied between
+runs, especially on four marks (148.79 and 207.92 µs for Crystal).
+The dense codec alone still took 15.62% longer at p50 than CH.
+
+Each profiled Crystal scan decoded directly into the padded destination
+with one checksum per selected frame and zero interval copies. All six
+arms rejected a corrupt final checksum and a changed oracle. Every scan
+matched the ordered RowBinary bytes. CHECK TABLE and all nine file hashes
+passed again on both sets. Guard-page and differential checks covered
+both release targets, including malformed extensions and overlapping
+matches. Changing the wide loop guard to `>= 8` broke the trailing canary.
+
+LLVM emitted ARM64 `ldr q` / `str q` and x86-64 `movups` with XMM
+registers in the release reader. The old x86-64 build already used two
+XMM copies per loop for some matches at distance ≥ 32 and length ≥ 33.
+Paired x86-64 probes under Rosetta changed median read time by +1.42% /
+−0.45% / −0.26% versus baseline. Native Intel performance remains open.
+Repeat on the target hardware after compiler, match mix or layout changes.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

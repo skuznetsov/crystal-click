@@ -98,13 +98,21 @@ module CrystalClick
             token = input_pointer[input_index]
             literal_length = token >> 4
             match_nibble = token & 0x0f
-            if token == 0
+            # Without literals the distance follows the token directly.
+            # A nibble of 15 still needs the checked length extension below.
+            if literal_length == 0 && match_nibble < 15
               distance_offset = input_index &+ 1
               distance = input_pointer[distance_offset].to_i | (input_pointer[distance_offset &+ 1].to_i << 8)
               input_index = distance_offset &+ 2
               raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > output_index
-              copy_match_four(output, output_index, distance)
-              output_index = output_index &+ 4
+              if token == 0
+                copy_match_four(output, output_index, distance)
+                output_index = output_index &+ 4
+              else
+                match_length = match_nibble.to_i32 &+ 4
+                copy_match_disjoint(output, output_index, distance, match_length)
+                output_index = output_index &+ match_length
+              end
               next
             elsif literal_length < 15 && match_nibble < 15
               distance_offset = input_index &+ literal_length &+ 1
@@ -204,7 +212,12 @@ module CrystalClick
         match_length += 4
         ensure_output(output_index, match_length, expected_size)
         {% if T == DisjointPaddedOutput %}
-          copy_match_disjoint(output, output_index, distance, match_length)
+          # Keep the short-token loop small. Only extended matches use wide copies.
+          if match_length >= 19 && distance >= 16
+            copy_match_wide(output, output_index, distance, match_length)
+          else
+            copy_match_disjoint(output, output_index, distance, match_length)
+          end
         {% elsif T == PaddedOutput %}
           copy_match_padded(output, output_index, distance, match_length)
         {% else %}
@@ -303,6 +316,23 @@ module CrystalClick
       else
         copy_match_exact(output, output_index, distance, match_length)
       end
+      nil
+    end
+
+    @[AlwaysInline]
+    private def self.copy_match_wide(output : Bytes, output_index : Int32, distance : Int32, match_length : Int32) : Nil
+      destination = output.to_unsafe + output_index
+      source = destination - distance
+      remaining = match_length
+      # Each 16-byte source is initialized and disjoint from the store.
+      # A final store can use at most seven bytes of destination padding.
+      while remaining > 8
+        source.copy_to(destination, 16)
+        source += 16
+        destination += 16
+        remaining -= 16
+      end
+      source.copy_to(destination, 8) if remaining > 0
       nil
     end
 

@@ -28,6 +28,9 @@
   relies on a fresh owner and ascending frame order. Keep the extra seven
   bytes private, check each frame and rerun the guard and retained-mark
   tests before changing ownership or parallelizing within one output.
+  [Wide LZ4 copies](docs/COMPACT_TYPED_READER_FRONTIER.md#extended-lz4-matches-and-zero-literal-tokens)
+  require length ≥ 19 and distance ≥ 16. Keep the zero-literal fast path
+  separate. Remeasure the tail and run native x86-64 before claiming Intel gains.
 
 ## Compact event scan follow-ups
 

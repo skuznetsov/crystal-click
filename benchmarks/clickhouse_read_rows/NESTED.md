@@ -8,7 +8,7 @@ The dense case changes both the element count and the frame layout.
 
 ## Reproduce
 
-Use the official ClickHouse 26.12.4.8, 26.12.4.10 or 26.12.4.11 executable
+Use the official ClickHouse 26.12.4.8, 26.12.4.10, 26.12.4.11 or 26.12.4.12 executable
 for fixture generation. Each must reproduce the same nine pinned hashes.
 For the C++ side use a disposable source checkout with its dependencies
 at the exact `VERSION_GITHASH` from 26.12.4.8. Release packaging can
@@ -199,3 +199,38 @@ distance. `fast_token_00` applies the decoder's 18-byte input and 32-byte
 output margins. Refresh those predicates if the fast loop changes.
 These counts describe the input distribution. Use the native probe for
 checksums, ordered RowBinary equivalence and elapsed time.
+
+## Sixteen-byte match replay
+
+Use the six-arm procedure with baseline `9e78e2a` and
+`--require-disjoint-padded`. The structural profile above counts matches
+of at least 16 bytes separately from stores. `long16_safe_full16_chunks`
+counts whole chunks with distance at least 16. The decoder uses wide
+copies only for matches of at least 19 bytes at those distances.
+`padded16_matches` counts those matches and `padded16_stores` includes
+their last partial chunk when 9 to 15 bytes remain. The forward loop
+can copy an overlapping match if each load ends at or before its own
+destination. `fast_zero_literal_matches` counts eligible zero-literal
+tokens for lengths 4 through 18, including `fast_token_00`.
+
+To compare the Crystal revisions on a second machine without compiling
+ClickHouse, build both release probes natively with the same compiler and
+CPU flags. Generate the pinned fixtures as above. This smaller test uses
+the same two corruption controls, warmups, checksum policy and RowBinary
+comparison. It alternates the two processes and reverses their starting
+order on replay. It supplies no C++ timing.
+
+```sh
+python3 -B scripts/compare_compact_crystal_readers.py \
+  --baseline-crystal "$work/plain-base" --crystal "$work/probe" \
+  --fixtures "$work/parts" --scratch "$work/tmp" --output "$work/paired.json"
+python3 -B scripts/compare_compact_crystal_readers.py --reverse-layouts \
+  --baseline-crystal "$work/plain-base" --crystal "$work/probe" \
+  --fixtures "$work/replay" --scratch "$work/tmp" --output "$work/paired-replay.json"
+```
+
+Record the host CPU and executable architectures alongside the results.
+`driver_machine` identifies the Python process. Cross-compiled x86-64
+executables under Rosetta can check correctness and generated code.
+Measure on native x86-64 hardware before drawing conclusions about Intel
+latency.

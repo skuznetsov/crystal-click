@@ -72,11 +72,26 @@ describe CrystalClick::LZ4 do
       storage[0].should eq(0xee_u8)
       storage[-1].should eq(0xee_u8)
     end
-    {0, 65535}.each do |distance|
-      encoded = Bytes[0xf0, 1] + seed + Bytes[16, 0, 0, (distance & 255).to_u8, (distance >> 8).to_u8, 0xf0, 25] + tail
-      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
-        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, Bytes.new(71), 64)
+    (0..14).each do |token|
+      {0, 21, 65535}.each do |distance|
+        encoded = Bytes[0xf0, 1] + seed + Bytes[16, 0, token.to_u8, (distance & 255).to_u8, (distance >> 8).to_u8, 0xf0, 25] + tail
+        expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+          CrystalClick::LZ4.decode_into_disjoint_padded(encoded, Bytes.new(71 + token), 64 + token)
+        end
       end
+    end
+  end
+
+  it "consumes extended zero-literal lengths even inside the fast margins" do
+    seed = Bytes.new(16) { |i| (0x40 + i).to_u8 }
+    tail = Bytes.new(40) { |i| (0x80 + i).to_u8 }
+    prefix = LZ4SpecFixture.expected_match(seed, 16, 4)
+    {Bytes[0], Bytes[6], Bytes[255, 0], Bytes[255, 255, 0]}.each do |extension|
+      length = extension.sum(19, &.to_i)
+      encoded = Bytes[0xf0, 1] + seed + Bytes[16, 0, 0x0f, 16, 0] + extension + Bytes[0xf0, 25] + tail
+      expected = LZ4SpecFixture.expected_match(prefix, 16, length) + tail
+      buffer = Bytes.new(expected.size + CrystalClick::LZ4::PADDING_SIZE)
+      CrystalClick::LZ4.decode_into_disjoint_padded(encoded, buffer, expected.size).should eq(expected)
     end
   end
 
@@ -98,7 +113,7 @@ describe CrystalClick::LZ4 do
   it "checks disjoint fast tokens across literal, distance and margin boundaries" do
     (0..14).each do |literal_count|
       {1, 4, 7, 8, 16}.each do |distance|
-        {4, 7, 8, 18}.each do |match_length|
+        (4..18).each do |match_length|
           {0, 8, 40}.each do |tail_length|
             seed = Bytes.new(12) { |i| (0x20 + i).to_u8 }
             literals = Bytes.new(literal_count) { |i| (0x50 + i).to_u8 }
@@ -148,6 +163,21 @@ describe CrystalClick::LZ4 do
         storage = Bytes.new(size + 2, 0xee_u8)
         result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, size], expected.size)
         result.should eq(expected)
+        storage[0].should eq(0xee_u8)
+        storage[-1].should eq(0xee_u8)
+      end
+    end
+  end
+
+  it "bounds wide disjoint copies at the end of the padded destination" do
+    seed = Bytes.new(64) { |i| (i + 1).to_u8 }
+    {15, 16, 17, 24, 31, 32, 64}.each do |distance|
+      (8..80).each do |length|
+        encoded = LZ4SpecFixture.match_block(seed, distance, length)
+        expected = LZ4SpecFixture.expected_match(seed, distance, length)
+        size = expected.size + CrystalClick::LZ4::PADDING_SIZE
+        storage = Bytes.new(size + 2, 0xee_u8)
+        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, size], expected.size).should eq(expected)
         storage[0].should eq(0xee_u8)
         storage[-1].should eq(0xee_u8)
       end
