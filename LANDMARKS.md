@@ -82,6 +82,14 @@
   ARM64 frames, preloading the next short packet regressed reads.
   Inspect the compiled load and count interruptions before trying
   lookahead again. Recheck the 18-byte input boundary and padding.
+- [Compact RowBinary numeric runs](docs/COMPACT_TYPED_READER_FRONTIER.md#rowbinary-numeric-runs-on-compact-arrays)
+  bind validated lanes once per write. Only flattened numeric and
+  nullable numeric fields sharing one child coordinate can bypass
+  the inner opcode loop. Preserve the original body for programs
+  over 64 instructions. Recheck 64/65 instructions, empty arrays,
+  NULL placement, reentrant sinks, failures and native byte equality
+  when changing the planner or lane lifetime. Compare write and total
+  latency separately against `248f5d9` and the pinned C++ reader.
 
 ## Compact event scan follow-ups
 

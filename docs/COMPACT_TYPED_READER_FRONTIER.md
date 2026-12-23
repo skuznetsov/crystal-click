@@ -2511,6 +2511,107 @@ generated inputs, 61,386 guard-page cases and 137,984 token, distance
 and capacity combinations. The timed and final plain and profiled
 builds have identical instructions in the decoder's enclosing function.
 
+#### RowBinary numeric runs on Compact arrays
+
+**What the compiler emitted.** On the nested fixture, the old Crystal
+plan at `248f5d9` already flattened tuples. The body of each array
+still dispatched `Numeric`, `NullableNumeric` and `ArrayNext` through
+a seven-way opcode switch for each element. It reloaded the current
+occurrence and addressed the lanes through the instruction operands.
+The output buffer and the usual cursor registers were already on the
+stack. Removing a heap allocation would not address this loop.
+
+The C++ benchmark calls the column overload of `serializeBinary` once
+per row. ClickHouse writes a VarUInt length, dispatches the tuple per
+element, loops over the named fields and forwards through
+`SerializationWrapper`. The nullable serializer writes a flag and
+dispatches its child only for a present value. Each 32-bit numeric
+serializer can store four bytes directly when the sink has room.
+These calls are visible in the linked ARM64 binary. The optimized IR
+was regenerated from the retained Release commands without the
+profiling define. The five serialization method bodies match the
+pinned revision, including in files with separate profiling edits.
+
+**Change.** The plan recognizes array bodies made entirely of numeric
+and nullable numeric leaves at the same child coordinate. Each mark
+write binds data, width and optional null flags from the validated
+lanes into a local table indexed by instruction position. The table
+occupies 64 × 24 bytes on ARM64. Programs longer than 64 instructions
+execute the original body. Plain numeric arrays keep their contiguous
+copy. An inner array can qualify even when its enclosing array cannot.
+
+For one to four fields LLVM inlines a loop for each arity. In the
+two-field case the IR loads both bindings before the element loop and
+advances the data pointers on its back edge. Width selection, null
+handling and flush checks remain inside. Longer runs iterate over
+bindings. A preliminary heap-backed table was slower and increased
+Boehm allocation on these inputs. No pointer is saved in the plan or
+shared across writes.
+
+**Comparison.** The [nested reader procedure](../benchmarks/clickhouse_read_rows/NESTED.md#rowbinary-numeric-runs)
+used one worker on Apple M2 Max, Crystal 1.22.3 release with Boehm and
+the pinned ClickHouse 26.12.4.8 source at `4eee6cbf` (local build
+version 26.12.4.1). Both fixture copies match the generator pins.
+Each scan reads 8,192 rows of `Array(Tuple(x UInt32, y Nullable(Int32)))`.
+The first two cases contain 20,476 elements and emit 176,096 bytes.
+The dense case has 81,917 elements and emits 679,913 bytes.
+
+Two pairs of forward and reverse runs give 3,840 measured samples per
+plain arm and layout. Each run used 48 balanced process rounds, six
+warmups and 20 samples per process. Tables pool individual times and
+use the median and nearest-rank p95. Write includes the final flush.
+The combined metric adds read and write per scan before taking either
+quantile. Both exclude preparation, sink setup and comparison. Crystal
+reuses the mapping and slabs. ClickHouse prepares a reader against the
+loaded part. This measures warm storage and serialization without SQL.
+
+| Marks | RowBinary before, µs p50 / p95 | After | CH RowBinary | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 255.79 / 290.17 | 170.54 / 191.79 | 249.08 / 285.71 | −33.33% / −33.90% | −31.53% / −32.87% |
+| 64 | 245.00 / 299.33 | 164.00 / 198.71 | 256.46 / 310.88 | −33.06% / −33.62% | −36.05% / −36.08% |
+| 64 dense | 748.33 / 1265.58 | 539.35 / 924.79 | 770.19 / 1222.50 | −27.93% / −26.93% | −29.97% / −24.35% |
+
+| Marks | Read before, µs p50 / p95 | After | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 80.60 / 94.58 | 80.50 / 94.46 | 132.79 / 155.42 | −0.13% / −0.13% | −39.38% / −39.22% |
+| 64 | 114.42 / 140.17 | 114.29 / 139.75 | 260.29 / 325.63 | −0.11% / −0.30% | −56.09% / −57.08% |
+| 64 dense | 220.79 / 333.25 | 220.67 / 348.79 | 357.19 / 653.92 | −0.06% / +4.66% | −38.22% / −46.66% |
+
+| Marks | Read + RowBinary before, µs p50 / p95 | After | CH read + RowBinary | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 335.98 / 382.08 | 249.37 / 282.79 | 382.19 / 442.00 | −25.78% / −25.99% | −34.75% / −36.02% |
+| 64 | 355.73 / 437.37 | 274.50 / 337.50 | 518.46 / 632.67 | −22.83% / −22.84% | −47.05% / −46.65% |
+| 64 dense | 968.11 / 1597.08 | 760.19 / 1271.21 | 1127.40 / 1916.63 | −21.48% / −20.40% | −32.57% / −33.67% |
+
+**Stability and cost.** The new write median beat the original in
+192/192 paired process rounds on each ordinary layout and 190/192 on
+dense arrays. Against C++ it won 192, 192 and 191 rounds respectively.
+Absolute dense write p95 varied considerably. In the first pair it
+was 1,063.13 µs versus 1,501.25 µs for C++. The repeat gave 580.25 µs
+versus 809.29 µs. In both pairs the 95% paired process bootstrap
+interval for the change in dense write p95 versus the baseline stayed
+below zero (−38.08% to −20.28% and −28.98% to −26.47%). The pooled
+dense read p95 rose 4.66%, with much smaller increases of 0.23% and
+0.63% inside each pair. Keep the noisy runs in the comparison.
+
+Boehm write deltas were 0 bytes at p50 and p95 for each layout, with
+occasional 48-byte samples. The pre-sized sink is outside those
+deltas. The larger inlined function costs code space. Its ARM64 body
+grew from 721 to 1,810 instructions. For each revision the normalized
+instructions matched between the timed binary and its separate IR
+build. Remeasure for different CPUs, tuple arities, element counts
+or compilers before increasing the unroll limit.
+
+**Checks.** Each profiled scan recorded one checksum and one LZ4
+decode per selected mark. Every scan compared its complete output
+with the native RowBinary oracle. Both readers rejected a damaged
+checksum and a wrong oracle. Separate probes corrupted each checksum
+half and the final payload byte on both fixture sets and verified the
+intact prefix was still readable. The recursive specs detected four
+seeded errors in NULL handling, field ordering and occurrence selection
+in short and long runs. They also cover empty arrays, VarUInt and sink
+boundaries, reentry, retry and the 64/65-instruction fallback.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

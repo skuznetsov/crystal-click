@@ -1,4 +1,4 @@
-require "./compact_columnar_row_buffer"
+require "./compact_bound_row_scalar"
 require "./compact_columnar_scan_workspace"
 
 module CrystalClick
@@ -499,6 +499,17 @@ module CrystalClick
       nil
     end
 
+    private def bind_row_scalars(program : Slice(CompactRowInstruction), bound : Pointer(CompactBoundRowScalar)) : Nil
+      program.each_with_index do |op, index|
+        if op.op.numeric?
+          (bound + index).value = CompactBoundRowScalar.new(@lanes[op.slot].to_unsafe, op.aux)
+        elsif op.op.nullable_numeric?
+          (bound + index).value = CompactBoundRowScalar.new(@lanes[op.aux].to_unsafe, op.jump, @lanes[op.slot].to_unsafe)
+        end
+      end
+      nil
+    end
+
     private def execute_row_program(
       output : Pointer(CompactColumnarRowBuffer),
       registers : Pointer(Int32),
@@ -507,6 +518,14 @@ module CrystalClick
       program = @plan.row_program
       instructions = program.to_unsafe
       length = program.size
+      # The binding index is the instruction position. Only numeric leaves of
+      # a proven run are read. Longer programs execute the original loop body.
+      bindings = uninitialized StaticArray(CompactBoundRowScalar, 64)
+      bound = Pointer(CompactBoundRowScalar).null
+      if @plan.has_scalar_runs? && length <= bindings.size
+        bound = bindings.to_unsafe
+        bind_row_scalars(program, bound)
+      end
       @row_count.times do |row|
         registers.value = row
         pc = 0_i32
@@ -536,11 +555,16 @@ module CrystalClick
               pc = op.jump
               next
             end
-          when .array_start?
+          when .array_start?, .scalar_run_array?
             base = @array_offset_starts[op.slot] + occurrence
             first = @array_offsets[base]
             finish = @array_offsets[base + 1]
             output.value.var_uint((finish - first).to_u64)
+            if op.op.scalar_run_array? && !bound.null?
+              CompactBoundRowScalar.write_run(output, bound + pc + 1, op.aux, first, finish)
+              pc = op.jump
+              next
+            end
             if first == finish
               pc = op.jump
               next

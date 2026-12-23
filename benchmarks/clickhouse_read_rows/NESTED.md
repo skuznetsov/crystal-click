@@ -452,3 +452,25 @@ Distinguish short tokens that read the preceding output from those
 that only depend on cursor advance. Check a continued length at input
 offset 17, a 33-byte match with 32 logical bytes left and a dependent
 match after an extension. Keep checksum and RowBinary controls enabled.
+
+### RowBinary numeric runs
+
+For the [RowBinary comparison](../../docs/COMPACT_TYPED_READER_FRONTIER.md#rowbinary-numeric-runs-on-compact-arrays)
+build the baseline at `248f5d9` and the current reader with the same
+probe. Use the six-arm comparison with `--pairs 48 --samples 20`,
+`--reuse-mapping --baseline-reuse-mapping`,
+`--candidate-slab --baseline-slab` and `--require-disjoint-padded`.
+Run both fixture orders, using `--reverse-layouts` on the second copy,
+then repeat the pair. Report the plain arms' `write_ms` separately from
+`read_ms` and the per-scan sum `total_ms`. Keep the output comparison
+outside the timer and include the final flush in each write. Inspect
+`write_bytes` separately from total bytes, which include the output sink.
+
+Emit Crystal IR as above. In `CompactColumnarMark#execute_row_program`
+follow the two-field case from the binding loads to the loop back edge.
+Check whether the inner loop visits the opcode switch. For ClickHouse,
+emit IR from the Release commands for `read_rows.cpp` and
+`Serialization{Array,Tuple,Wrapper,Nullable,Number}.cpp` without
+`CLICKHOUSE_READ_ROWS_PROFILE`. Inspect the `IColumn` overloads of
+`serializeBinary` and compare the call sites to the linked plain binary.
+The overloads that serialize a `Field` follow a different path.

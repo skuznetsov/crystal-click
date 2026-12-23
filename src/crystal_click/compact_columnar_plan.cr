@@ -16,6 +16,7 @@ module CrystalClick
     ArrayStart
     ArrayNext
     NumericArray
+    ScalarRunArray
   end
 
   # Each instruction addresses the occurrence at its array nesting level.
@@ -70,6 +71,7 @@ module CrystalClick
     @roles : Array(String)
     @row_program : Array(CompactRowInstruction)
     @row_register_count : Int32
+    @has_scalar_runs : Bool
     @minimum_nodes_per_row : UInt64
     @minimum_edges_per_row : UInt64
 
@@ -101,6 +103,7 @@ module CrystalClick
       append_node(@type, "root", role_slots, bound_roles)
       @row_program = [] of CompactRowInstruction
       @row_register_count = 1_i32
+      @has_scalar_runs = false
       compile_row_node(0_i32, 0_i32)
       unless bound_roles.all?
         raise UnsupportedFormatError.new("Compact columnar descriptor does not bind every planned role")
@@ -109,6 +112,10 @@ module CrystalClick
 
     protected def row_program : Slice(CompactRowInstruction)
       Slice.new(@row_program.to_unsafe, @row_program.size, read_only: true)
+    end
+
+    protected def has_scalar_runs? : Bool
+      @has_scalar_runs
     end
 
     protected def row_register_count : Int32
@@ -226,7 +233,13 @@ module CrystalClick
           @row_register_count = Math.max(@row_register_count, register + 2)
           compile_row_node(child_index, register + 1)
           @row_program << CompactRowInstruction.new(CompactRowOp::ArrayNext, 0_i32, 0_i32, register, at + 1)
-          @row_program[at] = CompactRowInstruction.new(CompactRowOp::ArrayStart, index, 0_i32, register, @row_program.size)
+          scalar_count = @row_program.size - at - 2
+          if scalar_run?(at + 1, scalar_count, register + 1)
+            @has_scalar_runs = true
+            @row_program[at] = CompactRowInstruction.new(CompactRowOp::ScalarRunArray, index, scalar_count, register, @row_program.size)
+          else
+            @row_program[at] = CompactRowInstruction.new(CompactRowOp::ArrayStart, index, 0_i32, register, @row_program.size)
+          end
         end
       when .string?
         @row_program << CompactRowInstruction.new(CompactRowOp::String, index, node.data_slot, register)
@@ -234,6 +247,17 @@ module CrystalClick
         @row_program << CompactRowInstruction.new(CompactRowOp::Numeric, node.data_slot, node.width, register)
       end
       nil
+    end
+
+    # Tuples emit no instructions. Only straight-line numeric fields on the
+    # same child coordinate may bypass the interpreter's inner array loop.
+    private def scalar_run?(start : Int32, count : Int32, register : Int32) : Bool
+      return false if count == 0
+      count.times do |i|
+        leaf = @row_program[start + i]
+        return false unless (leaf.op.numeric? || leaf.op.nullable_numeric?) && leaf.register == register
+      end
+      true
     end
 
     private def validate_type_tree! : Nil

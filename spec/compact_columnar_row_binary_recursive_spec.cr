@@ -147,6 +147,107 @@ private def row_binary_spec_mark(
 end
 
 describe "CompactColumnarMark recursive RowBinary output" do
+  it "keeps numeric array fields aligned across nulls, empty rows and buffer flushes" do
+    t = CrystalClick::BinaryDataType
+    v = CrystalClick::BinaryValue
+    limits = CrystalClick::BinaryCodecLimits.new(max_depth: 16, max_nodes: 32_768, max_elements: 8192, max_bytes: 1_000_000)
+    [{"UInt8", 1}, {"Int16", 2}, {"Float32", 4}, {"UInt64", 8}].each do |name, width|
+      first = t.primitive(name)
+      second = t.primitive("Float64")
+      optional = t.nullable(second)
+      pair = t.tuple([first, optional], ["key", "value"])
+      array = t.array(pair)
+      expected = IO::Memory.new
+      position = 0
+      rows = [{127, Bytes[127]}, {0, Bytes[0]}, {128, Bytes[0x80, 1]}, {513, Bytes[0x81, 4]}].map do |count, prefix|
+        expected.write(prefix)
+        values = Array(CrystalClick::BinaryValue).new(count) do
+          key = Bytes.new(width) { |i| ((position + i * 13) % 256).to_u8 }
+          payload = Bytes.new(8) { |i| ((position * 7 + i) % 256).to_u8 }
+          missing = position % 3 == 0
+          expected.write(key)
+          expected.write_byte(missing ? 1_u8 : 0_u8)
+          expected.write(payload) unless missing
+          position += 1
+          value = missing ? v.nullable(optional) : v.nullable(optional, v.fixed(second, payload))
+          v.tuple(pair, [v.fixed(first, key), value])
+        end
+        v.array(array, values)
+      end
+      mark = row_binary_spec_mark(array, rows, CrystalClick::BinaryBulkProfile.with_size_stream, limits)
+      sink = RowBinaryReentrantSink.new(mark)
+      mark.write_row_binary(sink)
+      sink.bytes.to_slice.should eq(expected.to_slice)
+      sink.nested.to_slice.should eq(expected.to_slice)
+      expect_raises(IO::Error, "sink full") { mark.write_row_binary(RowBinarySpecSink.new(4096)) }
+      retry_sink = IO::Memory.new
+      mark.write_row_binary(retry_sink)
+      retry_sink.to_slice.should eq(expected.to_slice)
+    end
+  end
+
+  it "preserves flattened tuple order with independent nullable fields and a following sibling" do
+    t = CrystalClick::BinaryDataType
+    v = CrystalClick::BinaryValue
+    byte = t.primitive("UInt8")
+    optional = t.nullable(byte)
+    pair = t.tuple([byte, optional])
+    item = t.tuple([optional, pair])
+    array = t.array(item)
+    root = t.tuple([array, byte])
+    values = Array(CrystalClick::BinaryValue).new(4) do |i|
+      first = i.bit(0) == 0 ? v.nullable(optional, v.fixed(byte, Bytes[11])) : v.nullable(optional)
+      last = i.bit(1) == 0 ? v.nullable(optional, v.fixed(byte, Bytes[22])) : v.nullable(optional)
+      v.tuple(item, [first, v.tuple(pair, [v.fixed(byte, Bytes[33]), last])])
+    end
+    rows = [values, [] of CrystalClick::BinaryValue, values.reverse].map do |items|
+      v.tuple(root, [v.array(array, items), v.fixed(byte, Bytes[99])])
+    end
+    mark = row_binary_spec_mark(root, rows, CrystalClick::BinaryBulkProfile.single_stream)
+    output = IO::Memory.new
+    mark.write_row_binary(output)
+    output.to_slice.should eq(Bytes[
+      4, 0, 11, 33, 0, 22, 1, 33, 0, 22, 0, 11, 33, 1, 1, 33, 1, 99,
+      0, 99,
+      4, 1, 33, 1, 0, 11, 33, 1, 1, 33, 0, 22, 0, 11, 33, 0, 22, 99,
+    ])
+  end
+
+  it "writes short, wide and nested numeric runs on either side of the inline program limit" do
+    t = CrystalClick::BinaryDataType
+    v = CrystalClick::BinaryValue
+    byte = t.primitive("UInt8")
+    optional = t.nullable(byte)
+    # Two loop instructions for each Array surround the fields.
+    [1, 2, 3, 4, 5, 60, 61].each do |count|
+      item = t.tuple(Array.new(count, optional))
+      inner = t.array(item)
+      outer = t.array(inner)
+      expected = IO::Memory.new
+      expected.write(Bytes[3, 0, 3])
+      items = Array(CrystalClick::BinaryValue).new(3) do |row|
+        fields = Array(CrystalClick::BinaryValue).new(count) do |column|
+          if (row + column).odd?
+            expected.write_byte(1_u8)
+            v.nullable(optional)
+          else
+            value = (row * 64 + column).to_u8
+            expected.write(Bytes[0, value])
+            v.nullable(optional, v.fixed(byte, Bytes[value]))
+          end
+        end
+        v.tuple(item, fields)
+      end
+      expected.write_byte(0_u8)
+      empty = v.array(inner, [] of CrystalClick::BinaryValue)
+      rows = [v.array(outer, [empty, v.array(inner, items), empty])]
+      mark = row_binary_spec_mark(outer, rows, CrystalClick::BinaryBulkProfile.single_stream)
+      output = IO::Memory.new
+      mark.write_row_binary(output)
+      output.to_slice.should eq(expected.to_slice)
+    end
+  end
+
   it "writes nested tuples, arrays, nullable strings and fixed bytes in row order" do
     t = CrystalClick::BinaryDataType
     v = CrystalClick::BinaryValue
