@@ -474,3 +474,21 @@ emit IR from the Release commands for `read_rows.cpp` and
 `CLICKHOUSE_READ_ROWS_PROFILE`. Inspect the `IColumn` overloads of
 `serializeBinary` and compare the call sites to the linked plain binary.
 The overloads that serialize a `Field` follow a different path.
+
+### Grouped writes and caller-owned output
+
+For the [grouped write comparison](../../docs/COMPACT_TYPED_READER_FRONTIER.md#reserving-rowbinary-output-for-numeric-groups)
+build the baseline from `73bb87c` with its own probe. Build the candidate
+from the same source twice, with and without `-Dcompact_rowbinary_slice`.
+Use `--release` for all binaries. Add `-Dnested_columnar_profile` only
+to the profile builds. The new flag affects `reused-slab` only.
+
+Use the six-arm procedure above with the flagged candidate. Check
+`write_scope=all_rows_to_Bytes(capacity=oracle_bytes)` on both flagged
+binaries and `all_rows_to_IO::Memory(capacity=oracle_bytes)` on the
+baseline. Each candidate write returns a byte count. Compare exactly
+that prefix, including its length, with the full oracle after timing.
+Retain the wrong-oracle and damaged-checksum controls. Run the unflagged
+candidate alongside the flagged one and the baseline in a separate
+balanced comparison to isolate the effect of the destination. Keep
+the C++ sink, reader and timing boundaries unchanged.

@@ -281,6 +281,23 @@ the reader's cumulative transport budget and verifies the checksums of the
 frames it reads. The session expires at block exit. Retained marks stay
 valid. See [mapping lifetime and measurements](docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping).
 
+If you already have a writable `Bytes` buffer, a scoped scan can
+[write RowBinary directly into it](docs/COMPACT_TYPED_READER_FRONTIER.md#reserving-rowbinary-output-for-numeric-groups).
+Here `destination` is caller-owned and `io` consumes the resulting bytes.
+
+```crystal
+reader.with_reused_columnar_mmap do |session|
+  session.with_reusable_columnar_scan(0, reader.mark_count) do |scan|
+    written = scan.write_row_binary(destination)
+    io.write(destination[0, written])
+  end
+end
+```
+
+A short buffer raises `ArgumentError` and may contain a partial result.
+Retry the entire write inside the scan block or use `scan.write_row_binary(io)`
+when the output size is unknown.
+
 For repeated Compact `LowCardinality(String)` scans of the same sealed
 parts, keep the `TypedPartTable` returned by `open_selected_typed` and call
 `scan_typed_parallel` on it again. It reuses the admitted metadata and mark

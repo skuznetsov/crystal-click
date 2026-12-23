@@ -298,6 +298,23 @@ module CrystalClick
       write_row_binary_internal(io, true)
     end
 
+    # The reusable scan owns the lanes throughout this synchronous write.
+    protected def write_row_binary_into(destination : Bytes) : Int32
+      raise ArgumentError.new("Compact destination is read only") if destination.read_only?
+      return 0_i32 if @row_count == 0
+      root = @plan.node_at(0_i32)
+      if root.kind.numeric?
+        lane = @lanes[root.data_slot]
+        raise ArgumentError.new("Compact destination is too short") if lane.size > destination.size
+        destination.to_unsafe.copy_from(lane.to_unsafe, lane.size)
+        return lane.size
+      end
+      size = 0_i32
+      output = CompactColumnarRowBuffer.new(destination.to_unsafe, pointerof(size), destination.size)
+      write_row_program(pointerof(output))
+      size
+    end
+
     private def write_row_binary_internal(io : IO, isolate_lanes : Bool) : Nil
       return if @row_count == 0
       root = @plan.node_at(0_i32)
@@ -309,20 +326,23 @@ module CrystalClick
       storage = uninitialized StaticArray(UInt8, CompactColumnarRowBuffer::CAPACITY)
       size = 0_i32
       output = CompactColumnarRowBuffer.new(io, storage.to_unsafe, pointerof(size), isolate_lanes)
+      write_row_program(pointerof(output))
+      output.flush
+    end
+
+    private def write_row_program(output : Pointer(CompactColumnarRowBuffer)) : Nil
       # Registers belong to this invocation, including when an IO callback
       # recursively writes this same mark. Large custom depth limits retain
       # their full supported domain through the heap-backed slow path.
       if @plan.row_register_count <= 64
         registers = uninitialized StaticArray(Int32, 64)
         ends = uninitialized StaticArray(Int32, 64)
-        execute_row_program(pointerof(output), registers.to_unsafe, ends.to_unsafe)
+        execute_row_program(output, registers.to_unsafe, ends.to_unsafe)
       else
         heap_registers = Array(Int32).new(@plan.row_register_count, 0_i32)
         heap_ends = Array(Int32).new(@plan.row_register_count, 0_i32)
-        execute_row_program(pointerof(output), heap_registers.to_unsafe, heap_ends.to_unsafe)
+        execute_row_program(output, heap_registers.to_unsafe, heap_ends.to_unsafe)
       end
-      output.flush
-      nil
     end
 
     private def measure_node(node_index : Int32, occurrences : UInt64) : Nil

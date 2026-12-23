@@ -90,6 +90,12 @@
   NULL placement, reentrant sinks, failures and native byte equality
   when changing the planner or lane lifetime. Compare write and total
   latency separately against `248f5d9` and the pinned C++ reader.
+- [Grouped RowBinary writes](docs/COMPACT_TYPED_READER_FRONTIER.md#reserving-rowbinary-output-for-numeric-groups)
+  bound each group by the remaining space divided by the maximum
+  element width. Commit only bytes emitted. Keep a checked tail for
+  NULLs that fit without their payload. Recheck unaligned, exact and
+  one-byte-short destinations, IO reentry and byte equality across marks.
+  Compare both sinks on the same build to isolate the cost of copying.
 
 ## Compact event scan follow-ups
 

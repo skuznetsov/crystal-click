@@ -43,17 +43,35 @@ module CrystalClick
       @state.marks[index].row_count
     end
 
+    # Writes into caller-owned storage. A short destination raises
+    # ArgumentError and may contain a prefix. A retry starts at row zero.
+    def write_row_binary(destination : Bytes) : Int32
+      with_writer do
+        raise ArgumentError.new("Compact destination is read only") if destination.read_only?
+        written = 0_i32
+        @state.marks.each do |mark|
+          written += mark.write_row_binary_into(destination[written..])
+        end
+        written
+      end
+    end
+
     # External IO never receives a slice of reusable lane storage.
     def write_row_binary(io : IO) : Nil
+      with_writer do
+        @state.marks.each { |mark| mark.write_row_binary_isolated(io) }
+      end
+    end
+
+    private def with_writer(& : -> T) : T forall T
       check_active!
       raise ArgumentError.new("Compact reusable scan is already writing") if @state.writing
       @state.writing = true
       begin
-        @state.marks.each { |mark| mark.write_row_binary_isolated(io) }
+        yield
       ensure
         @state.writing = false
       end
-      nil
     end
 
     private def check_active! : Nil

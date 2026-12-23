@@ -17,6 +17,27 @@ private class RetainingCompactLaneIO < IO
   end
 end
 
+private class ReentrantCompactScanSink < IO
+  getter bytes = IO::Memory.new
+  getter entered = false
+
+  def initialize(@scan : CrystalClick::CompactReusableColumnarScan)
+  end
+
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("write-only")
+  end
+
+  def write(slice : Bytes) : Nil
+    unless @entered
+      @entered = true
+      expect_raises(ArgumentError, /already writing/) { @scan.dup.write_row_binary(Bytes.new(32)) }
+      expect_raises(ArgumentError, /already writing/) { @scan.write_row_binary(IO::Memory.new) }
+    end
+    @bytes.write(slice)
+  end
+end
+
 private class TestReusableBytes < CrystalClick::CompactColumnarReusableBytes
   def take(size : Int32) : Bytes
     reserve(size)
@@ -61,6 +82,84 @@ private def with_reused_mmap_fixture(frame_bytes = 4096, &)
 end
 
 describe "Compact columnar mmap sessions" do
+  it "writes the actual row bytes into a bounded destination across marks" do
+    root = File.tempname("compact-reusable-destination-")
+    begin
+      Dir.mkdir(root)
+      part = File.join(root, "all_1_1_0")
+      t = CrystalClick::BinaryDataType
+      v = CrystalClick::BinaryValue
+      wide = t.primitive("UInt64")
+      nullable = t.nullable(wide)
+      array = t.array(nullable)
+      one = v.nullable(nullable, v.fixed(wide, Bytes[1, 2, 3, 4, 5, 6, 7, 8]))
+      two = v.nullable(nullable, v.fixed(wide, Bytes[9, 10, 11, 12, 13, 14, 15, 16]))
+      missing = v.nullable(nullable)
+      rows = [
+        v.array(array, [] of CrystalClick::BinaryValue),
+        v.array(array, [one, missing]),
+        v.array(array, [missing]),
+        v.array(array, [two, one]),
+        v.array(array, [missing, missing]),
+      ]
+      ccm_write_part(part, "items", array, rows, rows_per_mark: 2, profile: CrystalClick::BinaryBulkProfile.with_size_stream)
+      reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", array, columnar: true)
+      # The final NULLs have no payload; the result is shorter than the maximum reservation.
+      expected = Bytes[
+        0, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1,
+        1, 1, 2, 0, 9, 10, 11, 12, 13, 14, 15, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+        2, 1, 1,
+      ]
+      escaped = nil.as(CrystalClick::CompactReusableColumnarScan?)
+      reader.with_reused_columnar_mmap do |session|
+        session.with_reusable_columnar_scan(0, reader.mark_count) do |scan|
+          escaped = scan.dup
+          scan.mark_count.should eq(3)
+          exact = Bytes.new(expected.size, 0xa5_u8)
+          scan.write_row_binary(exact).should eq(expected.size)
+          exact.should eq(expected)
+
+          guarded = Bytes.new(expected.size + 17, 0xa5_u8)
+          scan.write_row_binary(guarded[3, expected.size + 9]).should eq(expected.size)
+          guarded[0, 3].should eq(Bytes.new(3, 0xa5_u8))
+          guarded[3, expected.size].should eq(expected)
+          guarded[3 + expected.size, 14].should eq(Bytes.new(14, 0xa5_u8))
+
+          expect_raises(ArgumentError, /too short/) { scan.write_row_binary(Bytes.new(expected.size - 1)) }
+          read_only = Bytes.new(exact.to_unsafe, exact.size, read_only: true)
+          expect_raises(ArgumentError, /read only/) { scan.write_row_binary(read_only) }
+          retry = Bytes.new(expected.size)
+          scan.write_row_binary(retry).should eq(expected.size)
+          retry.should eq(expected)
+
+          sink = ReentrantCompactScanSink.new(scan)
+          scan.write_row_binary(sink)
+          sink.entered.should be_true
+          sink.bytes.to_slice.should eq(expected)
+          done = Channel(Bool).new
+          spawn do
+            begin
+              scan.write_row_binary(Bytes.new(expected.size))
+              done.send(false)
+            rescue ArgumentError
+              done.send(true)
+            end
+          end
+          done.receive.should be_true
+        end
+        expect_raises(ArgumentError, /closed/) { escaped.not_nil!.write_row_binary(Bytes.new(expected.size)) }
+        session.with_reusable_columnar_scan(reader.mark_count, 0) do |scan|
+          empty = Bytes.new(5, 0xa5_u8)
+          scan.write_row_binary(empty).should eq(0)
+          empty.should eq(Bytes.new(5, 0xa5_u8))
+          scan.write_row_binary(Bytes.new(0)).should eq(0)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   it "owns one mapping across serial scans and detaches marks" do
     with_reused_mmap_fixture do |reader, budget, part, type, rows|
       retained = [] of CrystalClick::CompactColumnarMark
@@ -287,7 +386,20 @@ describe "Compact columnar mmap sessions" do
       reader = CrystalClick::CompactBinaryBulkColumnReader.open(part, "items", type, columnar: true)
       retained = RetainingCompactLaneIO.new
       reader.with_reused_columnar_mmap do |session|
-        session.with_reusable_columnar_scan(0, 1) { |scan| scan.write_row_binary(retained) }
+        expected = IO::Memory.new
+        ["A", "B"].each do |char|
+          expected.write(Bytes[1, 0x88, 0x27]) # One string of 5000 bytes.
+          expected << char * 5000
+        end
+        session.with_reusable_columnar_scan(0, 1) do |scan|
+          scan.write_row_binary(retained)
+          direct = Bytes.new(expected.size + 1, 0xa5_u8)
+          expect_raises(ArgumentError, /too short/) { scan.write_row_binary(direct[0, expected.size - 1]) }
+          direct[expected.size - 1].should eq(0xa5_u8)
+          scan.write_row_binary(direct[0, expected.size]).should eq(expected.size)
+          direct[0, expected.size].should eq(expected.to_slice)
+          direct.last.should eq(0xa5_u8)
+        end
         retained.chunks.size.should be > 0
         snapshots = retained.chunks.map(&.dup)
         session.with_reusable_columnar_scan(1, 1) { |scan| scan.write_row_binary(IO::Memory.new) }
@@ -315,6 +427,10 @@ describe "Compact columnar mmap sessions" do
           broken = IO::Memory.new
           broken.close
           expect_raises(IO::Error) { scan.write_row_binary(broken) }
+          direct = Bytes.new(expected.size)
+          expect_raises(ArgumentError, /too short/) { scan.write_row_binary(direct[0, expected.size - 1]) }
+          scan.write_row_binary(direct).should eq(expected.size)
+          direct.should eq(expected.to_slice)
           scan.write_row_binary(retained)
           retained.chunks.should eq([expected.to_slice])
           expect_raises(IndexError) { scan.mark_row_count(-1) }

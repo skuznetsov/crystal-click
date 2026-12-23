@@ -147,6 +147,83 @@ private def row_binary_spec_mark(
 end
 
 describe "CompactColumnarMark recursive RowBinary output" do
+  it "preserves grouped numeric runs at exact buffer fit and across multiple buffers" do
+    t = CrystalClick::BinaryDataType
+    v = CrystalClick::BinaryValue
+    word = t.primitive("UInt16")
+    byte = t.primitive("UInt8")
+    pair = t.tuple([word, word])
+    array = t.array(pair)
+    root = t.tuple([word, array, byte])
+    expected = IO::Memory.new
+    limits = CrystalClick::BinaryCodecLimits.new(max_depth: 16, max_nodes: 100_000, max_elements: 100_000, max_bytes: 1_000_000)
+    [{1022, Bytes[0xfe, 7]}, {1023, Bytes[0xff, 7]},
+     {1024, Bytes[0x80, 8]}, {2049, Bytes[0x81, 0x10]}].each do |count, length|
+      expected.clear
+      # The two byte prefix and two byte length leave 4092 bytes for pairs.
+      expected.write(Bytes[0xa1, 0xb2])
+      expected.write(length)
+      pairs = Array(CrystalClick::BinaryValue).new(count) do |i|
+        left = Bytes[(i % 256).to_u8, 0x81]
+        right = Bytes[0xff, ((i * 17) % 256).to_u8]
+        expected.write(left)
+        expected.write(right)
+        v.tuple(pair, [v.fixed(word, left), v.fixed(word, right)])
+      end
+      expected.write_byte(0x5a_u8)
+      row = v.tuple(root, [v.fixed(word, Bytes[0xa1, 0xb2]), v.array(array, pairs), v.fixed(byte, Bytes[0x5a])])
+      mark = row_binary_spec_mark(root, [row], CrystalClick::BinaryBulkProfile.with_size_stream, limits)
+      sink = RowBinarySpecSink.new
+      mark.write_row_binary(sink)
+      sink.bytes.to_slice.should eq(expected.to_slice)
+    end
+  end
+
+  it "uses only emitted bytes when nullable and string fields interrupt numeric runs" do
+    t = CrystalClick::BinaryDataType
+    v = CrystalClick::BinaryValue
+    word = t.primitive("UInt32")
+    wide = t.primitive("UInt64")
+    byte = t.primitive("UInt8")
+    string = t.primitive("String")
+    optional = t.nullable(wide)
+    item = t.tuple([word, optional])
+    array = t.array(item)
+    root = t.tuple([byte, array, string, word])
+    expected = IO::Memory.new
+    rows = [0, 1, 1024].map do |count|
+      expected.write_byte(0x7f_u8)
+      case count
+      when    0 then expected.write_byte(0_u8)
+      when    1 then expected.write_byte(1_u8)
+      when 1024 then expected.write(Bytes[0x80, 8])
+      end
+      items = Array(CrystalClick::BinaryValue).new(count) do |i|
+        fixed = Bytes[(i % 256).to_u8, 2, 3, 4]
+        payload = Bytes.new(8) { |j| ((i + j * 9) % 256).to_u8 }
+        missing = i % 3 != 1
+        expected.write(fixed)
+        expected.write_byte(missing ? 1_u8 : 0_u8)
+        expected.write(payload) unless missing
+        value = missing ? v.nullable(optional) : v.nullable(optional, v.fixed(wide, payload))
+        v.tuple(item, [v.fixed(word, fixed), value])
+      end
+      expected.write(Bytes[1, 0xee])
+      expected.write(Bytes[9, 8, 7, 6])
+      v.tuple(root, [v.fixed(byte, Bytes[0x7f]), v.array(array, items), v.string(string, Bytes[0xee]), v.fixed(word, Bytes[9, 8, 7, 6])])
+    end
+    limits = CrystalClick::BinaryCodecLimits.new(max_depth: 16, max_nodes: 100_000, max_elements: 100_000, max_bytes: 1_000_000)
+    mark = row_binary_spec_mark(root, rows, CrystalClick::BinaryBulkProfile.with_size_stream, limits)
+    sink = RowBinaryReentrantSink.new(mark)
+    mark.write_row_binary(sink)
+    sink.bytes.to_slice.should eq(expected.to_slice)
+    sink.nested.to_slice.should eq(expected.to_slice)
+    expect_raises(IO::Error, "sink full") { mark.write_row_binary(RowBinarySpecSink.new(4096)) }
+    retry_sink = IO::Memory.new
+    mark.write_row_binary(retry_sink)
+    retry_sink.to_slice.should eq(expected.to_slice)
+  end
+
   it "keeps numeric array fields aligned across nulls, empty rows and buffer flushes" do
     t = CrystalClick::BinaryDataType
     v = CrystalClick::BinaryValue

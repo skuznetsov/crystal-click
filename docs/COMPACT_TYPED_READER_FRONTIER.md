@@ -2612,6 +2612,91 @@ seeded errors in NULL handling, field ordering and occurrence selection
 in short and long runs. They also cover empty arrays, VarUInt and sink
 boundaries, reentry, retry and the 64/65-instruction fallback.
 
+#### Reserving RowBinary output for numeric groups
+
+The [numeric run](#rowbinary-numeric-runs-on-compact-arrays) writer used
+to check for a flush and update a shared cursor for every flag and value.
+For runs of one to four fields, the writer now sums each field's maximum
+width, including one byte per nullable flag. It divides the free space
+by that bound and caps the group at the remaining element count. Inside
+the group it advances a local pointer and commits the actual byte count
+once. A NULL writes only its flag. Wider runs keep checked field writes.
+
+The IO path reserves space in the existing 4 KiB stack buffer. Flushes
+happen outside the group. The scoped scan also accepts caller-owned
+`Bytes` and writes directly into the remaining slice at each mark.
+It shares the row program and register allocation with the IO writer.
+When a full worst-case element no longer fits, checked writes can still
+finish an exact-size result with trailing NULLs. The scan rejects a
+read-only destination. A short buffer can contain a prefix after
+`ArgumentError`. Retry from the beginning while the scan is active.
+Both overloads enforce the same fiber, lifetime and reentry checks.
+
+**Separating the two changes.** A balanced run in each fixture order
+compared `73bb87c` and both sinks from the same new source. Each cell
+uses 240 warm samples. The largest gain on dense arrays came from
+reserving a group even when the destination remained `IO::Memory`.
+
+| Marks | Original IO, µs p50 / p95 | Grouped IO | Grouped Bytes | Bytes vs grouped IO |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 133.92 / 140.54 | 111.23 / 122.00 | 102.40 / 108.46 | −7.94% / −11.10% |
+| 64 | 133.35 / 139.00 | 111.38 / 117.46 | 102.67 / 107.25 | −7.82% / −8.69% |
+| 64 dense | 489.77 / 536.00 | 225.23 / 248.88 | 202.40 / 222.75 | −10.14% / −10.50% |
+
+**Comparison with ClickHouse.** The [nested benchmark](../benchmarks/clickhouse_read_rows/NESTED.md#grouped-writes-and-caller-owned-output)
+used one worker on Apple M2 Max, Crystal 1.22.3 release with Boehm
+and the pinned ClickHouse 26.12.4.8 source at `4eee6cbf` (local build
+26.12.4.1). All three Compact MRK4 parts have 8,192 rows of
+`Array(Tuple(x UInt32, y Nullable(Int32)))`. The ordinary layouts emit
+176,096 bytes from 20,476 elements. The dense one emits 679,913 bytes
+from 81,917 elements. Both fixture sets match the nine pinned hashes.
+
+The tables pool two forward/reverse pairs of 48 balanced process rounds
+with six warmups and 20 timed scans per process, giving 3,840 samples
+per layout and plain arm. The before column uses `73bb87c` with
+`IO::Memory`. The after column uses the new slice overload. Crystal
+reuses the mapping and slabs. C++ prepares a reader on a loaded part.
+The write timer includes finalization where required. Reader preparation,
+pre-sizing the sink and checking its bytes fall outside the timers.
+Each combined sample adds its own read and write times. These are warm
+storage and serialization timings without SQL.
+
+| Marks | RowBinary before, µs p50 / p95 | After | CH RowBinary | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 134.17 / 147.00 | 102.67 / 112.29 | 213.33 / 224.46 | −23.48% / −23.61% | −51.87% / −49.97% |
+| 64 | 133.79 / 147.33 | 103.67 / 114.13 | 228.29 / 238.63 | −22.52% / −22.54% | −54.59% / −52.17% |
+| 64 dense | 490.42 / 534.33 | 202.38 / 222.63 | 758.79 / 782.63 | −58.73% / −58.34% | −73.33% / −71.55% |
+
+| Marks | Read before, µs p50 / p95 | After | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 73.33 / 84.83 | 73.17 / 83.87 | 117.21 / 123.88 | −0.23% / −1.13% | −37.58% / −32.29% |
+| 64 | 101.67 / 116.17 | 101.25 / 114.71 | 232.50 / 244.58 | −0.41% / −1.26% | −56.45% / −53.10% |
+| 64 dense | 197.42 / 219.25 | 195.46 / 216.00 | 353.04 / 365.88 | −0.99% / −1.48% | −44.64% / −40.96% |
+
+| Marks | Read + RowBinary before, µs p50 / p95 | After | CH read + RowBinary | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 209.58 / 223.75 | 177.33 / 190.33 | 331.08 / 345.71 | −15.39% / −14.94% | −46.44% / −44.94% |
+| 64 | 237.42 / 257.17 | 206.04 / 223.46 | 461.33 / 481.58 | −13.22% / −13.11% | −55.34% / −53.60% |
+| 64 dense | 690.96 / 740.21 | 399.54 / 429.50 | 1112.62 / 1142.88 | −42.18% / −41.98% | −64.09% / −62.42% |
+
+**Checks and interpretation.** Each layout won 192 of 192 paired
+process medians for write and for read plus write against both the
+baseline and C++. For dense write p95, the two pairs gave 95% bootstrap
+intervals of −58.98% to −58.09% and −58.73% to −57.48% versus the
+baseline, resampling whole process rounds within each order. Read-only
+p50 moved by at most 1%. The write interval had 0 Boehm bytes at p50
+and p95 with a maximum observed delta of 48 bytes. The overall allocation
+counter includes the destination.
+
+Every result matched the complete RowBinary oracle. All timed builds
+rejected a damaged last-frame checksum and an altered oracle. Profiles
+recorded a checksum and LZ4 decode per selected frame. Additional tests
+covered exact and short buffers, unaligned slices, large strings, numeric
+roots, cleared writer state after errors, and reentry. Recheck the
+capacity bound and byte equality whenever the admitted field widths,
+null handling, cursor lifetime or sink semantics change. These timings
+apply to this nested schema, warm fixtures and machine.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

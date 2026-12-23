@@ -14,6 +14,8 @@
 # Compare mode pairs strict scoped and immutable scoped columnar reads.
 # Immutable mode measures one reader per sample and isolates write allocations.
 # Reused mode holds one mapping for all immutable scans and reports preparation separately.
+# Build with -Dcompact_rowbinary_slice to measure a caller-owned Bytes
+# destination in reused-slab mode. Both sinks are sized before timing.
 # The wider logical codec limits admit both the four- and 64-mark layouts.
 require "../src/crystal_click"
 
@@ -231,14 +233,22 @@ module CompactColumnarMarkProbe
              grid.each_with_index.all? { |rows, index| scan.mark_row_count(index).to_u64 == rows }
         raise CrystalClick::CorruptPartError.new("columnar scan row count differs from the selected part")
       end
-      output = IO::Memory.new(oracle.size)
+      output = {% if flag?(:compact_rowbinary_slice) %}
+                 Bytes.new(oracle.size)
+               {% else %}
+                 IO::Memory.new(oracle.size)
+               {% end %}
       write_allocation_start = GC.stats.total_bytes
       write_started = Time.instant
-      scan.write_row_binary(output)
+      written = scan.write_row_binary(output)
       write_ms = (Time.instant - write_started).total_milliseconds
       write_gc_bytes = GC.stats.total_bytes - write_allocation_start
       total_gc_bytes = GC.stats.total_bytes - allocation_start
-      result = output.to_slice
+      result = {% if flag?(:compact_rowbinary_slice) %}
+                 output[0, written]
+               {% else %}
+                 output.to_slice
+               {% end %}
       unless result.size == oracle.size && result == oracle
         raise CrystalClick::CorruptPartError.new("columnar Compact RowBinary output differs from the independent oracle")
       end
@@ -361,7 +371,11 @@ module CompactColumnarMarkProbe
       puts "order=alternating_reader_open_and_scan_order"
     end
     puts "read_scope=all_positive_marks_and_materialized_mark_results"
-    puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
+    if {{ flag?(:compact_rowbinary_slice) }} && mode == "reused-slab"
+      puts "write_scope=all_rows_to_Bytes(capacity=oracle_bytes)"
+    else
+      puts "write_scope=all_rows_to_IO::Memory(capacity=oracle_bytes)"
+    end
     puts "latency_scope=read_plus_write; excludes row_count_check_and_sink_construction; total_gc_includes_sink"
     puts(mode == "immutable" || mode == "reused" || mode == "reused-slab" ? "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,total_gc_bytes,output_bytes" : "sample,route,read_ms,write_ms,total_ms,read_gc_bytes,write_gc_bytes,output_bytes")
 
