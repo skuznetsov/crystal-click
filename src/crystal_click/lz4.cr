@@ -83,8 +83,8 @@ module CrystalClick
       {% end %}
 
       # The original padded API keeps the stock loop, including its
-      # partial-write behavior on malformed input. Both fast paths need
-      # at most 1 + 14 + 2 input bytes and 14 + 18 logical output bytes.
+      # partial-write behavior on malformed input. Short pairs need at
+      # most 1 + 14 + 2 input bytes and 14 + 18 logical output bytes.
       {% if T == ExactOutput || T == DisjointPaddedOutput %}
         input_pointer = input.to_unsafe
       {% end %}
@@ -114,7 +114,6 @@ module CrystalClick
               token = input_cursor.value
               literal_length = token >> 4
               match_nibble = token & 0x0f
-              # Margins cover 17 input bytes and 14 + 18 output bytes.
               # The 16-byte literal load stays within the input slice.
               # The checked Int32 output limit and fast margin bound the cursor
               # difference to 0..expected_size throughout this loop.
@@ -133,6 +132,31 @@ module CrystalClick
                   copy_match_disjoint(output, produced, distance, match_length)
                 end
                 output_cursor += match_length
+              elsif match_nibble == 15 && literal_length < 15
+                # The extension is at offset 3..17, inside the 18-byte input
+                # margin. Check the full output before moving either cursor.
+                # Leave continued lengths and overflow to the checked path.
+                extension = (input_cursor + 3 + literal_length).value.to_i32
+                match_length = 19 + extension
+                produced_before = (output_cursor - output_pointer).to_i32!
+                if extension == 255 || match_length + literal_length > expected_size.to_i32 - produced_before
+                  break
+                end
+                distance = (input_cursor + 1 + literal_length).value.to_i |
+                           ((input_cursor + 2 + literal_length).value.to_i << 8)
+                (input_cursor + 1).copy_to(output_cursor, 16) if literal_length != 0
+                input_cursor += 4 + literal_length
+                output_cursor += literal_length.to_i32
+                produced = (output_cursor - output_pointer).to_i32!
+                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
+                if distance == 1
+                  output_cursor.fill(match_length, (output_cursor - 1).value)
+                elsif distance >= 16
+                  copy_match_wide(output, produced, distance, match_length)
+                else
+                  copy_match_disjoint(output, produced, distance, match_length)
+                end
+                output_cursor += match_length
               elsif literal_length < 15 && match_nibble < 15
                 distance = (input_cursor + 1 + literal_length).value.to_i |
                            ((input_cursor + 2 + literal_length).value.to_i << 8)
@@ -145,7 +169,7 @@ module CrystalClick
                 copy_match_disjoint(output, produced, distance, match_length)
                 output_cursor += match_length
               else
-                # Leave the extension token for the checked path.
+                # Leave extended literal lengths for the checked path.
                 break
               end
             end

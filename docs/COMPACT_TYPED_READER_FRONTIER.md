@@ -2410,6 +2410,107 @@ The same mapping still served the intact prefix. The comparison also
 rejected an incorrect RowBinary oracle in every arm. Remeasure after
 changes to compiler, CPU, match distribution, padding or scan lifetime.
 
+#### Keeping match extensions in the Compact LZ4 loop
+
+On the dense part, only 324 of 38,050 adjacent pairs of short matches
+without literals read the previous match's logical output. The input
+and output cursors still depend on each preceding length. Of 70,970
+matches, 62,752 qualified for the old short loop. Another 7,758 had
+a single extension byte and satisfied the loop margins. Of those,
+5,976 sat between two eligible short matches. The ordinary 4- and
+64-mark parts had only 0 and 79 eligible extensions. A scalar token
+walk matched liblz4 byte for byte on both fixture sets.
+
+**IR and code generation.** Both 64-mark layouts select
+[`decompressImpl<8, false, false>`](https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Compression/LZ4_decompress_faster.cpp#L590-L666)
+under the default ClickHouse dispatch. The four larger frames use
+adaptive dispatch. In the optimized C++ IR, a `load i16, align 1`
+reads the distance. A loop carries the input pointer and length through
+extension bytes and merges them with the short path using PHIs.
+Crystal at `67b519b` exits the pointer loop on either extended nibble,
+converts both cursors to indices and later rebuilds them. For zero
+literals, LLVM already combines the two byte loads, shift and OR into
+one ARM64 `ldurh`. The selected change leaves this short path intact.
+
+**Change and limits.** With 0–14 literals the first extension byte
+is at offset 3–17, inside the existing 18-byte input margin. Lengths
+19–273 now stay in the disjoint padded loop. Check the full logical
+output space before advancing either cursor. The 32-byte fast margin
+alone cannot cover these lengths. A continuation byte of 255, long
+literal length or insufficient space returns the untouched token to
+the checked parser. Validate distance against the produced prefix
+including literals. Reuse the wide copier at distance 16 or greater,
+the repeat fill at one and forward copies otherwise. Keep the
+seven-byte padding bound. Exact output and the original padded API
+are unchanged.
+
+The plain ARM64 function containing the decoder grew from 2,444 to
+3,084 bytes. All eligible dense extensions had distance at least 16.
+The experiment measures the complete change including copy selection
+and code layout. It does not isolate a per-branch cost. Two additional
+24-round screens tested alternatives on top of this change. Loading
+the next three-byte packet before storing the current match increased
+paired median read times by 5.65–10.56% across the six layout/run
+combinations. An explicit unaligned distance load for variable literal
+lengths produced mixed results on dense reads (+0.94% and −3.29%).
+Neither alternative is enabled.
+
+**Measurements.** The [paired reader procedure](../benchmarks/clickhouse_read_rows/NESTED.md#match-extensions-and-compiler-output)
+uses the same M2 Max, Crystal 1.22.3 with LLVM 23.1.8, ClickHouse
+26.12 revision `4eee6cbf676d` and two byte-identical fixture sets
+as the preceding comparison. Each scan reads 8,192 rows of
+`Array(Tuple(x UInt32, y Nullable(Int32)))` with one worker.
+Crystal reuses the mapping, plan and slabs with Boehm enabled.
+ClickHouse creates a reader per scan on a loaded part. Both verify
+frame checksums and compare ordered RowBinary bytes against the
+oracle on every scan. The plain read excludes preparation, forced
+pre-scan collection, serialization and comparison. Separate profiled
+binaries time LZ4. Each cell below pools 1,920 samples from two runs
+in opposite layout order, each with 48 balanced rounds, six warmups
+and 20 measured scans per process. Deltas compare elapsed times.
+
+| Marks | LZ4 before, µs p50 / p95 | After | CH LZ4 | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 37.88 / 45.96 | 37.79 / 45.42 | 43.42 / 51.00 | −0.22% / −1.18% | −12.96% / −10.95% |
+| 64 | 41.16 / 51.63 | 41.13 / 50.17 | 44.54 / 52.29 | −0.09% / −2.82% | −7.66% / −4.06% |
+| 64 dense | 150.42 / 171.63 | 134.96 / 155.04 | 134.08 / 148.95 | −10.28% / −9.66% | +0.65% / +4.09% |
+
+| Marks | Read before, µs p50 / p95 | After | CH readRows | Change from before | Change from CH |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 73.58 / 87.38 | 73.67 / 87.46 | 119.79 / 142.33 | +0.11% / +0.10% | −38.50% / −38.55% |
+| 64 | 104.48 / 129.08 | 104.60 / 130.04 | 238.69 / 295.54 | +0.12% / +0.74% | −56.18% / −56.00% |
+| 64 dense | 225.50 / 258.75 | 209.75 / 240.96 | 361.40 / 435.21 | −6.98% / −6.88% | −41.96% / −44.63% |
+
+The dense read median improved in all 96 main rounds. A second full
+pair of runs measured dense LZ4 at 162.29 / 310.71 µs before,
+145.69 / 268.58 µs after and 153.71 / 256.63 µs in ClickHouse.
+Dense read times were 241.13 / 494.42, 223.98 / 457.00 and
+438.63 / 810.50 µs respectively. The paired process bootstrap 95%
+interval for the dense read p95 change widened from −10.11% to
+−5.17% in the main pair to −32.14% to +2.11% in the repeat. The
+p95 improvement is uncertain. Ordinary read medians moved by less
+than 1% in each pair.
+
+Pooling all four runs, dense LZ4 p50 fell 9.98% to 139.75 µs,
+essentially tied with ClickHouse at 139.58 µs. Dense read p50 fell
+6.69% to 216.40 µs versus 384.25 µs. Including RowBinary production
+reduced the median gain over the old reader to 1.46% (995.73 to
+981.15 µs, ClickHouse 1,186.71 µs). Main median Boehm read allocation
+was unchanged at 3,648 / 31,280 / 31,280 bytes. These are warm
+single-column measurements. Remeasure on other CPUs, compiler builds,
+match distributions or reader lifetimes before generalizing.
+
+**Checks.** Each profile recorded one checksum and one decode per
+selected frame. Crystal used direct disjoint output without remapping
+or copying decoded slices. Both sides rejected a damaged frame and a
+wrong RowBinary oracle. Additional probes damaged each checksum half
+and the last payload byte, then read the intact prefix. The new specs
+rejected eight injected faults. ARM64 differential tests covered 528
+native frame visits across the two sets, 67,584 mutations, 200,000
+generated inputs, 61,386 guard-page cases and 137,984 token, distance
+and capacity combinations. The timed and final plain and profiled
+builds have identical instructions in the decoder's enclosing function.
+
 ## Target contract and composition laws
 
 1. Keep `WidePartTable.open_selected_typed` genuinely Wide. Introduce

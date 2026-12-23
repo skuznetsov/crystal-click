@@ -423,3 +423,32 @@ one separately from word copies at distance eight or more. Check
 lengths 4 through 18, forward dependencies and the logical cursor at
 the fast-loop margins. Use the plain reader to select the copy policy.
 Keep the instrumented decode times and the bytewise RowBinary check.
+
+### Match extensions and compiler output
+
+For the [extension comparison](../../docs/COMPACT_TYPED_READER_FRONTIER.md#keeping-match-extensions-in-the-compact-lz4-loop)
+use `67b519b` as the baseline and the same six arms and flags as
+above. Repeat both fixture orders for a second comparison. Keep
+exploratory builds out of the reported runs. For each Crystal tree
+emit optimized IR and assembly separately from the timed builds.
+
+```sh
+crystal build --release --no-debug --emit llvm-ir,asm \
+  benchmarks/compact_columnar_mark_probe.cr -o "$work/reader-$label"
+```
+
+Inspect the inlined loop in `CompressedMarkReader::decode_indexed_frame`
+and compare its disassembly in the timed plain and profiled binaries.
+For ClickHouse use the Release compile command for
+`src/Compression/LZ4_decompress_faster.cpp` in `compile_commands.json`.
+Redirect the object to scratch and verify it matches the linked build's
+object. Replace `-c` with `-S -emit-llvm` for IR or `-S` for assembly,
+redirecting the output and dependency files. Check the selected
+`decompressImpl` specialization against frame sizes and dispatch.
+The upstream `contrib/lz4` decoder is a separate implementation.
+
+Count single-byte extensions only where the fast margins hold.
+Distinguish short tokens that read the preceding output from those
+that only depend on cursor advance. Check a continued length at input
+offset 17, a 33-byte match with 32 logical bytes left and a dependent
+match after an extension. Keep checksum and RowBinary controls enabled.

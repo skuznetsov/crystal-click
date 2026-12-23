@@ -75,6 +75,13 @@
   second-word copies for larger distances regressed all three median
   reads on M2 Max. Recheck the match mix and the paired reader before
   changing the copy width or restoring the token-zero shortcut.
+  [Single-byte match extensions](docs/COMPACT_TYPED_READER_FRONTIER.md#keeping-match-extensions-in-the-compact-lz4-loop)
+  keep short runs in the pointer loop across lengths 19–273. Check
+  literals plus the entire match against logical space before moving
+  either cursor. Return a 255 extension to the checked parser. On dense
+  ARM64 frames, preloading the next short packet regressed reads.
+  Inspect the compiled load and count interruptions before trying
+  lookahead again. Recheck the 18-byte input boundary and padding.
 
 ## Compact event scan follow-ups
 

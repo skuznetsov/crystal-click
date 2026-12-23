@@ -162,6 +162,60 @@ describe CrystalClick::LZ4 do
     end
   end
 
+  it "keeps short matches in order across one-byte and continued length extensions" do
+    seed = Bytes.new(16) { |i| (0x30 + i).to_u8 }
+    start = LZ4SpecFixture.match_block(seed, 16, 4) + Bytes[0, 8, 0]
+    prefix = LZ4SpecFixture.expected_match(LZ4SpecFixture.expected_match(seed, 16, 4), 8, 4)
+    tail = Bytes.new(32, 0xb7_u8)
+
+    {0, 1, 14}.each do |count|
+      literals = Bytes.new(count) { |i| (0x70 + i).to_u8 }
+      history = prefix + literals
+      header = start + Bytes[((count << 4) | 15).to_u8] + literals
+      {1, 2, 7, 8, 15, 16, history.size}.each do |distance|
+        {19, 24, 25, 32, 33, 273, 274}.each do |length|
+          extension = length == 274 ? Bytes[255, 0] : Bytes[(length - 19).to_u8]
+          encoded = header + Bytes[distance.to_u8, 0] + extension + Bytes[4, 8, 0, 0xf0, 17] + tail
+          expanded = LZ4SpecFixture.expected_match(history, distance, length)
+          expected = LZ4SpecFixture.expected_match(expanded, 8, 8) + tail
+          storage = Bytes.new(expected.size + 9, 0xee_u8)
+          result = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 7], expected.size)
+          result.should eq(expected)
+          storage[0].should eq(0xee_u8)
+          storage[-1].should eq(0xee_u8)
+        end
+      end
+    end
+  end
+
+  it "rejects invalid extended matches before crossing the disjoint output margin" do
+    seed = Bytes.new(16) { |i| i.to_u8 }
+    prefix = LZ4SpecFixture.match_block(seed, 16, 4)
+    tail = Bytes[0xf0, 17] + Bytes.new(32, 0xab_u8)
+    {0, 21, 65535}.each do |distance|
+      encoded = prefix + Bytes[15, (distance & 255).to_u8, (distance >> 8).to_u8, 13] + tail
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        CrystalClick::LZ4.decode_into_disjoint_padded(encoded, Bytes.new(84 + 7), 84)
+      end
+    end
+
+    # The extension byte is the last byte of the 18-byte input margin.
+    literals = Bytes.new(14, 0x71_u8)
+    header = prefix + Bytes[0xef] + literals + Bytes[34, 0]
+    expect_raises(CrystalClick::CorruptPartError, "truncated LZ4 input") do
+      CrystalClick::LZ4.decode_into_disjoint_padded(header + Bytes[255], Bytes.new(320), 313)
+    end
+
+    # The output has 32 bytes left. A 33-byte match cannot use the pad.
+    encoded = prefix + Bytes[15, 16, 0, 14] + tail
+    storage = Bytes.new(52 + 9, 0xee_u8)
+    expect_raises(CrystalClick::CorruptPartError, "LZ4 output exceeds declared size") do
+      CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, 52 + 7], 52)
+    end
+    storage[0].should eq(0xee_u8)
+    storage[-1].should eq(0xee_u8)
+  end
+
   it "expands each short distance across wild-copy boundaries" do
     (1..7).each do |distance|
       seed = Bytes.new(17) { |i| (i * 13 + 3).to_u8 }
