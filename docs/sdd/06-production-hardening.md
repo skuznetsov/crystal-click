@@ -62,7 +62,8 @@ without replay. The synthetic trailer is an injected condition.
 
 The [reader](../../src/crystal_click/native/reader.cr) charges metadata,
 names, value and null lanes, reference arrays, string storage, map keys,
-offset scratch space and ownership copies before allocating the buffers.
+and conservative allowances for offset scratch space and ownership copies.
+[Retained views](07-platform-qualification.md) preserve these logical charges.
 Cumulative reservations include temporary storage and are never refunded.
 Discard a failed reader and its budget. Prior owned batches remain valid.
 
@@ -214,7 +215,7 @@ time. Allocation is median GC bytes per row. RSS includes fixture setup.
 | Native IO | 15.50–16.34 | 40.11–42.28 | 0.20–0.23 | 49.46–51.23 | 36.13–38.60 | 80.1 | 65.17–65.58 |
 | RowBinary | 6.09–6.72 | 97.49–107.64 | 0.80 | 161.19–240.36 | 85.94–95.29 | 175.1 | 68.52–74.94 |
 
-The Native reader now fills immutable String storage directly. The previous
+The S8 reader at that revision filled immutable String storage directly. The previous
 [audit workload](05-production-audit.md#read-performance) measured about
 96.2 B/row for Native paths. This run measured about 80 B/row. RowBinary
 remained near 175 B/row. Fresh-cache compilation took 11.64 and 16.93 s.
@@ -270,7 +271,8 @@ Requalify on a change to the server build, runtime, protocol, resolver,
 decoder, adapter or schema. Run the pressure tests at application-specific
 sizes before setting pool limits. Hosted Cloud, distributed attribution,
 other operating systems, the minimum advertised Crystal compiler and a long
-soak remain outside these local results. Crystal reported skipped HTML
+soak were outside this original S8 run. See [platform qualification](07-platform-qualification.md)
+for the follow-up evidence. Crystal reported skipped HTML
 sanitization in this build without LibXML2. Use trusted sources locally and
 review the publishing compiler before distributing generated pages.
 crystal-db 0.13.1 also emits two deprecation warnings.

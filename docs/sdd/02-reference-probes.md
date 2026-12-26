@@ -17,6 +17,8 @@ differences. The two-build results and earlier example counts below retain
 their original scope. [S8 qualification](06-production-hardening.md) reruns
 these drivers after hardening and adds the documentation, method entry and
 pool pressure checks. The testing build adds no blanket release guarantee.
+The [Linux and minimum compiler matrix](07-platform-qualification.md)
+records the additional build identities and the sustained workload.
 
 ## Native block
 
@@ -435,7 +437,8 @@ loopback ports and test CA substituted. Omit `--db-src` for the base profile. Op
 The [contract and recovery guide](04-transfers.md) describes what each
 receipt proves. Run the checks in a checkout with the public part fixtures,
 Crystal, Python 3, OpenSSL, libzstd and both official ClickHouse executables.
-The full embedded matrix requires macOS. The tests use disposable local
+The embedded matrix runs on macOS and Linux with glibc and a local filesystem
+supporting exclusive rename and advisory locks. The tests use disposable local
 stores and isolated loopback servers. No existing service credentials or
 tables are needed. Set `DB_SRC` to a crystal-db source directory containing
 `db.cr` or omit the optional adapter flag.

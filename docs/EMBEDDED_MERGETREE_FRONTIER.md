@@ -278,8 +278,9 @@ On this host's case-insensitive filesystem, physical stream basenames follow
 ClickHouse's SipHash128 naming rule; logical names remain in the metadata.
 The writer creates a complete directory only at a previously absent path;
 it never edits an existing part or a live ClickHouse data directory. Exclusive
-atomic publication currently uses Darwin `renamex_np`; other platforms fail
-closed rather than claiming equivalent semantics.
+atomic publication used Darwin `renamex_np` in this run. The later
+[platform qualification](sdd/07-platform-qualification.md) also covers
+Linux `renameat2(RENAME_NOREPLACE)` on local ext4.
 
 Acceptance requires all of the following:
 

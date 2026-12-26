@@ -8,6 +8,8 @@ explains the separate local, live and historical views.
 See [S8 production hardening](sdd/06-production-hardening.md) for tested
 builds, memory limits and failure handling. The [original audit](sdd/05-production-audit.md)
 records the earlier behavior and server-specific inferred types.
+See [platform qualification](sdd/07-platform-qualification.md) for the
+minimum compiler, Linux storage checks and sustained workloads.
 
 ## Getting started
 

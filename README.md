@@ -21,12 +21,15 @@ embedded tables to the SDK with ordered receipts and source coordinates.
 completion, memory budgets, DNS deadlines and conflicting query histories.
 It includes the ClickHouse 27.1 testing profile and reproducible checks for
 the public API, guide examples and performance.
+See [retained byte views](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
+and [platform qualification](docs/sdd/07-platform-qualification.md) for
+storage lifetimes, the minimum compiler and the three-server soak.
 
 ## Quick start
 
 To build the examples, install Crystal `>= 1.21.0`, GNU Make, and a linkable
-system `libzstd`. Run the following write examples on macOS, where the
-exclusive atomic publisher uses `renamex_np`.
+system `libzstd`. Run the following write examples on macOS or Linux with
+glibc 2.28 or later and a filesystem supporting no-replace rename.
 
 Clone the public repository and build a self-contained standalone part
 example. The writer creates a part inside a temporary directory.
@@ -65,8 +68,8 @@ roots. Each destination must be unused.
 
 ## Install and use as a library
 
-Add the shard to an application's `shard.yml`, then install dependencies with
-Shards.
+For development, add the shard to an application's `shard.yml`, then
+install dependencies with Shards.
 
 ```yaml
 dependencies:
@@ -78,6 +81,12 @@ dependencies:
 ```sh
 shards install
 ```
+
+For deployment, replace `branch: main` with `commit:` and the full Git ID
+available from your chosen repository. Keep the application's `shard.lock`
+and use `shards install --frozen` in the build. The
+[installation and rollback check](docs/sdd/07-platform-qualification.md#install-and-roll-back)
+identifies the exact locally tested source and its limits.
 
 The storage entry point is `require "crystal-click"`. This small program reads
 a bounded row window from two `UInt64` columns in a local table. Save it as
@@ -862,15 +871,16 @@ the parent in one directory rename. See the
 `WidePartWriter` and `CompactPartWriter` create complete standalone parts for
 their supported profiles. Write to a new destination outside a running server's
 data root, then manage attachment separately. Exclusive atomic publication
-currently uses Darwin `renamex_np` to publish the complete part directory in
-one step.
+uses Darwin `renamex_np(RENAME_EXCL)` or Linux
+`renameat2(RENAME_NOREPLACE)`. An unsupported filesystem fails the operation.
+An existing empty directory or symlink remains untouched.
 
 `EmbeddedMergeTreeTable` is a separate Crystal-owned local table built from
 bounded immutable parts in one partition. Use a sorted `UInt64` key with a
 `String` payload or the separate profile for declared scalar JSON paths.
 It supports insert, adjacent-part merge, reopen, and typed scans. Store it
-outside ClickHouse server data roots. Its publication also uses the Darwin
-publisher.
+outside ClickHouse server data roots. It uses the same exclusive publisher and
+requires cooperating processes and local advisory locks.
 See the [embedded table profile](docs/EMBEDDED_MERGETREE_FRONTIER.md).
 
 ## Build and verify

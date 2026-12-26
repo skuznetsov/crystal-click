@@ -165,7 +165,8 @@ including sink callbacks. It checks declared physical hashes for each part
 before yielding its first batch. The table must remain in a trusted local
 directory. Never reenter a write on the same table from a callback. Adapter
 writes to the active table are refused across handles in this process.
-The macOS writer publishes one nonempty batch as one part. Supply
+The [exclusive publisher](07-platform-qualification.md) on macOS and supported
+Linux filesystems publishes one nonempty batch as one part. Supply
 nondecreasing keys within each batch. This gives no global sort across parts.
 Do not infer server attachment or replication from local publication.
 

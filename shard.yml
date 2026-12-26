@@ -1,6 +1,6 @@
 name: crystal-click
 version: 0.1.0
-description: Crystal library for reading and writing ClickHouse data parts and offline catalogs.
+description: Native and HTTP ClickHouse clients, binary formats, MergeTree data parts and offline catalogs for Crystal.
 crystal: ">= 1.21.0"
 license: Apache-2.0
 repository: https://github.com/skuznetsov/crystal-click

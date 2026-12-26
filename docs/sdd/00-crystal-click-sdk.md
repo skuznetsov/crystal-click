@@ -4,6 +4,8 @@
 [S8 qualification](06-production-hardening.md) covers the five findings in
 the [S1–S7 audit](05-production-audit.md), the migration to explicit buffer
 budgets and the measured limits of the tested profiles.
+[Platform qualification](07-platform-qualification.md) extends those checks
+to the minimum compiler, Linux publication, retained slices and sustained load.
 
 [Batch transfers](04-transfers.md) connect a Native SELECT, standalone files,
 selected immutable parts, an offline catalog and embedded tables to owned
@@ -90,7 +92,7 @@ combined import in either order.
 | [Codec budget](../../src/crystal_click/binary_codec_budget.cr), [compressed frames](../../src/crystal_click/compressed_block.cr) | Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context. |
 | [WidePartTableBatch](../../src/crystal_click/wide_part_table/wide_part_table_batch.cr), [CompactColumnarView](../../src/crystal_click/compact_columnar_view.cr) | The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation. |
 | [TypedPartTable](../../src/crystal_click/typed_part_table.cr), [OfflineTable](../../src/crystal_click/offline_table.cr) | Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate. |
-| [EmbeddedMergeTreeTable](../../src/crystal_click/embedded_merge_tree_table.cr) | Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and Darwin publication boundary. No general SQL or server durability claim. |
+| [EmbeddedMergeTreeTable](../../src/crystal_click/embedded_merge_tree_table.cr) | Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim. |
 
 ## Shared data contract
 
@@ -116,18 +118,16 @@ separately. It cannot promise atomic movement across systems.
   logically. Explicit conversions govern invalid text, rounding, time zones,
   Decimal scale, narrowing and duplicate-key collapse. Keep counts and
   aggregate states distinct. Versioned opaque states need their own profile.
-- **Lifetimes.** Ordinary returned rows and retained batches own their data.
-  Explicit `each_view` grants callback-scoped column access. Child views share
-  the lease. `retain` pins an immutable owner or copies before scope exit.
-  Invalidate checked views on break, exception and cancellation. A raw Crystal
-  `Slice` can escape a block, so expose it only through an explicitly borrowed
-  low-level API with documented lifetime. No borrowed payload crosses a fiber
-  queue, retry buffer or telemetry boundary. Start adapters with a copy where
-  alias safety is unproven.
+- **Lifetimes.** Each published column owns its payload or retains immutable
+  backing storage. Read-only byte views can escape the callback. GC reachability
+  protects the referenced allocation. Never reset a slab or return it to a
+  pool while views may exist. Detach mutable caller input and copy small
+  values deliberately when retaining the entire allocation would be costly.
+  No retry or telemetry component acquires query payloads implicitly.
 - **Limits.** Charge actual schema work, nesting, elements, compressed and
   expanded bytes before allocation. Bound live batches, queue bytes, retained
   buffers and pending inserts separately. Use checked integer arithmetic.
-  Streaming recycles released capacity. A per-query work ceiling is a separate
+  Released storage becomes eligible for collection. A per-query work ceiling is a separate
   option. Logical codec limits alone cannot bound process RSS.
 
 Compatibility is a matrix keyed by source or sink, direction, server build
@@ -160,8 +160,12 @@ Widening requires an explicit binding and fixtures for each added type.
 | `Array(UInt8)` · `Column.array_uint8(name, offsets, values)` | Nondecreasing little-endian UInt64 ends from an implicit zero, followed by flattened bytes. The final end equals the byte count. Equal ends encode empty arrays. | Detached `Bytes` |
 | `Nullable(UInt8)` · `Column.nullable_uint8(name, null_map, values)` | One flag (0 or 1) per row, then one byte per row, including a physical slot under each NULL | `nil` for flag 1, otherwise `UInt8` |
 
-**Ownership and streaming.** `Batch.new(columns)` checks row counts. Inputs,
-physical buffer accessors and array cells are detached copies. Use
+**Ownership and streaming.** `Batch.new(columns)` checks row counts.
+`Native::Reader.new(data : String)` retains the immutable input. TCP and TLS
+fill append-only receive slabs. HTTP first validates a bounded response.
+All three share contiguous payloads through [read-only views](../sdk-guide.md#keep-a-slice-without-copying-its-payload).
+Public constructors isolate mutable input. The original `values`, `offsets`,
+`null_map` and array cells return detached copies. Use
 `batch[ordinal]` for repeated names. Missing and ambiguous names raise
 `KeyError`. Keep one owner per stream. `read` and `each` consume from the
 current position. A break leaves the next block available. `write(batch)`
@@ -179,7 +183,8 @@ appends one block. The caller manages flushing and closing.
   large decoded lanes. The writer checks encoded size independently.
 - Before allocating, the reader charges column and schema metadata, names,
   value and NULL lanes, string references and nonempty string storage, offsets,
-  keys, ownership copies and offset scratch space. Check the final UInt64
+  keys and conservative allowances for historical ownership copies and
+  offset scratch space. Check the final UInt64
   offset before narrowing. Pass one `Native::AllocationBudget` through
   `allocation_budget:` to cap cumulative charges across sequential reads.
   Discard a failed budget with its reader. Charges are never refunded.
@@ -194,7 +199,7 @@ appends one block. The caller manages flushing and closing.
   failures propagate to the caller.
 
 **Excluded.** No negotiation, block info, custom serialization flags, binary
-type headers, compressed frames, borrowed views or part adapters. The caller
+type headers, compressed frames, callback-only views or part adapters. The caller
 selects the input profile. Arbitrary bytes cannot reliably identify it.
 
 ## Native SELECT over TCP and TLS
