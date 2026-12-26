@@ -20,9 +20,21 @@ module CrystalClick::Native
     end
 
     def read : Batch?
+      read_block(packet: false)
+    end
+
+    # :nodoc:
+    # Revision 54429 has the S1 column layout after BlockInfo. A packet
+    # requires a block, including an explicit 0/0 marker. EOF is truncation.
+    def read_packet_block : Batch?
+      read_block(packet: true)
+    end
+
+    private def read_block(*, packet : Bool) : Batch?
       raise FormatError.new("Native reader failed earlier") if @failed
       return nil if @finished
       unless first = @io.read_byte
+        raise IO::EOFError.new if packet
         @finished = true
         return nil
       end
@@ -30,6 +42,7 @@ module CrystalClick::Native
       budget = BlockBudget.new(@limits)
       count = read_count(budget, first)
       rows = read_count(budget)
+      return nil if packet && count == 0 && rows == 0
       @limits.check_shape(count, rows)
       expected = @schema
       if expected && expected.size != count

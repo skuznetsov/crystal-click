@@ -3,10 +3,10 @@
 These checks anchor the [architecture](00-crystal-click-sdk.md) and
 [query diagnostics](01-query-observability.md) to observed behavior. They ran
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
-on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The remaining
-probes exercise ClickHouse directly. They do not qualify a network driver,
-TLS, HTTP streaming, cancellation, Cloud, distributed queries or general
-type coverage.
+on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
+[Native client](#native-client) matrix covers one specific TCP/TLS profile.
+The direct SQL probes below it are server observations. HTTP streaming,
+Cloud, distributed queries and broader type coverage remain unqualified.
 
 ## Native block
 
@@ -58,8 +58,8 @@ Both builds produced the same 59-byte block. The NULL slot has a physical
 value of 7 in this fixture. Another valid encoder may choose a different
 placeholder. Compare decoded values across writers and require one physical
 slot per row. The two rows are `([0,1], NULL)` and `([1,2], 7)`. The empty
-standalone result has zero bytes. A zero-row Native TCP header needs a
-separate protocol fixture.
+standalone result has zero bytes. The [client fixtures](#native-client)
+exercise the distinct zero-row Native TCP header.
 
 ## SDK interoperability
 
@@ -134,6 +134,83 @@ make examples CRYSTAL_FLAGS=--no-codegen BUILD_DIR="$(mktemp -d)"
 
 The standalone consumers and both combined import orders compiled and ran.
 All 15 top-level legacy examples passed semantic compilation.
+
+## Native client
+
+Run the [loopback harness](../../scripts/check_native_client.py) with Python
+3.10+, Crystal, the OpenSSL CLI (including `req -addext`) and a ClickHouse
+binary with `server` and `client` subcommands. Pass `--clickhouse` once per
+build. Without that option the harness uses `clickhouse` on PATH.
+
+```sh
+crystal spec spec/sdk/
+crystal spec --release spec/sdk/
+python3 -B scripts/check_native_client.py \
+  --clickhouse "$HOME/.clickhouse/versions/26.9.22.1/clickhouse" \
+  --clickhouse "$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
+```
+
+The harness compiles the [Crystal probe](../../scripts/support/native_client_probe.cr),
+starts each official server with fresh directories, loopback listeners,
+a temporary CA and a certificate for `localhost`. It uses no application
+tables. It shuts the server down and removes the temporary root on exit.
+
+| Check | Observed on both builds with client revision 54429 |
+| --- | --- |
+| TCP and TLS SELECT | Two ordered rows with scalar, array and nullable values. 26 delivered payload bytes. A second query returned 42 on the reused connection. |
+| Verification | The trusted DNS name passed. Both the SDK and a separate Python TLS control rejected an untrusted issuer and a mismatched IP. A missing database user failed Hello before Query. |
+| Empty SELECT and metadata | Empty result retained its schema. Two result rows, one total, both extremes and ProfileInfo stayed distinct. Unsupported UInt64 failed before a callback. |
+| Early exit and failures | A synchronous break, a consumer exception and a late server exception each allowed a fresh SELECT. The consumer kept its original exception. The server failure retained delivered rows. |
+| Cancel before the first result | TCP and TLS each exposed positive read progress with zero delivered rows. A separate `clickhouse client` found the exact attempt in `system.processes`. After two cancel calls, the SDK flushed Cancel, drained to EndOfStream, returned one stopped outcome and served a new SELECT on a replacement connection. The original ID disappeared. |
+
+The slow aggregate runs over 500 rows with `sleepEachRow(0.04)`, one thread
+and one row per block. The harness waits for a progress marker, checks the
+live ID under the same user and only then releases the cancellation step.
+The probe must return within ten seconds of the signal. Disappearance alone
+would be ambiguous. The harness also accepts a handled Exception as a known
+boundary after cancellation. All four observed cancellations reached
+EndOfStream. The SDK itself sends no monitoring SQL.
+
+The [wire tests](../../spec/sdk/native_protocol_spec.cr) use independent
+bytes, one-byte reads, truncated prefixes of Hello, Data, Progress,
+ProfileInfo, Totals and Extremes, oversized fields,
+invalid metadata and bounded exception nesting. The
+[client tests](../../spec/sdk/native_client_spec.cr) control scheduling
+and partial responses over loopback. They check delta sums of 25 read rows
+and 100 estimated rows, unknown estimates, overflow, missed updates, a
+blocked consumer, schema drift, stalled IO, cancellation before dispatch,
+a stale handle on the same socket and one immutable terminal outcome.
+The full SDK suite passed 40 examples in normal and release builds.
+
+### Client import guards
+
+Run separately from the formats and storage checks above.
+
+```sh
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+crystal eval 'require "crystal-click/client"
+  {% if CrystalClick.has_constant?("OfflineCatalog") || CrystalClick.has_constant?("BinaryDataType") %}
+    {% raise "storage dependency in client" %}
+  {% end %}
+  CrystalClick::Client.open { |db| db.close }'
+crystal eval 'require "crystal-click/formats"
+  {% if CrystalClick.has_constant?("Client") || CrystalClick::Native.has_constant?("Protocol") %}
+    {% raise "network dependency in formats" %}
+  {% end %}
+  raise "EOF" if CrystalClick::Native::Reader.new(IO::Memory.new).read'
+for first in crystal-click crystal-click/client; do
+  if [ "$first" = crystal-click ]; then second=crystal-click/client; else second=crystal-click; fi
+  crystal eval "require \"$first\"
+    require \"$second\"
+    raise \"catalog\" unless CrystalClick::OfflineCatalog::MAX_PART_CANDIDATES > 0
+    CrystalClick::Client.open { |db| db.close }"
+done
+```
+
+Both standalone imports and both combined orders ran successfully. Refresh
+the matrix after changes to packet layout, revision, limits, checkout,
+cancellation, TLS, compiler or server. Require explicit requalification for
+new result types, compression and authentication profiles.
 
 ## Live observation
 
@@ -234,6 +311,17 @@ Observed 70 examples with zero failures, errors or pending examples. S1
 repeated that guard and also ran both files with `spec/sdk/native_format_spec.cr`
 in one process on a clean export of `329afc8` plus the S1 sources and tests.
 All 89 examples passed.
+
+S2 ran the following on a clean export of `a7ff868` plus the client sources
+and tests. All 110 examples passed in one process. The separate SDK runs
+also passed with shuffled orders 54429 and 86019. Use distinct
+`CRYSTAL_CACHE_DIR` paths for simultaneous spec commands. Two overlapping
+invocations once lost the shared `crystal-run-spec.tmp` before execution.
+
+```sh
+crystal spec spec/sdk/ spec/offline_catalog_spec.cr spec/compact_columnar_mark_spec.cr
+```
+
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options
 or projection of system tables changes.

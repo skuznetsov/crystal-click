@@ -1,0 +1,222 @@
+module CrystalClick
+  # :nodoc:
+  # One owner drives the exchange. Observers share only the state behind
+  # @lock. Closing a signal broadcasts without waiting for any observer.
+  class QueryExecution
+    getter operation_id = UUID.random.to_s
+    getter stop_signal = Channel(Nil).new
+    getter done = Channel(Nil).new
+    @lock = Mutex.new
+    @changed : Channel(Nil)?
+    @sequence = 0_u64
+    @phase = QueryPhase::Queued
+    @decision : QueryPhase?
+    @outcome : QueryOutcome?
+    @reason : StopReason?
+    @error : Exception?
+    @failure_phase : QueryPhase?
+    @attempt : AttemptRef?
+    @socket : TCPSocket?
+    @started = Time.instant
+    @acquiring : Time::Instant?
+    @dispatch : Time::Instant?
+    @last_progress : Time::Instant?
+    @progress : Native::Progress?
+    @delivered_rows = 0_u64
+    @delivered_bytes = 0_u64
+    @busy_since : Time::Instant?
+    @consumer_time = Time::Span.zero
+
+    # Owner-only response fields. Published together at completion.
+    property boundary = QueryBoundary::NotSent
+    property reused = false
+    property cancel_sent = false
+    property profile : Native::ProfileInfo?
+    property totals : Batch?
+    property extremes : Batch?
+    getter schema : Schema?
+
+    def observe_schema(schema : Schema) : Nil
+      if (previous = @schema) && previous != schema
+        raise Native::ProtocolError.new("Native result schema changed")
+      end
+      @schema = schema
+    end
+
+    def snapshot : QuerySnapshot
+      @lock.synchronize { @outcome.try(&.snapshot) || current }
+    end
+
+    def next_snapshot(*, after : UInt64, wait : Time::Span) : QuerySnapshot
+      raise ArgumentError.new("negative wait") if wait < Time::Span.zero
+      signal = @lock.synchronize do
+        @changed ||= Channel(Nil).new if !@outcome && @sequence <= after && wait > Time::Span.zero
+      end
+      if signal
+        select
+        when signal.receive?
+        when timeout(wait)
+        end
+      end
+      result = snapshot
+      missed = result.sequence > after ? result.sequence - after - 1 : 0_u64
+      result.copy_with(skipped: missed)
+    end
+
+    def await : QueryOutcome
+      @done.receive?
+      @lock.synchronize { @outcome.not_nil! }
+    end
+
+    def advance(phase : QueryPhase) : Bool
+      @lock.synchronize do
+        return false if @decision
+        @acquiring = Time.instant if phase.acquiring?
+        publish(phase) unless phase == @phase
+        true
+      end
+    end
+
+    def dispatch(attempt : AttemptRef) : Bool
+      @lock.synchronize do
+        return false if @decision
+        @attempt = attempt
+        @dispatch = Time.instant
+        @boundary = QueryBoundary::Unknown
+        publish(QueryPhase::Sending)
+        true
+      end
+    end
+
+    def progress(delta : Native::Progress) : Nil
+      @lock.synchronize do
+        if p = @progress
+          delta = Native::Progress.new(p.rows + delta.rows, p.bytes + delta.bytes,
+            p.total_rows + delta.total_rows, p.written_rows + delta.written_rows,
+            p.written_bytes + delta.written_bytes)
+        end
+        @progress = delta
+        @last_progress = Time.instant
+        publish(@phase)
+      end
+    end
+
+    def begin_delivery : Bool
+      @lock.synchronize do
+        return false if @decision
+        @busy_since = Time.instant
+        publish(QueryPhase::Streaming)
+        true
+      end
+    end
+
+    def end_delivery(batch : Batch, completed : Bool) : Nil
+      @lock.synchronize do
+        @consumer_time += Time.instant - @busy_since.not_nil!
+        @busy_since = nil
+        if completed
+          bytes = 0_u64
+          batch.each_column do |col|
+            bytes += col.value_count.to_u64
+            bytes += batch.row_count.to_u64 * 8 if col.type == ColumnType::ArrayUInt8
+            bytes += batch.row_count.to_u64 if col.type == ColumnType::NullableUInt8
+          end
+          @delivered_rows += batch.row_count.to_u64
+          @delivered_bytes += bytes
+        end
+        publish(@phase)
+      end
+    end
+
+    def stop(reason : StopReason) : Nil
+      decide(QueryPhase::Stopped, reason: reason)
+    end
+
+    def fail(error : Exception) : Nil
+      decide(QueryPhase::Failed, error: error)
+    end
+
+    def succeed : Nil
+      decide(QueryPhase::Succeeded)
+    end
+
+    def decided? : Bool
+      @lock.synchronize { !@decision.nil? }
+    end
+
+    def successful? : Bool
+      @lock.synchronize { @decision == QueryPhase::Succeeded }
+    end
+
+    # The watchdog may close only the raw transport of a losing exchange.
+    # It never touches SSL state or writes to the protocol.
+    def attach(socket : TCPSocket) : Bool
+      @lock.synchronize do
+        return false if @decision
+        @socket = socket
+        true
+      end
+    end
+
+    def watch(deadline : Time::Span, cleanup : Time::Span) : Nil
+      remaining = deadline - (Time.instant - @started)
+      select
+      when @done.receive? then return
+      when @stop_signal.receive?
+      when timeout(Math.max(remaining, Time::Span.zero))
+        stop(StopReason::Deadline)
+      end
+      select
+      when @done.receive? then return
+      when timeout(cleanup)
+        socket = @lock.synchronize { @socket if @decision.try { |d| !d.succeeded? } }
+        socket.try(&.close)
+      end
+    rescue IO::Error
+      # The owner can retire the same transport concurrently.
+    end
+
+    def finish : Nil
+      @lock.synchronize do
+        return if @outcome
+        @socket = nil
+        publish(@decision.not_nil!)
+        @outcome = QueryOutcome.new(current, @boundary, @reused, @cancel_sent, @error,
+          @failure_phase, @schema, @profile, @totals, @extremes)
+        @done.close
+      end
+    end
+
+    private def decide(phase : QueryPhase, reason : StopReason? = nil, error : Exception? = nil) : Nil
+      @lock.synchronize do
+        return if @decision
+        @decision = phase
+        @reason = reason
+        @error = error
+        @failure_phase = @phase if error
+        @stop_signal.close unless phase.succeeded?
+        publish(QueryPhase::Draining)
+      end
+    end
+
+    private def publish(phase : QueryPhase) : Nil
+      @phase = phase
+      @sequence += 1
+      @changed.try(&.close)
+      @changed = nil
+    end
+
+    private def current : QuerySnapshot
+      now = Time.instant
+      p = @progress
+      estimate = p.try(&.total_rows)
+      busy = @busy_since
+      QuerySnapshot.new(@operation_id, @sequence, @phase, @attempt, @reason,
+        now - @started, @acquiring.try { |t| (@dispatch || now) - t }, @dispatch.try { |t| now - t },
+        @last_progress.try { |t| now - t }, p.try(&.rows), p.try(&.bytes),
+        estimate == 0 ? nil : estimate, p.try(&.written_rows), p.try(&.written_bytes),
+        @delivered_rows, @delivered_bytes, !busy.nil?,
+        @consumer_time + (busy ? now - busy : Time::Span.zero), 0_u64)
+    end
+  end
+end

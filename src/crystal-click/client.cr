@@ -1,0 +1,8 @@
+require "socket"
+require "openssl"
+require "uuid"
+require "./formats"
+require "../crystal_click/native/protocol"
+require "../crystal_click/query_handle"
+require "../crystal_click/query_execution"
+require "../crystal_click/client"

@@ -6,7 +6,8 @@ column batches, and prune granules by primary key. Apply row filters and
 transformations in Crystal code. The library also writes standalone Wide and
 Compact parts and provides a small embedded MergeTree table. A separate
 [Native format API](#standalone-native-streams) exchanges columnar blocks
-with ClickHouse over Crystal `IO`.
+with ClickHouse over Crystal `IO`. The [Native client](#native-select)
+streams a SELECT over TCP or TLS and exposes progress and cancellation.
 
 ## Quick start
 
@@ -143,6 +144,50 @@ EOF. The caller owns the IO, including flushing and closing it.
 
 See the [limits and failure rules](docs/sdd/00-crystal-click-sdk.md#standalone-native-io)
 and the [bidirectional ClickHouse checks](docs/sdd/02-reference-probes.md#sdk-interoperability).
+
+## Native SELECT
+
+Use `require "crystal-click/client"` with Crystal's OpenSSL bindings. This
+profile accepts a single SELECT starting with the `SELECT` keyword. Project
+the result as `UInt8`, `Array(UInt8)` or `Nullable(UInt8)`. For a local
+server with a passwordless default user, try the following.
+
+```crystal
+require "crystal-click/client"
+
+CrystalClick::Client.open(host: "127.0.0.1", port: 9000) do |db|
+  job = db.start("SELECT toUInt8(number) AS n FROM numbers(3)") do |batch|
+    batch.row_count.times { |i| puts batch["n"][i] }
+  end
+
+  snapshot = job.snapshot
+  until snapshot.terminal?
+    if rows = snapshot.read_rows
+      STDERR.puts "Read #{rows} rows, delivered #{snapshot.delivered_rows}"
+    end
+    job.cancel if snapshot.elapsed > 10.seconds
+    snapshot = job.next_snapshot(after: snapshot.sequence, wait: 1.second)
+  end
+
+  result = job.await
+  raise CrystalClick::QueryError.new(result) unless result.succeeded?
+end
+```
+
+`start` returns before checkout. `snapshot.attempt?.try(&.query_id)` becomes
+available at dispatch. A fast query can finish before you see progress.
+`job.cancel` is idempotent. Inspect `result.stop_reason`, `cancel_sent?` and
+`boundary` separately. A completed callback counts toward delivery even if a
+later packet fails. For synchronous streaming, use `db.query(sql) { |batch| ... }`.
+A block `break` releases the lease. Failures raise `CrystalClick::QueryError`
+with the outcome and cause.
+
+Set `tls: true` for peer and hostname verification, optionally with
+`ca_file: path`. The default ports are 9000 for TCP and 9440 for TLS.
+A nonempty password requires TLS. Use trusted SQL and an appropriately
+restricted database user. Parameter binding is planned for S3. See the
+[connection limits](docs/sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
+and [real server checks](docs/sdd/02-reference-probes.md#native-client).
 
 ## Read and write profiles
 
@@ -644,10 +689,10 @@ authenticated W263 fixture selected by `CRYSTAL_CLICK_W263_EVIDENCE_ROOT`.
 ## Architecture and further reading
 
 The [CrystalClick SDK design](docs/sdd/00-crystal-click-sdk.md) describes how
-the storage library could share typed batches with a network client. Its
-[query observability design](docs/sdd/01-query-observability.md) covers live
-progress, cancellation, plans, pipelines and execution profiles. The proposed
-client APIs are not available in this release.
+owned batches cross the format and client boundaries. Its
+[query observability design](docs/sdd/01-query-observability.md) covers
+the local query handle and the proposed inspector, plans, pipelines and
+execution profiles.
 
 `OfflineCatalog` and `OfflineTable` resolve local metadata and parts.
 `TypedPartTable` dispatches to Wide and Compact readers and reports batches in

@@ -1,15 +1,14 @@
 # CrystalClick SDK architecture
 
-**Status · S1 admitted, 2026-12-26.** [Standalone Native IO](#standalone-native-io)
-and owned batches are available through two narrow loaders. The storage
-baseline is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
-Existing storage contracts still govern their callers. The remaining SDK
-slices are design only.
+**Status · S2 admitted, 2026-12-26.** [Native SELECT](#native-select-over-tcp-and-tls)
+adds one TCP/TLS connection and a [local query handle](01-query-observability.md)
+to [S1 standalone Native IO](#standalone-native-io). The storage baseline
+is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
+Existing storage contracts still govern their callers.
 
-**Next · S2.** Qualify the negotiated TCP/TLS block and packet layouts for
-one SELECT. [Query observability](01-query-observability.md) starts with an
-attempt handle before the first row, progress, cancellation and a terminal
-outcome. Standalone format evidence does not qualify a transport.
+**Next · S3.** Bind typed parameters and widen the result type matrix with
+exact scalar, row and record mappings. Independent query inspection and
+execution analysis remain in S4.
 
 ## What a user should be able to do
 
@@ -30,8 +29,8 @@ Three choices drive the architecture.
 
 ## Dependency direction
 
-Arrows mean “depends on”. Only `core` and the Native subset of `formats` are
-implemented among the new public requires in this shard.
+Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
+the S2 subset of `client` are implemented. The graph includes future modules.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -166,7 +165,63 @@ appends one block. The caller manages flushing and closing.
 type headers, compressed frames, borrowed views or part adapters. The caller
 selects the input profile. Arbitrary bytes cannot reliably identify it.
 
-## Type coverage after S1
+## Native SELECT over TCP and TLS
+
+The [client loader](../../src/crystal-click/client.cr) adds Crystal sockets,
+OpenSSL and UUIDs to `formats`. The [example](../../README.md#native-select)
+uses the public [Client](../../src/crystal_click/client.cr) and
+[QueryHandle](../../src/crystal_click/query_handle.cr). No storage or DB
+adapter import is required.
+
+**Endpoint.** Pass named arguments for `host`, `port`, `database`, `user`,
+`password`, `tls` and an optional `ca_file`. Defaults are localhost, port
+9000 (9440 with TLS), database and user `default`, empty password and TCP.
+A password requires TLS. TLS validates the peer chain and the requested
+DNS name or IP address. A failed handshake ends the attempt without sending
+SQL or falling back to TCP. The [socket API](https://crystal-lang.org/api/1.22.0/OpenSSL/SSL/Socket/Client.html)
+uses the supplied host for verification. A custom CA can be supplied for
+a private endpoint.
+
+**Exchange.** The [protocol](../../src/crystal_click/native/protocol.cr)
+advertises revision 54429 and requires a server advertising at least that
+revision. Keep the server's own revision in the attempt. Encode with the
+client revision throughout. See the pinned [revision gates](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h)
+and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Server/TCPHandler.cpp).
+
+- Exchange Hello before assigning a query ID. Send one initial Query,
+  ClientInfo, string settings, Complete stage, uncompressed SQL and the
+  empty external Data terminator. The API accepts trusted SQL up to 1 MiB
+  beginning with SELECT. It requests `readonly=2` and `send_logs_level=none`.
+  The prefix check is an API guard. Enforce privileges at the server and
+  account for [settings constraints](https://clickhouse.com/docs/operations/settings/permissions-for-queries).
+- Read an empty table name and BlockInfo before the S1 column layout. Empty
+  headers preserve schema. Only nonempty Data reaches the consumer. A 0/0
+  block marks the data boundary. Read through EndOfStream or Exception.
+  Keep ProfileInfo, Totals and Extremes separate. Reduce the five negotiated
+  Progress counters. A later Exception preserves partial delivery.
+- Enforce `Native::Limits` separately per block, a 64 KiB limit per control
+  string and eight nested server errors. Invalid flags, incomplete frames,
+  schema drift, unsupported columns and unexpected packets retire the
+  connection. Custom serialization flags, ProfileEvents, server Log packets,
+  compressed frames, parameters, external tables and writes are outside S2.
+
+**Lifetime.** `Client.open` closes on scope exit. `Client.new` requires
+`close`. One lease serializes exchanges. The defaults are 5 seconds for DNS
+and connection establishment, 30 seconds per IO wait, 60 seconds per query
+from submission and 2 seconds for cleanup. All four timeout arguments take
+positive `Time::Span` values. A timer interrupts stalled IO by closing the
+raw transport. During DNS and connect the underlying socket constructor
+has its own timeouts. A running callback must return cooperatively.
+
+Use `start(sql)` for a handle or `query(sql)` to consume inline and obtain
+a `QueryOutcome`. The latter raises `QueryError` on a failed or stopped
+outcome and supports a nonlocal `break`. There is no retry. Reuse requires
+successful delivery through EndOfStream. Stop, break, error and uncertain
+framing all retire the socket, including a cancellation that drained cleanly.
+See [local state and boundaries](01-query-observability.md#s2-local-api)
+and the [server matrix](02-reference-probes.md#native-client).
+
+## Type coverage after S2
 
 Each family needs independent read, write and mapping tests. These are
 targets for the matrix, with no implied support from a part-reader profile.
@@ -182,7 +237,7 @@ targets for the matrix, with no implied support from a part-reader profile.
 
 ## Client contract
 
-Illustrative Crystal syntax only. These methods do not exist at the baseline.
+The typed API below is proposed for later slices. The S2 methods accept SQL strings and deliver batches.
 
 ```crystal
 require "crystal-click/client"
@@ -270,8 +325,9 @@ exactly-once guarantee.
 ## Delivery order and falsifiers
 
 Each slice adds evidence for its own surface. A later row cannot certify an
-earlier row by implication. S1 has [executable evidence](02-reference-probes.md#sdk-interoperability).
-The later rows describe future admission criteria.
+earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
+and [S2](02-reference-probes.md#native-client) have executable evidence.
+S3 and later rows describe future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -296,6 +352,8 @@ Run the [SDK interoperability and loader checks](02-reference-probes.md#sdk-inte
 and the [storage guard](02-reference-probes.md#storage-guard). On Crystal
 1.22.3, S1 passed the [focused suite](../../spec/sdk/native_format_spec.cr)
 and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
+S2 passed [TCP and TLS checks](02-reference-probes.md#native-client) on
+disposable servers from both builds.
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as

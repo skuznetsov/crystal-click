@@ -1,5 +1,15 @@
 # Crystal Click landmarks
 
+## SDK Native SELECT
+
+- [S2](docs/sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
+  binds client revision 54429 to uncompressed TCP/TLS. Consume table name
+  and BlockInfo before the S1 columns. A 0/0 marker cannot establish
+  success. Preserve the first local decision through drain and retire any
+  stopped or failed exchange. Rerun the [server controls](docs/sdd/02-reference-probes.md#native-client)
+  after changes to the revision, packet reader, lease, cancellation, TLS,
+  runtime or server build.
+
 ## SDK standalone Native blocks
 
 - [S1](docs/sdd/00-crystal-click-sdk.md#standalone-native-io) keeps the core
@@ -7,7 +17,7 @@
   cumulative UInt64 ends. Nullable columns carry one physical slot per row,
   including NULL. Rerun the [two-way checks](docs/sdd/02-reference-probes.md#sdk-interoperability)
   after changes to IO, ownership, type binding, limits or server build.
-  Packet framing and negotiated revisions need separate fixtures in S2.
+  Keep packet framing out of the standalone stream contract.
 
 ## Recursive Compact columnar marks
 

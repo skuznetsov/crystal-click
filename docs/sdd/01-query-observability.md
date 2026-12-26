@@ -1,9 +1,9 @@
 # Query observability and execution analysis
 
-**Status · design-sealed.** Companion to the [SDK architecture](00-crystal-click-sdk.md).
-S2 owns the local handle, protocol evidence and cancellation. S4 adds independent
-inspection, plans and execution profiles. [Reference observations](02-reference-probes.md)
-exercise ClickHouse directly. No Crystal client API below is implemented yet.
+**Status · S2 local handle admitted, 2026-12-26.** Companion to the
+[SDK architecture](00-crystal-click-sdk.md). The [Native client checks](02-reference-probes.md#native-client)
+exercise progress, cancellation and terminal boundaries on real servers.
+Independent inspection, plans and execution profiles remain in S4.
 
 A user should be able to follow a long aggregation before its first result
 row and investigate that same execution later.
@@ -13,6 +13,38 @@ row and investigate that same execution later.
 3. Can I stop my operation and safely reuse the client?
 4. Which plan would ClickHouse build, and what did the observed run actually do?
 
+## S2 local API
+
+[`Client#start(sql)`](../../src/crystal_click/client.cr) returns a
+[`QueryHandle`](../../src/crystal_click/query_handle.cr) at submission.
+See the [runnable example](../../README.md#native-select). A single execution
+owner reads the response, updates [shared state](../../src/crystal_click/query_execution.cr)
+and delivers owned batches inline. A busy consumer stops further
+reads. No decoded queue accumulates and `queued_bytes` is zero. The client
+counts delivered bytes as physical values, null flags and UInt64 offsets
+after a callback returns. Input bytes come separately from Progress.
+
+- `snapshot` returns the latest immutable value. `next_snapshot(after: seq,
+  wait: span)` waits for an update or a timeout, coalescing notifications
+  while retaining all accepted deltas. `skipped` counts missed intermediate
+  sequences. `progress_age` uses the last Progress packet. A zero estimate
+  remains unknown. The selected revision has no server elapsed counter.
+- `snapshot.attempt?` and `outcome.attempt?` identify the single dispatch.
+  Read the raw server Hello from `attempt.server`. `reused?` reports whether
+  this operation checked out a previously used socket. Keep the operation
+  ID even when cancellation or a handshake failure leaves `NotSent`.
+- `cancel` freezes the stop request if the exchange has no decision yet.
+  The owner can send Cancel between complete packets and drain within
+  the cleanup budget. If a read is stuck, the watchdog can retire the
+  connection without sending Cancel. `cancel_sent?` records a flushed
+  packet. `boundary` records `NotSent`, `Unknown`, `EndOfStream` or
+  `ServerException`. None proves how much work the server avoided.
+- `await` returns the same terminal outcome after lease disposition.
+  Inspect `error` and `failure_phase` on failure, or `stop_reason` on stop.
+  A callback in progress must return. Use synchronous `query` for `break`
+  and `job.cancel` for asynchronous cancellation. No automatic status SQL,
+  administrative cancellation or second connection is involved.
+
 ## One request, three independent views
 
 | View | Access and cost | What it can establish |
@@ -21,7 +53,7 @@ row and investigate that same execution later.
 | `Inspector` | Explicit, separately budgeted SQL | Live observations and historical events on named nodes, subject to visibility, permissions, sampling and retention. Works from another process with an attempt reference. |
 | `Explain` and `ExecutionProfile` | A separate planning request or retrieval of already collected runtime data | A fresh plan and processor topology, or a captured plan and measurements of a specific past attempt. Each report identifies its source. |
 
-Illustrative Crystal. The block consumes owned batches on the execution fiber.
+Target API including future request, inspector and explain methods. The block consumes owned batches on the execution fiber.
 `start` returns before checkout completes. The observer can run on the caller's
 fiber even if the aggregate returns a single row after minutes of work.
 
@@ -254,8 +286,9 @@ access is separate from export and must respect the caller's access scope.
 
 ## Acceptance cases
 
-These are required future tests for the SDK. The [reference probes](02-reference-probes.md)
-only establish server behavior.
+The [S2 controls](02-reference-probes.md#native-client) cover the Native
+local paths in the first three rows. HTTP, independent inspection, historical
+correlation and plan analysis still require their own acceptance checks.
 
 | Test | Required signal |
 | --- | --- |

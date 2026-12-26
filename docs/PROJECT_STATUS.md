@@ -1,14 +1,17 @@
 # CrystalClick project status
 
-## SDK · S1 standalone Native IO
+## SDK · S2 Native SELECT
 
-The [SDK format profile](sdd/00-crystal-click-sdk.md#standalone-native-io)
-reads and writes owned `UInt8`, `Array(UInt8)` and `Nullable(UInt8)` columns
-over Crystal `IO`. [Bidirectional checks](sdd/02-reference-probes.md#sdk-interoperability)
-passed with ClickHouse local 26.9.22.1 and 26.11.1.2919 for uncompressed
-standalone blocks with textual headers. S2 will introduce the first network
-query and its [observation handle](sdd/01-query-observability.md). The storage
-qualifications below remain scoped to their existing profiles.
+The [Native client](sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
+streams a SELECT on one TCP or verified TLS connection. A local
+[QueryHandle](sdd/01-query-observability.md) exposes progress before delivery,
+cancellation and the terminal outcome. The [server checks](sdd/02-reference-probes.md#native-client)
+cover ClickHouse 26.9.22.1 and 26.11.1.2919 at client revision 54429.
+The result types remain `UInt8`, `Array(UInt8)` and `Nullable(UInt8)`.
+[Standalone Native IO](sdd/00-crystal-click-sdk.md#standalone-native-io)
+retains its [two-way checks](sdd/02-reference-probes.md#sdk-interoperability).
+Typed parameters and wider type coverage follow in S3. Inspector and
+EXPLAIN remain in S4. Storage qualifications below retain their own limits.
 
 ## Current qualification
 
