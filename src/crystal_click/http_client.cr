@@ -45,7 +45,11 @@ module CrystalClick
 
     # Configure a fixed endpoint and positive network deadlines. Set
     # `ca_file` to trust a private CA. `max_response_bytes` bounds the complete
-    # response and `max_blocks` bounds the number of decoded Native blocks.
+    # response body. The same allowance independently caps expanded Native
+    # buffer charges across all blocks, including temporary and ownership
+    # copies. Both representations can coexist. These limits do not bound
+    # process RSS or batches retained by other requests. `max_blocks` limits
+    # the number of blocks. A consumer must bound its own retention.
     def initialize(*, @host : String = "localhost", port : Int32? = nil,
                    @tls : Bool = false, @ca_file : String? = nil,
                    @user : String = "default", @password : String = "", @database : String = "default",
@@ -71,9 +75,11 @@ module CrystalClick
 
     # Execute a SELECT once and deliver owned Native batches after validating
     # the complete response. A failed exchange or Native decode raises
-    # HTTPError. Exceptions from the consumer propagate unchanged. An empty
-    # response produces zero callbacks only when the server summary confirms
-    # zero result rows. A missing or invalid summary fails the exchange.
+    # HTTPError. Unsupported types and malformed blocks report the original
+    # cause, HTTP status and dispatched ID. A conflicting trailer invalidates
+    # the entire response. Exceptions from the consumer propagate unchanged.
+    # An empty body produces zero callbacks only when the server summary
+    # confirms zero result rows. A missing or invalid summary fails the exchange.
     # Captured diagnostic requests are unsupported. ClickHouse accepts
     # parameters in the URL. Protect proxy and access logs accordingly.
     # The deadline bounds network IO. Decoding and callback time are separate.
@@ -100,18 +106,21 @@ module CrystalClick
         body = exchange(params, request.sql.to_slice, query_id, result_format: true) { dispatch = Time.instant }
         # Validate every block before exposing any data. The response and block
         # count are bounded independently of Native's per-block allocation limits.
-        reader = Native::Reader.new(IO::Memory.new(body), @limits)
+        input = IO::Memory.new(body)
+        budget = Native::AllocationBudget.new(@max_response_bytes)
+        reader = Native::Reader.new(input, @limits, allocation_budget: budget)
         batches = [] of Batch
         begin
-          while batch = reader.read
+          while input.pos < input.size
             raise Native::LimitError.new("HTTP block limit exceeded") if batches.size >= @max_blocks
+            batch = reader.read || raise Native::FormatError.new("missing HTTP Native block")
             batches << batch
           end
-        rescue ex : Native::FormatError
-          if code = legacy_error_code(String.new(body))
+        rescue ex : Native::FormatError | UnsupportedFormatError
+          if ex.is_a?(Native::FormatError) && !ex.is_a?(Native::LimitError) && (code = legacy_error_code(String.new(body)))
             raise HTTPError.new(query_id, :server, true, 200, server_code: code, cause: ex)
           end
-          raise HTTPError.new(query_id, :decode, true, cause: ex)
+          raise HTTPError.new(query_id, :decode, true, 200, cause: ex)
         end
         batches.each do |batch|
           first_batch ||= Time.instant - started
@@ -130,7 +139,8 @@ module CrystalClick
     end
 
     # Send one synchronous INSERT. A confirmed receipt requires a successful,
-    # empty response. A failure after possible dispatch returns Unknown and is
+    # empty response, including validation through the end of chunk trailers.
+    # A failure after possible dispatch returns Unknown and is
     # never retried. Validation or connection failures return NotSent.
     def insert(table : String, batch : Batch, *, ack : InsertAck) : InsertReceipt
       started = Time.instant
@@ -261,6 +271,20 @@ module CrystalClick
           while (n = stream.read(buffer)) > 0
             raise HTTPError.new(query_id, :limit, true, status) if output.size.to_i64 + n > @max_response_bytes
             output.write(buffer[0, n])
+          end
+          # ChunkedContent publishes trailers only after EOF. Check even
+          # undeclared fields. A trailer must never revise the identity,
+          # framing or interpretation established by the initial headers.
+          if stream.is_a?(HTTP::ChunkedContent)
+            trailers = stream.headers
+            if trailer_code = trailers["X-ClickHouse-Exception-Code"]?
+              raise HTTPError.new(query_id, :server, true, status, server_code: trailer_code.to_i?)
+            end
+            {"X-ClickHouse-Query-Id", "X-ClickHouse-Format", "X-ClickHouse-Summary",
+             "X-ClickHouse-Exception-Tag", "Content-Encoding", "Transfer-Encoding",
+             "Content-Length", "Trailer"}.each do |name|
+              raise HTTPError.new(query_id, :trailer, true, status) if trailers.has_key?(name)
+            end
           end
           if length = h["Content-Length"]?
             raise HTTPError.new(query_id, :truncated, true, status) unless output.size.to_i64 == length.to_i64

@@ -15,6 +15,20 @@ from urllib.parse import parse_qs, urlsplit
 from check_native_client import Server, server_config
 
 ROOT = Path(__file__).resolve().parents[1]
+TRAILERS = {
+    "trailer": "X-ClickHouse-Exception-Code: 395",
+    "trailerinsert": "X-ClickHouse-Exception-Code: 395",
+    "trailerundeclared": "x-clickhouse-exception-code: unexpected",
+    "traileridentity": "X-ClickHouse-Query-Id: different",
+    "trailerformat": "X-ClickHouse-Format: CSV",
+    "trailerframing": "Content-Length: 0",
+    "trailerencoding": "Content-Encoding: gzip",
+    "trailertag": "X-ClickHouse-Exception-Tag: unexpected",
+    "trailersummary": 'X-ClickHouse-Summary: {"result_rows":"0"}',
+    "chunked": "X-Trace: harmless",
+    "cleaninsert": "",
+}
+INSERTS = ("lostinsert", "unframedinsert", "trailerinsert", "cleaninsert")
 
 
 def free_port():
@@ -64,6 +78,11 @@ def scripted(kind, upstream=None):
                 body = b""
             elif kind == "decode":
                 body += b"\x01"
+            elif kind in ("expanded", "expandedok"):
+                # 64 empty strings per block. Wire bytes alone fit with room
+                # to spare, but both retained reference arrays must be charged.
+                block = b"\x01\x40\x01s\x06String" + bytes(64)
+                body = block * (2 if kind == "expanded" else 1)
             elif kind == "blocklimit":
                 body *= 2
             elif kind == "lostquery":
@@ -92,7 +111,17 @@ def scripted(kind, upstream=None):
                 self.send_header("X-ClickHouse-Query-Id", "different")
             elif kind != "missingid":
                 self.send_header("X-ClickHouse-Query-Id", hits[-1]["query_id"][0])
-            if kind in ("chunked", "chunklimit"):
+            if kind in TRAILERS:
+                field = TRAILERS[kind]
+                self.send_header("Transfer-Encoding", "chunked")
+                if field and kind != "trailerundeclared":
+                    self.send_header("Trailer", field.split(":", 1)[0])
+                self.end_headers()
+                if kind not in INSERTS:
+                    self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n")
+                self.wfile.write(b"0\r\n" + (field.encode() + b"\r\n" if field else b"") + b"\r\n")
+                return
+            if kind == "chunklimit":
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
@@ -141,7 +170,7 @@ def main():
         probe = base / "probe"
         subprocess.run(["crystal", "build", str(ROOT / "scripts/support/http_client_probe.cr"),
                         "-o", str(probe)], cwd=ROOT, check=True, timeout=90)
-        for mode in ("scriptok", "chunked", "empty", "badempty", "metrics", "callback", "late", "tagged", "schema", "encoded", "limit",
+        for mode in (*TRAILERS, "scriptok", "expandedok", "expanded", "empty", "badempty", "metrics", "callback", "late", "tagged", "schema", "encoded", "limit",
                      "decode", "blocklimit", "chunklimit", "deadline", "unframed", "unframedinsert", "truncated", "redirect", "server", "format", "identity", "missingid",
                      "lostquery", "lostinsert"):
             with scripted(mode) as (port, hits):
@@ -150,7 +179,7 @@ def main():
                 assert len(hits) == expected and all(len(hit["query_id"]) == 1 for hit in hits), (mode, hits)
                 assert len({hit["query_id"][0] for hit in hits}) == expected
                 for hit in hits:
-                    if mode not in ("lostinsert", "unframedinsert"):
+                    if mode not in INSERTS:
                         assert hit["readonly"] == ["2"], (mode, hit)
                     else:
                         assert "readonly" not in hit, (mode, hit)
@@ -173,6 +202,9 @@ def main():
                 print(plain)
                 identities.append(plain.split()[-1])
                 print(invoke(probe, "zero", "127.0.0.1", hp))
+                unsupported = invoke(probe, "date", "127.0.0.1", hp)
+                print(unsupported)
+                identities.append(unsupported.split()[-1])
                 print(invoke(probe, "parameter", "localhost", sp, True, server.ca))
                 failed = invoke(probe, "throw", "localhost", sp, True, server.ca)
                 print(failed)

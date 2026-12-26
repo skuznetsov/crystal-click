@@ -104,15 +104,26 @@ Protect proxy and access logs. Never log authentication headers.
 1. Require status 200, matching query ID, no exception header and Native
    format for SELECT. Reject redirects, content encodings and ambiguous or
    incomplete framing. Require a complete Content-Length or chunked body.
-2. Enforce `max_response_bytes` (64 MiB by default), `max_blocks` (4096)
-   and per-block Native limits. These bound the wire body and individual
-   blocks. Decoded values and retained application objects use additional memory.
+   Inspect trailers at EOF even without a Trailer declaration. An exception
+   code, including an invalid one, or a late identity, format, summary, tag,
+   framing or encoding field invalidates the entire exchange. Unrelated
+   tracing metadata is allowed.
+2. Enforce `max_response_bytes` (64 MiB by default) twice, independently
+   for the encoded body and for cumulative expanded Native buffers across
+   all blocks. Apply per-block [Native limits](00-crystal-click-sdk.md#standalone-native-io)
+   as well. Check `max_blocks` (4096) before decoding another block. Body
+   storage and decoded batches can coexist. Account separately for IO,
+   runtime overhead, concurrent requests and retained application objects.
 3. Reject a tagged exception or invalid Native stream. Check schema continuity
    across every block before yielding. Valid binary Strings can contain error
    text. A zero-byte SELECT requires a summary reporting zero result rows.
 4. Yield validated batches and return `HTTPResult` with both IDs and row
    count. A consumer exception propagates unchanged. A transport or server
    failure raises `HTTPError` with phase and available server evidence.
+   An unsupported type, invalid block or allocation limit during decoding
+   reports `:decode`, HTTP status 200, `dispatched == true`, the query ID
+   and the original exception as `cause`. With ID export enabled the attempt
+   and operation spans retain the same ID. Never log raw causes by default.
 
 The defaults are five seconds to connect, 30 seconds per IO wait and 60
 seconds for the network exchange. Application callbacks and decoding have
@@ -122,8 +133,8 @@ capture, progress handle, cancellation, automatic redirect or retry.
 `insert(table, batch, ack: :sync)` sets `async_insert=0`. Confirmation
 requires the correct query ID and a completely framed, empty success body.
 A local preparation or connection failure returns `NotSent`. Ambiguity
-after dispatch returns `Unknown`, including loss of an otherwise successful
-response. Use `receipt.query_id` for investigation. Follow the
+after dispatch returns `Unknown`, including a late error trailer or loss
+of an otherwise successful response. Use `receipt.query_id` for investigation. Follow the
 [write recovery contract](00-crystal-click-sdk.md#writes-and-acknowledgement)
 before attempting any resend.
 

@@ -4,6 +4,7 @@ mode, host, port = ARGV[0], ARGV[1], ARGV[2].to_i
 tls = ARGV[3] == "tls"
 ca = ARGV[4]? == "-" ? nil : ARGV[4]?
 limit = mode.in?("limit", "chunklimit") ? 8_i64 : 1_048_576_i64
+limit = 1800_i64 if mode.in?("expanded", "expandedok")
 blocks = mode == "blocklimit" ? 1 : 4096
 timeout = mode == "deadline" ? 200.milliseconds : 5.seconds
 delivery = CrystalClick::Telemetry.new
@@ -22,6 +23,31 @@ when "zero"
   result = client.query("SELECT toUInt64(1) AS n WHERE 0") { |batch| count += batch.row_count }
   raise "wrong zero result" unless count == 0 && result.rows == 0
   puts "zero ok"
+when "date"
+  spans = Channel(CrystalClick::Telemetry::Span).new(2)
+  telemetry = CrystalClick::Telemetry.new(include_query_ids: true) { |span| spans.send(span) }
+  begin
+    measured = CrystalClick::HTTPClient.new(host: host, port: port, telemetry: telemetry)
+    begin
+      measured.query("SELECT toDate('2024-01-02') AS d") { raise "unsupported Date delivered" }
+      raise "Date unexpectedly accepted"
+    rescue ex : CrystalClick::HTTPError
+      raise "missing decode context" unless ex.dispatched && ex.phase == :decode && ex.status == 200 &&
+                                            ex.cause.is_a?(CrystalClick::UnsupportedFormatError)
+      seen = Array(CrystalClick::Telemetry::Span).new(2) do
+        select
+        when span = spans.receive then span
+        when timeout(2.seconds) then raise "missing HTTP span"
+        end
+      end
+      raise "wrong scopes" unless seen.map(&.scope).uniq.size == 2 && seen.any?(&.scope.attempt?) && seen.any?(&.scope.operation?)
+      raise "unrelated spans" unless seen.map(&.operation_id).uniq.size == 1 && seen.first.operation_id &&
+                                     seen.all? { |span| span.status.failed? && span.query_id == ex.query_id && span.rows.zero? }
+      puts "unsupported Date rejected #{ex.query_id}"
+    end
+  ensure
+    telemetry.close
+  end
 when "throw"
   calls = 0
   begin
@@ -71,6 +97,12 @@ when "scriptok", "chunked"
   result = client.query("SELECT toUInt64(1) AS n") { |batch| script_numbers << batch[0][0].as(UInt64) }
   raise "wrong scripted data" unless script_numbers == [1_u64] && result.rows == 1
   puts "#{mode} ok"
+when "expandedok"
+  result = client.query("SELECT '' AS s FROM numbers(64)") do |batch|
+    raise "wrong string" unless batch.row_count == 64 && batch[0][63] == ""
+  end
+  raise "wrong retained rows" unless result.rows == 64
+  puts "expanded single block ok"
 when "empty"
   result = client.query("SELECT toUInt64(1) AS n") { |_| raise "unexpected batch" }
   raise "wrong row count" unless result.rows == 0
@@ -84,14 +116,19 @@ when "callback"
   else
     raise "expected consumer exception"
   end
-when "insert", "lostinsert", "unframedinsert"
+when "insert", "lostinsert", "unframedinsert", "trailerinsert", "cleaninsert"
   batch = CrystalClick::Batch.new([CrystalClick::Column.uint64("n", [7_u64, 8_u64])])
   receipt = client.insert("s6_http_test", batch, ack: :sync)
   raise "missing insert identity" unless receipt.query_id
-  if mode == "insert"
+  if mode.in?("insert", "cleaninsert")
     raise "insert failed #{receipt.status} #{receipt.error}" unless receipt.confirmed?
   else
     raise "expected unknown" unless receipt.unknown?
+    if mode == "trailerinsert"
+      error = receipt.error.as(CrystalClick::HTTPError)
+      raise "lost late evidence" unless error.dispatched && error.phase == :server &&
+                                        error.query_id == receipt.query_id && error.server_code == 395
+    end
   end
   raise "INSERT counted as returned rows" unless delivery.snapshot.rows.zero?
   raise "missing HTTP receipt count" unless delivery.snapshot.insert_count(:http, receipt.status) == 1
@@ -101,7 +138,14 @@ else
   begin
     client.query("SELECT toUInt64(1) AS n") { |_batch| raise "unexpected delivery" }
   rescue ex : CrystalClick::HTTPError
-    raise "missing server code" if mode.in?("late", "tagged", "server") && ex.server_code != 395
+    raise "missing server code" if mode.in?("late", "tagged", "server", "trailer") && ex.server_code != 395
+    if mode == "expanded"
+      raise "wrong aggregate cap" unless ex.phase == :decode && ex.cause.is_a?(CrystalClick::Native::LimitError)
+    end
+    if mode.starts_with?("trailer")
+      expected = mode.in?("trailer", "trailerundeclared") ? :server : :trailer
+      raise "wrong trailer context" unless ex.phase == expected && ex.dispatched && ex.status == 200
+    end
     raise "wrong deadline" if mode == "deadline" && ex.phase != :deadline
     puts "#{mode} rejected #{ex.phase}"
   else
