@@ -606,6 +606,12 @@ authenticated W263 fixture selected by `CRYSTAL_CLICK_W263_EVIDENCE_ROOT`.
 
 ## Architecture and further reading
 
+The [CrystalClick SDK design](docs/sdd/00-crystal-click-sdk.md) describes how
+the storage library could share typed batches with a network client. Its
+[query observability design](docs/sdd/01-query-observability.md) covers live
+progress, cancellation, plans, pipelines and execution profiles. The proposed
+client APIs are not available in this release.
+
 `OfflineCatalog` and `OfflineTable` resolve local metadata and parts.
 `TypedPartTable` dispatches to Wide and Compact readers and reports batches in
 selected part order with table-wide row offsets. Format-specific code handles

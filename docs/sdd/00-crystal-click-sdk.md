@@ -1,0 +1,267 @@
+# CrystalClick SDK architecture
+
+**Status · design-sealed, 2026-12-26.** The design governs new SDK work.
+The implementation baseline is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
+Existing storage contracts still govern their callers. No network client, new
+entry point or cross-source compatibility is admitted by this document.
+
+**First slice · S1.** Read and write a bounded standalone Native stream through
+Crystal `IO`. Start with the [two-row counterexample](02-reference-probes.md#native-block)
+before opening a socket. [Query observability](01-query-observability.md) is part
+of the first client contract, including the ability to identify an attempt
+before it returns a row.
+
+## What a user should be able to do
+
+Start with arbitrary SQL or a Crystal record. Move one hot path to columns
+without changing parameter binding, loss rules, error handling or diagnostics.
+Feed the same batch consumer from a server, a file, an immutable part scan or
+a Crystal-owned table. Keep each source's authority and execution semantics
+visible. A SQL engine, an ORM and management of a live server's part directories
+are outside this SDK.
+
+Three choices drive the architecture.
+
+| Pressure | Decision | Counterexample that would invalidate the alternative |
+| --- | --- | --- |
+| Friendly records and high-rate ingestion | Map records at the edge of a columnar batch. Keep a direct column path. | A batch of numeric columns that requires a `BinaryValue` or a hash per cell defeats the direct path. |
+| Reuse an advanced storage library | Share nominal types, validation and column access. Bind each physical layout explicitly. | Array sizes `[2,2]` in storage become offsets `[2,4]` in ordinary Native. Reinterpreting those words loses the second row. |
+| Observe a heavy query without changing its outcome | One owner drives the request. A handle publishes local state. A separate, optional inspector reads server evidence. | A poll queued behind its own query in a one-connection pool cannot report the query while it runs. |
+
+## Dependency direction
+
+Arrows mean “depends on”. The paths are proposed public requires in one shard.
+Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
+network facade so consumers need no new global constants.
+
+```text
+crystal-click/db        -> client + crystal-db                 optional adapter
+crystal-click/client    -> execution + mapping + transports
+  execution             -> request, attempt, batch, observation contracts
+  Native TCP/TLS        -> packet state machine + Native format + compression
+  HTTP/HTTPS            -> HTTP response state machine + selected format
+  inspector             -> bounded diagnostic executor + observation contracts
+crystal-click/formats   -> Native / RowBinary over IO -> core
+crystal-click/storage   -> existing readers and writers + batch adapters -> core
+  embedded              -> existing table and publication rules -> storage
+core                    -> schema, columns, ownership, budgets, errors
+```
+
+The executor takes transport implementations as dependencies. It never calls
+the inspector to decide success. Diagnostic requests bypass automatic
+inspection, recursion and application retries. Storage has no transport
+dependency. Formats need neither sockets nor a catalog. Add narrow requires
+before moving owners. Preserve the [public loader](../../src/crystal-click.cr)
+and the [umbrella require order](../../src/crystal_click.cr) for existing users.
+Keep `crystal-db` optional and leave native library requirements explicit for
+each build profile. Prove isolation in small consumer programs, including a
+combined import in either order.
+
+## Existing owners and boundaries
+
+| Baseline owner | Reuse and limit |
+| --- | --- |
+| [BinaryDataType](../../src/crystal_click/binary_data_type.cr), [canonical parser](../../src/crystal_click/binary_recursive_data_type_name_reader.cr), [binary descriptors](../../src/crystal_click/binary_data_type_codec.cr) | Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified. |
+| [BinaryValue](../../src/crystal_click/binary_value.cr), [value codec](../../src/crystal_click/binary_value_codec.cr), [bulk encoder](../../src/crystal_click/binary_bulk_encoder.cr) | Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate. |
+| [Codec budget](../../src/crystal_click/binary_codec_budget.cr), [compressed frames](../../src/crystal_click/compressed_block.cr) | Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context. |
+| [WidePartTableBatch](../../src/crystal_click/wide_part_table/wide_part_table_batch.cr), [CompactColumnarView](../../src/crystal_click/compact_columnar_view.cr) | The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation. |
+| [TypedPartTable](../../src/crystal_click/typed_part_table.cr), [OfflineTable](../../src/crystal_click/offline_table.cr) | Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate. |
+| [EmbeddedMergeTreeTable](../../src/crystal_click/embedded_merge_tree_table.cr) | Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and Darwin publication boundary. No general SQL or server durability claim. |
+
+## Shared data contract
+
+A `BatchSource` delivers finite batches with an ordered `Schema`. A `BatchSink`
+validates a compatible schema before consuming a batch. An adapter declares
+whether the source is single-pass, which fields it can expose and what counts
+as completion. Opening a stream implicitly a second time must never repeat SQL.
+A transfer reports source failure, accepted batches and destination receipts
+separately. It cannot promise atomic movement across systems.
+
+- **Schema.** Preserve field ordinal, name, nominal type tree and parameters.
+  A column has one logical value per row. Reject inconsistent lengths and
+  schema changes midstream. Allow access by position for repeated names.
+  Name lookup must report ambiguity. Bind records once using explicit aliases
+  or exact names. Check missing, extra, duplicate, nullable and incompatible
+  fields before exposing data. Crystal macros specialize local mappings.
+  Runtime metadata validates the actual result. An empty stream with no header
+  carries unknown schema. A strict schema check must report it as unavailable.
+- **Columns.** Specify the visible row interval and child ranges. Preserve
+  fixed-width values, raw string bytes, null maps, ordered tuple fields,
+  repeated map keys and dictionary scope. Check monotone offsets, overflow
+  and child counts. Validate physical slots under NULL and ignore their value
+  logically. Explicit conversions govern invalid text, rounding, time zones,
+  Decimal scale, narrowing and duplicate-key collapse. Keep counts and
+  aggregate states distinct. Versioned opaque states need their own profile.
+- **Lifetimes.** Ordinary returned rows and retained batches own their data.
+  Explicit `each_view` grants callback-scoped column access. Child views share
+  the lease. `retain` pins an immutable owner or copies before scope exit.
+  Invalidate checked views on break, exception and cancellation. A raw Crystal
+  `Slice` can escape a block, so expose it only through an explicitly borrowed
+  low-level API with documented lifetime. No borrowed payload crosses a fiber
+  queue, retry buffer or telemetry boundary. Start adapters with a copy where
+  alias safety is unproven.
+- **Limits.** Charge actual schema work, nesting, elements, compressed and
+  expanded bytes before allocation. Bound live batches, queue bytes, retained
+  buffers and pending inserts separately. Use checked integer arithmetic.
+  Streaming recycles released capacity. A per-query work ceiling is a separate
+  option. Logical codec limits alone cannot bound process RSS.
+
+Compatibility is a matrix keyed by source or sink, direction, server build
+and negotiated revision where relevant, format settings, serialization,
+type tree and access mode. Publish supported cells with tests. Reject unknown
+combinations explicitly before yielding the affected block. Discard a network
+connection whose remaining framing cannot be validated. Never guess a new
+encoding from the values seen so far.
+
+### Type coverage after S1
+
+Each family needs independent read, write and mapping tests. These are
+targets for the matrix, with no implied support from a part-reader profile.
+
+| Family | First discriminating case |
+| --- | --- |
+| Signed and unsigned integers through 256 bits, Float32/64, BFloat16, Bool | Maximum unsigned value, signed minimum, NaN payload and invalid Bool byte. Never route exact values through Float64. |
+| Decimal, Date/Date32, DateTime/DateTime64, Time/Time64 | Preserve raw coefficients, scales, ticks and zone metadata across a daylight-saving transition. |
+| String, FixedString, UUID, IPv4/6, Enum | Embedded zeroes, invalid UTF-8, byte order and unknown labels. |
+| Nullable, Array, Tuple, Map, Nested | Empty and ragged arrays, nonzero NULL placeholders, named children and repeated keys in order. |
+| LowCardinality | Dictionary changes across blocks, invalid indices and explicit materialization. Storage dictionary scope cannot be assumed on a socket. |
+| JSON, Dynamic, Variant, Geo, QBit, aggregate states | Distinguish missing paths, NULLs, alternatives, dimensions and version-specific state layouts. Refuse unqualified representations. |
+
+## Client contract
+
+Illustrative Crystal syntax only. These methods do not exist at the baseline.
+
+```crystal
+require "crystal-click/client"
+
+record Hit, id : UInt64, label : String
+CrystalClick::Client.open(ENV["CLICKHOUSE_URL"]) do |db|
+  q = db.request("SELECT id, label FROM hits WHERE id > {min:UInt64}",
+    params: {min: 10_u64})
+  db.query(q, as: Hit) { |hit| puts hit.label }
+  # A separate invocation executes the request again.
+  db.query_columns(q) { |batch| consume(batch.column("id", UInt64)) }
+end
+```
+
+The transport yields an ordered stream of typed events to one execution
+owner. The owner validates the schema, passes data batches to the chosen
+mapper, reduces telemetry and freezes one outcome. Only the transport
+interprets wire framing. An adapter cannot invent absent events. Capabilities
+are resolved per connection and operation, including revision, compression,
+parameter support, progress, cancellation and format profile. Fail required
+features before sending SQL whenever their absence is knowable.
+
+- **Request.** Freeze SQL, typed server parameters, database, settings,
+  destination policy, deadlines and any external inputs. Bind values through
+  the protocol. Never interpolate them. Distinguish identifiers from values.
+  Mark one-shot inputs explicitly. Give every execution a fresh operation and
+  every dispatch its own query ID. Share the same executor across `scalar`,
+  dynamic rows, typed records, columns, raw blocks and `start`. Keep totals,
+  extremes and metadata outside ordinary result rows.
+- **Session.** Use bounded, fiber-safe checkout, connect, read/write, overall
+  and cleanup deadlines. A connection has one active exchange. Pin temporary
+  tables and session settings to a lease. Reset proven state or discard on
+  release. Fail a lost pinned session. Failover must preserve identity,
+  database and required capabilities. Verify TLS peer and hostname by default
+  for secure endpoints. Never silently downgrade or switch transports.
+- **Native.** Negotiate a supported revision before binding packet layouts.
+  Handle Hello, Query, external data and its terminator, Data, Progress,
+  ProfileInfo, ProfileEvents, Log, Totals, Extremes, Exception, Cancel and
+  EndOfStream according to the negotiated profile. Demultiplex control and
+  result blocks. A zero-row schema block can precede rows. A server exception
+  may follow them. Return a lease only after a known clean terminal boundary.
+  Unsupported packet kinds, framing violations and uncertain I/O retire it.
+- **HTTP.** Qualify formats independently of TCP. Inspect status, headers,
+  full body and late errors. HTTP 200 alone cannot establish success.
+  If a streaming format cannot distinguish a late exception from payload,
+  expose an indeterminate result or require a validated buffered mode.
+  Progress, session affinity and cancellation are declared capabilities.
+- **Retries.** The default permits connection establishment retries within
+  budget before dispatch. After possible dispatch require an explicit,
+  replayable policy, no exposed rows or external effects, and a new attempt.
+  Never infer safety by parsing an SQL prefix. The optional `crystal-db`
+  adapter must prevent its pool from replaying an ambiguous write or partial
+  read and avoid double pooling. Reject unsupported transactions and prepared
+  statement semantics.
+- **Errors.** Distinguish configuration, checkout, transport, protocol,
+  server, unsupported feature, mapping, limit, deadline, consumer and
+  cancellation failures. Preserve phase, attempt, safe endpoint identity,
+  server code, partial delivery and write certainty. Retain causes for the
+  caller. Sanitize logging and tracing. A consumer exception survives cleanup.
+
+### Writes and acknowledgement
+
+Support typed rows, columns and an optional buffered inserter. Native INSERT
+awaits the server sample schema, validates selected columns, sends compatible
+blocks and the end marker, and drains the response. Handle incoming packets
+while uploading. Reject unsupported duplex modes such as `INSERT … RETURNING`
+before submission. A background inserter bounds rows, bytes and age, applies
+backpressure and resolves a receipt for every flush group. `flush` waits for
+all earlier groups. `close` stops admission and reports residual work on timeout.
+
+| Receipt | Evidence and limit |
+| --- | --- |
+| `NotSent` | No possible dispatch. A local enqueue alone is pending. |
+| `Buffered` | Server accepted into an asynchronous buffer without waiting for flush. |
+| `Confirmed` | Successful terminal response for synchronous execution or an acknowledged asynchronous flush. Keep the effective mode with the receipt. No extra replication or durability promise. |
+| `Rejected` | Explicit refusal before any data could have been applied. |
+| `Unknown` | Possible application, partial write or loss of final acknowledgement. Retain prior group receipts and any server error. |
+
+Require an explicit supported acknowledgement policy. Prefer synchronous
+acknowledgement or `wait_for_async_insert=1` for async writes. Keep a
+deduplication token separate from the query ID. Retrying a write needs a
+qualified engine, window, settings and stable block construction. No implicit
+exactly-once guarantee.
+
+## Delivery order and falsifiers
+
+Each slice adds evidence for its own surface. A later row cannot certify an
+earlier row by implication. The checks below are future admission criteria.
+
+| Slice | Minimum useful result | Falsifier or required control |
+| --- | --- | --- |
+| S1 · formats | Independently loadable core and Native IO, default textual headers, ordinary UInt8, Array(UInt8) and Nullable(UInt8), owned batches | [Reference fixture](02-reference-probes.md#native-block) in both directions. Vary block boundaries, empty arrays, NULL payload and short reads. Reject truncated, oversized and decreasing offsets without partial block publication. |
+| S2 · client | One TCP/TLS SELECT, the revision-specific block and control packet profiles it requires, a handle before the first row, bounded streaming, progress and cancellation | Replay interleaved packets and run a real server query. Break and issue a second query with pool size one. Verify clean reuse or replacement, late error and one terminal outcome. |
+| S3 · usability | Typed parameters, records, dynamic rows, scalar and column views. Widen to exact numeric, byte String and common nested profiles by test | Same input through all paths. Preserve repeated aliases by ordinal, duplicate Map entries, nulls, precision and retained values after reuse. Refuse lossy mappings. |
+| S4 · diagnosis | Independent observation by ID, fresh plans and pipelines, captured plans, execution history and processor profiles where available | Run the [observability controls](01-query-observability.md#acceptance-cases) with missing rights, delayed logs, absent estimates, cancellation races and changed settings. |
+| S5 · ingestion | Sample-bound Native insert, typed and column writers, buffered inserter | Disconnect before and after apply, fail a later group, saturate the queue and expire shutdown. Check server rows and every receipt. No hidden replay. |
+| S6 · deployment | Bounded pools, routing, HTTP, Cloud profiles, optional DB adapter, metrics and tracing | Pin sessions, change replicas, inject late HTTP errors, deny telemetry and lose a response through the adapter. Test TLS failure without fallback. |
+| S7 · integration | Storage and embedded batch adapters, qualified RowBinary and file transfers | Compare ordered values against independent readback on admitted schemas. Inject late source corruption and a failing sink. Preserve storage constraints, offsets, partial receipts and ownership. |
+
+Broader type coverage, schema generation, Arrow interoperability and
+specialized ML consumers remain future extensions. Measure direct columns
+and record mapping separately on identical validated data. Pair throughput
+with first-row latency, tail latency, CPU, peak memory and allocation volume.
+Measure cold compilation separately. No performance threshold or ranking
+is inferred from existing part-reader benchmarks.
+
+## Verification and maintenance
+
+Before S1 changes the loader, compile standalone consumers and the legacy
+examples. The first new behavioral gate is
+`crystal spec spec/sdk/native_format_spec.cr` (planned). Run it against
+the [reference probes](02-reference-probes.md) and run the existing
+`crystal spec spec/offline_catalog_spec.cr spec/compact_columnar_mark_spec.cr`
+as a storage guard. Require correct values and expected negative failures.
+A self-round-trip alone is insufficient. Stop at the first incompatible
+profile, isolate the new adapter and keep the existing loaders usable.
+Roll back a failed slice as one scoped change.
+
+Refresh the affected matrix cells when the server, revision, format settings,
+type parser, ownership or compiler changes. Record the exact build, command,
+scope, controls and residual exclusions here before promoting a slice.
+Keep [project status](../PROJECT_STATUS.md) and the [README](../../README.md)
+aligned. The current seal covers design and reference observations only.
+
+### Primary references
+
+The [Native format](https://clickhouse.com/docs/resources/develop-contribute/native-protocol/format)
+and [Native protocol](https://clickhouse.com/docs/resources/develop-contribute/native-protocol/protocol)
+define different layers. Compare the pinned
+[NativeReader](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Formats/NativeReader.cpp#L156-L245)
+before changing the header profile. The [HTTP interface](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http),
+[async insert acknowledgement](https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts),
+[retry deduplication](https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries)
+and [Crystal DB pool](https://crystal-lang.org/reference/master/database/connection_pool.html)
+constrain the transport and adapter contracts.

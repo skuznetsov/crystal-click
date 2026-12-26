@@ -1,5 +1,13 @@
 # CrystalClick project status
 
+## SDK design
+
+The [unified SDK frontier](sdd/00-crystal-click-sdk.md) and
+[query observability contract](sdd/01-query-observability.md) are design-only.
+The next SDK slice is an isolated Native format reader and writer with an
+[independent ClickHouse oracle](sdd/02-reference-probes.md). The storage
+qualifications below remain scoped to their existing profiles.
+
 ## Current qualification
 
 ### Ordered parallel typed part scans
