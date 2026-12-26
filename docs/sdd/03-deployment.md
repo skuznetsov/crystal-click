@@ -42,6 +42,9 @@ The connect budget defaults to five seconds capped by the remaining query
 time. One monotonic deadline covers DNS and all TCP attempts. Divide the
 remaining time between eligible routes, then between addresses returned
 for that route. Early failures leave the unused time for later attempts.
+The dialer verifies the connected peer before handing off a socket. If a
+refused IPv6 connection returns without an error on Crystal 1.21/macOS,
+an IPv4 candidate can still be tried within that budget, before dispatch.
 Native and HTTP both check expiry again before dispatch, independently of
 the watchdog. See [Native deadlines](00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
 for overall and cleanup behavior.

@@ -153,6 +153,10 @@ module CrystalClick
       end
       begin
         socket.connect(address, timeout: budget)
+        # Crystal 1.21 on macOS can return from a refused IPv6 connect
+        # without raising. Verify the peer before accepting this socket so
+        # the next address is tried while the request is still unsent.
+        socket.remote_address
         socket
       rescue ex
         socket.close

@@ -10,6 +10,30 @@ module CrystalClick
   end
 
   describe DeadlineDialer do
+    it "tries the next address when a connected peer is unavailable" do
+      server = TCPServer.new("127.0.0.1", 0)
+      port = server.local_address.port
+      refused = nil
+      begin
+        # Check that IPv6 loopback is available and its port is unused.
+        refused = Socket.tcp(Socket::Family::INET6)
+        refused.bind(Socket::IPAddress.new("::1", port))
+        refused.close
+      rescue ex : IO::Error
+        pending!("IPv6 loopback is unavailable: #{ex.message}")
+      end
+      addresses = Socket::Addrinfo.tcp("::1", port, Socket::Family::INET6) +
+                  Socket::Addrinfo.tcp("127.0.0.1", port, Socket::Family::INET)
+      resolver = ->(_host : String, _port : Int32) { addresses }
+      socket = DeadlineDialer.new(resolver: resolver).dial("test.invalid", port, 1.second)
+      socket.remote_address.should eq(Socket::IPAddress.new("127.0.0.1", port))
+      server.accept.close
+    ensure
+      socket.try(&.close)
+      refused.try(&.close)
+      server.try(&.close)
+    end
+
     it "bounds a delayed resolver without dispatching and recovers its slot" do
       server = TCPServer.new("127.0.0.1", 0)
       port = server.local_address.port
