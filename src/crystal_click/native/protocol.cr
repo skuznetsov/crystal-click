@@ -33,6 +33,29 @@ module CrystalClick::Native
 
   alias Packet = Data | Totals | Extremes | Progress | ProfileInfo | EndOfStream
 
+  # Only these query-local changes can be requested by the diagnostics API.
+  @[Flags]
+  enum DiagnosticSettings
+    LogQueries
+    LogQueryPlans
+    LogProcessors
+    SampleMetrics
+    IndexDetails
+
+    def pairs : Array(Tuple(String, String))
+      values = [] of Tuple(String, String)
+      values << {"log_queries", "1"} if log_queries?
+      values << {"log_query_plans", "1"} if log_query_plans?
+      values << {"log_processors_profiles", "1"} if log_processors?
+      values << {"query_metric_log_interval", "1000"} if sample_metrics?
+      if index_details?
+        values << {"use_query_condition_cache", "0"}
+        values << {"use_skip_indexes_on_data_read", "0"}
+      end
+      values
+    end
+  end
+
   # Uncompressed Native TCP. The server advertises its own revision in Hello
   # but encodes subsequent packets using the client revision. The IO is owned
   # and discarded on any protocol error.
@@ -104,7 +127,8 @@ module CrystalClick::Native
     # Parameter values are SQL-quoted string literals, already escaped by the
     # caller, as written by ClickHouse's writeQueryParameters.
     def send_query(sql : String, query_id : String, user : String,
-                   parameters : Array(Tuple(String, String)) = [] of Tuple(String, String)) : Nil
+                   parameters : Array(Tuple(String, String)) = [] of Tuple(String, String),
+                   settings : DiagnosticSettings = DiagnosticSettings::None) : Nil
       if @revision == REVISION && !parameters.empty?
         raise ProtocolError.new("query parameters require client revision 54459")
       end
@@ -153,6 +177,11 @@ module CrystalClick::Native
         put_uint(buffer, 0)
         put_string(buffer, "0")
       end
+      settings.pairs.each do |name, value|
+        put_string(buffer, name)
+        put_uint(buffer, 1) # IMPORTANT
+        put_string(buffer, value)
+      end unless settings.none?
       put_string(buffer, "")                                    # End of settings
       put_string(buffer, "") if @revision == PARAMETER_REVISION # Empty interserver hash
       put_uint(buffer, 2)                                       # Complete processing stage

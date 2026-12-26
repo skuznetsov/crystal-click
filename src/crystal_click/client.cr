@@ -153,10 +153,11 @@ module CrystalClick
     end
 
     private def run(state : QueryExecution, request : QueryRequest,
-                    bind : Proc(Schema, Nil)? = nil, validate : Proc(Nil)? = nil, & : Batch ->) : Nil
+                    bind : Proc(Schema, Nil)? = nil, validate : Proc(Nil)? = nil,
+                    *, explain : ExplainOptions? = nil, timeout : Time::Span = @query_timeout, & : Batch ->) : Nil
       leased = false
       connection = nil
-      spawn { state.watch(@query_timeout, @cleanup_timeout) }
+      spawn { state.watch(timeout, @cleanup_timeout) }
       begin
         return unless state.advance(QueryPhase::Acquiring)
         select
@@ -191,14 +192,22 @@ module CrystalClick
           return unless state.attach(connection.tcp)
         else
           return if state.decided?
-          connection = connect(state, revision)
+          connection = connect(state, revision, Math.min(timeout, @connect_timeout))
           return unless connection
         end
 
         attempt = AttemptRef.new(state.operation_id, UUID.random.to_s, 1,
           @host, @port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision)
+        settings = Native::DiagnosticSettings::None
+        sql = request.sql
+        if explain
+          sql = explain.prefix + sql
+          settings = explain.settings
+        elsif capture = request.capture
+          settings = capture.for_dispatch(attempt)
+        end
         return unless state.dispatch(attempt)
-        connection.wire.send_query(request.sql, attempt.query_id, @user, request.parameters)
+        connection.wire.send_query(sql, attempt.query_id, @user, request.parameters, settings)
         state.advance(QueryPhase::AwaitingResponse)
         receive(state, connection.wire, bind, validate) { |batch| yield batch }
       rescue ex
@@ -301,8 +310,8 @@ module CrystalClick
       # Preserve the original decision. An unknown boundary always retires.
     end
 
-    private def connect(state : QueryExecution, revision : UInt64) : Connection?
-      timeout = @connect_timeout.total_seconds
+    private def connect(state : QueryExecution, revision : UInt64, budget : Time::Span) : Connection?
+      timeout = budget.total_seconds
       tcp = TCPSocket.new(@host, @port, dns_timeout: timeout, connect_timeout: timeout)
       begin
         unless state.attach(tcp)

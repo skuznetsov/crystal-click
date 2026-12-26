@@ -5,7 +5,8 @@ These checks anchor the [architecture](00-crystal-click-sdk.md) and
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
 on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
 [Native client](#native-client) matrix covers two uncompressed TCP/TLS revisions.
-The direct SQL probes below it are server observations. HTTP streaming,
+The [S4 Inspector matrix](#s4-native-inspector) exercises the SDK. The separate
+direct SQL probes are server observations. HTTP streaming,
 Cloud, distributed queries and broader type coverage remain unqualified.
 
 ## Native block
@@ -199,7 +200,7 @@ live ID under the same user and only then releases the cancellation step.
 The probe must return within ten seconds of the signal. Disappearance alone
 would be ambiguous. The harness also accepts a handled Exception as a known
 boundary after cancellation. All eight observed cancellations reached
-EndOfStream. The SDK itself sends no monitoring SQL.
+EndOfStream. The data client sends no implicit monitoring SQL.
 
 The [wire tests](../../spec/sdk/native_protocol_spec.cr) use independent
 bytes, one-byte reads, truncated prefixes of Hello, Data, Progress,
@@ -246,6 +247,56 @@ Both standalone imports and both combined orders ran successfully. Refresh
 the matrix after changes to packet layout, revision, limits, checkout,
 cancellation, TLS, compiler or server. Require explicit requalification for
 new result types, compression and authentication profiles.
+
+## S4 Native Inspector
+
+Run the [diagnostic harness](../../scripts/check_native_inspector.py)
+with the same prerequisites as the [Native client matrix](#native-client).
+It compiles the [Crystal inspector probe](../../scripts/support/native_inspector_probe.cr)
+and uses disposable single-node servers with one-second flush intervals
+for `query_log`, `processors_profile_log` and `query_metric_log`. A separate
+user can select `system.processes` and lacks access to `system.query_log`.
+
+```sh
+crystal spec spec/sdk/ --order 54459
+crystal spec --release spec/sdk/ --order 86019
+python3 -B scripts/check_native_inspector.py \
+  --clickhouse "$HOME/.clickhouse/versions/26.9.22.1/clickhouse" \
+  --clickhouse "$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
+```
+
+| Control | Observed on 26.9.22.1 and 26.11.1.2919 |
+| --- | --- |
+| Inspect a bound aggregate while its only data lease is busy | TCP and TLS each saw increasing reads before delivery. The CLI independently observed the same ID, alias and initial user in `system.processes`. A one-hour stale dispatch time missed. The single result was 1770. |
+| Fresh planning on the original request | Distinct IDs for PLAN JSON with index overrides, PIPELINE DOT and the data query. Both text modes also passed. A 16-byte JSON limit returned `Truncated` without a graph. |
+| History after asynchronous publication | The watch observed disappearance and waited for a logged terminal. One start and one finish with 60 rows read, one result and ProfileEvents. An unlogged successful SELECT had no history after a subsequent logged failure appeared. |
+| Execution evidence | Nine processor rows and three metric samples per aggregate in these runs. Parent edges, positive work and timestamped samples were present. Counts and timings are workload-dependent. |
+| Capture capability | After log creation, 26.9 rejected required capture and reported a best-effort plan gap. On 26.11 a required capture returned a version 1 recorded plan with an aggregation step reporting 60 input rows and one output row. The earlier start carried no usable plan. |
+| Denial, failures and cancellation | The restricted account got code 497 for history and still queried data. A missing table yielded `ExceptionBeforeStart`. A runtime error yielded `ExceptionWhileProcessing`. Cancellation during observation left one stopped outcome and a usable data client. |
+| Reuse of one ID | Two executions under the same user returned `Ambiguous` with four visible events. A subsequent use under a different user left only two authorized history events and blocked processor and metric attribution. |
+| No replay | After a later logged sentinel, the harness counted exactly one marked target start and finish across all IDs per transport, and one separate PLAN and PIPELINE finish each. No logged ANALYZE, administrative cancellation or log flush was observed. |
+
+The SDK suite passed 92 examples in both debug and release. The
+[README example](../../README.md#inspect-a-query) ran against both fresh
+servers with only the port adapted. On 26.11 the first best-effort request
+reported a plan gap before lazy log creation. Required capture succeeded
+in the matrix after the table appeared.
+
+Two details affect the validity of the test. Server-side parameter binding
+rewrote queries and removed SQL comments, so the replay check uses a
+preserved column alias. Teardown stamped processor rows 170 µs and 178 µs
+after the respective finish times in two measurements. An upper bound at
+`QueryFinish` incorrectly discarded all nine rows. The client allows one
+second for processor teardown and checks for visible ID collisions across
+that same interval. The auxiliary logs have no user column. Delayed or
+hidden conflicts remain possible. See [identity and limits](01-query-observability.md#s4-native-inspector).
+
+The [inspector](../../spec/sdk/inspector_spec.cr), [plan](../../spec/sdk/plan_graph_spec.cr)
+and [processor](../../spec/sdk/processor_profile_spec.cr) specs cover timeout,
+interrupted watches, invalid scope, no estimate, changed server Hello, unknown
+and malformed graphs, overflows, redaction, missing parents and duplicate
+IDs. Run the matrix again after server, log schema, permissions, timing,
+protocol, compiler or routing changes. No multi-node qualification follows.
 
 ## Live observation
 
@@ -364,6 +415,10 @@ Keep the cache in a directory whose absolute path does not start with the
 checkout path. Crystal 1.22.3 shortened a sibling `export-cache` path
 relative to `export` and failed to emit objects. A separate `guard-cache`
 directory resolved that build failure.
+
+S4 repeated the combined command with `--order 54459` on a clean export
+of `2dd05a1` plus the S4 sources and tests. All 162 examples passed.
+Both standalone imports and both storage import orders passed.
 
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options

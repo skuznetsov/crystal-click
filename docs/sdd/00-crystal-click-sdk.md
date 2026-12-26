@@ -1,15 +1,21 @@
 # CrystalClick SDK architecture
 
-**Status · S3 admitted, 2026-12-26.** [Typed requests and delivery](#typed-requests-and-delivery)
+**Status · S4 admitted for one Native coordinator, 2026-12-26.**
+The [Inspector](01-query-observability.md#s4-native-inspector) follows running
+queries by ID, requests fresh plans and pipelines and reads logged evidence
+for a specific execution. [S4 controls](02-reference-probes.md#s4-native-inspector)
+cover two builds over TCP and TLS. Cluster, proxy and Cloud attribution
+remain unqualified.
+
+[Typed requests and delivery](#typed-requests-and-delivery)
 share the [Native SELECT](#native-select-over-tcp-and-tls) executor and
 [local query handle](01-query-observability.md). The [22-type profile](#s3-type-profile)
 also applies to [standalone Native IO](#standalone-native-io). The storage baseline
 is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
 Existing storage contracts still govern their callers.
 
-**Next · S4.** Inspect a running query by ID over a separate connection.
-Distinguish fresh EXPLAIN plans and pipelines from evidence captured for
-a specific execution.
+**Next · S5.** Bind Native inserts to the server sample and report the
+acknowledgement boundary for each group. Preserve the no-replay rule.
 
 ## What a user should be able to do
 
@@ -31,7 +37,7 @@ Three choices drive the architecture.
 ## Dependency direction
 
 Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
-the S3 subset of `client` are implemented. The graph includes future modules.
+the S4 subset of `client` are implemented. The graph includes future modules.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -203,7 +209,7 @@ and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886
 - Enforce `Native::Limits` separately per block, a 64 KiB limit per control
   string and eight nested server errors. Invalid flags, incomplete frames,
   schema drift, unsupported columns and unexpected packets retire the
-  connection. Custom serializations, ProfileEvents, server Log packets,
+  connection. Custom serializations, Native ProfileEvents and Log packets,
   compressed frames, external tables and writes remain unsupported.
 
 **Lifetime.** `Client.open` closes on scope exit. `Client.new` requires
@@ -379,8 +385,8 @@ exactly-once guarantee.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S3](02-reference-probes.md#s3-type-matrix) have executable evidence.
-S4 and later rows describe future admission criteria.
+through [S4](02-reference-probes.md#s4-native-inspector) have executable evidence.
+S5 and later rows describe future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -408,7 +414,9 @@ and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
 S2 passed [TCP and TLS checks](02-reference-probes.md#native-client) on
 disposable servers from both builds. S3 repeated those checks, added the
 54459 parameter and cancellation paths and verified both directions of the
-[22-type matrix](02-reference-probes.md#s3-type-matrix).
+[22-type matrix](02-reference-probes.md#s3-type-matrix). S4 repeated the
+client matrix and checked [diagnostics](02-reference-probes.md#s4-native-inspector)
+during a slow aggregate and after log publication.
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as

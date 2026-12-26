@@ -7,6 +7,7 @@ module CrystalClick
   class QueryRequest
     MAX_BYTES = 1_048_576
     getter sql : String
+    getter capture : Capture?
     @parameters = [] of Tuple(String, String)
 
     def initialize(@sql : String, params : P = NamedTuple.new) forall P
@@ -40,9 +41,23 @@ module CrystalClick
       io << "CrystalClick::QueryRequest(parameters=" << @parameters.size << ")"
     end
 
-    # This scanner validates the binding contract only. No match ever
+    # :nodoc:
+    def with_capture(value : Capture) : QueryRequest
+      copy = dup
+      copy.capture = value
+      copy
+    end
+
+    protected setter capture : Capture?
+
+    # :nodoc:
+    def check_diagnostic! : Nil
+      placeholders(diagnostic: true)
+    end
+
+    # This scanner validates binding and diagnostic boundaries. No match ever
     # substitutes SQL. Skip string/identifier literals, comments and heredocs.
-    private def placeholders : Hash(String, String)
+    private def placeholders(diagnostic = false) : Hash(String, String)
       fields = {} of String => String
       bytes = @sql.to_slice
       i = 0
@@ -50,6 +65,18 @@ module CrystalClick
         c = bytes[i]
         n = bytes[i + 1]?
         case
+        when diagnostic && c == 59
+          raise ArgumentError.new("expected one SELECT without a statement separator")
+        when diagnostic && (c.chr.ascii_letter? || c == 95)
+          start = i
+          i += 1
+          while i < bytes.size && (bytes[i].chr.ascii_alphanumeric? || bytes[i] == 95)
+            i += 1
+          end
+          case @sql.byte_slice(start, i - start).upcase
+          when "OUTFILE", "TEMPORARY", "FORMAT"
+            raise ArgumentError.new("unsupported diagnostic context")
+          end
         when c == 39 || c == 34 || c == 96
           i += 1
           loop do

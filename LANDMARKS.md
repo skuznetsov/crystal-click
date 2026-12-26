@@ -1,5 +1,17 @@
 # Crystal Click landmarks
 
+## SDK Native query inspection
+
+- [S4](docs/sdd/01-query-observability.md#s4-native-inspector) uses one
+  separate lease per Inspector on a direct coordinator. Scoped log events,
+  fresh plans and measured work have separate provenance. Probe plan settings
+  and the log column each time. Processor timestamps can postdate QueryFinish.
+  Use the same grace period for collision detection and keep auxiliary
+  evidence conditional on unique visible IDs. Bound parameters can remove
+  comments, so the [server matrix](docs/sdd/02-reference-probes.md#s4-native-inspector)
+  checks a result alias for replay. Rerun after protocol, log, settings,
+  permissions, routing, compiler or build changes.
+
 ## SDK typed requests and delivery
 
 - [S3](docs/sdd/00-crystal-click-sdk.md#typed-requests-and-delivery) sends

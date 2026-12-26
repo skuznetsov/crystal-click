@@ -94,9 +94,10 @@ def server_config(base: Path, tcp: int, tls: int) -> str:
 
 
 class Server:
-    def __init__(self, binary: Path, base: Path):
+    def __init__(self, binary: Path, base: Path, *, config_factory=server_config):
         self.binary = binary
         self.base = base
+        self.config_factory = config_factory
         self.proc: subprocess.Popen | None = None
         self.tcp, self.tls = free_ports()
 
@@ -114,7 +115,7 @@ class Server:
         for name in ("store", "tmp", "user_files", "format_schemas", "access"):
             (self.base / name).mkdir()
         self.ca = certificates(self.base)
-        (self.base / "config.xml").write_text(server_config(self.base, self.tcp, self.tls))
+        (self.base / "config.xml").write_text(self.config_factory(self.base, self.tcp, self.tls))
         (self.base / "client.xml").write_text("<config/>\n")
         env = os.environ.copy()
         env.update(HOME=str(self.base), TMPDIR=str(self.base / "tmp"), CLICKHOUSE_WATCHDOG_ENABLE="0")

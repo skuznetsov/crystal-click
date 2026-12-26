@@ -9,6 +9,8 @@ Compact parts and provides a small embedded MergeTree table. A separate
 with ClickHouse over Crystal `IO`. The [Native client](#native-select)
 streams a parameterized SELECT over TCP or TLS and exposes progress and
 cancellation. Read results as batches, typed columns, rows, records or a scalar.
+Use the [Inspector](#inspect-a-query) to follow one execution, read its
+logged profile and request a separate plan or pipeline.
 
 ## Quick start
 
@@ -217,6 +219,70 @@ exactly one column and one row. Dynamic rows support `row[0]` for repeated
 aliases. A retained row keeps its whole batch alive. See the
 [binding rules](docs/sdd/00-crystal-click-sdk.md#typed-requests-and-delivery)
 for the revision change, supported types and limits.
+
+### Inspect a query
+
+Open one Inspector for a direct connection to one ClickHouse coordinator.
+It owns a separate Native connection, so you can poll while the data client
+is still waiting for its first row. This example uses a bounded aggregate
+and opts into logging before dispatch.
+
+```crystal
+require "crystal-click/client"
+
+CrystalClick::Client.open(host: "127.0.0.1") do |db|
+  db.inspector do |inspector|
+    request = db.request("SELECT sum(number + sleepEachRow(0.02)) " \
+                         "FROM numbers({n:UInt64}) SETTINGS max_block_size=1, max_threads=1",
+      params: {n: 60_u64})
+    measured = inspector.capture(request, plan: :best_effort,
+      processors: :best_effort, metrics: :best_effort)
+    p measured.capture.not_nil!.gaps
+
+    job = db.start(measured) { |batch| p batch.row(0).get(0, UInt64) }
+    snapshot = job.snapshot
+    until snapshot.attempt? || snapshot.terminal?
+      snapshot = job.next_snapshot(after: snapshot.sequence, wait: 1.second)
+    end
+    if ref = snapshot.attempt?
+      inspector.watch(ref, timeout: 6.seconds) do |observation|
+        if live = observation.value
+          puts "#{observation.status} after #{live.elapsed}s, read #{live.read_rows} rows"
+        end
+      end
+    end
+    result = job.await
+    raise CrystalClick::QueryError.new(result) unless result.succeeded?
+
+    profile = inspector.profile(result.attempt?.not_nil!)
+    p profile.history.status, profile.recorded_plan.status
+    if processors = profile.processors.value
+      processors.processors.sort_by(&.elapsed_us).reverse.first(3).each do |row|
+        puts "#{row.name} ran for #{row.elapsed_us} µs, waited #{row.input_wait_elapsed_us} µs for input"
+      end
+    end
+
+    plan = db.explain(request, kind: :plan, format: :json)
+    pipeline = inspector.explain(request, kind: :pipeline, format: :dot)
+    p plan.value.try(&.graph).try(&.roots), pipeline.status
+  end
+end
+```
+
+For a single poll use `inspector.observe(ref)`. To attach from another
+process, pass `inspector.observe(query_id, dispatched_at: time)` on the same
+endpoint, database and account. An ID alone yields `Ambiguous`. A missing
+process yields `NotObserved`. Logs can lag or be disabled. Read the local
+outcome from `job.await` even when inspection is denied or times out.
+On a fresh server the log table may appear only after the first queries.
+If capture reports a gap, check again before a future request.
+
+`inspector.profile(ref)` reads existing logs. It never reruns the SQL.
+Use `profile.terminal` for the logged event and `profile.recorded_plan.value`
+for the captured artifact, when available. A fresh EXPLAIN has its own ID,
+settings and cost. Access potentially sensitive plan text explicitly via
+`plan.value.try(&.raw)`. See the [scope, limits and capture modes](docs/sdd/01-query-observability.md#s4-native-inspector)
+and [real server controls](docs/sdd/02-reference-probes.md#s4-native-inspector).
 
 ## Read and write profiles
 
@@ -720,7 +786,7 @@ authenticated W263 fixture selected by `CRYSTAL_CLICK_W263_EVIDENCE_ROOT`.
 The [CrystalClick SDK design](docs/sdd/00-crystal-click-sdk.md) describes how
 owned batches cross the format and client boundaries. Its
 [query observability design](docs/sdd/01-query-observability.md) covers
-the local query handle and the proposed inspector, plans, pipelines and
+the local query handle, the single-node inspector, plans, pipelines and
 execution profiles.
 
 `OfflineCatalog` and `OfflineTable` resolve local metadata and parts.

@@ -1,9 +1,11 @@
 # Query observability and execution analysis
 
-**Status · S3 typed delivery admitted, 2026-12-26.** Companion to the
+**Status · S4 single-coordinator diagnostics admitted, 2026-12-26.** Companion to the
 [SDK architecture](00-crystal-click-sdk.md). The [Native client checks](02-reference-probes.md#native-client)
 exercise progress, cancellation and terminal boundaries on real servers.
-Independent inspection, plans and execution profiles remain in S4.
+The [S4 matrix](02-reference-probes.md#s4-native-inspector) adds independent
+observation, planning and historical analysis over TCP and TLS. Distributed
+coverage, session reconstruction and telemetry export remain future work.
 
 A user should be able to follow a long aggregation before its first result
 row and investigate that same execution later.
@@ -58,7 +60,9 @@ packet framing are excluded. Input bytes come separately from Progress.
 | `Inspector` | Explicit, separately budgeted SQL | Live observations and historical events on named nodes, subject to visibility, permissions, sampling and retention. Works from another process with an attempt reference. |
 | `Explain` and `ExecutionProfile` | A separate planning request or retrieval of already collected runtime data | A fresh plan and processor topology, or a captured plan and measurements of a specific past attempt. Each report identifies its source. |
 
-Target API including future inspector and explain methods. The block consumes owned batches on the execution fiber.
+The [runnable example](../../README.md#inspect-a-query) uses a generated
+data source. For a sales application the same interface looks like this.
+The block consumes owned batches on the execution fiber.
 `start` returns before checkout completes. The observer can run on the caller's
 fiber even if the aggregate returns a single row after minutes of work.
 
@@ -75,9 +79,13 @@ until snapshot.terminal?
 end
 outcome = job.await
 
-# Another process can inspect an explicitly shared attempt reference.
-observation = inspector.observe(outcome.last_attempt.ref)
-profile = inspector.profile(outcome.last_attempt.ref)
+if ref = outcome.attempt?
+  db.inspector do |inspector|
+    # Another process can use the same ID and dispatch time under this scope.
+    observation = inspector.observe(ref.query_id, dispatched_at: ref.dispatched_at)
+    profile = inspector.profile(ref)
+  end
+end
 
 # These issue distinct diagnostic requests with their own IDs.
 plan = db.explain(request, kind: :plan, format: :json)
@@ -90,6 +98,77 @@ The example assumes a dispatched attempt. Before dispatch there may be no
 A handle never requires the caller to drain a second event stream. `await`
 returns the same immutable result on repeated calls. Synchronous helpers
 translate failed outcomes to typed errors and keep the underlying outcome.
+
+## S4 Native Inspector
+
+`db.inspector { |i| ... }` owns one independent Native lease with the same
+database, credentials and verified TLS configuration. The non-block form
+requires `i.close`. Reuse one Inspector for repeated work. `db.explain` is
+a convenience that opens a temporary Inspector for that call. Neither
+construction nor a local `job.snapshot` issues SQL. Explicit diagnostics
+run synchronously and use fresh diagnostic IDs.
+
+| Operation | Evidence and limits |
+| --- | --- |
+| `i.observe(ref)` | A `Diagnostic(LiveQuery)` with state, server observation time in microseconds, elapsed seconds, read/write counters and memory bytes. A zero row estimate yields `estimated_rows == nil`. Poll starts on this Inspector are spaced at least 200 ms apart. |
+| `i.watch(ref, timeout: 30.seconds, interval: 1.second, cancel: stop) { ... }` | Yields live observations on the caller's fiber. Close the optional `Channel(Nil)` to stop only the watch. After disappearance, consult history. Stop on terminal, denied or ambiguous evidence, cancellation or deadline. Returns the decisive history if available, otherwise `nil`. Add up to 10% jitter and back off on empty polls. No background subscription or cached results. |
+| `i.history(ref)` | Up to 16 ordered, scoped log events with start and event times, rows, bytes, memory, duration, error code and ordered ProfileEvents. A start alone has no terminal meaning. Multiple starts, conflicting terminals or scopes remain `Ambiguous`. |
+| `i.profile(ref)` | An [ExecutionProfile](../../src/crystal_click/execution_profile.cr) keeps history, recorded plan, processor samples and metric samples separate. Each section has its own status. A terminal event never replaces the original client outcome. |
+| `i.explain(request, kind: :plan, format: :json, indexes: true)` | Explicit fresh planning with the original parameters. PLAN supports text or JSON, PIPELINE supports text or DOT. Defaults are PLAN and text. `indexes: true` enables the two per-query overrides below. A captured request reports `capture_omitted?` on the fresh artifact. |
+| `i.capture(request, plan: :best_effort, processors: :required, metrics: :off)` | Returns a new request with `capture.settings` and `capture.gaps` available before sending. Each mode defaults to `:off`. Check visibility and writability of the settings and, for plans, the log column. Required gaps raise `CaptureError`. Enabled metrics request 1,000 ms samples. Capture is explicit and can increase log cost and retention of sensitive details. |
+
+For the first four operations pass the `AttemptRef` from `snapshot.attempt?`
+or `outcome.attempt?`, or pass a string ID with `dispatched_at: time`.
+The endpoint, port, TLS mode, authenticated user and database must match.
+Only initial coordinator events with the same current and initial user and
+ID qualify. Match query starts within ±10 s of dispatch. Live starts are
+estimated from the server clock and elapsed time. Keep server clocks
+synchronized. `query_log.hostname` is matched against `FQDN()`. This
+profile assumes a **direct single-node endpoint**. A different server Hello
+invalidates a reference or negotiation. Identical Hello fields do not
+uniquely identify a replica. The SDK cannot validate identity behind a load
+balancer. `partial?` is always true for cluster coverage. `covered_nodes`
+lists observed node names, `missing_nodes` stays unknown without topology.
+
+Each [diagnostic](../../src/crystal_click/diagnostics.cr) carries its
+source, status, scope, target ID, available diagnostic attempt, UTC observation
+time, monotonic age, optional value and optional server error code. No raw
+SQL or exception is selected from history. The default diagnostic timeout
+is three seconds, configurable up to 30 seconds. Profile sections share a
+deadline. A stalled exchange has an additional 100 ms cleanup budget.
+Blocking application callbacks must return. Bound each diagnostic block
+to 4 MiB, 64 columns and 8,192 rows and each log result to 4 MiB of accepted
+payload. Retain at most 4,096 rows per auxiliary source and mark overflow.
+Fresh artifacts have an adjustable `max_bytes` up to 1 MiB and 8,192 lines.
+Recorded plans have a 1 MiB limit. `Truncated` never exposes a parsed graph.
+Unrecognized complete JSON returns `RawOnly` with the original text. The
+[parser](../../src/crystal_click/plan_graph.cr) validates each schema,
+including roots, depth, duplicate keys, IDs, references and cycles.
+
+[Capture negotiation](../../src/crystal_click/capture.cr) probes on each
+call, caches nothing globally and expires after 30 seconds. Renegotiate on
+a changed endpoint or server. Lazy table creation can cause a gap even on
+a capable server. Per-setting constraints and permissions can still change
+between preflight and dispatch. No automatic retry follows a server error.
+Supply a trusted, self-contained SELECT. Mark session dependencies with
+`requires_session: true` to reject planning locally. The scanner rejects
+statement separators, output directives and conflicting diagnostic settings.
+It cannot resolve arbitrary SQL dependencies or reconstruct a pinned session.
+
+Auxiliary logs lack an authenticated user field. They require one visible
+scoped terminal, a separate check for visible overlapping IDs and a matching
+node. `correlation_only?` is true for both sources. Use unique IDs. Sampled,
+unflushed or hidden conflicting events cannot be excluded. Metrics use the
+execution interval. Processor rows can be stamped during teardown, so their
+upper bound and the collision check allow one additional second. Multiple
+teardown timestamps are ambiguous. Processor and metric logs can appear
+after query history. Poll explicitly if needed. Selected row and byte
+counters in metric samples are interval deltas, while memory is a snapshot.
+The [processor profile](../../src/crystal_click/processor_profile.cr) retains
+edges, missing links, work and wait times. Its duration sums can overlap.
+
+The sections below describe the lifecycle contract, including the limits
+for future transports, retries, cluster inspection and telemetry.
 
 ## Identity and lifetime
 
@@ -292,8 +371,10 @@ access is separate from export and must respect the caller's access scope.
 ## Acceptance cases
 
 The [S2 and S3 controls](02-reference-probes.md#native-client) cover the Native
-local paths in the first three rows. HTTP, independent inspection, historical
-correlation and plan analysis still require their own acceptance checks.
+local paths in the first three rows. The [S4 checks](02-reference-probes.md#s4-native-inspector)
+qualify single-node Native inspection and logged evidence. Multi-node cases,
+HTTP, live failover, lost transport with continued execution and external
+exporters remain acceptance criteria for future profiles.
 
 | Test | Required signal |
 | --- | --- |
