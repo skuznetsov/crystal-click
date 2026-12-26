@@ -1,6 +1,10 @@
 # CrystalClick SDK architecture
 
-**Status · S4 admitted for one Native coordinator, 2026-12-26.**
+**Status · S5 admitted for synchronous Native INSERT, 2026-12-26.**
+[Writers](#writes-and-acknowledgement) bind ordered blocks to a server sample
+and preserve one receipt per group. The [S5 matrix](02-reference-probes.md#s5-native-insert)
+covers TCP and TLS on two direct servers and lost acknowledgements over TCP.
+
 The [Inspector](01-query-observability.md#s4-native-inspector) follows running
 queries by ID, requests fresh plans and pipelines and reads logged evidence
 for a specific execution. [S4 controls](02-reference-probes.md#s4-native-inspector)
@@ -14,8 +18,8 @@ also applies to [standalone Native IO](#standalone-native-io). The storage basel
 is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
 Existing storage contracts still govern their callers.
 
-**Next · S5.** Bind Native inserts to the server sample and report the
-acknowledgement boundary for each group. Preserve the no-replay rule.
+**Next · S6.** Qualify deployment profiles, starting with bounded leases
+and routing. Preserve attempt identity and write certainty through adapters.
 
 ## What a user should be able to do
 
@@ -37,7 +41,7 @@ Three choices drive the architecture.
 ## Dependency direction
 
 Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
-the S4 subset of `client` are implemented. The graph includes future modules.
+the S5 subset of `client` are implemented. The graph includes future modules.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -210,7 +214,8 @@ and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886
   string and eight nested server errors. Invalid flags, incomplete frames,
   schema drift, unsupported columns and unexpected packets retire the
   connection. Custom serializations, Native ProfileEvents and Log packets,
-  compressed frames, external tables and writes remain unsupported.
+  compressed frames and external tables remain unsupported. Use the
+  [separate write API](#writes-and-acknowledgement) for inserts.
 
 **Lifetime.** `Client.open` closes on scope exit. `Client.new` requires
 `close`. One lease serializes exchanges. The defaults are 5 seconds for DNS
@@ -308,7 +313,8 @@ coverage alone cannot qualify a wire profile.
 
 ## Client contract
 
-The implemented subset is described [above](#typed-requests-and-delivery).
+The implemented subset includes [reads](#typed-requests-and-delivery) and
+[synchronous writes](#writes-and-acknowledgement).
 The following contract also includes future transports and request options.
 
 The transport yields an ordered stream of typed events to one execution
@@ -359,34 +365,89 @@ features before sending SQL whenever their absence is knowable.
 
 ### Writes and acknowledgement
 
-Support typed rows, columns and an optional buffered inserter. Native INSERT
-awaits the server sample schema, validates selected columns, sends compatible
-blocks and the end marker, and drains the response. Handle incoming packets
-while uploading. Reject unsupported duplex modes such as `INSERT … RETURNING`
-before submission. A background inserter bounds rows, bytes and age, applies
-backpressure and resolves a receipt for every flush group. `flush` waits for
-all earlier groups. `close` stops admission and reports residual work on timeout.
+S5 admits one synchronous INSERT per group with explicit `ack: :sync`.
+The [write API](../../src/crystal_click/insert.cr) accepts `insert` for a
+`Batch`, `insert_columns` for an array of columns, `insert_batches` for
+ordered blocks and `insert_rows` for a finite array of records or named
+tuples. [Batch.from_rows](../../src/crystal_click/insert_rows.cr) builds
+owned columns from field order and exact [S3 types](#s3-type-profile).
+Declare nullable fields explicitly and retain duplicate map entries as pairs.
+The input array and conversion allocations belong to the caller's memory
+budget. The row helper checks the client row limit before conversion.
 
-| Receipt | Evidence and limit |
+**Before dispatch.** Accept `table` or `database.table` and unique column
+names matching `[A-Za-z_][A-Za-z0-9_]*`. Generate one quoted column list and
+`VALUES`. Input values travel in Native blocks. There is no SQL, settings,
+`INSERT SELECT` or `RETURNING` argument. Reject an empty group, a zero-row
+batch, schema drift or a limit violation before checkout. Validate every
+block against the larger 54459 layout, including a default serialization
+flag per column. The standalone format and 54429 omit that byte.
+
+**Exchange.** Share the SELECT lease, identity, TLS checks and watchdog.
+The [INSERT exchange](../../src/crystal_click/native/insert.cr) sets
+`async_insert=0` as an important setting, including on a server with
+non-waiting async inserts enabled. The SELECT entry point keeps `readonly=2`.
+After the external Data terminator accept at most one bounded `TableColumns`
+packet and require an exact zero-row Data sample. Check selected names,
+order and nominal types. Omitted columns retain server defaults. Send
+the blocks in order, a separate empty Data marker, then read to the
+terminal response. Only a successful, fully consumed exchange permits reuse.
+
+One fiber owns both directions. It services buffered and readable replies
+before sending chunks of at most 32 KiB and before the marker. It accumulates
+Progress and retains ProfileInfo. An exception interrupts the upload.
+The readiness check uses POSIX `poll`, Crystal's buffered IO state and
+OpenSSL `SSL_pending`. A partial packet or blocked write remains subject
+to the IO and query deadlines. Requalify on runtime or TLS changes.
+
+| `InsertReceipt.status` | Evidence and limit |
 | --- | --- |
-| `NotSent` | No possible dispatch. A local enqueue alone is pending. |
-| `Buffered` | Server accepted into an asynchronous buffer without waiting for flush. |
-| `Confirmed` | Successful terminal response for synchronous execution or an acknowledged asynchronous flush. Keep the effective mode with the receipt. No extra replication or durability promise. |
-| `Rejected` | Explicit refusal before any data could have been applied. |
-| `Unknown` | Possible application, partial write or loss of final acknowledgement. Retain prior group receipts and any server error. |
+| `NotSent` | Dispatch never became possible. Includes validation, checkout and Hello failures. |
+| `Rejected` | A server refusal before upload or a mismatched sample. No input row was sent. |
+| `Confirmed` | Observed EndOfStream after sending the group and final marker under synchronous settings. |
+| `Unknown` | Dispatch was possible but delivery remains uncertain. Examples include lost replies, invalid framing and server errors after upload began. Zero, some or all rows may be present. |
 
-Require an explicit supported acknowledgement policy. Prefer synchronous
-acknowledgement or `wait_for_async_insert=1` for async writes. Keep a
-deduplication token separate from the query ID. Retrying a write needs a
-qualified engine, window, settings and stable block construction. No implicit
-exactly-once guarantee.
+`ack` records the requested policy. `rows` and `blocks` count requested
+input when known. They cannot measure the applied prefix. Keep `error`,
+`outcome` and `attempt?` for the cause, local lifecycle and dispatch ID.
+Only the observed server boundary can confirm delivery. The client never
+replays an INSERT. Reconcile `Unknown` at the destination. A query ID is
+an observation key. Deduplication would need a separate token and qualified
+engine, window, settings and block construction. No extra replication,
+durability, atomicity or exactly-once promise follows from `Confirmed`.
+Server-side async modes, including a possible future `Buffered` receipt,
+remain outside S5.
+
+**Local buffering.** [Client#inserter](../../src/crystal_click/buffered_inserter.cr)
+owns one background writer and a fixed target, policy and ordered schema.
+Each nonempty batch is indivisible. Seal a group at 100,000 rows, 16 MiB
+of Native block bytes or one second from first admission by default.
+Seal early if another block would exceed either size limit. Age governs
+group formation. Time queued behind the writer can delay dispatch. The
+byte charge includes block headers and the conservative revision flags.
+Packet envelopes, application objects and socket buffers are separate.
+
+- `max_pending_groups` defaults to four, including the open, queued and
+  active groups. `enqueue` waits up to its timeout for capacity. An
+  oversized batch, expired admission, closed inserter or invalid schema
+  raises before that batch is accepted. A zero timeout never waits.
+- All admissions in a group share a ticket. `receipt?` is nil while pending.
+  `await` returns the same terminal receipt to every observer. A later
+  failure leaves prior results intact. Keep tickets for all submitted work.
+- `flush` seals the open group and waits through that sequence only. `close`
+  also stops admission and wakes blocked producers. Each returns a drain
+  report with `timed_out?` and remaining groups, batches and rows. Zero
+  remaining work means all covered tickets resolved, including failures.
+  An expired wait leaves the writer running. Rejoin with `close` before
+  closing the client. Admission and drain timeouts default to 30 seconds.
+  In-memory work does not survive a process exit.
 
 ## Delivery order and falsifiers
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S4](02-reference-probes.md#s4-native-inspector) have executable evidence.
-S5 and later rows describe future admission criteria.
+through [S5](02-reference-probes.md#s5-native-insert) have executable evidence.
+S6 and later rows describe future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -416,7 +477,9 @@ disposable servers from both builds. S3 repeated those checks, added the
 54459 parameter and cancellation paths and verified both directions of the
 [22-type matrix](02-reference-probes.md#s3-type-matrix). S4 repeated the
 client matrix and checked [diagnostics](02-reference-probes.md#s4-native-inspector)
-during a slow aggregate and after log publication.
+during a slow aggregate and after log publication. S5 repeated these matrices
+and [compared receipts with MergeTree rows and query starts](02-reference-probes.md#s5-native-insert)
+under normal operation, admission pressure and forced disconnects.
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as
@@ -434,7 +497,11 @@ The [Native format](https://clickhouse.com/docs/resources/develop-contribute/nat
 and [Native protocol](https://clickhouse.com/docs/resources/develop-contribute/native-protocol/protocol)
 define different layers. Compare the pinned
 [NativeReader](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Formats/NativeReader.cpp#L156-L245)
-before changing the header profile. The [HTTP interface](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http),
+before changing the header profile. For INSERT see the pinned
+[server sample](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Server/TCPHandler.cpp#L1423-L1445),
+[client upload](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Client/ClientBase.cpp#L2795-L2827)
+and [serialization flags](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Formats/NativeWriter.cpp#L215-L226).
+The [HTTP interface](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http),
 [async insert acknowledgement](https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts),
 [retry deduplication](https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries)
 and [Crystal DB pool](https://crystal-lang.org/reference/master/database/connection_pool.html)

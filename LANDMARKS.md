@@ -1,5 +1,16 @@
 # Crystal Click landmarks
 
+## SDK Native INSERT
+
+- [S5](docs/sdd/00-crystal-click-sdk.md#writes-and-acknowledgement) binds
+  ordered columns to the zero-row sample, requests `async_insert=0` and
+  confirms only on terminal success after the last Data marker. A local
+  ticket, socket flush or Progress packet cannot confirm delivery. Both
+  [TCP disconnects](docs/sdd/02-reference-probes.md#s5-native-insert) returned
+  `Unknown` with different row counts (0 and 1). Never replay on that signal.
+  Preserve each group's receipt. Rerun after changes to revision flags,
+  server settings, deadlines, queue ownership, Crystal buffered IO or TLS.
+
 ## SDK Native query inspection
 
 - [S4](docs/sdd/01-query-observability.md#s4-native-inspector) uses one

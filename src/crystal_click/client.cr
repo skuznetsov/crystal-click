@@ -155,6 +155,28 @@ module CrystalClick
     private def run(state : QueryExecution, request : QueryRequest,
                     bind : Proc(Schema, Nil)? = nil, validate : Proc(Nil)? = nil,
                     *, explain : ExplainOptions? = nil, timeout : Time::Span = @query_timeout, & : Batch ->) : Nil
+      revision = request.parameterized? ? Native::Protocol::PARAMETER_REVISION : Native::Protocol::REVISION
+      with_lease(state, revision, timeout) do |connection, attempt|
+        wire = connection.wire
+        settings = Native::DiagnosticSettings::None
+        sql = request.sql
+        if explain
+          sql = explain.prefix + sql
+          settings = explain.settings
+        elsif capture = request.capture
+          settings = capture.for_dispatch(attempt)
+        end
+        return unless state.dispatch(attempt)
+        wire.send_query(sql, attempt.query_id, @user, request.parameters, settings)
+        state.advance(QueryPhase::AwaitingResponse)
+        receive(state, wire, bind, validate) { |batch| yield batch }
+      end
+    end
+
+    # Both exchanges share checkout, Hello, deadline and retirement. Only
+    # a complete successful response can release a reusable socket.
+    private def with_lease(state : QueryExecution, revision : UInt64, timeout : Time::Span,
+                           & : Connection, AttemptRef ->) : Nil
       leased = false
       connection = nil
       spawn { state.watch(timeout, @cleanup_timeout) }
@@ -182,7 +204,6 @@ module CrystalClick
         end
         # The wire revision is fixed by Hello. Upgrade before dispatch and
         # keep the newer profile available to later ordinary queries.
-        revision = request.parameterized? ? Native::Protocol::PARAMETER_REVISION : Native::Protocol::REVISION
         if connection && connection.wire.revision < revision
           retire(connection)
           connection = nil
@@ -198,18 +219,7 @@ module CrystalClick
 
         attempt = AttemptRef.new(state.operation_id, UUID.random.to_s, 1,
           @host, @port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision)
-        settings = Native::DiagnosticSettings::None
-        sql = request.sql
-        if explain
-          sql = explain.prefix + sql
-          settings = explain.settings
-        elsif capture = request.capture
-          settings = capture.for_dispatch(attempt)
-        end
-        return unless state.dispatch(attempt)
-        connection.wire.send_query(sql, attempt.query_id, @user, request.parameters, settings)
-        state.advance(QueryPhase::AwaitingResponse)
-        receive(state, connection.wire, bind, validate) { |batch| yield batch }
+        yield connection, attempt
       rescue ex
         state.fail(ex)
       ensure

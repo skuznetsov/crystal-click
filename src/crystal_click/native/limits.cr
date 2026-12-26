@@ -46,6 +46,10 @@ module CrystalClick::Native
       @elements = limits.max_array_elements.to_u64
     end
 
+    def remaining_bytes : Int64
+      @bytes
+    end
+
     def check_bytes(size : Int64) : Nil
       raise LimitError.new("Native block byte limit exceeded") if size > @bytes
     end

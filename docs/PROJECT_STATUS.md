@@ -1,6 +1,17 @@
 # CrystalClick project status
 
-## SDK · S4 Native query inspection
+## SDK · S5 Native INSERT
+
+The [Native writer](sdd/00-crystal-click-sdk.md#writes-and-acknowledgement)
+accepts typed rows, columns or ordered batches. A bounded inserter groups
+batches in the background. Each group has one synchronous delivery receipt.
+[Real server tests](sdd/02-reference-probes.md#s5-native-insert) on both
+builds below verified exact MergeTree rows over TCP and TLS. Losing the
+response after a visible write and disconnecting before upload both produced
+`Unknown`. There was no replay. Server-side async acknowledgement, automatic
+retries and exactly-once delivery remain outside S5.
+
+### Native reads and inspection
 
 The [Native client](sdd/00-crystal-click-sdk.md#typed-requests-and-delivery)
 binds typed parameters and delivers a scalar, dynamic rows, Crystal records,
@@ -9,13 +20,13 @@ typed columns or batches through one TCP/TLS executor. The local
 and terminal state. [Server checks](sdd/02-reference-probes.md#native-client)
 cover ClickHouse 26.9.22.1 and 26.11.1.2919 with client revisions 54429
 and 54459. [Two-way Native IO checks](sdd/02-reference-probes.md#s3-type-matrix)
-cover 22 nominal shapes. Other type trees, compression, writes and automatic
-retries remain outside this client profile. The [S4 Inspector](sdd/01-query-observability.md#s4-native-inspector)
+cover 22 nominal shapes. Other type trees and compression remain outside this
+client profile. The [S4 Inspector](sdd/01-query-observability.md#s4-native-inspector)
 observes a single coordinator, explains a SELECT and reads logged events,
 processor timings and memory samples. [TCP/TLS controls](sdd/02-reference-probes.md#s4-native-inspector)
 found a recorded plan on 26.11 and no plan capability on 26.9. Load balancers,
-cluster attribution and automatic analysis remain outside S4. S5 targets
-Native inserts. Storage qualifications below retain their own limits.
+cluster attribution and automatic analysis remain outside S4. Storage
+qualifications below retain their own limits.
 
 ## Current qualification
 

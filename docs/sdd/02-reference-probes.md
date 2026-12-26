@@ -5,8 +5,9 @@ These checks anchor the [architecture](00-crystal-click-sdk.md) and
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
 on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
 [Native client](#native-client) matrix covers two uncompressed TCP/TLS revisions.
-The [S4 Inspector matrix](#s4-native-inspector) exercises the SDK. The separate
-direct SQL probes are server observations. HTTP streaming,
+The [S4 Inspector](#s4-native-inspector) and [S5 INSERT](#s5-native-insert)
+matrices exercise the SDK. The separate direct SQL probes are server
+observations. HTTP streaming,
 Cloud, distributed queries and broader type coverage remain unqualified.
 
 ## Native block
@@ -298,6 +299,54 @@ and malformed graphs, overflows, redaction, missing parents and duplicate
 IDs. Run the matrix again after server, log schema, permissions, timing,
 protocol, compiler or routing changes. No multi-node qualification follows.
 
+## S5 Native INSERT
+
+Run the [insert harness](../../scripts/check_native_insert.py) with the
+[Native client prerequisites](#native-client). It compiles the
+[Crystal probe](../../scripts/support/native_insert_probe.cr) and starts
+a fresh single-node server per executable. Only disposable MergeTree tables
+in those temporary roots receive writes. The CLI reads the rows and logs
+through its own connection.
+
+```sh
+crystal spec spec/sdk/ --order 54459
+crystal spec --release spec/sdk/ --order 86019
+python3 -B scripts/check_native_insert.py \
+  --clickhouse "$HOME/.clickhouse/versions/26.9.22.1/clickhouse" \
+  --clickhouse "$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
+```
+
+| Control | Observed on 26.9.22.1 and 26.11.1.2919 |
+| --- | --- |
+| Explicit sync mode | The CLI verified server defaults `async_insert=1` and `wait_for_async_insert=0`. Every confirmed attempt logged `async_insert=0` at QueryFinish. |
+| Columns, rows and multiple blocks | TCP and TLS returned `Confirmed` for columns, a two-block single query, records and a further INSERT after a parameterized SELECT upgraded the lease to 54459. The ordered main table held exactly IDs 1 through 7 with matching labels. An omitted column received its DEFAULT value. |
+| Typed nested records | Independent readback preserved NULL, empty and nonempty arrays, UInt64 maximum, Bool and ordered duplicate Map keys. The CLI checked length and SHA-256 for a 176,000-byte string and a short string. |
+| Preflight and sample | A later incompatible block and a target containing RETURNING yielded `NotSent` with no attempt. A mismatched UInt8 input for UInt64 and a missing table yielded `Rejected` with a mapping error and code 60 respectively. |
+| Later flush failure | Two batches shared one `Confirmed` receipt. A subsequent group violated a constraint after upload. Its receipt retained code 469 and reported `Unknown`. Only IDs 11 and 12 were present. |
+| Concurrent admission | Per transport, eight fibers submitted 256 one-row batches through two pending slots. The client returned 16 distinct confirmed groups at a cap of 17 rows. The CLI found each ID from 0 through 255 exactly once. |
+| Loss before upload, TCP | A loopback proxy recognized the specific zero-row Data sample and closed before forwarding it. The attempt returned `Unknown`. No row was present. |
+| Loss after application, TCP | The proxy forwarded the sample and withheld every subsequent response. A separate connection observed row 22 before the proxy cut the connection. The ticket resolved to `Unknown`. Exactly one row 22 was present. Both fault cases allowed a fresh SELECT. |
+| Backpressure and shutdown | With one pending group allowed in the second fault case, immediate admission of row 23 timed out. A zero-timeout close reported one group, one batch and one row pending. A second close completed with zero remaining work. Row 23 was absent. |
+| Replay detection | After a later sentinel appeared in `system.query_log`, the CLI checked initial QueryStart or ExceptionBeforeStart events both by ID and by table. Exactly 54 expected attempts per build appeared once each, including both disconnects. |
+
+The SDK passed 115 examples in debug and release. The
+[wire specs](../../spec/sdk/native_insert_spec.cr) also exercise premature
+EndOfStream, duplicate metadata, a withheld terminal response, and Progress
+followed by Exception while the peer stops reading a 4 MiB block. The
+[buffer specs](../../spec/sdk/buffered_inserter_spec.cr) cover admission
+during shutdown, byte and age limits, a throwing writer and later arrivals
+during flush. The [row specs](../../spec/sdk/insert_rows_spec.cr) cover
+the S3 mappings and owned values. The [README example](../../README.md#native-insert)
+ran with only the port adapted on both builds. The CLI found the three
+expected rows.
+
+These checks cover synchronous uncompressed writes to a direct server.
+The TCP proxy deliberately depends on the 54429 sample framing. Repeat
+after changes to the server profile, client revision, packet layout, IO
+buffers, OpenSSL, scheduler, timeout handling or queue implementation.
+See [delivery semantics](00-crystal-click-sdk.md#writes-and-acknowledgement)
+before interpreting any receipt as evidence of applied rows.
+
 ## Live observation
 
 Use a disposable, single-node test server with two connections under the same
@@ -419,6 +468,10 @@ directory resolved that build failure.
 S4 repeated the combined command with `--order 54459` on a clean export
 of `2dd05a1` plus the S4 sources and tests. All 162 examples passed.
 Both standalone imports and both storage import orders passed.
+
+S5 repeated the combined command with `--order 54459` on a clean export
+of `901ee8a` plus the S5 sources and tests. All 185 examples passed.
+Client and formats isolation and both storage import orders passed.
 
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options

@@ -31,7 +31,10 @@ module CrystalClick::Native
   struct EndOfStream
   end
 
-  alias Packet = Data | Totals | Extremes | Progress | ProfileInfo | EndOfStream
+  struct TableColumns
+  end
+
+  alias Packet = Data | Totals | Extremes | Progress | ProfileInfo | EndOfStream | TableColumns
 
   # Only these query-local changes can be requested by the diagnostics API.
   @[Flags]
@@ -129,6 +132,10 @@ module CrystalClick::Native
     def send_query(sql : String, query_id : String, user : String,
                    parameters : Array(Tuple(String, String)) = [] of Tuple(String, String),
                    settings : DiagnosticSettings = DiagnosticSettings::None) : Nil
+      send_initial(sql, query_id, user, parameters, settings, insert: false)
+    end
+
+    private def send_initial(sql, query_id, user, parameters, settings, *, insert : Bool) : Nil
       if @revision == REVISION && !parameters.empty?
         raise ProtocolError.new("query parameters require client revision 54459")
       end
@@ -166,9 +173,10 @@ module CrystalClick::Native
         put_uint(buffer, 0)     # Obsolete participating replicas count
         put_uint(buffer, 0)     # Current replica
       end
-      put_string(buffer, "readonly")
+      # Never relax the SELECT guard for an application-supplied query.
+      put_string(buffer, insert ? "async_insert" : "readonly")
       put_uint(buffer, 1) # IMPORTANT, so an unknown setting cannot be ignored
-      put_string(buffer, "2")
+      put_string(buffer, insert ? "0" : "2")
       put_string(buffer, "send_logs_level")
       put_uint(buffer, 0)
       put_string(buffer, "none")
@@ -195,17 +203,21 @@ module CrystalClick::Native
         end
         put_string(buffer, "") # End of query parameters
       end
-      put_uint(buffer, 2) # Empty external Data
-      put_string(buffer, "")
-      put_uint(buffer, 1) # BlockInfo.is_overflows
-      buffer.write_byte(0_u8)
-      put_uint(buffer, 2) # BlockInfo.bucket_num
-      buffer.write_bytes(-1_i32, IO::ByteFormat::LittleEndian)
-      put_uint(buffer, 0) # End of BlockInfo
+      data_prefix(buffer)
       put_uint(buffer, 0) # Columns
       put_uint(buffer, 0) # Rows
       @io.write(buffer.to_slice)
       @io.flush
+    end
+
+    private def data_prefix(io : IO) : Nil
+      put_uint(io, 2) # Data
+      put_string(io, "")
+      put_uint(io, 1) # BlockInfo.is_overflows
+      io.write_byte(0_u8)
+      put_uint(io, 2) # BlockInfo.bucket_num
+      io.write_bytes(-1_i32, IO::ByteFormat::LittleEndian)
+      put_uint(io, 0) # End of BlockInfo
     end
 
     def cancel : Nil
@@ -213,7 +225,7 @@ module CrystalClick::Native
       @io.flush
     end
 
-    def read_packet : Packet
+    def read_packet(*, allow_table_columns : Bool = false) : Packet
       case packet = read_uint
       when 1 then Data.new(read_block)
       when 2 then raise_server_error
@@ -229,6 +241,11 @@ module CrystalClick::Native
         ProfileInfo.new(rows, blocks, bytes, applied_limit, rows_before_limit)
       when 7 then Totals.new(read_block)
       when 8 then Extremes.new(read_block)
+      when 11
+        raise ProtocolError.new("unexpected TableColumns") unless allow_table_columns
+        raise ProtocolError.new("unexpected external table") unless read_string.empty?
+        read_string # Optional textual defaults. The Data sample binds the schema.
+        TableColumns.new
       else
         raise ProtocolError.new("unexpected server packet #{packet}")
       end

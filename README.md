@@ -11,6 +11,8 @@ streams a parameterized SELECT over TCP or TLS and exposes progress and
 cancellation. Read results as batches, typed columns, rows, records or a scalar.
 Use the [Inspector](#inspect-a-query) to follow one execution, read its
 logged profile and request a separate plan or pipeline.
+[Native INSERT](#native-insert) writes batches, columns and records with
+one delivery receipt per group.
 
 ## Quick start
 
@@ -283,6 +285,66 @@ for the captured artifact, when available. A fresh EXPLAIN has its own ID,
 settings and cost. Access potentially sensitive plan text explicitly via
 `plan.value.try(&.raw)`. See the [scope, limits and capture modes](docs/sdd/01-query-observability.md#s4-native-inspector)
 and [real server controls](docs/sdd/02-reference-probes.md#s4-native-inspector).
+
+## Native INSERT
+
+Use an existing table with matching names and types. The example assumes a
+fresh table and an account with INSERT privileges.
+
+```sql
+CREATE TABLE events (id UInt64, label String) ENGINE = MergeTree ORDER BY id
+```
+
+```crystal
+require "crystal-click/client"
+
+record Event, id : UInt64, label : String
+
+def check_delivery(receipt : CrystalClick::InsertReceipt)
+  id = receipt.attempt?.try(&.query_id)
+  puts "#{receipt.status} rows=#{receipt.rows} blocks=#{receipt.blocks} query_id=#{id}"
+  raise "Reconcile this group before retrying" if receipt.unknown?
+  raise "Insert failed (#{receipt.status})" unless receipt.confirmed?
+end
+
+CrystalClick::Client.open(host: "127.0.0.1") do |db|
+  check_delivery(db.insert_rows("events", [Event.new(1_u64, "one")], ack: :sync))
+
+  buffer = db.inserter("events", ack: :sync, max_rows: 2, max_age: 1.second)
+  tickets = [] of CrystalClick::BufferedInsertTicket
+  begin
+    tickets << buffer.enqueue(CrystalClick::Batch.from_rows([Event.new(2_u64, "two")]))
+    tickets << buffer.enqueue(CrystalClick::Batch.from_rows([Event.new(3_u64, "three")]))
+  ensure
+    loop do
+      drain = buffer.close(timeout: 10.seconds)
+      break unless drain.timed_out?
+      STDERR.puts "#{drain.remaining_rows} rows still pending"
+    end
+    tickets.uniq.each { |ticket| check_delivery(ticket.await) }
+  end
+end
+```
+
+For direct writes use `db.insert(table, batch, ack: :sync)`,
+`db.insert_columns(table, columns, ack: :sync)` or
+`db.insert_batches(table, batches, ack: :sync)`. The last sends multiple
+ordered blocks under one query ID. Pass a table or `database.table` with
+simple identifiers. Columns omitted from the list use server defaults.
+
+`ack: :sync` is required. The client sets `async_insert=0` and returns
+`Confirmed` only after the server's final success response. `NotSent` means
+the request could not have been dispatched. `Rejected` covers refusal before
+upload, including a sample mismatch. `Unknown` means the server may have
+applied none, some or all of the rows. Check the destination before retrying.
+The SDK never retries automatically. `rows` and `blocks` describe the input.
+
+`enqueue` returns a pending ticket. Batches in one group share a ticket and
+a receipt. A successful `flush` or `close` means every earlier ticket resolved,
+including failures. Inspect each distinct ticket. A timeout leaves work
+running. Keep the client open and call `close` again to wait for it.
+See [queue limits and delivery semantics](docs/sdd/00-crystal-click-sdk.md#writes-and-acknowledgement)
+and the [server and disconnect checks](docs/sdd/02-reference-probes.md#s5-native-insert).
 
 ## Read and write profiles
 

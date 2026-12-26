@@ -9,29 +9,38 @@ module CrystalClick::Native
     end
 
     def write(batch : Batch) : Nil
-      raise FormatError.new("Native writer failed earlier") if @failed
-      preflight(batch)
-      emit(batch)
-      @schema ||= batch.schema
+      write_packet_block(batch, custom_serialization: false)
     end
 
-    private def preflight(batch : Batch) : Nil
+    # :nodoc:
+    # The packet header at 54459 declares default serialization per column.
+    def write_packet_block(batch : Batch, *, custom_serialization : Bool) : Nil
+      raise FormatError.new("Native writer failed earlier") if @failed
       if (schema = @schema) && schema != batch.schema
         raise FormatError.new("Native schema changed")
       end
-      @limits.check_shape(batch.column_count, batch.row_count)
-      budget = BlockBudget.new(@limits)
+      self.class.block_bytes(batch, @limits, custom_serialization)
+      emit(batch, custom_serialization)
+      @schema ||= batch.schema
+    end
+
+    # :nodoc:
+    def self.block_bytes(batch : Batch, limits : Limits, custom_serialization : Bool = false) : Int64
+      limits.check_shape(batch.column_count, batch.row_count)
+      budget = BlockBudget.new(limits)
       budget.charge_bytes(count_size(batch.column_count) + count_size(batch.row_count))
       batch.each_column do |column|
-        @limits.check_name(column.name.bytesize)
+        limits.check_name(column.name.bytesize)
         budget.charge_bytes(count_size(column.name.bytesize) + column.name.bytesize)
         budget.charge_bytes(count_size(column.type_name.bytesize) + column.type_name.bytesize)
         budget.charge_elements(column.value_count.to_u64) if column.type.offsets?
+        budget.charge_bytes(1) if custom_serialization
         budget.charge_bytes(column.payload_bytes)
       end
+      limits.max_block_bytes - budget.remaining_bytes
     end
 
-    private def count_size(value : Int32) : Int64
+    private def self.count_size(value : Int32) : Int64
       size = 1_i64
       while value >= 128
         size += 1
@@ -53,12 +62,13 @@ module CrystalClick::Native
       @io.write(value.to_slice)
     end
 
-    private def emit(batch : Batch) : Nil
+    private def emit(batch : Batch, custom_serialization : Bool) : Nil
       write_count(batch.column_count)
       write_count(batch.row_count)
       batch.each_column do |column|
         write_string(column.name)
         write_string(column.type_name)
+        @io.write_byte(0_u8) if custom_serialization
         if offsets = column.offsets
           ArrayOffsets.write(@io, offsets)
         elsif flags = column.null_map
