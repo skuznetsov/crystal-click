@@ -136,6 +136,7 @@ module CrystalClick
           snap.read_bytes.should eq(7_u64)
           snap.delivered_rows.should eq(0)
           snap.consumer_busy?.should be_true
+          snap.queued_bytes.should eq(0_u64)
           snap.terminal?.should be_false
           snap.attempt?.not_nil!.operation_id.should eq(job.operation_id)
           snap.progress_age.should_not be_nil
@@ -151,6 +152,7 @@ module CrystalClick
           result.delivered_rows.should eq(1)
           result.delivered_bytes.should eq(1)
           result.snapshot.consumer_busy?.should be_false
+          result.snapshot.queued_bytes.should eq(0_u64)
           job.cancel
           job.snapshot.should eq(result.snapshot)
           job.await.same?(result).should be_true
@@ -282,6 +284,7 @@ module CrystalClick
           result = job.await
           result.failed?.should be_true
           result.error.same?(failure).should be_true
+          result.inspect.should eq("CrystalClick::QueryOutcome(Failed, Unknown)")
           result.cancel_sent?.should be_true
           result.boundary.unknown?.should be_true
           result.delivered_rows.should eq(0)

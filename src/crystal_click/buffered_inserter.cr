@@ -1,10 +1,14 @@
 module CrystalClick
+  # Admission was attempted after the buffered inserter began closing.
   class BufferedInsertClosedError < Error
   end
 
+  # The admission deadline elapsed before a group could accept the batch.
+  # No batch was admitted by that call.
   class BufferedInsertTimeoutError < Error
   end
 
+  # One indivisible batch exceeds the configured row or encoded-byte limit.
   class BufferedInsertLimitError < Error
   end
 
@@ -48,6 +52,8 @@ module CrystalClick
   # Counts cover work admitted before the flush or close barrier.
   record BufferedInsertDrain, remaining_groups : Int32, remaining_batches : Int32,
     remaining_rows : Int64, timed_out : Bool do
+    # True when the barrier returned before all previously admitted groups
+    # finished. Outstanding work continues in the background.
     def timed_out? : Bool
       timed_out
     end
@@ -92,6 +98,9 @@ module CrystalClick
     @charge : Proc(Batch, Int64)
     @writer : Proc(Array(Batch), InsertReceipt)
 
+    # Create a single background writer for the table. Only synchronous
+    # acknowledgement is accepted. Limits apply to each group and to the
+    # number of pending groups, including the active and forming groups.
     def initialize(client : Client, table : String, *, ack : InsertAck,
                    max_rows : Int32 = 100_000, max_bytes : Int64 = 16_i64 * 1024 * 1024,
                    max_age : Time::Span = 1.second, max_pending_groups : Int32 = 4)
@@ -117,6 +126,7 @@ module CrystalClick
       spawn { work }
     end
 
+    # Omit the target table and queued payloads from diagnostic output.
     def inspect(io : IO) : Nil
       io << "CrystalClick::BufferedInserter"
     end

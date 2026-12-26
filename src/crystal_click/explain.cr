@@ -31,13 +31,23 @@ module CrystalClick
     end
   end
 
+  # Bounded EXPLAIN or recorded plan output. Raw text and graph details can
+  # contain SQL expressions. Read status before relying on the graph.
   class PlanArtifact
+    # Requested EXPLAIN kind, or :recorded for a historical plan.
     getter kind : Symbol
+    # Output representation, such as :text, :json or :dot.
     getter format : Symbol
+    # Original bounded output. It can contain SQL expressions.
     getter raw : String
+    # Validated JSON graph, absent for other formats or invalid output.
     getter graph : PlanGraph?
+    # True when the output exceeded the artifact budget.
     getter? truncated : Bool
+    # True when a capture attached to the source request was omitted from
+    # this fresh EXPLAIN.
     getter? capture_omitted : Bool
+    # Settings requested specifically for the EXPLAIN operation.
     getter overrides : Array(Tuple(String, String))
 
     # :nodoc:
@@ -52,12 +62,15 @@ module CrystalClick
       end
     end
 
+    # Report Truncated for incomplete output and RawOnly when JSON could not
+    # be validated as a supported graph. Text and DOT need no graph.
     def status : DiagnosticStatus
       return DiagnosticStatus::Truncated if @truncated
       return DiagnosticStatus::RawOnly if @format == :json && !@graph
       DiagnosticStatus::Present
     end
 
+    # Show the plan kind, format and status without the raw output.
     def inspect(io : IO) : Nil
       io << "CrystalClick::PlanArtifact(" << kind << ", " << format << ", " << status << ")"
     end

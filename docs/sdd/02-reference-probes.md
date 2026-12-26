@@ -11,10 +11,12 @@ matrices exercise the SDK. The separate
 direct SQL probes are server observations. HTTP streaming, managed Cloud
 service behavior and distributed query attribution remain unqualified.
 
-The [production audit](05-production-audit.md) repeats all twelve SDK
+The [S1–S7 audit](05-production-audit.md) repeats all twelve SDK
 drivers with a third binary, **27.1.1.2331-testing**, and records the
 differences. The two-build results and earlier example counts below retain
-their original scope. The testing build adds no blanket release guarantee.
+their original scope. [S8 qualification](06-production-hardening.md) reruns
+these drivers after hardening and adds the documentation, method entry and
+pool pressure checks. The testing build adds no blanket release guarantee.
 
 ## Native block
 

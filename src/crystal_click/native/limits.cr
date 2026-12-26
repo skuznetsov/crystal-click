@@ -11,11 +11,17 @@ module CrystalClick::Native
   # Bounds apply independently to each block. Encoded and expanded bytes have
   # separate limits, with the latter defaulting to the former.
   struct Limits
+    # Maximum number of columns in a block.
     getter max_columns : Int32
+    # Maximum number of rows in a block.
     getter max_rows : Int32
+    # Maximum byte length of one column name.
     getter max_name_bytes : Int32
+    # Maximum number of flattened array elements across the block.
     getter max_array_elements : Int32
+    # Maximum encoded bytes per Native block, including headers.
     getter max_block_bytes : Int64
+    # Maximum logical buffer charges per decoded Native block.
     getter max_expanded_bytes : Int64
 
     # Set nonnegative limits for columns, rows, name bytes, flattened array

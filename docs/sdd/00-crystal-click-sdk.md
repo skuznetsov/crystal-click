@@ -1,10 +1,10 @@
 # CrystalClick SDK architecture
 
-The [production audit](05-production-audit.md) maps the seven slices to
-measured coverage, remaining release risks and the 27.1 testing profile.
-Consult it before relying on the target limits or HTTP acknowledgements.
+**Status · S8 production hardening, 2026-12-26.**
+[S8 qualification](06-production-hardening.md) covers the five findings in
+the [S1–S7 audit](05-production-audit.md), the migration to explicit buffer
+budgets and the measured limits of the tested profiles.
 
-**Status · S7 batch transfers, 2026-12-26.**
 [Batch transfers](04-transfers.md) connect a Native SELECT, standalone files,
 selected immutable parts, an offline catalog and embedded tables to owned
 batch consumers. Destinations include synchronous Native and HTTP INSERTs.
@@ -184,7 +184,7 @@ appends one block. The caller manages flushing and closing.
   `allocation_budget:` to cap cumulative charges across sequential reads.
   Discard a failed budget with its reader. Charges are never refunded.
   Runtime overhead, IO, other operations and user retention still need
-  separate memory headroom. See the [file example](../sdk-guide.md#read-rowbinary-with-a-known-schema).
+  separate memory headroom. See the [file example](../sdk-guide.md#read-a-file-with-a-known-schema).
 - Schema or budget rejection during writer preflight emits zero bytes.
   After a sink failure the prefix may already be visible. Retire the writer.
   A read failure publishes no part of that block and retires the reader.
@@ -471,7 +471,7 @@ Packet envelopes, application objects and socket buffers are separate.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S7](02-reference-probes.md#s7-batch-transfers) have executable evidence
+through [S8](06-production-hardening.md) have executable evidence
 within the stated profiles.
 
 | Slice | Minimum useful result | Falsifier or required control |
@@ -483,6 +483,7 @@ within the stated profiles.
 | S5 · ingestion | Sample-bound Native insert, typed and column writers, buffered inserter | Disconnect before and after apply, fail a later group, saturate the queue and expire shutdown. Check server rows and every receipt. No hidden replay. |
 | S6 · deployment | Bounded pools, routing, HTTP, Cloud profiles, optional DB adapter, metrics and tracing | Pin sessions, change replicas, inject late HTTP errors, deny telemetry and lose a response through the adapter. Test TLS failure without fallback. |
 | S7 · integration | Storage and embedded batch adapters, qualified RowBinary and file transfers | Compare ordered values against independent readback on admitted schemas. Inject late source corruption and a failing sink. Preserve storage constraints, offsets, partial receipts and ownership. |
+| S8 · hardening | Validate HTTP completion and decode identity, bound expanded Native buffers and DNS, reject contradictory histories | Inject late trailers, oversized retained results, a stalled resolver and conflicting timestamps. Repeat the [public API and server checks](06-production-hardening.md). |
 
 Broader type coverage, schema generation, Arrow interoperability and
 specialized ML consumers remain future extensions. Measure direct columns

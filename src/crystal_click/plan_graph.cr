@@ -14,12 +14,18 @@ module CrystalClick
     MAX_EDGES       =     16384
     MAX_ID_BYTES    =      1024
 
+    # The input exceeds a graph limit or violates the expected plan schema,
+    # including duplicate IDs, missing edges, cycles or unreachable nodes.
     class Invalid < Error
     end
 
+    # One plan node. Its ID and child IDs have meaning only in this graph.
     class Node
+      # Graph-local identifier.
       getter id : String
+      # ClickHouse plan node type.
       getter name : String
+      # Optional source description, which can contain expressions.
       getter description : String?
 
       # :nodoc:
@@ -27,6 +33,7 @@ module CrystalClick
                      @details : JSON::Any, @statistics : JSON::Any?)
       end
 
+      # Return a copy of the child IDs in source order.
       def children : Array(String)
         @children.dup
       end
@@ -36,10 +43,13 @@ module CrystalClick
         @details.clone
       end
 
+      # Return a copy of recorded statistics when the source supplied them.
+      # Fresh EXPLAIN nodes do not populate this field.
       def statistics : JSON::Any?
         @statistics.try(&.clone)
       end
 
+      # Omit expressions and measurements from diagnostic output.
       def inspect(io : IO) : Nil
         io << "CrystalClick::PlanGraph::Node"
       end
@@ -50,17 +60,22 @@ module CrystalClick
       end
     end
 
+    # :fresh for a new EXPLAIN or :recorded for a query-log plan.
     getter source : Symbol
+    # Original input document. It may contain SQL expressions.
     getter raw : String
 
     private def initialize(@raw, @source, @details : JSON::Any,
                            @nodes : Array(Node), @roots : Array(String))
     end
 
+    # Return the validated nodes in source traversal or record order.
+    # Changing the returned array does not change the graph.
     def nodes : Array(Node)
       @nodes.dup
     end
 
+    # Return the IDs of the graph's roots in source order.
     def roots : Array(String)
       @roots.dup
     end
@@ -71,14 +86,18 @@ module CrystalClick
       @details.clone
     end
 
+    # Identify the supported input schema selected by the parser.
     def schema : String
       @source == :fresh ? "explain-plan-json" : "query-log-plan-v1"
     end
 
+    # Show the source and node count without reproducing plan text.
     def inspect(io : IO) : Nil
       io << "CrystalClick::PlanGraph(" << @source << ", nodes=" << @nodes.size << ")"
     end
 
+    # Parse a fresh EXPLAIN PLAN JSON document. Reject invalid or oversized
+    # documents with Invalid. Raw plan data may contain SQL expressions.
     def self.fresh(raw : String) : self
       document = Reader.new(raw).read
       builder = Builder.new
@@ -87,6 +106,8 @@ module CrystalClick
       new(raw, :fresh, document, builder.nodes, roots)
     end
 
+    # Parse the supported version of a query-log plan. IDs must use one
+    # consistent representation and all nodes must be reachable from the root.
     def self.recorded(raw : String) : self
       document = Reader.new(raw).read
       builder = Builder.new

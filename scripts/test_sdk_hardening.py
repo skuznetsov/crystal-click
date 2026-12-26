@@ -1,0 +1,86 @@
+"""Fast negative controls for the S8 coverage and offline HTML checks."""
+import copy
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import audit_sdk
+import check_sdk_examples
+import build_sdk_docs as docs
+
+
+class CoverageGateTest(unittest.TestCase):
+    def setUp(self):
+        self.report = {"methods": ["a", "b"], "entered": ["a", "b"], "uncovered": [],
+                       "docs": {"all": {"types": 1, "methods": 3, "missing_type_docs": [],
+                                        "missing_method_docs": []}}}
+
+    def test_record_body_location_preserves_only_the_matching_method(self):
+        lines = ["    def attempt? : AttemptRef?", "      attempt", "    end"]
+        self.assertEqual(audit_sdk.definition_line(lines, 2, "attempt?"), 1)
+        self.assertEqual(audit_sdk.definition_line(lines, 2, "attempt"), 2)
+        self.assertEqual(audit_sdk.definition_line(lines, 1, "attempt?"), 1)
+
+    def test_override_requires_local_and_rendered_docs(self):
+        lines = ["    # Report the delivery status.", "    def inspect(io)"]
+        self.assertFalse(audit_sdk.documented_method(lines, 2, {}))
+        self.assertFalse(audit_sdk.documented_method(["", lines[1]], 2, {"doc": "Inherited"}))
+        self.assertTrue(audit_sdk.documented_method(lines, 2, {"doc": "Report the delivery status."}))
+
+    def test_missing_hit_even_if_summary_is_stale(self):
+        self.assertEqual(audit_sdk.coverage_gaps(self.report), [])
+        self.report["entered"].pop()
+        self.assertIn("b", " ".join(audit_sdk.coverage_gaps(self.report)))
+
+    def test_missing_type_method_and_empty_inventory(self):
+        for key in ("missing_type_docs", "missing_method_docs"):
+            report = copy.deepcopy(self.report)
+            report["docs"]["all"][key].append("missing")
+            self.assertIn("missing", " ".join(audit_sdk.coverage_gaps(report)))
+        self.report["methods"].clear()
+        self.report["entered"].clear()
+        self.assertTrue(audit_sdk.coverage_gaps(self.report))
+
+
+class GuidesTest(unittest.TestCase):
+    def test_guide_checks_cannot_borrow_another_examples_output(self):
+        check_sdk_examples.check_output(7, ["42", "1"])
+        check_sdk_examples.check_output(12, ["10"])
+        for index, lines in ((7, ["42", "42", "1"]), (12, []),
+                             (5, ["100000", "CrystalClick::DiagnosticStatus::Missing",
+                                  "CrystalClick::DiagnosticStatus::Present",
+                                  "CrystalClick::DiagnosticStatus::Missing"])):
+            with self.assertRaises(RuntimeError):
+                check_sdk_examples.check_output(index, lines)
+
+    def test_table_preserves_compiled_markup_and_code_samples(self):
+        body = ('<p>| Name | Effect |\n| --- | --- |\n'
+                '| <code>name</code> | <a href="x">label</a> |</p>')
+        sample = '<pre><code>| x | y |</code></pre>'
+        rendered = docs.render_tables(body + sample)
+        self.assertIn('<th scope="col">Name</th>', rendered)
+        self.assertIn('<td><a href="x">label</a></td>', rendered)
+        self.assertIn('<td><code>name</code></td>', rendered)
+        self.assertIn(sample, rendered)
+        self.assertEqual(rendered.count('<table>'), 1)
+        with self.assertRaises(ValueError):
+            docs.render_tables(body.replace(' | Effect', ''))
+
+    def test_member_links_follow_compiler_signatures_and_require_targets(self):
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            root = site / "api/CrystalClick"
+            root.mkdir(parents=True)
+            page = root / "Client.html"
+            page.write_text('<div id="session(&amp;)-instance-method"></div>'
+                            '<div id="inspector(timeout:Int32)-instance-method"></div>')
+            links = docs.client_member_links(site)
+            self.assertEqual(links["Client#session"], "../api/CrystalClick/Client.html#session(%26)-instance-method")
+            self.assertIn("#inspector(", links["Client#inspector"])
+            page.write_text("")
+            with self.assertRaises(ValueError):
+                docs.client_member_links(site)
+
+
+if __name__ == "__main__":
+    unittest.main()

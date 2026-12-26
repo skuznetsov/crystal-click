@@ -55,6 +55,7 @@ module CrystalClick
       @outcome.try(&.attempt?)
     end
 
+    # Show delivery status, policy and counts without identifiers or error text.
     def inspect(io : IO) : Nil
       io << "CrystalClick::InsertReceipt(" << @status << ", " << @ack << ", rows=" << @rows << ", blocks=" << @blocks << ")"
     end

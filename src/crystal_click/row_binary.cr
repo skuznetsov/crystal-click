@@ -1,3 +1,5 @@
+# Headerless RowBinary streams using an explicit ordered schema.
+# Readers and writers use caller-owned IO and enforce per-batch limits.
 module CrystalClick::RowBinary
   # Headerless, default RowBinary for the same nominal types as Batch.
   #

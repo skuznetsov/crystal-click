@@ -1,6 +1,10 @@
 # CrystalClick SDK production audit
 
-**Decision on 2026-12-26 · Hold a general release.** A supervised pilot can
+**Historical baseline.** This page preserves the findings and reproduction
+commands at `7bcf832`. Use [S8 production hardening](06-production-hardening.md)
+for the current controls, defaults, qualification results and remaining limits.
+
+**Decision at the audit on 2026-12-26 · Hold a general release.** A supervised pilot can
 use uncompressed Native TCP/TLS on a direct endpoint with a fixed, tested
 schema, explicit concurrency and memory budgets, and application reconciliation
 of uncertain synchronous writes. Keep HTTP writes out of a pilot that

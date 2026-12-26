@@ -43,7 +43,10 @@ module CrystalClick
     # A trusted SELECT or an explicit, prevalidated request.
     alias Source = String | QueryRequest
 
-    # Configure a fixed endpoint and positive network deadlines. Set
+    # Configure a fixed endpoint and positive network deadlines.
+    # `connect_timeout` covers DNS and all TCP addresses together within
+    # the query deadline. A stalled OS lookup keeps one of eight shared
+    # slots until it returns. Plain IP literals bypass DNS. Set
     # `ca_file` to trust a private CA. `max_response_bytes` bounds the complete
     # response body. The same allowance independently caps expanded Native
     # buffer charges across all blocks, including temporary and ownership

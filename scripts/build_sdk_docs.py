@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ".sdk-docs-manifest.json"
@@ -26,6 +26,7 @@ REFERENCES = {
     "qualification": ROOT / "docs/sdd/02-reference-probes.md",
     "transfers": ROOT / "docs/sdd/04-transfers.md",
     "deployment": ROOT / "docs/sdd/03-deployment.md",
+    "hardening": ROOT / "docs/sdd/06-production-hardening.md",
     "readiness": ROOT / "docs/sdd/05-production-audit.md",
 }
 TITLES = {
@@ -35,12 +36,17 @@ TITLES = {
     "qualification": "Reference probes",
     "deployment": "Deployment profiles",
     "transfers": "Batch transfers and recovery",
-    "readiness": "Production readiness audit",
+    "hardening": "S8 production hardening",
+    "readiness": "S1–S7 audit baseline",
 }
 API_TYPES = {
     "Client": "Native queries, writes, and bounded connection pools.",
     "QueryHandle": "Progress snapshots, cancellation and terminal outcomes.",
     "Inspector": "Query history, live status, plan and pipeline diagnostics.",
+    "Native/Reader": "Decode bounded Native blocks from a Crystal IO.",
+    "Native/Writer": "Write Native blocks with an independent encoded byte limit.",
+    "Native/Limits": "Choose per-block shape, wire and expanded buffer limits.",
+    "Native/AllocationBudget": "Share a cumulative buffer allowance across retained blocks.",
     "Batch": "Owned rows, typed columns and mapping from Crystal records.",
     "InsertReceipt": "Understand confirmation, rejection and uncertain delivery.",
     "Session": "A pinned connection for temporary tables and settings.",
@@ -61,6 +67,10 @@ API_TYPES = {
     "EmbeddedSink": "Publish a sorted batch as one embedded part.",
 }
 SOURCE_TYPES = {
+    "src/crystal_click/native/limits.cr": "Native/Limits",
+    "src/crystal_click/native/reader.cr": "Native/Reader",
+    "src/crystal_click/native/writer.cr": "Native/Writer",
+    "src/crystal_click/batch.cr": "Batch",
     "src/crystal_click/transfer.cr": "Transfer",
     "src/crystal_click/client_transfers.cr": "QuerySource",
     "src/crystal_click/row_binary.cr": "RowBinary/Reader",
@@ -106,7 +116,10 @@ article{background:var(--surface);border:1px solid var(--line);border-radius:12p
 .contents summary{cursor:pointer;font-weight:650}
 .contents .links{margin-top:10px}.contents a{font-size:.95rem}
 article h1{font-size:2.15rem}article h2{border-bottom:1px solid var(--line);padding-bottom:.3em}
-article table{border-collapse:collapse;display:block;overflow:auto;max-width:100%}
+.table-scroll{overflow:auto;max-width:100%;margin:1em 0}
+article table{border-collapse:collapse;width:100%}article th{background:var(--soft)}
+article td,article th{min-width:9rem;overflow-wrap:anywhere}
+@media(min-width:1100px){article td,article th{min-width:7rem}}
 th,td{border:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
 footer{color:var(--muted);border-top:1px solid var(--line);padding:20px 0}
 @media(prefers-color-scheme:dark){:root{--bg:#111a27;--surface:#192538;--ink:#e5edf9;--muted:#aab9cf;--line:#34465f;--accent:#94bfff;--soft:#243a58;--code:#0c1421}}
@@ -117,7 +130,8 @@ def page(title: str, body: str, *, home: str = "index.html") -> str:
     """Wrap content in the shared, offline-friendly site layout."""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(title)} · CrystalClick SDK</title><style>{STYLE}</style></head>
+<title>{html.escape(title)} · CrystalClick SDK</title><link rel="icon" href="data:,">
+<style>{STYLE}</style></head>
 <body><header><nav><a class="brand" href="{home}">CrystalClick SDK</a>
 <a href="{home}">Guide</a><a href="{home.replace('index.html', 'api/index.html')}">API reference</a></nav></header>
 <main class="wrap">{body}</main><footer><div class="wrap">CrystalClick SDK · Local documentation</div></footer></body></html>
@@ -173,6 +187,41 @@ def run_docs(cwd: Path, output: Path, sources: list[str], env: dict[str, str]) -
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
+def render_tables(content: str) -> str:
+    """Keep Crystal-rendered cell markup when its Markdown parser emits a pipe paragraph."""
+    def convert(match: re.Match[str]) -> str:
+        rows = match.group(1).splitlines()
+        if len(rows) < 2 or not re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|)+", rows[1]):
+            return match.group(0)
+        cells = [line[1:-1].strip().split(" | ") for line in rows]
+        width = len(cells[0])
+        if any(not line.endswith("|") or not line.startswith("|") for line in rows) or any(
+                len(row) != width for row in cells):
+            raise ValueError("Guide table has inconsistent columns")
+        head = "".join(f'<th scope="col">{cell}</th>' for cell in cells[0])
+        body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
+                       for row in cells[2:])
+        return ('<div class="table-scroll" tabindex="0"><table><thead><tr>' + head +
+                '</tr></thead><tbody>' + body + '</tbody></table></div>')
+
+    return re.sub(r"<p>(\| .*?)</p>", convert, content, flags=re.S)
+
+
+def client_member_links(site: Path) -> dict[str, str]:
+    """Resolve guide member links from actual generated IDs, preferring a non-block overload."""
+    entries = Links()
+    entries.feed((site / "api/CrystalClick/Client.html").read_text(encoding="utf-8"))
+    result = {}
+    for member in ("session", "inspector"):
+        candidates = [key for key in entries.ids if key.startswith(member + "(")
+                      and key.endswith("-instance-method")]
+        if not candidates:
+            raise ValueError(f"Missing generated Client#{member} method")
+        key = min(candidates, key=lambda k: ("&" in k, len(k), k))
+        result["Client#" + member] = "../api/CrystalClick/Client.html#" + quote(key, safe="(),:*=")
+    return result
+
+
 def render_reference(work: Path, site: Path, slug: str, source: Path, env: dict[str, str]) -> None:
     """Use Crystal's Markdown renderer to preserve tables, code, and headings."""
     scratch = work / "reference"
@@ -186,7 +235,11 @@ def render_reference(work: Path, site: Path, slug: str, source: Path, env: dict[
     if not match:
         raise ValueError("Crystal docs HTML template has changed. Cannot extract the guide.")
     content = re.sub(r"<svg\b.*?</svg>", "", match.group(1), flags=re.S)
-    content = rewrite_links(content, source)
+    content = render_tables(content)
+    expected = len(re.findall(r"^\|(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*$", source.read_text(), re.M))
+    if len(re.findall(r"<table\b", content)) != expected:
+        raise ValueError(f"Guide table count changed during rendering: {source.name}")
+    content = rewrite_links(content, source, client_member_links(site))
     sections = re.findall(r'<h2><a id="([^"]+)"[^>]*>\s*</a>(.*?)</h2>', content, re.S)
     if sections:
         entries = "".join(
@@ -203,7 +256,7 @@ def render_reference(work: Path, site: Path, slug: str, source: Path, env: dict[
     )
 
 
-def rewrite_links(content: str, source: Path) -> str:
+def rewrite_links(content: str, source: Path, members: dict[str, str]) -> str:
     """Resolve local design links and replace other repository links with source references."""
     by_path = {path.resolve(): name for name, path in REFERENCES.items()}
 
@@ -220,6 +273,9 @@ def rewrite_links(content: str, source: Path) -> str:
             relative = target.relative_to(ROOT).as_posix()
         except ValueError:
             return match.group(3)
+        label = match.group(3)
+        if relative in SOURCE_TYPES and label in members:
+            return f'<a href="{members[label]}">{label}</a>'
         api = SOURCE_TYPES.get(relative)
         if api:
             return f'<a href="../api/CrystalClick/{api}.html">{match.group(3)}</a>'

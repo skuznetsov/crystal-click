@@ -16,10 +16,13 @@ module CrystalClick
     memory_usage : UInt64, peak_memory_usage : UInt64,
     selected_rows_delta : UInt64, selected_bytes_delta : UInt64
 
+  # A bounded collection of processor-log samples and their parent references.
+  # Durations are sums across processors, which can overlap in wall time.
   class ProcessorProfile
     MAX_SAMPLES           = 10_000_u64
     MAX_PARENT_REFERENCES =    100_000
 
+    # A processor ID is scoped by node and query ID.
     alias ScopedId = Tuple(String, String, UInt64)
 
     @missing_parents : Array(ScopedId)
@@ -32,6 +35,8 @@ module CrystalClick
     getter input_wait_elapsed_us : UInt128?
     getter output_wait_elapsed_us : UInt128?
 
+    # Build a parameterized local-node processor-log query. The time window
+    # is half-open in Unix microseconds and limit must be at most MAX_SAMPLES.
     def self.processor_request(query_id : String, from_us : Int64, until_us : Int64, limit : UInt64) : QueryRequest
       validate(query_id, from_us, until_us, limit)
       QueryRequest.new(<<-SQL, {query_id: query_id, from_us: from_us, until_us: until_us, limit: limit})
@@ -49,6 +54,8 @@ module CrystalClick
         SQL
     end
 
+    # Build a parameterized local-node metric-log query over the same
+    # half-open microsecond window. Selected-row and byte counters are deltas.
     def self.metric_request(query_id : String, from_us : Int64, until_us : Int64, limit : UInt64) : QueryRequest
       validate(query_id, from_us, until_us, limit)
       QueryRequest.new(<<-SQL, {query_id: query_id, from_us: from_us, until_us: until_us, limit: limit})
@@ -72,6 +79,9 @@ module CrystalClick
       raise ArgumentError.new("invalid sample limit") unless 1_u64 <= limit <= MAX_SAMPLES
     end
 
+    # Copy samples and derive scoped duplicate and missing-parent IDs. Reject
+    # excessive samples or references. Mixed scopes or duplicates make the
+    # duration totals unknown.
     def initialize(processors : Array(ProcessorSample))
       raise ArgumentError.new("too many processor samples") if processors.size > MAX_SAMPLES
       @processors = [] of ProcessorSample
@@ -112,10 +122,13 @@ module CrystalClick
       @processors.map { |p| p.copy_with(parent_ids: p.parent_ids.dup) }
     end
 
+    # Return sorted parent IDs absent from the supplied samples. Absence does
+    # not prove the parent did not run.
     def missing_parents : Array(ScopedId)
       @missing_parents.dup
     end
 
+    # Return sorted IDs that occur more than once in the same scope.
     def duplicates : Array(ScopedId)
       @duplicates.dup
     end
@@ -126,6 +139,7 @@ module CrystalClick
       @missing_parents.map(&.[2]).uniq.sort
     end
 
+    # Return distinct duplicate numeric IDs, discarding node and query scope.
     def duplicate_ids : Array(UInt64)
       @duplicates.map(&.[2]).uniq.sort
     end

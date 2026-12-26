@@ -4,6 +4,9 @@
 Run from a clean source snapshot. Each named ClickHouse binary runs locally in
 disposable directories. A successful exit means the checks ran successfully.
 The JSON separately reports gaps, including methods the tests never entered.
+Use --gate to fail on any uncovered explicit public method or missing API
+type/method comment. Generated accessors, private code and branch coverage
+are outside this method-entry inventory.
 """
 from __future__ import annotations
 
@@ -26,6 +29,20 @@ CHECKS = ("native_client", "native_types", "native_inspector", "native_insert",
           "embedded_batches", "transfers")
 
 
+def definition_line(lines: list[str], line: int, name: str) -> int:
+    if line > 1 and not lines[line - 1].lstrip().startswith(("def ", "abstract def ")):
+        signature = rf"^\s*def {re.escape(name)}(?=[\s(]|$)"
+        if re.match(signature, lines[line - 2]):
+            return line - 1
+    return line
+
+
+def documented_method(lines: list[str], line: int, member: dict) -> bool:
+    """Require a local comment as well as compiler-visible documentation."""
+    return (line > 1 and bool(member.get("doc", "").strip()) and
+            lines[line - 2].lstrip().startswith("#") and bool(lines[line - 2].lstrip("# ").strip()))
+
+
 def discover(program: dict) -> tuple[dict, dict]:
     """Match compiler-indexed members to explicit public defs at source locations."""
     types, methods, concrete = {}, {}, {}
@@ -44,7 +61,12 @@ def discover(program: dict) -> tuple[dict, dict]:
                 line = location.get("line_number")
                 if not path.startswith("src/crystal_click/") or not line:
                     continue
-                source = (ROOT / path).read_text().splitlines()[line - 1].lstrip()
+                lines = (ROOT / path).read_text().splitlines()
+                # A documented method inside a record macro can point to its
+                # first body line in Crystal's index. Recover only an adjacent
+                # explicit signature with the same name, never an accessor.
+                line = definition_line(lines, line, member["name"])
+                source = lines[line - 1].lstrip()
                 if not source.startswith(("def ", "abstract def ")):
                     continue
                 if (member.get("def") or {}).get("visibility") not in (None, "Public"):
@@ -52,7 +74,7 @@ def discover(program: dict) -> tuple[dict, dict]:
                 label = f"{path}:{line} {name}#{member['name']}"
                 if label in methods:
                     raise ValueError(f"duplicate definition in index: {label}")
-                methods[label] = (name, bool(member.get("doc", "").strip()))
+                methods[label] = (name, documented_method(lines, line, member))
                 if source.startswith("def "):
                     concrete[label] = (path, line - 1)
     landing = {"CrystalClick::" + item.replace("/", "::") for item in API_TYPES}
@@ -136,11 +158,26 @@ def audit(base: Path, db: Path, binaries: list[str]) -> dict:
             "entered": sorted(covered), "uncovered": sorted(methods.keys() - covered), "by_stage": stages}
 
 
+def coverage_gaps(report: dict) -> list[str]:
+    """Recompute the set difference from raw entries before accepting a report."""
+    methods, entered = set(report["methods"]), set(report["entered"])
+    scope = report["docs"]["all"]
+    if not methods or not scope["types"] or scope["methods"] < len(methods):
+        return ["empty or inconsistent SDK inventory"]
+    if entered - methods:
+        return ["unknown method entries"]
+    gaps = [f"UNCOVERED {name}" for name in sorted(methods - entered)]
+    gaps.extend(f"UNDOCUMENTED {name}" for key in ("missing_type_docs", "missing_method_docs")
+                for name in scope[key])
+    return gaps
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db-src", required=True, type=Path)
     parser.add_argument("--clickhouse", required=True, action="append", type=Path)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--gate", action="store_true", help="Require complete method entries and API comments")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sdk-audit-") as tmp:
         result = audit(Path(tmp).resolve(), args.db_src.resolve(strict=True),
@@ -148,8 +185,14 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(result, indent=2) + "\n")
     print(f"Entered {len(result['entered'])}/{len(result['methods'])} methods")
-    for key in result["uncovered"]:
-        print("UNCOVERED", key)
+    docs = result["docs"]["all"]
+    for noun, missing in (("types", "missing_type_docs"), ("methods", "missing_method_docs")):
+        print(f"Documented {docs[noun] - len(docs[missing])}/{docs[noun]} {noun}")
+    gaps = coverage_gaps(result)
+    for gap in gaps:
+        print(gap)
+    if args.gate and gaps:
+        raise SystemExit("Incomplete SDK API coverage")
 
 
 if __name__ == "__main__":

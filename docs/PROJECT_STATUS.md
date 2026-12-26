@@ -1,13 +1,13 @@
 # CrystalClick project status
 
-## SDK release assessment · 2026-12-26
+## SDK · S8 production hardening, 2026-12-26
 
-The [production audit](sdd/05-production-audit.md) records S1–S7 checks on
-26.9.22.1, 26.11.1.2919 and 27.1.1.2331-testing. Restrict pilots to bounded,
-qualified profiles. The audit includes HTTP acknowledgement and decoding
-counterexamples, memory and deadline limits, measured read costs, generated
-API coverage and release criteria. The slice reports below retain their
-original scope.
+[S8 qualification](sdd/06-production-hardening.md) covers the five
+[S1–S7 audit](sdd/05-production-audit.md) findings on ClickHouse 26.9.22.1,
+26.11.1.2919 and 27.1.1.2331-testing. Review the decoder limits before
+upgrading, keep a reconciliation path for uncertain writes and repeat the
+checks for any new server or runtime profile. Earlier slice reports below
+retain their original scope.
 
 ## SDK · S7 batch transfers
 

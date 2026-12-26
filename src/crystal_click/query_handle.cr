@@ -1,16 +1,23 @@
 module CrystalClick
   # Local operation phase. Only Succeeded, Failed and Stopped are terminal.
   enum QueryPhase
+    # Waiting for the execution owner to acquire a connection.
     Queued
+    # Checking out or establishing a connection.
     Acquiring
+    # Dispatch has begun on the selected connection.
     Sending
+    # The request was sent and the client is waiting for data.
     AwaitingResponse
+    # The client is reading or delivering result blocks.
     Streaming
+    # The operation is finishing cleanup before publishing its outcome.
     Draining
     Succeeded
     Failed
     Stopped
 
+    # True after the local operation has succeeded, failed or stopped.
     def terminal? : Bool
       succeeded? || failed? || stopped?
     end
@@ -26,9 +33,13 @@ module CrystalClick
 
   # Evidence about the exchange, independent of the local delivery outcome.
   enum QueryBoundary
+    # No dispatch began.
     NotSent
+    # Dispatch began but no terminal server packet was observed.
     Unknown
+    # A Native end-of-stream packet was observed.
     EndOfStream
+    # A Native server exception was observed.
     ServerException
   end
 
@@ -41,8 +52,10 @@ module CrystalClick
     dispatched_at : Time, server : Native::ServerInfo,
     protocol_revision : UInt64 = Native::Protocol::REVISION, direct : Bool = true
 
-  # Input counters are optional Native progress deltas accumulated for this
-  # attempt. Delivery counts completed batch or row callbacks.
+  # A point-in-time local snapshot. Sequence numbers increase when state is
+  # published. Input counters are optional accumulated Native progress deltas
+  # for this attempt. Delivery counts completed batch or row callbacks.
+  # Consumer time includes time spent in the callback.
   record QuerySnapshot, operation_id : String, sequence : UInt64, phase : QueryPhase,
     attempt : AttemptRef?, stop_reason : StopReason?, elapsed : Time::Span,
     checkout_duration : Time::Span?, since_dispatch : Time::Span?,
@@ -52,10 +65,12 @@ module CrystalClick
     consumer_time : Time::Span, skipped : UInt64 do
     delegate terminal?, to: phase
 
+    # The dispatched attempt, or nil while no query has been dispatched.
     def attempt? : AttemptRef?
       attempt
     end
 
+    # True while the application callback is processing delivered data.
     def consumer_busy? : Bool
       consumer_busy
     end
@@ -101,6 +116,7 @@ module CrystalClick
                    @failure_phase, @schema, @profile, @totals, @extremes)
     end
 
+    # Show the terminal phase and connection boundary without identifiers or error text.
     def inspect(io : IO) : Nil
       io << "CrystalClick::QueryOutcome(" << phase << ", " << boundary << ")"
     end
@@ -110,6 +126,7 @@ module CrystalClick
   class QueryError < Error
     getter outcome : QueryOutcome
 
+    # Wrap the terminal outcome, retaining its underlying error as the cause.
     def initialize(@outcome)
       super("query #{@outcome.phase} (#{@outcome.operation_id})", cause: @outcome.error)
     end

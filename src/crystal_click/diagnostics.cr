@@ -1,17 +1,33 @@
 module CrystalClick
+  # Interpretation of an independent diagnostic observation. Inspect the
+  # status before using its value. Missing evidence does not establish that
+  # the target query completed or failed.
   enum DiagnosticStatus
+    # A matching process is active on the observed node.
     Running
+    # The matching process reports that cancellation is in progress.
     Cancelling
+    # No matching live process was visible at the time of the probe.
     NotObserved
+    # The requested evidence was obtained.
     Present
+    # The queried log or table contained no matching record.
     Missing
+    # The probe could not produce usable evidence.
     Unavailable
+    # Access or a required setting was denied.
     Denied
+    # The probe reached its deadline or the server reported a timeout.
     TimedOut
+    # Identity or result evidence cannot be associated unambiguously.
     Ambiguous
+    # The response exceeded a configured diagnostic limit.
     Truncated
+    # The bounded raw artifact is available without a validated graph.
     RawOnly
 
+    # Classify a failed diagnostic query from its outcome. Unknown failures
+    # remain Unavailable, preserving the distinction from missing records.
     def self.failure(outcome : QueryOutcome) : DiagnosticStatus
       error = outcome.error
       return TimedOut if outcome.stop_reason.try(&.deadline?) || error.is_a?(IO::TimeoutError)
@@ -34,6 +50,7 @@ module CrystalClick
         database == attempt.database && user == attempt.user
     end
 
+    # Show TLS use without endpoint or user information.
     def inspect(io : IO) : Nil
       io << "CrystalClick::InspectionScope(tls=" << tls << ")"
     end
@@ -42,25 +59,40 @@ module CrystalClick
   # One independent observation. A diagnostic ID belongs to the lookup,
   # never to the original query. Node coverage is local to this endpoint.
   class Diagnostic(T)
+    # Diagnostic source, such as :processes or :query_log.
     getter source : Symbol
+    # Interpretation of the probe. Check this before consuming value.
     getter status : DiagnosticStatus
+    # Direct endpoint and account used for the lookup.
     getter scope : InspectionScope
+    # Query ID being inspected, when one was supplied.
     getter target_id : String?
+    # Attempt that performed the lookup, if one was dispatched.
     getter diagnostic : AttemptRef?
+    # Observed data, when available. Missing or ambiguous observations may
+    # still carry source rows for inspection.
     getter value : T?
+    # Node named in the response, when known.
     getter node : String?
+    # ClickHouse error code when the lookup failed with a server error.
     getter server_code : Int32?
+    # Local UTC time when the observation was constructed.
     getter observed_at = Time.utc
     @observed = Time.instant
 
+    # Record an observation and its endpoint scope. The diagnostic attempt
+    # identifies the lookup itself, while target_id identifies the subject.
     def initialize(@source, @status, @scope, @target_id = nil, @diagnostic = nil,
                    @value = nil, @node = nil, @server_code = nil)
     end
 
+    # Monotonic time elapsed since this observation was constructed locally.
     def age : Time::Span
       Time.instant - @observed
     end
 
+    # Return the node named by this observation, or an empty list when the
+    # response did not identify a node.
     def covered_nodes : Array(String)
       (name = @node) ? [name] : [] of String
     end
@@ -76,6 +108,8 @@ module CrystalClick
       nil
     end
 
+    # Always true for a direct-node probe. It cannot establish complete
+    # coverage of distributed execution or the cluster topology.
     def partial? : Bool
       true
     end
@@ -85,6 +119,7 @@ module CrystalClick
       Diagnostic(U).new(@source, status, @scope, @target_id, @diagnostic, value, node, @server_code)
     end
 
+    # Show the source and status without values or server messages.
     def inspect(io : IO) : Nil
       io << "CrystalClick::Diagnostic(" << source << ", " << status << ")"
     end

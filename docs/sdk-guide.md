@@ -5,8 +5,9 @@ format readers and writers for ClickHouse. Start with the [SDK architecture](sdd
 for the data contract and [deployment profiles](sdd/03-deployment.md) for
 transport limits. The [query observability guide](sdd/01-query-observability.md)
 explains the separate local, live and historical views.
-Check the [release assessment](sdd/05-production-audit.md) for tested builds,
-unsupported inferred types and current limits on HTTP write acknowledgement.
+See [S8 production hardening](sdd/06-production-hardening.md) for tested
+builds, memory limits and failure handling. The [original audit](sdd/05-production-audit.md)
+records the earlier behavior and server-specific inferred types.
 
 ## Getting started
 
@@ -71,6 +72,12 @@ first endpoint. Failover can follow an eligible TCP connection failure before
 dispatch. TLS, handshake and dispatched-query failures remain terminal.
 Use `proxied: true` behind a load balancer. Node-local inspection requires a
 direct, stable server endpoint.
+
+Set `connect_timeout` for the entire DNS and TCP dial across addresses and
+routes. `query_timeout` includes checkout on Native. A stopped query without
+an attempt never dispatched. An OS lookup can outlive the caller and hold
+one of eight shared resolver slots. See [admission and routing](sdd/03-deployment.md#native-admission-and-routing)
+for saturation and platform behavior.
 
 ## Sessions and writes
 
@@ -154,6 +161,8 @@ end
 The history lookup can precede log publication. Keep its status separate
 from the query outcome. The two EXPLAIN calls ask for fresh plans. Only
 captured profiles describe work measured during the original execution.
+When history is `Ambiguous`, retain the events for investigation. Avoid
+attributing a terminal event, counters or a recorded plan to this attempt.
 
 ## Operational telemetry
 
@@ -193,7 +202,9 @@ errors. Times use the client monotonic clock.
 
 `HTTPClient#query` buffers and validates the complete response before
 delivering owned batches. Configure `max_response_bytes` and `max_blocks`
-to bound the response. The client opens a socket per exchange and does not
+to bound the response. The byte allowance applies independently to the
+encoded body and cumulative expanded Native buffers. Both can coexist.
+The client opens a socket per exchange and does not
 automatically retry or follow redirects. A late exception or invalid terminal
 boundary fails the exchange even if the HTTP status was 200. No close is
 needed for a shared HTTP client. Use `tls: true` and verified CA settings
@@ -214,9 +225,19 @@ http = CrystalClick::HTTPClient.new(
 request = CrystalClick::QueryRequest.new(
   "SELECT {id:UInt64} AS id", params: {id: 42_u64}
 )
-result = http.query(request) { |batch| puts batch["id"][0] if batch.row_count > 0 }
-puts result.rows
+begin
+  result = http.query(request) { |batch| puts batch["id"][0] if batch.row_count > 0 }
+  puts result.rows
+rescue ex : CrystalClick::HTTPError
+  STDERR.puts "HTTP phase=#{ex.phase} dispatched=#{ex.dispatched} status=#{ex.status}"
+  raise ex
+end
 ```
+
+For `:decode`, inspect `ex.cause` for an unsupported type, a malformed block
+or an exceeded limit. Save `ex.query_id` only in authorized diagnostics.
+A conflicting chunk trailer invalidates the result before the first callback.
+For an INSERT with uncertain delivery, reconcile the write before any retry.
 
 The standalone `crystal-click/formats` loader provides Native readers and
 writers over `IO` without a network client or catalog. The
@@ -233,7 +254,7 @@ crossing those boundaries. [Transfer](../src/crystal_click/transfer.cr) runs
 synchronously. It pulls the next batch only after the current sink returns.
 Each source is single-use, including after a break or a failed write.
 
-### Read RowBinary with a known schema
+### Read a file with a known schema
 
 Standard RowBinary contains neither names nor types. Keep the exact ordered
 schema alongside the file. Specify the expected row count when the producer
@@ -260,9 +281,19 @@ report = CrystalClick::Transfer.run(source, CrystalClick::IOSink.new(output))
 raise "conversion failed" unless report.success?
 raise "wrong row boundaries" unless report.receipts.map(&.position.byte_offset) == [0, 13]
 output.rewind
-blocks = CrystalClick::Native::Reader.new(output).to_a
+limits = CrystalClick::Native::Limits.new(max_block_bytes: 4096_i64, max_expanded_bytes: 8192_i64)
+budget = CrystalClick::Native::AllocationBudget.new(16384_i64)
+blocks = CrystalClick::Native::Reader.new(output, limits, allocation_budget: budget).to_a
+raise "wrong IDs" unless blocks.map { |block| block["id"][0] } == [7_u64, 8_u64]
 raise "lost a NULL" unless blocks.last["tag"][0].nil?
 ```
+
+The final Native read retains both blocks. Each has its own wire and
+expanded limit. The shared budget charges all decoded blocks and temporary
+copies, with no refunds. Use one budget per sequential operation. On a
+decode error discard the reader and its budget. Previously delivered
+batches remain valid. Process memory also includes runtime overhead,
+application retention, IO and other concurrent work.
 
 For sequential decoding without a report, use
 `RowBinary::Reader.new(io, schema, batch_rows: 8192).each`. The
@@ -381,7 +412,17 @@ admitted types and distinguishes size checks from content verification.
 
 ## Optional crystal-db adapter
 
-Install crystal-db in the application and require `crystal-click/db`.
+Add the optional driver dependency to the application’s `shard.yml` alongside
+CrystalClick. The qualification profile pins the following crystal-db version.
+
+```yaml
+dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: 0.13.1
+```
+
+Run `shards install` and require `crystal-click/db` in the application.
 The adapter registers `crystalclick` and `crystalclicks`. The latter
 requires verified TLS and defaults to port 9440. Configure credentials
 through the application's authorized connection configuration. Avoid logging

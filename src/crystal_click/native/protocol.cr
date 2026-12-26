@@ -9,6 +9,7 @@ module CrystalClick
       super("ClickHouse error #{@code}: #{message}")
     end
 
+    # Report only the numeric server code. The diagnostic message may contain SQL.
     def inspect(io : IO) : Nil
       io << "CrystalClick::ServerError(code=" << @code << ")"
     end
@@ -91,6 +92,7 @@ module CrystalClick::Native
       end
     end
 
+    # Show the protocol label without connection or IO details.
     def inspect(io : IO) : Nil
       io << "CrystalClick::Native::Protocol"
     end

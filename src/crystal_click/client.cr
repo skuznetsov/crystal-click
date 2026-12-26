@@ -34,8 +34,14 @@ module CrystalClick
     # contention immediately. The checkout deadline defaults to `query_timeout`,
     # which also covers time spent in the queue. Round-robin advances once per
     # admission. Ordered routing always starts with the first endpoint.
-    # `failover` only handles a failed TCP dial. TLS, Hello and dispatch errors
+    # `connect_timeout` bounds DNS, TCP addresses and route failover together
+    # within the query deadline. A stalled OS lookup occupies one of eight
+    # shared slots until it returns. Plain IP literals bypass DNS. Only DNS
+    # or TCP dial failures permit failover. TLS, Hello and dispatch errors
     # are terminal. A closed client cannot be reopened.
+    #
+    # `limits` bounds encoded bytes and expanded buffers independently per
+    # Native block. Budget separately for batches retained by the caller.
     def initialize(*, host : String? = nil, port : Int32? = nil, endpoints : Array(Endpoint)? = nil,
                    pool_size : Int32 = 1, max_waiters : Int32 = 128, checkout_timeout : Time::Span? = nil,
                    routing : Routing = :round_robin, @failover : Bool = true,

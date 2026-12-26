@@ -1,4 +1,5 @@
 module CrystalClick
+  # A parameter declaration or value cannot be encoded for its declared type.
   class ParameterError < Error
   end
 
@@ -6,10 +7,17 @@ module CrystalClick
   # It does not hold a connection, query ID or execution state.
   class QueryRequest
     MAX_BYTES = 1_048_576
+    # Original SQL. It may contain literals and should be handled as sensitive.
     getter sql : String
+    # Optional endpoint-specific diagnostic logging negotiation.
     getter capture : Capture?
     @parameters = [] of Tuple(String, String)
 
+    # Prepare a SELECT and bind named values to its `{name:Type}` placeholders.
+    # Names and nominal types must match. Nullable placeholders accept nil or
+    # the corresponding non-null type. Unused and missing parameters are
+    # rejected. Passing nil as the entire parameter list skips placeholder
+    # validation. SQL and encoded parameters are independently bounded.
     def initialize(@sql : String, params : P = NamedTuple.new) forall P
       raise ArgumentError.new("query too long") if @sql.bytesize > MAX_BYTES
       raise ArgumentError.new("expected SELECT") unless @sql.matches?(/\A\s*SELECT\b/i)
@@ -28,6 +36,7 @@ module CrystalClick
       {% end %}
     end
 
+    # True when this request carries at least one Native query parameter.
     def parameterized? : Bool
       !@parameters.empty?
     end
@@ -37,6 +46,7 @@ module CrystalClick
       @parameters.dup
     end
 
+    # Report the parameter count without exposing SQL or bound values.
     def inspect(io : IO) : Nil
       io << "CrystalClick::QueryRequest(parameters=" << @parameters.size << ")"
     end
