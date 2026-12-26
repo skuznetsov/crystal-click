@@ -229,17 +229,17 @@ end
 
 def late(db : CrystalClick::Client) : Nil
   count = 0_u64
-  job = db.start("SELECT toUInt8(number) AS n, throwIf(number = 3) AS boom FROM numbers(6) " \
-                 "SETTINGS max_block_size=1, max_threads=1") do |batch|
+  job = db.start("SELECT number AS n, throwIf(number >= 65536) AS boom FROM numbers(131072) " \
+                 "SETTINGS max_block_size=1024, max_threads=1") do |batch|
     count += batch.row_count.to_u64
   end
   outcome = job.await
-  check(count > 0, "late failure did not follow delivered rows")
+  check(0 < count <= 65_536, "late failure did not follow a valid prefix")
   check(outcome.delivered_rows == count, "late failure lost the partial delivery count")
   check(outcome.failed?, "late server exception was accepted")
   error = outcome.error
   check(error.is_a?(CrystalClick::ServerError), "late failure was not a server exception: #{error}")
-  check(error.as(CrystalClick::ServerError).code > 0, "late server exception lost its code")
+  check(error.as(CrystalClick::ServerError).code == 395, "wrong throwIf exception code")
   one_value(db, false)
 end
 

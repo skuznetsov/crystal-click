@@ -36,6 +36,10 @@ SCHEMAS = {
 STRUCTURES = {key: ", ".join(f"{name} {kind}" for name, kind in schema)
               for key, schema in SCHEMAS.items()}
 BLOCK_ROWS = {"reference": [2], "ragged": [3, 2]}
+EMPTY_HEADER_VERSIONS = {
+    "ClickHouse local version 27.1.1.2331 (official build).",
+    "ClickHouse local version 27.1.1.2336 (official build).",
+}
 
 
 def require(condition, message):
@@ -197,7 +201,7 @@ def main():
         # Check the server-specific representation independently of clean EOF.
         # A real zero-row header establishes a schema. An unused writer does not.
         result = local(args.clickhouse, "SELECT toUInt8(number) AS id FROM numbers(0) FORMAT Native")
-        if version == "ClickHouse local version 27.1.1.2331 (official build).":
+        if version in EMPTY_HEADER_VERSIONS:
             expected_header = b"\x01\x00\x02id\x05UInt8"
             require(result == expected_header, "empty SELECT lost or changed its Native header")
             for limit in (1, 3, 17):

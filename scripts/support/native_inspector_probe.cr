@@ -14,6 +14,22 @@ private def dispatch(job : QueryHandle) : AttemptRef
   snapshot.attempt? || raise "no target dispatch: #{job.await.error.try(&.class)}"
 end
 
+# Dispatch is local. The coordinator may not have registered the query yet,
+# or two live samples may fall in the same progress interval. Inspector
+# already limits the polling rate. Never retry diagnostic errors.
+private def wait_for_live(job : QueryHandle, previous_rows : UInt64? = nil, &) : Observation
+  deadline = Time.instant + 1.second
+  loop do
+    sample = yield
+    if sample.status.running?
+      return sample if previous_rows.nil? || sample.value.not_nil!.read_rows > previous_rows
+    elsif !sample.status.not_observed?
+      return sample
+    end
+    return sample if job.snapshot.terminal? || Time.instant >= deadline
+  end
+end
+
 private def history(inspector, ref, terminal)
   deadline = Time.instant + 8.seconds
   loop do
@@ -69,7 +85,7 @@ private def exercise(db, inspector, mode)
   values = [] of UInt64
   job = db.start(configured) { |batch| values << batch.row(0).get(0, UInt64) }
   ref = dispatch(job)
-  first = inspector.observe(ref)
+  first = wait_for_live(job) { inspector.observe(ref) }
   unless first.status.running?
     raise "first observation #{first.status}, code #{first.server_code}, local #{job.snapshot.phase}"
   end
@@ -77,7 +93,7 @@ private def exercise(db, inspector, mode)
   puts "TARGET #{ref.query_id}"
   STDOUT.flush
   check(inspector.observe(ref.query_id, dispatched_at: ref.dispatched_at - 1.hour).status.not_observed?, "stale ID matched")
-  second = inspector.observe(ref.query_id, dispatched_at: ref.dispatched_at)
+  second = wait_for_live(job, first.value.not_nil!.read_rows) { inspector.observe(ref.query_id, dispatched_at: ref.dispatched_at) }
   check(second.status.running? && second.value.not_nil!.read_rows > first.value.not_nil!.read_rows, "no live progress")
   check(second.covered_nodes.size == 1 && second.value.not_nil!.elapsed > 0, "missing coordinator")
   check(inspector.profile(ref).terminal.nil?, "premature terminal history")
@@ -142,7 +158,7 @@ private def exercise(db, inspector, mode)
   check(inspector.profile(hidden).history.status.missing?, "unlogged target attributed")
   slow = db.start("SELECT sum(number + sleepEachRow(0.02)) FROM numbers(200) SETTINGS max_block_size=1") { }
   stopping = dispatch(slow)
-  check(inspector.observe(stopping).status.running?, "missed cancellable query")
+  check(wait_for_live(slow) { inspector.observe(stopping) }.status.running?, "missed cancellable query")
   slow.cancel
   check(slow.await.stopped?, "inspection changed cancellation")
   check(db.scalar("SELECT 7", as: UInt8) == 7, "data lease after cancellation")

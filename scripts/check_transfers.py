@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import platform
 import struct
 import subprocess
 import sys
@@ -18,6 +19,9 @@ import check_native_client as native
 from check_native_insert import FaultProxy, ID
 
 PROBE = native.ROOT / "scripts/support/transfers_probe.cr"
+EMBEDDED_SUPPORTED = sys.platform == "darwin" or (
+    sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
+)
 
 
 def expected(rows: int) -> bytes:
@@ -65,7 +69,11 @@ def check_loss(probe: Path, server: native.Server) -> None:
 
 
 def check(binary: Path, root: Path, probe: Path) -> None:
-    http, _ = native.free_ports()
+    instance = native.Server(binary, root)
+    while True:
+        http, _ = native.free_ports()
+        if http not in (instance.tcp, instance.tls):
+            break
 
     def config(base: Path, tcp: int, tls: int) -> str:
         template = native.server_config(base, tcp, tls).replace("<log_queries>0", "<log_queries>1")
@@ -74,13 +82,14 @@ def check(binary: Path, root: Path, probe: Path) -> None:
                                 "<flush_interval_milliseconds>1000</flush_interval_milliseconds>"
                                 "</query_log></clickhouse>")
 
-    with native.Server(binary, root, config_factory=config) as server:
+    instance.config_factory = config
+    with instance as server:
         for table in ("native", "http", "direct", "partial"):
             server.client(f"CREATE TABLE s7_{table} (id UInt64, note Nullable(String), "
                           "items Array(UInt64), attrs Map(String, UInt64)) ENGINE=MergeTree ORDER BY id")
         server.client("CREATE TABLE s7_limited (id UInt64, CONSTRAINT small CHECK id < 2) "
                       "ENGINE=MergeTree ORDER BY id")
-        if sys.platform == "darwin":
+        if EMBEDDED_SUPPORTED:
             server.client("CREATE TABLE s7_embedded (id UInt64, payload String) ENGINE=MergeTree ORDER BY id")
         subprocess.run([str(probe), str(server.tcp), str(server.tls), str(server.ca), str(http), str(root)],
                        check=True, timeout=90)
@@ -94,12 +103,12 @@ def check(binary: Path, root: Path, probe: Path) -> None:
                 raise AssertionError(f"wrong ordered values or row count in s7_{table}")
         if server.client("SELECT id FROM s7_limited ORDER BY id") != "0\n1":
             raise AssertionError("sink failure changed the applied prefix")
-        if sys.platform == "darwin":
+        if EMBEDDED_SUPPORTED:
             values = server.client("SELECT id, payload FROM s7_embedded ORDER BY id FORMAT TSVRaw")
             if values != "\n".join(f"{i}\tv{i}" for i in range(7)):
                 raise AssertionError("embedded transfer readback differs")
         check_loss(probe, server)
-        embedded = ", embedded" if sys.platform == "darwin" else ""
+        embedded = ", embedded" if EMBEDDED_SUPPORTED else ""
         print(f"PASS ClickHouse {server.version}: Native, TLS, HTTP{embedded}, ordered RowBinary, "
               "late source and sink failures, one applied INSERT after lost reply", flush=True)
 

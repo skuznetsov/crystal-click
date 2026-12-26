@@ -16,8 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSIONS = {
     "ClickHouse local version 26.7.1.1315 (official build).",
     "ClickHouse local version 26.9.22.1 (official build).",
+    "ClickHouse local version 26.9.59.12 (official build).",
     "ClickHouse local version 26.11.1.2919 (official build).",
+    "ClickHouse local version 26.11.32.9 (official build).",
     "ClickHouse local version 27.1.1.2331 (official build).",
+    "ClickHouse local version 27.1.1.2336 (official build).",
 }
 ARRAY_SCHEMA = ", ".join(
     ["pk UInt64"]

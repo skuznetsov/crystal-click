@@ -49,7 +49,7 @@ private def fault(port : Int32) : Nil
 end
 
 private def check_embedded(db : Client, root : String) : Nil
-  {% if flag?(:darwin) %}
+  {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
     table = EmbeddedMergeTreeTable.create(File.join(root, "embedded"), "id", "payload")
     query = QuerySource.new(db, "SELECT number AS id, concat('v', toString(number)) AS payload " \
                                 "FROM numbers(7) SETTINGS max_block_size=2, max_threads=1")
@@ -69,7 +69,8 @@ end
 private def normal(port : Int32, tls : Int32, ca : String, http : Int32, root : String) : Nil
   Client.open(host: "localhost", port: tls, tls: true, ca_file: ca, pool_size: 2) do |db|
     note = "if(number % 2 = 0, NULL, concat('b', unhex('00FF')))"
-    if db.scalar("SELECT version()", as: String) == "27.1.1.2331"
+    version = db.scalar("SELECT version()", as: String)
+    if {"27.1.1.2331", "27.1.1.2336"}.includes?(version)
       # Keep the original inference visible even though the positive transfer
       # needs an explicit projection to the admitted destination type.
       inferred = db.scalar("SELECT toTypeName(#{note}) FROM numbers(1)", as: String)
@@ -119,13 +120,17 @@ private def normal(port : Int32, tls : Int32, ca : String, http : Int32, root : 
     check(refused.accepted_rows == 2 && refused.receipts.size == 2 && refused.receipts.last.receipt.status.unknown?, "invalid prefix")
     check(limited_source.outcome.not_nil!.stopped? && db.pool_stats.busy == 0, "query did not unwind")
 
-    # The server error follows one or more complete blocks.
-    late = QuerySource.new(db, "SELECT toUInt8(number) AS n, throwIf(number = 3) AS boom FROM numbers(6) " \
-                               "SETTINGS max_block_size=1, max_threads=1")
+    # Allow many complete blocks to stream before throwIf. The exact
+    # delivered prefix varies with scheduling.
+    late = QuerySource.new(db, "SELECT number AS n, throwIf(number >= 65536) AS boom FROM numbers(131072) " \
+                               "SETTINGS max_block_size=1024, max_threads=1")
     path = File.join(root, "broken.native")
     failed = BatchFile.write(path, late)
     check(!failed.published? && !File.exists?(path) && failed.error.is_a?(QueryError), "published late error")
-    check(failed.transfer.not_nil!.accepted_rows > 0 && late.outcome.not_nil!.failed?, "lost SELECT prefix")
+    outcome = late.outcome.not_nil!
+    accepted = failed.transfer.not_nil!.accepted_rows
+    check(outcome.failed? && outcome.error.as?(ServerError).try(&.code) == 395, "wrong late failure")
+    check(0 < accepted <= 65_536 && accepted == outcome.delivered_rows, "lost SELECT prefix")
     check(db.scalar("SELECT toUInt8(42)", as: UInt8) == 42, "no recovery")
 
     empty_path = File.join(root, "empty.native")
