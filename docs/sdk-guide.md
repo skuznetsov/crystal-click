@@ -68,12 +68,22 @@ Use `column[row]` for logical values with NULL handling and materialized
 strings, arrays or maps.
 
 A tiny slice can keep a whole allocation alive. Native TCP and TLS use
-append-only 16 KiB receive slabs. A lane spanning slabs may need a separate
-contiguous allocation. HTTP retains the bounded response. With
+16 KiB receive slabs. Published bytes stay immutable. A lane spanning
+slabs may need a separate contiguous allocation. HTTP retains the
+bounded response. With
 `Native::Reader.new(binary_string)`, the backing allocation is the entire
 immutable input, even if only one field survives. Copy a small field with
 `.dup` before putting it in a long-lived cache. When reading from arbitrary
 mutable IO, the decoder fills private storage and isolates later writes.
+
+For a tight scan, bind the column once outside the loop. Use
+`column.string_view(i)` to compare or forward bytes. Repeated logical
+access to a decoded string can allocate a new Crystal String each time.
+Equal byte lengths allow the reader to locate each slot by stride. A
+variable-width column also needs an index. The receive buffers, schema
+and index still allocate even when a payload is borrowed. See the
+[Native read measurements](sdd/08-native-read-cost.md) for the cost of
+each path and the limits of the comparison.
 
 ## Remote services and routing
 

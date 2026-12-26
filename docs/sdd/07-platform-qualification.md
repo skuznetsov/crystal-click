@@ -31,13 +31,14 @@ boundary is the allocation carrying those bytes.
 
 | Input | Where a view points | When data moves |
 | --- | --- | --- |
-| Native TCP or TLS | A filled interval of an append-only 16 KiB [receive slab](../../src/crystal_click/native/receive_slabs.cr) or a dedicated lane | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
+| Native TCP or TLS | An immutable interval of a 16 KiB [receive slab](../../src/crystal_click/native/receive_slabs.cr) or a dedicated lane | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
 | Immutable Native input | An interval of the original binary Crystal String | Decode unaligned UInt64 array ends in place. Allocate schema, headers and indexes separately. |
 | HTTP | An interval of the bounded, completed response | Assemble the body, check framing and trailers and validate every block before delivery. The transport and TLS have their own buffers. |
 | Arbitrary IO | Private storage filled by the [reader](../../src/crystal_click/native/reader.cr) | Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage. |
 | Mutable column factory input | An isolated copy | A caller can still modify the original buffer after construction. |
 
-The SDK never resets or recycles a live slab. Crystal's tracing GC keeps the
+The SDK never overwrites a published interval. A copied, unpublished
+prefix can be reused for subsequent receives. Crystal's tracing GC keeps the
 allocation reachable through a live slice, including an interior pointer.
 Releasing a pool lease or closing a client does not release a retained
 slice. Dropping the last reference makes storage eligible for collection.
@@ -228,6 +229,10 @@ execution. The public one-sample `observe` behavior is unchanged.
 
 ## Read allocation measurements
 
+These are historical results for the retained reader through `dece283`.
+See [Native read costs](08-native-read-cost.md) for the subsequent string
+index, receive-tail reuse and matched client CPU measurements.
+
 The [release benchmark](../../scripts/benchmark_sdk_read.py) ran against
 27.1.1.2331 testing on macOS arm64 with Crystal 1.22.3. It compared the S8
 export (`ad7e948`) and the retained reader in forward and reverse mode
@@ -237,7 +242,7 @@ tag in order on every row. Network paths require a reused connection.
 The decoder-only fixture is obtained before timing. The buffered path
 also freezes its input before timing.
 
-| Path at 655,360 rows | S8 GC B/row | Current GC B/row | Current mean client CPU ms | Current median wall ms |
+| Path at 655,360 rows | S8 GC B/row | Retained GC B/row | Retained mean client CPU ms | Retained median wall ms |
 | --- | --- | --- | --- | --- |
 | TCP columns, materialized tag | 80.16 | 72.17 | 57.57–74.11 | 216.02–361.23 |
 | TCP columns, tag view | — | 40.17 | 41.22–48.97 | 92.96–223.02 |

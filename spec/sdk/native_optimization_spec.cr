@@ -1,0 +1,265 @@
+require "spec"
+require "../../src/crystal-click/formats"
+
+module CrystalClick
+  # Deliberately fragments a caller-owned, mutable source without changing
+  # the order of bytes returned by IO#read.
+  private class NativeOptimizationFragmentedIO < IO
+    @position = 0
+
+    def initialize(@source : Bytes, @fragment : Int32)
+    end
+
+    def read(slice : Bytes) : Int32
+      n = Math.min(Math.min(slice.size, @fragment), @source.size - @position)
+      slice[0, n].copy_from(@source[@position, n])
+      @position += n
+      n
+    end
+
+    def write(slice : Bytes) : Nil
+      raise "unexpected write"
+    end
+  end
+
+  # A borrowed peek is invalidated on the very next read or skip. Its
+  # storage must never become the backing of a published view.
+  private class NativePeekInput < IO
+    getter skips = 0
+    getter peeks = 0
+    @window = Bytes.empty
+
+    def initialize(@source : IO::Memory, @limit : Int32)
+    end
+
+    def peek : Bytes?
+      @peeks += 1
+      data = @source.peek
+      @window = data[0, Math.min(data.size, @limit)].dup
+    end
+
+    def skip(bytes_count : Int) : Nil
+      @skips += 1
+      @window.fill(0xee_u8)
+      @source.skip(bytes_count)
+    end
+
+    def read(slice : Bytes) : Int32
+      @window.fill(0xee_u8)
+      @source.read(slice)
+    end
+
+    def write(slice : Bytes) : Nil
+      raise "unexpected write"
+    end
+  end
+
+  private def self.native_optimization_batch(rows : Int32) : Batch
+    edges = [0, 1, 127, 128, 129, 16_383, 16_384, 16_385, 65_535, 65_536]
+    raw = String.new(Bytes[0, 255, 128, 65, 0])
+    strings = Array(String).new(rows) do |i|
+      if i == 0
+        "p" * 16_360
+      elsif i == 1
+        "q" * 128
+      elsif i < 2 + edges.size
+        "z" * edges[i - 2]
+      elsif i % 11 == 0
+        ""
+      else
+        "row-#{i}-#{raw}"
+      end
+    end
+    # Nonempty physical string slots under NULL exercise the wire bytes
+    # independently of the logical value returned by Column#[].
+    flags = Bytes.new(rows) { |i| i % 5 == 0 ? 1_u8 : 0_u8 }
+    nullable = Array(String).new(rows) { |i| i % 3 == 0 ? raw : "n#{i}" }
+    arrays = Array(Array(String)).new(rows) do |i|
+      i % 3 == 0 ? [] of String : ["a#{i}", raw]
+    end
+    maps = Array(Array(Tuple(String, String))).new(rows) do |i|
+      i % 4 == 0 ? [] of Tuple(String, String) : [{raw, "m#{i}"}, {raw, ""}]
+    end
+    Batch.new([
+      Column.string("s", strings),
+      Column.from_buffers("n", ColumnType::NullableString, Bytes.empty, null_map: flags, strings: nullable),
+      Column.array_string("a", arrays),
+      Column.map_string_string("m", maps),
+      Column.uint64("u", Array(UInt64).new(rows) { |i| UInt64::MAX - i.to_u64 }),
+    ])
+  end
+
+  # Return only the decoded blocks. Neither the reader nor the mutable source
+  # remains in scope while the caller checks the escaped views.
+  private def self.native_optimization_read(wire : String, mode : Symbol) : Tuple(Batch, Batch)
+    mutable = wire.to_slice.dup
+    reader = case mode
+             when :string
+               Native::Reader.new(wire)
+             when :io
+               Native::Reader.new(IO::Memory.new(mutable))
+             when :fragmented
+               Native::Reader.new(NativeOptimizationFragmentedIO.new(mutable, 31))
+             when :slabs
+               Native::Reader.new(Native::ReceiveSlabs.new(NativeOptimizationFragmentedIO.new(mutable, 4093)))
+             else
+               raise "unknown mode"
+             end
+    first = reader.read.not_nil!
+    second = reader.read.not_nil!
+    reader.read.should be_nil
+    mutable.fill(0_u8)
+    {first, second}
+  end
+
+  private def self.native_optimization_escape(mode : Symbol) : Tuple(Bytes, Bytes, Bytes)
+    key = "key\0\xff" * 4_000
+    value = "value\0\x80" * 9_000
+    hidden = "null\0\xfe"
+    batch = Batch.new([
+      Column.map_string_string("m", [[{key, value}, {key, ""}]]),
+      Column.from_buffers("n", ColumnType::NullableString, Bytes.empty,
+        null_map: Bytes[1], strings: [hidden]),
+    ])
+    output = IO::Memory.new
+    writer = Native::Writer.new(output)
+    writer.write(batch)
+    writer.write(batch)
+    first, _ = native_optimization_read(output.to_s, mode)
+    {first["m"].key_view(1), first["m"].string_view(0), first["n"].string_view(0)}
+  end
+
+  describe "Native string lane decoding" do
+    it "copies a complete peek before skip and falls back on a short window or long length" do
+      [["", "one", "t\0wo", "three"], ["one", "b" * 128, "three"], [] of String].each do |values|
+        io = IO::Memory.new
+        Native::Writer.new(io).write(Batch.new([Column.string("s", values)]))
+        [1, 6, io.size].each do |window|
+          io.rewind
+          input = NativePeekInput.new(io, window)
+          reader = Native::Reader.new(input)
+          column = reader.read.not_nil!["s"]
+          reader.read.should be_nil
+          input.peeks.should eq(values.empty? ? 0 : 1)
+          complete = window == io.size && !values.empty? && values.all? { |v| v.bytesize < 128 }
+          input.skips.should eq(complete ? 1 : 0)
+          values.each_with_index { |value, i| column.string_view(i).should eq(value.to_slice) }
+        end
+      end
+    end
+
+    it "preserves implicit strides, a late width change and exact prefix accounting" do
+      [0, 4, 127, 128, 16_383].each do |width|
+        count = width > 128 ? 9 : 9_001
+        values = Array(String).new(count) { |i| (i.even? ? "a" : "b") * width }
+        uniform = Column.string("s", values)
+        # Use separate columns to exercise an entirely uniform lane and a
+        # transition in the middle of its final segment.
+        values[count - 2] = "different"
+        original = Batch.new([uniform, Column.string("t", values)])
+        wire = IO::Memory.new
+        Native::Writer.new(wire).write(original)
+        source = wire.to_s
+        [Native::Reader.new(source), Native::Reader.new(IO::Memory.new(source)),
+         Native::Reader.new(Native::ReceiveSlabs.new(IO::Memory.new(source)))].each do |reader|
+          copy = reader.read.not_nil!
+          reader.read.should be_nil
+          copy["s"].@strings.as(Column::StringLane).@ends.should be_nil
+          copy["t"].@strings.as(Column::StringLane).@ends.not_nil!.size.should eq(count)
+          [count - 1, 0, count - 2, count // 2, 1, count - 3].each do |i|
+            {"s", "t"}.each do |name|
+              copy[name].string_view(i).should eq(original[name].string_view(i))
+              copy[name].prefix_bytes(i + 1).should eq(original[name].prefix_bytes(i + 1))
+            end
+          end
+          expect_raises(IndexError) { copy["s"].string_view(count) }
+        end
+      end
+    end
+
+    it "charges the short memory path like streaming IO and never skips the next block" do
+      values = Array(String).new(4_097) { |i| i % 3 == 0 ? "" : "binary\0\xff" * (i % 10) }
+      batch = Batch.new([Column.string("s", values)])
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(batch)
+      source = wire.to_s
+      probes = [IO::Memory.new(source), NativeOptimizationFragmentedIO.new(source.to_slice, 7), Native::ReceiveSlabs.new(IO::Memory.new(source))]
+      charges = probes.map do |io|
+        budget = Native::AllocationBudget.new(1_000_000_i64)
+        reader = Native::Reader.new(io, allocation_budget: budget)
+        copy = reader.read.not_nil!
+        values.each_with_index { |value, i| copy["s"].string_view(i).should eq(value.to_slice) }
+        1_000_000_i64 - budget.remaining_bytes
+      end
+      charges.uniq.size.should eq(1)
+      exact = Native::Limits.new(max_block_bytes: source.bytesize.to_i64, max_expanded_bytes: charges.first)
+      io = IO::Memory.new(source + source)
+      reader = Native::Reader.new(io, exact)
+      2.times do |i|
+        reader.read.not_nil!["s"].string_view(47).should eq(values[47].to_slice)
+        io.pos.should eq((i + 1) * source.bytesize)
+      end
+      reader.read.should be_nil
+      [Native::Limits.new(max_block_bytes: source.bytesize.to_i64 - 1, max_expanded_bytes: charges.first),
+       Native::Limits.new(max_block_bytes: source.bytesize.to_i64, max_expanded_bytes: charges.first - 1)].each do |limits|
+        failed = Native::Reader.new(IO::Memory.new(source), limits)
+        expect_raises(Native::LimitError) { failed.read }
+        failed.schema.should be_nil
+        expect_raises(Native::FormatError, /failed earlier/) { failed.read }
+      end
+    end
+
+    it "keeps only escaped flattened views alive after the source and blocks are released" do
+      [:string, :io, :fragmented, :slabs].each do |mode|
+        key, value, hidden = native_optimization_escape(mode)
+        GC.collect
+        {key, value, hidden}.each do |view|
+          view.read_only?.should be_true
+          expect_raises(Exception, /read-only/) { view[0] = 0_u8 }
+        end
+        key.should eq(("key\0\xff" * 4_000).to_slice)
+        value.should eq(("value\0\x80" * 9_000).to_slice)
+        hidden.should eq("null\0\xfe".to_slice)
+      end
+    end
+
+    it "retains large mixed lanes across fragmented reads, slab boundaries and later blocks" do
+      first = native_optimization_batch(24_593)
+      second = native_optimization_batch(17)
+      wire_io = IO::Memory.new
+      writer = Native::Writer.new(wire_io)
+      writer.write(first)
+      writer.write(second)
+      wire = wire_io.to_s
+
+      # The first string starts after the header and ends just before the
+      # first 16 KiB receive boundary. The next 128-byte string crosses it.
+      wire.byte_slice(16_375, 2).to_slice.should eq(Bytes[0x80, 0x01])
+
+      [:string, :io, :fragmented, :slabs].each do |mode|
+        decoded, later = native_optimization_read(wire, mode)
+        GC.collect
+        decoded.row_count.should eq(first.row_count)
+        later.row_count.should eq(second.row_count)
+        [first, second].zip([decoded, later]).each do |original, actual|
+          original.row_count.times do |i|
+            actual["s"].string_view(i).should eq(original["s"].string_view(i))
+            actual["n"].string_view(i).should eq(original["n"].string_view(i))
+            actual["n"].null_map_view.not_nil![i].should eq(original["n"].null_map_view.not_nil![i])
+            actual["s"].string_view(i).read_only?.should be_true
+          end
+          (0...original.row_count).step(113) do |i|
+            actual["a"][i].should eq(original["a"][i])
+            actual["m"][i].should eq(original["m"][i])
+            actual["u"][i].should eq(original["u"][i])
+          end
+        end
+        output = IO::Memory.new
+        copy_writer = Native::Writer.new(output)
+        copy_writer.write(decoded)
+        copy_writer.write(later)
+        output.to_slice.should eq(wire.to_slice)
+      end
+    end
+  end
+end

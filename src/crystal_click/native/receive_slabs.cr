@@ -1,8 +1,8 @@
 module CrystalClick::Native
   # :nodoc:
-  # Single-reader TCP/TLS input. Only the unfilled suffix of a slab may be
-  # written. A view into a GC allocation keeps it alive independently of
-  # the socket, its pool lease and every subsequent receive. No free list.
+  # Single-reader TCP/TLS input. Only bytes that have never been published
+  # may be overwritten. A view keeps its GC allocation alive independently
+  # of the socket, its pool lease and every subsequent receive. No free list.
   class ReceiveSlabs < IO
     CAPACITY = 16 * 1024
     getter transport : IO
@@ -50,21 +50,36 @@ module CrystalClick::Native
     # received, then receive the remainder directly into its final allocation.
     def take_bytes(size : Int32) : Bytes
       return Bytes.empty if size == 0
+      buffer, start = take_region(size)
+      buffer[start, size]
+    end
+
+    # Return the actual allocation and position for the compact string index.
+    # The index only publishes the admitted interval, never the unused tail.
+    def take_region(size : Int32) : Tuple(Bytes, Int32)
       if size <= CAPACITY - @cursor
         finish = @cursor + size
         while @filled < finish
           raise IO::EOFError.new unless refill
         end
-        bytes = @slab[@cursor, size]
+        start = @cursor
         @cursor = finish
-        return bytes
+        return {@slab, start}
       end
       bytes = Bytes.new(size)
       prefix = @filled - @cursor
       bytes[0, prefix].copy_from(@slab[@cursor, prefix]) if prefix > 0
-      @cursor = @filled
+      # The prefix was copied, never published from this slab. Reclaim
+      # just that suffix. All earlier borrowed intervals remain untouched.
+      # Rotate on small straddling slots. Reusing a tiny remainder for
+      # every next prefix can otherwise force a transport read per slot.
+      if size > CAPACITY
+        @filled = @cursor
+      else
+        @cursor = @filled
+      end
       @transport.read_fully(bytes + prefix)
-      bytes
+      {bytes, 0}
     end
 
     def write(slice : Bytes) : Nil

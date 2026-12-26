@@ -1,0 +1,88 @@
+module CrystalClick
+  class Column
+    # :nodoc:
+    # Decoder-owned string index. A segment starts at the first payload in
+    # one allocation. The first length prefix can be in a different slab.
+    # Later slots in that segment are either packed or separated by their
+    # validated Native prefixes. Never join adjacent allocations by address.
+    class StringLane
+      include Indexable(Bytes)
+      private record Segment, first : Int32, buffer : Bytes, start : Int32
+
+      getter size : Int32
+      property wire_bytes = 0_i64
+      @segments = [] of Segment
+      @width = 0
+      @stride = 0_i64
+      @uniform = 0
+      @ends : Slice(Int32)?
+
+      def initialize(@size : Int32, @prefixed : Bool)
+      end
+
+      # Append only while decoding. Equal-width values have no per-slot
+      # index. Once the width varies, record ends relative to their own
+      # allocation, leaving the preceding uniform prefix implicit.
+      def append(index : Int32, buffer : Bytes, start : Int32, length : Int32) : Nil
+        if index == 0
+          @width = length
+          @stride = length.to_i64
+          if @prefixed
+            value = length
+            loop do
+              @stride += 1
+              break if value < 128
+              value >>= 7
+            end
+          end
+        end
+        if index == 0 || @segments.last.buffer.to_unsafe != buffer.to_unsafe
+          @segments << Segment.new(index, buffer, start)
+        end
+        if index == @uniform && length == @width
+          @uniform += 1
+        else
+          ends = @ends ||= Slice(Int32).new(@size)
+          ends[index] = start + length
+        end
+      end
+
+      def unsafe_fetch(index : Int) : Bytes
+        segments = @segments
+        segment = segments.first
+        if segments.size > 1 && index >= segments.last.first
+          segment = segments.last
+        elsif segments.size > 2 && index >= segments[1].first
+          # Find the last segment starting at or before the slot. No mutable
+          # cursor is shared between independent consumers of a column.
+          after = segments.bsearch_index { |s| s.first > index }.not_nil!
+          segment = segments[after - 1]
+        end
+        first = segment.first
+        bytes = segment.buffer
+        if index < @uniform
+          offset = segment.start + (index - first) * @stride
+          return bytes[offset, @width]
+        end
+        ends = @ends.not_nil!
+        if index == first
+          offset = segment.start
+        else
+          # The first variable slot can follow an implicit fixed-width end.
+          offset = if index == @uniform
+                     (segment.start + (index - first - 1) * @stride + @width).to_i
+                   else
+                     ends[index - 1]
+                   end
+          if @prefixed
+            while bytes[offset] >= 128
+              offset += 1
+            end
+            offset += 1
+          end
+        end
+        bytes[offset, ends[index] - offset]
+      end
+    end
+  end
+end

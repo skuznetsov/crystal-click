@@ -20,6 +20,9 @@ module CrystalClick::Native
     # Read from caller-owned IO. Each block is bounded by limits. An optional
     # shared allocation budget also bounds cumulative decoded buffers across
     # blocks and readers. Failed reads can consume that budget.
+    # Mutable IO is isolated. Short strings already buffered by IO are packed
+    # into private slabs after checking their lengths. Other IO can return
+    # arbitrarily short reads and needs no seek or stable backing store.
     def initialize(@io : IO, @limits : Limits = Limits.new, *, @allocation_budget : AllocationBudget? = nil)
     end
 
@@ -181,43 +184,98 @@ module CrystalClick::Native
       raise UnsupportedFormatError.new("unsupported Native type #{name.inspect}")
     end
 
-    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Array(Bytes)
-      # At least one length byte per element, even for empty strings.
+    # Inspect only complete, single-byte length records already buffered by IO.
+    # Leave the cursor and budgets unchanged on a miss. Longer VarUInts,
+    # incomplete records and IO without peek use the streaming decoder.
+    private def read_short_strings(input : IO, budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane?
+      source = input.peek || return nil
+      return nil if source.size < count
+      available = Math.min(source.size.to_i64, budget.remaining_bytes)
+      finish = 0
+      nonempty = 0
+      count.times do
+        return nil if finish >= available
+        length = source[finish].to_i
+        return nil if length >= 128 || length >= available - finish
+        nonempty += 1 if length > 0
+        finish += length + 1
+      end
+      # Each record has one length byte. Only the packed payload escapes
+      # mutable input. Its exact size is known before the first allocation.
+      payload = finish - count
+      budget.charge_bytes(finish.to_i64)
+      charge_expanded(expanded, payload.to_i64 + nonempty.to_i64 * (String::HEADER_SIZE + 1))
+      lane = Column::StringLane.new(count, false)
+      buffer = Bytes.empty
+      cursor = offset = 0
+      count.times do |i|
+        length = source[cursor].to_i
+        if length > buffer.size - offset
+          # Never pin a whole mutable block for one short escaped view.
+          # A rollover wastes at most 126 bytes per full 16 KiB slab,
+          # covered by the nonempty slot charges above.
+          remaining = payload - (cursor - i)
+          buffer = Bytes.new(Math.min(remaining, ReceiveSlabs::CAPACITY))
+          offset = 0
+        end
+        buffer[offset, length].copy_from(source[cursor + 1, length])
+        lane.append(i, buffer, offset, length)
+        offset += length
+        cursor += length + 1
+      end
+      # The next IO operation may immediately invalidate the peek.
+      input.skip(finish)
+      lane.wire_bytes = finish.to_i64
+      lane
+    end
+
+    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane
+      # Even empty strings need one length byte. Keep the conservative S8
+      # reference and payload charges independent of index compression.
       budget.check_bytes(count.to_i64)
-      # Preserve the S8 logical ceiling even when fewer bytes are allocated.
-      # A slice index replaces the former pair of String reference arrays.
       charge_expanded(expanded, 2_i64 * instance_sizeof(Array(String)) + count.to_i64 * Math.max(sizeof(Bytes), 2 * sizeof(String)))
-      if @backing || @io.is_a?(ReceiveSlabs)
-        return Array(Bytes).new(count) do
-          size = read_count(budget)
-          charge_expanded(expanded, size.to_i64 + String::HEADER_SIZE + 1) if size > 0
-          read_buffer(budget, size)
+      before = budget.remaining_bytes
+      input = @io
+      backing = @backing
+      if !backing && count > 0 && !input.is_a?(ReceiveSlabs)
+        if packed = read_short_strings(input, budget, expanded, count)
+          return packed
         end
       end
-      # Caller-owned IO may be mutable. Read into private slabs, keeping
-      # each slot contiguous even when a read is fragmented. Reuse only the
-      # unfilled tail. The cumulative logical charge includes the historical
-      # per-string overhead, so slab capacity never exceeds bytes admitted
-      # so far. Large individual slots get their own allocation.
-      tail = Bytes.empty
+      lane = Column::StringLane.new(count, !!backing || input.is_a?(ReceiveSlabs))
+      buffer = Bytes.empty
+      offset = 0
       allowance = 0_i64
-      Array(Bytes).new(count) do
+      count.times do |i|
         size = read_count(budget)
         budget.charge_bytes(size.to_i64)
-        next Bytes.empty if size == 0
-        charge = size.to_i64 + String::HEADER_SIZE + 1
-        charge_expanded(expanded, charge)
-        allowance += charge
-        if size > tail.size
-          capacity = Math.max(size, Math.min(allowance, 16_384_i64).to_i)
-          tail = Bytes.new(capacity)
-          allowance -= capacity
+        charge = size == 0 ? 0_i64 : size.to_i64 + String::HEADER_SIZE + 1
+        charge_expanded(expanded, charge) if size > 0
+        if backing
+          memory = input.as(IO::Memory)
+          start = memory.pos
+          memory.skip(size)
+          lane.append(i, backing.to_slice, start, size)
+        elsif input.is_a?(ReceiveSlabs)
+          region, start = input.take_region(size)
+          lane.append(i, region, start, size)
+        else
+          # Mutable caller IO cannot escape. Pack payloads in private slabs,
+          # allocating only from the cumulative allowance already admitted.
+          allowance += charge
+          if size > buffer.size - offset
+            capacity = Math.max(size, Math.min(allowance, ReceiveSlabs::CAPACITY.to_i64).to_i)
+            buffer = Bytes.new(capacity)
+            allowance -= capacity
+            offset = 0
+          end
+          input.read_fully(buffer[offset, size]) if size > 0
+          lane.append(i, buffer, offset, size)
+          offset += size
         end
-        slot = tail[0, size]
-        @io.read_fully(slot)
-        tail += size
-        slot
       end
+      lane.wire_bytes = before - budget.remaining_bytes
+      lane
     end
 
     private def read_column(budget : BlockBudget, expanded : AllocationBudget, name : String, type : ColumnType, rows : Int32) : Column

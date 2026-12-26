@@ -4,16 +4,23 @@ require "../src/crystal-click/client"
 
 private record ReadRow, id : UInt64, score : UInt64, tag : String
 
+# Keep the same bounded stream while withholding the optional peek window.
+private class NoPeekFixture < IO::Sized
+  def peek : Bytes?
+    nil
+  end
+end
+
 private class CheckRows
   getter count = 0_u64
   getter first : Time::Span?
 
-  def initialize(@start : Time::Instant)
+  def initialize(@start : Time::Instant, @odd : String)
   end
 
   def add(id : UInt64, score : UInt64, tag : String) : Nil
     @first ||= @start.elapsed
-    unless id == @count && score == id * 3 + 1 && tag == (id.even? ? "even" : "odd!")
+    unless id == @count && score == id * 3 + 1 && tag == (id.even? ? "even" : @odd)
       raise "value or order changed at row #{@count}"
     end
     @count += 1
@@ -21,7 +28,7 @@ private class CheckRows
 
   def add(id : UInt64, score : UInt64, tag : Bytes) : Nil
     @first ||= @start.elapsed
-    expected = id.even? ? "even" : "odd!"
+    expected = id.even? ? "even" : @odd
     unless id == @count && score == id * 3 + 1 && tag == expected.to_slice
       raise "value or order changed at row #{@count}"
     end
@@ -45,7 +52,12 @@ end
 
 mode, port, rows, repeats = ARGV[0], ARGV[1].to_i, ARGV[2].to_i, ARGV[3].to_i
 raise "nonpositive workload" unless rows > 0 && repeats > 0
-sql = "SELECT number AS id, number * 3 + 1 AS score, CAST(if(number % 2 = 0, 'even', 'odd!') AS String) AS tag " \
+odd = case ARGV[4]? || "fixed"
+      when "fixed" then "odd!"
+      when "mixed" then "odd-value"
+      else              raise "unknown tag profile"
+      end
+sql = "SELECT number AS id, number * 3 + 1 AS score, CAST(if(number % 2 = 0, 'even', '#{odd}') AS String) AS tag " \
       "FROM numbers(#{rows}) SETTINGS max_threads=1, max_block_size=8192"
 
 CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
@@ -53,7 +65,7 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
   # section. This path includes the input buffer in process high-water RSS.
   data = IO::Memory.new
   schema = nil
-  if mode == "native" || mode == "buffered" || mode == "row_binary"
+  if {"native", "native_views", "native_stream", "native_unbuffered", "buffered", "row_binary"}.includes?(mode)
     format = mode == "row_binary" ? CrystalClick::BatchFormat::RowBinary : CrystalClick::BatchFormat::Native
     destination = CrystalClick::IOSink.new(data, format)
     report = CrystalClick::Transfer.run(CrystalClick::QuerySource.new(client, sql), destination)
@@ -68,7 +80,7 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     before = GC.stats.total_bytes
     cpu = Process.times
     start = Time.instant
-    check = CheckRows.new(start)
+    check = CheckRows.new(start, odd)
     outcome = case mode
               when "columns"
                 client.query_columns(sql) { |batch| check.batch(batch) }
@@ -82,6 +94,13 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
                 client.query(sql, as: ReadRow) { |record| check.add(record.id, record.score, record.tag) }
               when "native"
                 CrystalClick::Native::Reader.new(data).each { |batch| check.batch(batch) }
+                nil
+              when "native_stream", "native_unbuffered"
+                stream = mode == "native_stream" ? IO::Sized.new(data, data.size) : NoPeekFixture.new(data, data.size)
+                CrystalClick::Native::Reader.new(stream).each { |batch| check.batch(batch) }
+                nil
+              when "native_views"
+                CrystalClick::Native::Reader.new(data).each { |batch| check.batch_views(batch) }
                 nil
               when "buffered"
                 CrystalClick::Native::Reader.new(immutable.not_nil!).each { |batch| check.batch_views(batch) }

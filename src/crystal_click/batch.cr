@@ -1,3 +1,5 @@
+require "./string_lane"
+
 module CrystalClick
   # The wire name is nominal, even for physically identical representations.
   enum ColumnType
@@ -130,6 +132,8 @@ module CrystalClick
     getter field : Field
     delegate name, type, type_name, to: field
     getter payload_bytes : Int64
+    @row_count : Int32
+    @value_count : Int32
 
     # :nodoc:
     # Wire offsets need not be aligned on a machine word. Decode in place.
@@ -150,7 +154,7 @@ module CrystalClick
       end
     end
 
-    private alias Strings = Array(String) | Array(Bytes)
+    private alias Strings = Array(String) | StringLane
     private alias Ends = Array(UInt64) | WireOffsets
 
     # Retain the allocation base as well as interior pointers, even if only
@@ -158,6 +162,10 @@ module CrystalClick
     private def initialize(@field : Field, @values : Bytes, @offsets : Ends? = nil,
                            @null_map : Bytes? = nil, @strings : Strings? = nil,
                            @keys : Strings? = nil, @backing : String? = nil)
+      # Lane sizes cannot change after construction. Resolve the different
+      # internal representations once, outside the per-cell bounds check.
+      @value_count = @strings.try(&.size) || @values.size // type.width
+      @row_count = @offsets.try(&.size) || @value_count
       @payload_bytes = prefix_bytes(row_count)
     end
 
@@ -175,6 +183,10 @@ module CrystalClick
       size += count.to_i64 * type.width
       {@keys, @strings}.each do |strings|
         next unless strings
+        if strings.is_a?(StringLane) && count == strings.size
+          size += strings.wire_bytes
+          next
+        end
         count.times do |i|
           length = bytes_of(strings[i]).size
           size += length.to_i64 + 1
@@ -324,12 +336,12 @@ module CrystalClick
 
     # Number of logical rows, including NULL and empty-array rows.
     def row_count : Int32
-      @offsets.try(&.size) || value_count
+      @row_count
     end
 
     # Number of physical value slots after flattening arrays and maps.
     def value_count : Int32
-      @strings.try(&.size) || @values.size // type.width
+      @value_count
     end
 
     # Return detached fixed-width bytes, including physical slots under NULL.
@@ -360,6 +372,9 @@ module CrystalClick
 
     # Return the bytes of a physical string slot without building a String.
     # Array and Map slots are flattened. Inspect null_map_view for NULLs.
+    # The Native decoder keeps equal-width values by stride and uses
+    # segment-relative ends for varying lengths. This accessor shares the
+    # payload. Logical String access can allocate a new String each time.
     # Raises ArgumentError for a non-string value lane and IndexError for
     # an invalid slot. The read-only slice can outlive this column.
     def string_view(slot : Int) : Bytes

@@ -59,6 +59,23 @@ module CrystalClick
       first.should eq(("a" * (size - 2)).to_slice)
     end
 
+    it "reuses only the unpublished prefix of a dedicated lane" do
+      size = Native::ReceiveSlabs::CAPACITY
+      body = "x" * (size + 7)
+      transport = FragmentedTransport.new(("keep" + body + "next").to_slice, size)
+      input = Native::ReceiveSlabs.new(transport)
+      kept = input.take_bytes(4)
+      large = input.take_bytes(body.bytesize)
+      tail = input.take_bytes(4)
+      # The first receive filled the slab. Only its first four bytes
+      # escaped. The copied prefix can now receive the next payload.
+      tail.to_unsafe.address.should eq(kept.to_unsafe.address + 4)
+      input.read_byte.should be_nil
+      kept.should eq("keep".to_slice)
+      large.should eq(body.to_slice)
+      tail.should eq("next".to_slice)
+    end
+
     it "notices buffered INSERT responses before polling an idle descriptor" do
       listener = TCPServer.new("127.0.0.1", 0)
       socket = TCPSocket.new("127.0.0.1", listener.local_address.port)

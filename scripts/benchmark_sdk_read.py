@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure validated SDK reads on an isolated loopback ClickHouse server.
 
-Each case starts a fresh process with two warmups. Report per-sample data,
-nearest-rank latency percentiles and client high-water RSS in a JSON file.
+Each case starts a fresh process with two warmups. Groups alternate the
+variant order. Report samples, latency percentiles and peak RSS in JSON.
 Requires macOS time or GNU time at /usr/bin/time.
 """
 from __future__ import annotations
@@ -22,13 +22,14 @@ import time
 
 from check_native_client import ROOT, Server
 
-MODES = ("columns", "views", "rows", "records", "native", "buffered", "row_binary")
+MODES = ("columns", "views", "rows", "records", "native", "native_views",
+         "native_stream", "native_unbuffered", "buffered", "row_binary")
 
 
-def measure(probe, mode, port, rows, repeats):
+def measure(probe, mode, port, rows, repeats, profile="fixed"):
     darwin = sys.platform == "darwin"
     options = ["-l"] if darwin else ["-f", "%M maximum resident set size"]
-    proc = subprocess.run(["/usr/bin/time", *options, str(probe), mode, str(port), str(rows), str(repeats)],
+    proc = subprocess.run(["/usr/bin/time", *options, str(probe), mode, str(port), str(rows), str(repeats), profile],
                           text=True, capture_output=True, timeout=600)
     if proc.returncode:
         raise RuntimeError(f"{mode} failed: {proc.stderr[:1600]}")
@@ -42,6 +43,7 @@ def measure(probe, mode, port, rows, repeats):
             "p95_ms": elapsed[math.ceil(0.95 * repeats) - 1],
             "first_median_ms": statistics.median(s["first_ms"] for s in samples),
             "million_rows_per_s": rows / median / 1000,
+            "median_cpu_ms": statistics.median(s["cpu_ms"] for s in samples),
             "mean_cpu_ms": statistics.mean(s["cpu_ms"] for s in samples),
             "allocated_per_row": statistics.median(s["allocated"] for s in samples) / rows,
             "peak_mib": int(peak[1]) / (1024 ** 2 if darwin else 1024)}
@@ -53,14 +55,23 @@ def main():
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--rows", type=int, action="append", help="repeat to measure scaling")
     parser.add_argument("--repeats", type=int, default=25)
-    parser.add_argument("--reverse", action="store_true", help="reverse path order for a second run")
+    parser.add_argument("--groups", type=int, default=1,
+                        help="fresh processes per path, alternating baseline and current order")
+    parser.add_argument("--profile", choices=("fixed", "mixed"), default="fixed",
+                        help="alternate four-byte tags or four- and nine-byte tags")
+    parser.add_argument("--mode", choices=MODES, action="append", help="repeat to select read paths")
+    parser.add_argument("--baseline-probe", type=Path,
+                        help="compare against the same benchmark built with the previous SDK")
+    parser.add_argument("--reverse", action="store_true", help="reverse path and variant order")
     args = parser.parse_args()
+    modes = args.mode or MODES
+    baseline = args.baseline_probe.resolve(strict=True) if args.baseline_probe else None
     workloads = args.rows or [65536, 655360]
-    if min(workloads) <= 0 or args.repeats < 1:
-        parser.error("rows and repeats must be positive")
-    result = {"platform": platform.platform(), "machine": platform.machine(),
+    if min(workloads) <= 0 or min(args.repeats, args.groups) < 1:
+        parser.error("rows, repeats and groups must be positive")
+    result = {"profile": args.profile, "reverse": args.reverse, "platform": platform.platform(), "machine": platform.machine(),
               "crystal": subprocess.check_output(["crystal", "version"], text=True).strip(),
-              "warmups": 2, "repeats": args.repeats, "cases": []}
+              "warmups": 2, "repeats": args.repeats, "groups": args.groups, "cases": []}
     with tempfile.TemporaryDirectory(prefix="sdk-read-") as tmp:
         base = Path(tmp).resolve()
         probe = base / "probe"
@@ -68,14 +79,30 @@ def main():
         subprocess.run(["crystal", "build", "--release", "benchmarks/sdk_read.cr", "-o", str(probe)],
                        cwd=ROOT, env=dict(os.environ, CRYSTAL_CACHE_DIR=str(base / "cache")), check=True)
         result["fresh_cache_build_s"] = time.monotonic() - start
+        variants = [("current", probe)]
+        if baseline:
+            variants.insert(0, ("baseline", baseline))
+        if args.reverse:
+            variants.reverse()
         with Server(args.clickhouse.resolve(strict=True), base / "server") as server:
             result["clickhouse"] = server.version
             for rows in workloads:
-                for mode in (reversed(MODES) if args.reverse else MODES):
-                    case = measure(probe, mode, server.tcp, rows, args.repeats)
-                    result["cases"].append(case)
-                    print(f"{server.version} {rows:>8} {mode:>10} {case['million_rows_per_s']:.2f} M rows/s "
-                          f"median {case['median_ms']:.2f} ms, p95 {case['p95_ms']:.2f} ms", flush=True)
+                for mode in (reversed(modes) if args.reverse else modes):
+                    medians = {name: [] for name, _ in variants}
+                    for group in range(args.groups):
+                        for variant, binary in (reversed(variants) if group % 2 else variants):
+                            case = measure(binary, mode, server.tcp, rows, args.repeats, args.profile)
+                            case.update(variant=variant, group=group + 1)
+                            result["cases"].append(case)
+                            medians[variant].append(case["median_cpu_ms"])
+                            print(f"{server.version} {rows:>8} {mode:>17} {variant:>8} {group + 1}/{args.groups} "
+                                  f"{case['allocated_per_row']:.2f} B/row, mean CPU {case['mean_cpu_ms']:.2f} ms, "
+                                  f"{case['million_rows_per_s']:.2f} M rows/s, median {case['median_ms']:.2f} ms, "
+                                  f"p95 {case['p95_ms']:.2f} ms", flush=True)
+                    if args.groups > 1:
+                        for variant, times in medians.items():
+                            cpu = statistics.median(times)
+                            print(f"{rows} {mode} {variant} median of group CPU medians {cpu:.2f} ms", flush=True)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(result, indent=2) + "\n")
 

@@ -3,13 +3,18 @@
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
-  may outlive the connection. Only append to an unfilled
-  [receive slab](src/crystal_click/native/receive_slabs.cr) suffix. Never
-  reset a buffer on lease return. A tiny view may keep an entire immutable
-  response alive. Preserve the [pointer checks](spec/sdk/retained_buffers_spec.cr),
+  may outlive the connection. A [receive slab](src/crystal_click/native/receive_slabs.cr)
+  may reuse only unpublished bytes, including a prefix already copied
+  into its dedicated lane. Never reset a buffer on lease return. A tiny
+  view may keep an entire immutable response alive. Preserve the
+  [pointer checks](spec/sdk/retained_buffers_spec.cr),
   [fragmented reads and INSERT read-ahead](spec/sdk/receive_slabs_spec.cr)
   and the [detached comparison](benchmarks/sdk_retention.cr) on GC, runtime,
   framing or ownership changes.
+- The [Native read cost analysis](docs/sdd/08-native-read-cost.md) separates the
+  wire payload from slab overlap, string indexes and materialization.
+  Re-run both tag profiles and the [lifetime and budget checks](spec/sdk/native_optimization_spec.cr)
+  when changing the stride, IO windows, segment ownership or counts.
 - [Platform qualification](docs/sdd/07-platform-qualification.md) records
   the actual arm64 builds, logical memory limits, local filesystem contract
   and workload. Recheck exclusive directory publication, locking, readback

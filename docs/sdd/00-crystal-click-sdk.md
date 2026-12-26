@@ -162,7 +162,7 @@ Widening requires an explicit binding and fixtures for each added type.
 
 **Ownership and streaming.** `Batch.new(columns)` checks row counts.
 `Native::Reader.new(data : String)` retains the immutable input. TCP and TLS
-fill append-only receive slabs. HTTP first validates a bounded response.
+keep published receive intervals immutable. HTTP first validates a bounded response.
 All three share contiguous payloads through [read-only views](../sdk-guide.md#keep-a-slice-without-copying-its-payload).
 Public constructors isolate mutable input. The original `values`, `offsets`,
 `null_map` and array cells return detached copies. Use
