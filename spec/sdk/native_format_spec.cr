@@ -252,7 +252,7 @@ module CrystalClick
       bad = NativeFixture.reference
       bad[5] = 'a'.ord.to_u8
       expect_raises(UnsupportedFormatError) { Native::Reader.new(IO::Memory.new(bad)).read }
-      expect_raises(UnsupportedFormatError) { Native::Reader.new(IO::Memory.new(Bytes[1, 1, 0, 16])).read }
+      expect_raises(UnsupportedFormatError) { Native::Reader.new(IO::Memory.new(Bytes[1, 1, 0, 127])).read }
       expect_raises(Native::FormatError, /noncanonical/) { Native::Reader.new(IO::Memory.new(Bytes[129, 0])).read }
       [Bytes[1, 128, 128, 128, 128, 8], Bytes[255, 255, 255, 255, 255]].each do |overflow|
         expect_raises(Native::LimitError, /VarUInt/) { Native::Reader.new(IO::Memory.new(overflow)).read }

@@ -1,17 +1,17 @@
 # CrystalClick project status
 
-## SDK · S2 Native SELECT
+## SDK · S3 typed SELECT
 
-The [Native client](sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
-streams a SELECT on one TCP or verified TLS connection. A local
-[QueryHandle](sdd/01-query-observability.md) exposes progress before delivery,
-cancellation and the terminal outcome. The [server checks](sdd/02-reference-probes.md#native-client)
-cover ClickHouse 26.9.22.1 and 26.11.1.2919 at client revision 54429.
-The result types remain `UInt8`, `Array(UInt8)` and `Nullable(UInt8)`.
-[Standalone Native IO](sdd/00-crystal-click-sdk.md#standalone-native-io)
-retains its [two-way checks](sdd/02-reference-probes.md#sdk-interoperability).
-Typed parameters and wider type coverage follow in S3. Inspector and
-EXPLAIN remain in S4. Storage qualifications below retain their own limits.
+The [Native client](sdd/00-crystal-click-sdk.md#typed-requests-and-delivery)
+binds typed parameters and delivers a scalar, dynamic rows, Crystal records,
+typed columns or batches through one TCP/TLS executor. The local
+[QueryHandle](sdd/01-query-observability.md) reports progress, cancellation
+and terminal state. [Server checks](sdd/02-reference-probes.md#native-client)
+cover ClickHouse 26.9.22.1 and 26.11.1.2919 with client revisions 54429
+and 54459. [Two-way Native IO checks](sdd/02-reference-probes.md#s3-type-matrix)
+cover 22 nominal shapes. Other type trees, compression, writes and automatic
+retries remain outside this client profile. S4 covers independent inspection
+and EXPLAIN. Storage qualifications below retain their own limits.
 
 ## Current qualification
 

@@ -1,6 +1,6 @@
 # Query observability and execution analysis
 
-**Status · S2 local handle admitted, 2026-12-26.** Companion to the
+**Status · S3 typed delivery admitted, 2026-12-26.** Companion to the
 [SDK architecture](00-crystal-click-sdk.md). The [Native client checks](02-reference-probes.md#native-client)
 exercise progress, cancellation and terminal boundaries on real servers.
 Independent inspection, plans and execution profiles remain in S4.
@@ -19,10 +19,14 @@ row and investigate that same execution later.
 [`QueryHandle`](../../src/crystal_click/query_handle.cr) at submission.
 See the [runnable example](../../README.md#native-select). A single execution
 owner reads the response, updates [shared state](../../src/crystal_click/query_execution.cr)
-and delivers owned batches inline. A busy consumer stops further
-reads. No decoded queue accumulates and `queued_bytes` is zero. The client
-counts delivered bytes as physical values, null flags and UInt64 offsets
-after a callback returns. Input bytes come separately from Progress.
+and delivers batches or typed records inline. Pass a string or a reusable
+[request](00-crystal-click-sdk.md#typed-requests-and-delivery). A busy consumer
+stops further reads. No decoded queue accumulates and `queued_bytes` is zero.
+The owner publishes delivery counters at the end of each block. Count only
+callbacks that returned normally, including the completed prefix when a
+row callback fails or stops. Payload bytes include fixed-width slots, string
+lengths and contents, map keys, null flags and UInt64 offsets. Headers and
+packet framing are excluded. Input bytes come separately from Progress.
 
 - `snapshot` returns the latest immutable value. `next_snapshot(after: seq,
   wait: span)` waits for an update or a timeout, coalescing notifications
@@ -30,7 +34,8 @@ after a callback returns. Input bytes come separately from Progress.
   sequences. `progress_age` uses the last Progress packet. A zero estimate
   remains unknown. The selected revision has no server elapsed counter.
 - `snapshot.attempt?` and `outcome.attempt?` identify the single dispatch.
-  Read the raw server Hello from `attempt.server`. `reused?` reports whether
+  Read the raw server Hello from `attempt.server` and the client revision
+  from `attempt.protocol_revision`. `reused?` reports whether
   this operation checked out a previously used socket. Keep the operation
   ID even when cancellation or a handshake failure leaves `NotSent`.
 - `cancel` freezes the stop request if the exchange has no decision yet.
@@ -53,7 +58,7 @@ after a callback returns. Input bytes come separately from Progress.
 | `Inspector` | Explicit, separately budgeted SQL | Live observations and historical events on named nodes, subject to visibility, permissions, sampling and retention. Works from another process with an attempt reference. |
 | `Explain` and `ExecutionProfile` | A separate planning request or retrieval of already collected runtime data | A fresh plan and processor topology, or a captured plan and measurements of a specific past attempt. Each report identifies its source. |
 
-Target API including future request, inspector and explain methods. The block consumes owned batches on the execution fiber.
+Target API including future inspector and explain methods. The block consumes owned batches on the execution fiber.
 `start` returns before checkout completes. The observer can run on the caller's
 fiber even if the aggregate returns a single row after minutes of work.
 
@@ -286,7 +291,7 @@ access is separate from export and must respect the caller's access scope.
 
 ## Acceptance cases
 
-The [S2 controls](02-reference-probes.md#native-client) cover the Native
+The [S2 and S3 controls](02-reference-probes.md#native-client) cover the Native
 local paths in the first three rows. HTTP, independent inspection, historical
 correlation and plan analysis still require their own acceptance checks.
 

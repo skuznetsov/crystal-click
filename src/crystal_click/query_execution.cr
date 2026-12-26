@@ -22,6 +22,7 @@ module CrystalClick
     @dispatch : Time::Instant?
     @last_progress : Time::Instant?
     @progress : Native::Progress?
+    @completed_prefix : Int32?
     @delivered_rows = 0_u64
     @delivered_bytes = 0_u64
     @busy_since : Time::Instant?
@@ -40,7 +41,7 @@ module CrystalClick
       if (previous = @schema) && previous != schema
         raise Native::ProtocolError.new("Native result schema changed")
       end
-      @schema = schema
+      @schema ||= schema
     end
 
     def snapshot : QuerySnapshot
@@ -104,26 +105,36 @@ module CrystalClick
     def begin_delivery : Bool
       @lock.synchronize do
         return false if @decision
+        @completed_prefix = nil
         @busy_since = Time.instant
         publish(QueryPhase::Streaming)
         true
       end
     end
 
+    # Owner-only. A row consumer can stop between two rows in one block.
+    def each_row(batch : Batch, & : Int32 ->) : Nil
+      @completed_prefix = 0
+      batch.row_count.times do |index|
+        break if decided?
+        yield index
+        @completed_prefix = index + 1
+      end
+    end
+
     def end_delivery(batch : Batch, completed : Bool) : Nil
+      count = @completed_prefix || (completed ? batch.row_count : 0)
+      bytes = 0_u64
+      if count > 0
+        batch.each_column do |col|
+          bytes += (count == batch.row_count ? col.payload_bytes : col.prefix_bytes(count)).to_u64
+        end
+      end
       @lock.synchronize do
         @consumer_time += Time.instant - @busy_since.not_nil!
         @busy_since = nil
-        if completed
-          bytes = 0_u64
-          batch.each_column do |col|
-            bytes += col.value_count.to_u64
-            bytes += batch.row_count.to_u64 * 8 if col.type == ColumnType::ArrayUInt8
-            bytes += batch.row_count.to_u64 if col.type == ColumnType::NullableUInt8
-          end
-          @delivered_rows += batch.row_count.to_u64
-          @delivered_bytes += bytes
-        end
+        @delivered_rows += count.to_u64
+        @delivered_bytes += bytes
         publish(@phase)
       end
     end

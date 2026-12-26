@@ -24,13 +24,13 @@ module CrystalClick::Native
     end
 
     # :nodoc:
-    # Revision 54429 has the S1 column layout after BlockInfo. A packet
-    # requires a block, including an explicit 0/0 marker. EOF is truncation.
-    def read_packet_block : Batch?
-      read_block(packet: true)
+    # A TCP packet requires a block, including an explicit 0/0 marker.
+    # At 54459 each column also declares its serialization before any data.
+    def read_packet_block(*, custom_serialization : Bool = false) : Batch?
+      read_block(packet: true, custom_serialization: custom_serialization)
     end
 
-    private def read_block(*, packet : Bool) : Batch?
+    private def read_block(*, packet : Bool, custom_serialization : Bool = false) : Batch?
       raise FormatError.new("Native reader failed earlier") if @failed
       return nil if @finished
       unless first = @io.read_byte
@@ -55,6 +55,11 @@ module CrystalClick::Native
         @limits.check_name(name_size)
         name = String.new(read_buffer(budget, name_size))
         type = read_type(budget)
+        if custom_serialization
+          budget.charge_bytes(1)
+          flag = @io.read_byte || raise IO::EOFError.new
+          raise UnsupportedFormatError.new("custom Native serialization") unless flag == 0
+        end
         if expected && expected[ordinal] != Field.new(name, type)
           raise FormatError.new("Native schema changed at column #{ordinal}")
         end
@@ -111,21 +116,41 @@ module CrystalClick::Native
       raise UnsupportedFormatError.new("unsupported Native type #{name.inspect}")
     end
 
+    private def read_strings(budget : BlockBudget, count : Int32) : Array(String)
+      # At least one length byte per element, even for empty strings.
+      budget.check_bytes(count.to_i64)
+      Array(String).new(count) do
+        size = read_count(budget)
+        String.new(read_buffer(budget, size))
+      end
+    end
+
     private def read_column(budget : BlockBudget, name : String, type : ColumnType, rows : Int32) : Column
-      case type
-      in ColumnType::UInt8
-        Column.uint8(name, read_buffer(budget, rows))
-      in ColumnType::NullableUInt8
-        flags = read_buffer(budget, rows)
-        raise FormatError.new("invalid Native null flag") unless flags.all? { |flag| flag <= 1 }
-        Column.nullable_uint8(name, flags, read_buffer(budget, rows))
-      in ColumnType::ArrayUInt8
+      count = rows
+      if type.offsets?
         budget.charge_bytes(rows.to_i64 * 8)
         offsets = ArrayOffsets.read(@io, rows)
-        count = offsets.last? || 0_u64
-        budget.charge_elements(count)
-        Column.array_uint8(name, offsets, read_buffer(budget, count.to_i))
+        last = offsets.last? || 0_u64
+        budget.charge_elements(last)
+        count = last.to_i
       end
+      if type.nullable?
+        flags = read_buffer(budget, rows)
+        raise FormatError.new("invalid Native null flag") unless flags.all? { |flag| flag <= 1 }
+      end
+      width = type.width
+      size = count.to_i64 * width
+      raise LimitError.new("Native value buffer exceeds Int32") if size > Int32::MAX
+      if type.map?
+        budget.check_bytes(count.to_i64 * (1 + Math.max(1, width)))
+        keys = read_strings(budget, count)
+      end
+      strings = read_strings(budget, count) if width == 0
+      values = read_buffer(budget, size.to_i)
+      if type == ColumnType::Bool && !values.all? { |byte| byte <= 1 }
+        raise FormatError.new("invalid Native boolean")
+      end
+      Column.from_buffers(name, type, values, offsets, flags, strings, keys)
     end
   end
 end

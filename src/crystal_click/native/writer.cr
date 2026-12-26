@@ -26,14 +26,8 @@ module CrystalClick::Native
         @limits.check_name(column.name.bytesize)
         budget.charge_bytes(count_size(column.name.bytesize) + column.name.bytesize)
         budget.charge_bytes(count_size(column.type_name.bytesize) + column.type_name.bytesize)
-        case column.type
-        when ColumnType::ArrayUInt8
-          budget.charge_bytes(batch.row_count.to_i64 * 8)
-          budget.charge_elements(column.value_count.to_u64)
-        when ColumnType::NullableUInt8
-          budget.charge_bytes(batch.row_count.to_i64)
-        end
-        budget.charge_bytes(column.value_count.to_i64)
+        budget.charge_elements(column.value_count.to_u64) if column.type.offsets?
+        budget.charge_bytes(column.payload_bytes)
       end
     end
 
@@ -70,6 +64,7 @@ module CrystalClick::Native
         elsif flags = column.null_map
           @io.write(flags)
         end
+        column.each_string { |string| write_string(string) }
         @io.write(column.values)
       end
     rescue ex

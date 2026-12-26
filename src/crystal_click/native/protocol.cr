@@ -33,17 +33,22 @@ module CrystalClick::Native
 
   alias Packet = Data | Totals | Extremes | Progress | ProfileInfo | EndOfStream
 
-  # Uncompressed Native TCP, deliberately fixed at revision 54429. The server
-  # advertises its own revision in Hello but encodes subsequent packets using
-  # the client revision. The IO is owned and discarded on any protocol error.
+  # Uncompressed Native TCP. The server advertises its own revision in Hello
+  # but encodes subsequent packets using the client revision. The IO is owned
+  # and discarded on any protocol error.
   class Protocol
-    REVISION         = 54429_u64
-    private MAX_STRING_BYTES =    65_536
-    private MAX_NESTING      =         8
+    REVISION           = 54429_u64
+    PARAMETER_REVISION = 54459_u64
+    private MAX_STRING_BYTES   =    65_536
+    private MAX_NESTING        =         8
 
     @password = ""
+    getter revision : UInt64
 
-    def initialize(@io : IO, @limits : Limits = Limits.new)
+    def initialize(@io : IO, @limits : Limits = Limits.new, @revision : UInt64 = REVISION)
+      unless @revision == REVISION || @revision == PARAMETER_REVISION
+        raise ProtocolError.new("unsupported client revision")
+      end
     end
 
     def inspect(io : IO) : Nil
@@ -63,7 +68,7 @@ module CrystalClick::Native
       put_string(buffer, "CrystalClick")
       put_uint(buffer, 1)
       put_uint(buffer, 0)
-      put_uint(buffer, REVISION)
+      put_uint(buffer, @revision)
       put_string(buffer, database)
       put_string(buffer, user)
       put_string(buffer, password)
@@ -76,10 +81,16 @@ module CrystalClick::Native
         major = read_uint
         minor = read_uint
         revision = read_uint
-        raise ProtocolError.new("server revision below 54429") if revision < REVISION
+        raise ProtocolError.new("server revision below client revision") if revision < @revision
         timezone = read_string
         display_name = read_string
         patch = read_uint
+        if @revision == PARAMETER_REVISION
+          # The 54458 addendum carries only the quota key. The server's
+          # newer Hello fields are gated by the client's advertised revision.
+          @io.write_byte(0_u8)
+          @io.flush
+        end
         ServerInfo.new(name, major, minor, revision, timezone, display_name, patch)
       when 2
         raise_server_error
@@ -90,7 +101,21 @@ module CrystalClick::Native
       raise ProtocolError.new("truncated server handshake", cause: ex)
     end
 
-    def send_query(sql : String, query_id : String, user : String) : Nil
+    # Parameter values are SQL-quoted string literals, already escaped by the
+    # caller, as written by ClickHouse's writeQueryParameters.
+    def send_query(sql : String, query_id : String, user : String,
+                   parameters : Array(Tuple(String, String)) = [] of Tuple(String, String)) : Nil
+      if @revision == REVISION && !parameters.empty?
+        raise ProtocolError.new("query parameters require client revision 54459")
+      end
+      parameters.each do |name, value|
+        if name.empty? || name.bytesize > MAX_STRING_BYTES || name.each_byte.any? { |byte| byte < 32 || byte == 127 }
+          raise ProtocolError.new("invalid query parameter name")
+        end
+        unless value.bytesize >= 2 && value.starts_with?("'") && value.ends_with?("'")
+          raise ProtocolError.new("query parameter must be a quoted string")
+        end
+      end
       buffer = IO::Memory.new
       put_uint(buffer, 1) # Query
       put_string(buffer, query_id)
@@ -98,25 +123,49 @@ module CrystalClick::Native
       put_string(buffer, user)
       put_string(buffer, query_id)
       put_string(buffer, "0.0.0.0:0")
+      if @revision == PARAMETER_REVISION
+        buffer.write_bytes((Time.utc.to_unix_ns // 1000).to_i64, IO::ByteFormat::LittleEndian)
+      end
       buffer.write_byte(1_u8)       # TCP interface
       put_string(buffer, "")        # OS user
       put_string(buffer, "crystal") # Client hostname
       put_string(buffer, "CrystalClick")
       put_uint(buffer, 1)
       put_uint(buffer, 0)
-      put_uint(buffer, REVISION)
-      put_string(buffer, "") # Quota key
-      put_uint(buffer, 0)    # Client patch
+      put_uint(buffer, @revision)
+      put_string(buffer, "")                                 # Quota key
+      put_uint(buffer, 0) if @revision == PARAMETER_REVISION # Distributed depth
+      put_uint(buffer, 0)                                    # Client patch
+      if @revision == PARAMETER_REVISION
+        buffer.write_byte(0_u8) # No OpenTelemetry context
+        put_uint(buffer, 0)     # No collaboration with initiator
+        put_uint(buffer, 0)     # Obsolete participating replicas count
+        put_uint(buffer, 0)     # Current replica
+      end
       put_string(buffer, "readonly")
       put_uint(buffer, 1) # IMPORTANT, so an unknown setting cannot be ignored
       put_string(buffer, "2")
       put_string(buffer, "send_logs_level")
       put_uint(buffer, 0)
       put_string(buffer, "none")
-      put_string(buffer, "") # End of settings
-      put_uint(buffer, 2)    # Complete processing stage
-      put_uint(buffer, 0)    # No compression
+      if @revision == PARAMETER_REVISION
+        put_string(buffer, "send_profile_events")
+        put_uint(buffer, 0)
+        put_string(buffer, "0")
+      end
+      put_string(buffer, "")                                    # End of settings
+      put_string(buffer, "") if @revision == PARAMETER_REVISION # Empty interserver hash
+      put_uint(buffer, 2)                                       # Complete processing stage
+      put_uint(buffer, 0)                                       # No compression
       put_string(buffer, sql)
+      if @revision == PARAMETER_REVISION
+        parameters.each do |name, value|
+          put_string(buffer, name)
+          put_uint(buffer, 2) # CUSTOM, independently of built-in settings
+          put_string(buffer, value)
+        end
+        put_string(buffer, "") # End of query parameters
+      end
       put_uint(buffer, 2) # Empty external Data
       put_string(buffer, "")
       put_uint(buffer, 1) # BlockInfo.is_overflows
@@ -177,7 +226,7 @@ module CrystalClick::Native
           raise ProtocolError.new("unexpected BlockInfo field #{field}")
         end
       end
-      Reader.new(@io, @limits).read_packet_block
+      Reader.new(@io, @limits).read_packet_block(custom_serialization: @revision == PARAMETER_REVISION)
     end
 
     private def raise_server_error : NoReturn

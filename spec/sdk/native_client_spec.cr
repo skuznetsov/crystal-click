@@ -3,6 +3,8 @@ require "../../src/crystal-click/client"
 
 # A scripted loopback peer controls packet boundaries and silent periods.
 # The separate integration suite uses real server processes for both transports.
+private record NativeByte, x : UInt8
+
 private module NativePeer
   HELLO  = "0002434801029da90303555443047365727603".hexbytes
   HEADER = "0100010002ffffffff00010001780555496e7438".hexbytes
@@ -32,6 +34,47 @@ end
 
 module CrystalClick
   describe Client do
+    it "refuses a parameter request on an old peer before dispatch" do
+      NativePeer.open do |db, server|
+        request = db.request("SELECT {x:UInt8}", params: {x: 7_u8})
+        job = db.start(request) { fail "unexpected delivery" }
+        NativePeer.answer(server) do |_peer|
+          result = job.await
+          result.error.should be_a(Native::ProtocolError)
+          result.not_sent?.should be_true
+          result.attempt?.should be_nil
+        end
+      end
+    end
+
+    it "stops typed delivery between rows within a block and charges just the completed prefix" do
+      NativePeer.open do |db, server|
+        entered = Channel(Nil).new
+        gate = Channel(Nil).new
+        rows = [] of UInt8
+        job = db.start("SELECT 7 AS x", as: NativeByte) do |record|
+          rows << record.x
+          entered.close
+          gate.receive?
+        end
+        NativePeer.answer(server) do |peer|
+          peer.write("0100010002ffffffff00010301780555496e743807080905".hexbytes)
+          select
+          when entered.receive?
+          when timeout(2.seconds) then fail "record delivery did not start"
+          end
+          job.cancel
+          gate.close
+          result = job.await
+          result.stopped?.should be_true
+          rows.should eq([7_u8])
+          result.delivered_rows.should eq(1)
+          result.delivered_bytes.should eq(1)
+          result.boundary.end_of_stream?.should be_true
+        end
+      end
+    end
+
     it "cancels before checkout without allocating a query ID or connecting" do
       client = Client.new(host: "127.0.0.1", port: 1)
       job = client.start("SELECT 1") { fail "unexpected delivery" }

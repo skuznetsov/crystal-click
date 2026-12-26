@@ -21,14 +21,15 @@ end
 private module WireFixture
   # ClickHouse 54429 layout, independently transcribed from TCPHandler,
   # BlockInfo, ProgressValues and ProfileInfo in the pinned C++ archive.
-  HELLO      = "0002434801029da90303555443047365727603"
-  DATA       = "0100010002ffffffff00010101780555496e743807"
-  EMPTY      = "0100010002ffffffff000000"
-  PROGRESS   = "030203040506"
-  PROFILE    = "06010203010401"
-  TOTALS     = "0700010002ffffffff00010101780555496e743808"
-  EXTREMES   = "0800010002ffffffff00010101780555496e743809"
-  END_PACKET = "05"
+  HELLO       = "0002434801029da90303555443047365727603"
+  PARAM_HELLO = "000243480102bba90303555443047365727603"
+  DATA        = "0100010002ffffffff00010101780555496e743807"
+  EMPTY       = "0100010002ffffffff000000"
+  PROGRESS    = "030203040506"
+  PROFILE     = "06010203010401"
+  TOTALS      = "0700010002ffffffff00010101780555496e743808"
+  EXTREMES    = "0800010002ffffffff00010101780555496e743809"
+  END_PACKET  = "05"
 
   def self.bytes(*parts : String) : Bytes
     parts.join.hexbytes
@@ -107,6 +108,93 @@ describe CrystalClick::Native::Protocol do
     query.ends_with?("0853454c45435420310200010002ffffffff000000").should be_true
     wire.cancel
     io.output.to_slice.last.should eq(3_u8)
+  end
+
+  it "negotiates 54459 and writes the quota addendum after Hello" do
+    io = WireIO.new(WireFixture::PARAM_HELLO.hexbytes)
+    wire = CrystalClick::Native::Protocol.new(io, revision: 54459_u64)
+    wire.revision.should eq(54459_u64)
+    wire.handshake("db", "user", "pass").revision.should eq(54459_u64)
+    # Client Hello followed by the empty quota key from Connection::sendAddendum.
+    io.output.to_slice.hexstring.should eq(
+      "000c4372797374616c436c69636b0100bba9030264620475736572047061737300"
+    )
+  end
+
+  it "writes 54459 ClientInfo and custom parameters after SQL" do
+    io = WireIO.new(WireFixture::PARAM_HELLO.hexbytes)
+    wire = CrystalClick::Native::Protocol.new(io, revision: 54459_u64)
+    wire.handshake("db", "user", "pass")
+    start = io.output.size
+    before = (Time.utc.to_unix_ns // 1000).to_i64
+    wire.send_query("SELECT {x:String}, {page:UInt64}", "qid", "user", [
+      {"x", "'John\\'s \\\\ Doe'"}, {"page", "'12'"},
+    ])
+    after = (Time.utc.to_unix_ns // 1000).to_i64
+    query = io.output.to_slice[start..].dup
+    # ClientInfo's initial query start time is a fixed-width little-endian Int64.
+    stamp_offset = 25
+    stamp = IO::Memory.new(query[stamp_offset, 8]).read_bytes(Int64, IO::ByteFormat::LittleEndian)
+    (before <= stamp <= after).should be_true
+    query[stamp_offset, 8].fill(0_u8)
+    # The parameter name `page` collides with a built-in setting. Both names
+    # carry CUSTOM=2 and quoted string values, including the escaped apostrophe.
+    query.hexstring.should eq(
+      "01037169640104757365720371696409302e302e302e303a300000000000000000" +
+      "0100076372797374616c0c4372797374616c436c69636b0100bba90300000000000000" +
+      "08726561646f6e6c79010132" +
+      "0f73656e645f6c6f67735f6c6576656c00046e6f6e65" +
+      "1373656e645f70726f66696c655f6576656e747300013000" +
+      "0002002053454c454354207b783a537472696e677d2c207b706167653a55496e7436347d" +
+      "01780210274a6f686e5c2773205c5c20446f6527047061676502042731322700" +
+      "0200010002ffffffff000000"
+    )
+  end
+
+  it "rejects unsupported revisions, old peers and parameters on the old profile" do
+    io = WireIO.new(WireFixture::HELLO.hexbytes)
+    expect_raises(CrystalClick::Native::ProtocolError) do
+      CrystalClick::Native::Protocol.new(io, revision: 54458_u64)
+    end
+    io.output.size.should eq(0)
+    wire = CrystalClick::Native::Protocol.new(io, revision: 54459_u64)
+    expect_raises(CrystalClick::Native::ProtocolError) { wire.handshake("db", "user", "pass") }
+    old_io = WireIO.new(WireFixture::HELLO.hexbytes)
+    old = CrystalClick::Native::Protocol.new(old_io)
+    old.handshake("db", "user", "pass")
+    start = old_io.output.size
+    expect_raises(CrystalClick::Native::ProtocolError) do
+      old.send_query("SELECT {x:String}", "qid", "user", [{"x", "'value'"}])
+    end
+    old_io.output.size.should eq(start)
+  end
+
+  it "rejects invalid parameter names before sending any query bytes" do
+    io = WireIO.new(WireFixture::PARAM_HELLO.hexbytes)
+    wire = CrystalClick::Native::Protocol.new(io, revision: 54459_u64)
+    wire.handshake("db", "user", "pass")
+    start = io.output.size
+    expect_raises(CrystalClick::Native::ProtocolError) do
+      wire.send_query("SELECT 1", "qid", "user", [{"", "'value'"}])
+    end
+    io.output.size.should eq(start)
+  end
+
+  it "reads ordinary 54459 blocks and rejects unsupported controls and custom serialization" do
+    # 54454+ adds a per-column custom serialization flag after the type.
+    io = WireIO.new(WireFixture.bytes(WireFixture::PARAM_HELLO,
+      "0100010002ffffffff00010101780555496e74380007", WireFixture::PROGRESS, WireFixture::PROFILE, "05"))
+    wire = CrystalClick::Native::Protocol.new(io, revision: 54459_u64)
+    wire.handshake("db", "user", "pass")
+    wire.read_packet.as(CrystalClick::Native::Data).batch.not_nil![0][0].should eq(7_u8)
+    wire.read_packet.as(CrystalClick::Native::Progress).written_bytes.should eq(6_u64)
+    wire.read_packet.as(CrystalClick::Native::ProfileInfo).rows.should eq(1_u64)
+    wire.read_packet.should be_a(CrystalClick::Native::EndOfStream)
+    ["0a", "0b", "0c", "0d", "0e", "11", "12",
+     "0100010002ffffffff00010101780555496e743801"].each do |hex|
+      bad = CrystalClick::Native::Protocol.new(WireIO.new(hex.hexbytes), revision: 54459_u64)
+      expect_raises(CrystalClick::Error) { bad.read_packet }
+    end
   end
 end
 

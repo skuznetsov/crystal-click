@@ -46,17 +46,86 @@ module CrystalClick
       io << "CrystalClick::Client(tls=" << @tls << ")"
     end
 
-    def start(sql : String, &consumer : Batch ->) : QueryHandle
-      execution = submit(sql)
-      spawn { run(execution, sql) { |batch| consumer.call(batch) } }
-      QueryHandle.new(execution)
+    alias Source = String | QueryRequest
+
+    def request(sql : String, *, params : NamedTuple = NamedTuple.new) : QueryRequest
+      QueryRequest.new(sql, params)
+    end
+
+    def start(sql : Source, &consumer : Batch ->) : QueryHandle
+      state, request = prepare(sql)
+      spawn { run(state, request) { |batch| consumer.call(batch) } }
+      QueryHandle.new(state)
+    end
+
+    def start(sql : Source, *, as type : T.class, &consumer : T ->) : QueryHandle forall T
+      state, request = prepare(sql)
+      spawn { records(state, request, type) { |record| consumer.call(record) } }
+      QueryHandle.new(state)
     end
 
     # A nonlocal break unwinds the exchange and retires the lease.
-    def query(sql : String, & : Batch ->) : QueryOutcome
-      execution = submit(sql)
-      run(execution, sql) { |batch| yield batch }
-      outcome = execution.await
+    def query(sql : Source, & : Batch ->) : QueryOutcome
+      state, request = prepare(sql)
+      run(state, request) { |batch| yield batch }
+      result(state)
+    end
+
+    def query_columns(sql : Source, & : Batch ->) : QueryOutcome
+      query(sql) { |batch| yield batch }
+    end
+
+    def query_rows(sql : Source, & : Row ->) : QueryOutcome
+      state, request = prepare(sql)
+      run(state, request) do |batch|
+        state.each_row(batch) { |index| yield batch.row(index) }
+      end
+      result(state)
+    end
+
+    def query(sql : Source, *, as type : T.class, & : T ->) : QueryOutcome forall T
+      state, request = prepare(sql)
+      records(state, request, type) { |record| yield record }
+      result(state)
+    end
+
+    private def records(state, request, type : T.class, & : T ->) : Nil forall T
+      mapper = nil.as(RecordMapper(T)?)
+      bind = ->(schema : Schema) do
+        mapper = RecordMapper(T).new(schema)
+        nil
+      end
+      run(state, request, bind) do |batch|
+        bound = mapper.not_nil!
+        state.each_row(batch) { |index| yield bound.read_unchecked(batch, index) }
+      end
+    end
+
+    # Check the header even for empty results and require exactly one row
+    # across all blocks. A legitimate Nullable value can itself be nil.
+    def scalar(sql : Source, *, as type : T.class) : T forall T
+      state, request = prepare(sql)
+      seen = false
+      value = nil
+      bind = ->(schema : Schema) do
+        raise MappingError.new("scalar expects one column") unless schema.size == 1
+        Mapping.check(schema[0], type)
+      end
+      validate = -> do
+        raise MappingError.new("scalar expects one row") unless seen
+        nil
+      end
+      run(state, request, bind, validate) do |batch|
+        raise MappingError.new("scalar expects one row") if seen || batch.row_count != 1
+        value = Mapping.read_unchecked(batch[0], 0, type)
+        seen = true
+      end
+      result(state)
+      value.as(T)
+    end
+
+    private def result(state : QueryExecution) : QueryOutcome
+      outcome = state.await
       raise QueryError.new(outcome) unless outcome.succeeded?
       outcome
     end
@@ -74,15 +143,17 @@ module CrystalClick
       retire(idle)
     end
 
-    private def submit(sql : String) : QueryExecution
-      raise ArgumentError.new("query too long") if sql.bytesize > 1_048_576
-      raise ArgumentError.new("expected SELECT") unless sql.matches?(/\A\s*SELECT\b/i)
-      execution = QueryExecution.new
-      execution.stop(StopReason::ClientClosed) if @lock.synchronize { @closed }
-      execution
+    private def prepare(sql : Source)
+      # Raw SELECTs keep the original server-side grammar. Only explicit
+      # requests opt into local placeholder validation.
+      request = sql.is_a?(String) ? QueryRequest.new(sql, nil) : sql
+      state = QueryExecution.new
+      state.stop(StopReason::ClientClosed) if @lock.synchronize { @closed }
+      {state, request}
     end
 
-    private def run(state : QueryExecution, sql : String, & : Batch ->) : Nil
+    private def run(state : QueryExecution, request : QueryRequest,
+                    bind : Proc(Schema, Nil)? = nil, validate : Proc(Nil)? = nil, & : Batch ->) : Nil
       leased = false
       connection = nil
       spawn { state.watch(@query_timeout, @cleanup_timeout) }
@@ -108,21 +179,28 @@ module CrystalClick
           @idle = nil
           conn
         end
+        # The wire revision is fixed by Hello. Upgrade before dispatch and
+        # keep the newer profile available to later ordinary queries.
+        revision = request.parameterized? ? Native::Protocol::PARAMETER_REVISION : Native::Protocol::REVISION
+        if connection && connection.wire.revision < revision
+          retire(connection)
+          connection = nil
+        end
         if connection
           state.reused = true
           return unless state.attach(connection.tcp)
         else
           return if state.decided?
-          connection = connect(state)
+          connection = connect(state, revision)
           return unless connection
         end
 
         attempt = AttemptRef.new(state.operation_id, UUID.random.to_s, 1,
-          @host, @port, @tls, @database, @user, Time.utc, connection.server)
+          @host, @port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision)
         return unless state.dispatch(attempt)
-        connection.wire.send_query(sql, attempt.query_id, @user)
+        connection.wire.send_query(request.sql, attempt.query_id, @user, request.parameters)
         state.advance(QueryPhase::AwaitingResponse)
-        receive(state, connection.wire) { |batch| yield batch }
+        receive(state, connection.wire, bind, validate) { |batch| yield batch }
       rescue ex
         state.fail(ex)
       ensure
@@ -142,7 +220,8 @@ module CrystalClick
       end
     end
 
-    private def receive(state : QueryExecution, wire : Native::Protocol, & : Batch ->) : Nil
+    private def receive(state : QueryExecution, wire : Native::Protocol,
+                        bind : Proc(Schema, Nil)?, validate : Proc(Nil)?, & : Batch ->) : Nil
       at_boundary = true
       marker = false
       begin
@@ -154,7 +233,9 @@ module CrystalClick
           when Native::Data
             if batch = packet.batch
               raise Native::ProtocolError.new("data after final marker") if marker
+              first = state.schema.nil?
               state.observe_schema(batch.schema)
+              bind.try(&.call(batch.schema)) if first
               if batch.row_count > 0 && state.begin_delivery
                 completed = false
                 begin
@@ -180,6 +261,7 @@ module CrystalClick
           when Native::EndOfStream
             state.boundary = QueryBoundary::EndOfStream
             raise Native::ProtocolError.new("SELECT without result schema") unless state.schema
+            validate.try(&.call)
             state.succeed
             return
           end
@@ -219,7 +301,7 @@ module CrystalClick
       # Preserve the original decision. An unknown boundary always retires.
     end
 
-    private def connect(state : QueryExecution) : Connection?
+    private def connect(state : QueryExecution, revision : UInt64) : Connection?
       timeout = @connect_timeout.total_seconds
       tcp = TCPSocket.new(@host, @port, dns_timeout: timeout, connect_timeout: timeout)
       begin
@@ -230,7 +312,7 @@ module CrystalClick
         tcp.read_timeout = @io_timeout
         tcp.write_timeout = @io_timeout
         io = @tls ? secure(tcp) : tcp
-        wire = Native::Protocol.new(io, @limits)
+        wire = Native::Protocol.new(io, @limits, revision)
         server = wire.handshake(@database, @user, @password)
         Connection.new(tcp, wire, server)
       rescue ex

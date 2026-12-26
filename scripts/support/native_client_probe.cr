@@ -44,6 +44,138 @@ def smoke(db : CrystalClick::Client) : Nil
   one_value(db, true)
 end
 
+private record TypedHit, id : UInt64, label : String, maybe : String?, tags : Array(String),
+  counts : Array(Tuple(String, UInt64)), payload : Bytes
+private record TypedID, id : UInt64
+
+def mapping_failure(&) : Nil
+  begin
+    yield
+    raise "invalid mapping succeeded"
+  rescue ex : CrystalClick::QueryError
+    check(ex.cause.is_a?(CrystalClick::MappingError), "wrong mapping failure: #{ex.cause}")
+    check(ex.outcome.failed?, "mapping failure lost outcome")
+  end
+end
+
+def parameter_edges(db : CrystalClick::Client) : Nil
+  # Exercise every byte through both escaped text and nested quoted strings.
+  ["", "\\N", "NULL", "null", "0", String.new(Bytes.new(256) { |i| i.to_u8 })].each do |text|
+    q = db.request("SELECT {p:Nullable(String)}", params: {p: text})
+    check(db.scalar(q, as: String?) == text, "nullable string parameter changed")
+    q = db.request("SELECT {p:Array(String)}", params: {p: [text, text]})
+    check(db.scalar(q, as: Array(String)) == [text, text], "array string parameter changed")
+  end
+  # Minimum subnormal, first value above 1, and largest finite number.
+  [1_u64, 0x3ff0000000000001_u64, 0x7fefffffffffffff_u64].each do |bits|
+    q = db.request("SELECT {p:Float64}", params: {p: bits.unsafe_as(Float64)})
+    check(db.scalar(q, as: Float64).unsafe_as(UInt64) == bits, "Float64 parameter changed")
+  end
+  [1_u32, 0x3f800001_u32, 0x7f7fffff_u32].each do |bits|
+    q = db.request("SELECT {p:Float32}", params: {p: bits.unsafe_as(Float32)})
+    check(db.scalar(q, as: Float32).unsafe_as(UInt32) == bits, "Float32 parameter changed")
+  end
+end
+
+def typed(db : CrystalClick::Client) : Nil
+  base = db.query("SELECT 1") { }
+  check(base.attempt?.not_nil!.protocol_revision == 54429, "unexpected ordinary revision")
+  label = "' OR 1=1 -- \\\\ \t\0\n{other:String}" + String.new(Bytes[255])
+  pairs = [{"x'", UInt64::MAX}, {"x'", 7_u64}]
+  payload = Bytes[0, 9, 255]
+  tags = [label, "", "a,b"]
+  sql = "SELECT {label:String} AS label, {id:UInt64} AS id, {maybe:Nullable(String)} AS maybe, " \
+        "{tags:Array(String)} AS tags, {counts:Map(String, UInt64)} AS counts, {payload:Array(UInt8)} AS payload"
+  q = db.request(sql, params: {id: UInt64::MAX, label: label, maybe: nil, tags: tags, counts: pairs, payload: payload})
+  check(q.sql == sql, "request rewrote SQL")
+  expected = TypedHit.new(UInt64::MAX, label, nil, tags.dup, pairs.dup, payload.dup)
+  tags.clear
+  pairs.clear
+  payload.fill(42)
+  hits = [] of TypedHit
+  first = db.query(q, as: TypedHit) { |hit| hits << hit }
+  check(first.attempt?.not_nil!.protocol_revision == 54459 && !first.reused?, "missing upgrade")
+  check(hits == [expected], "record parameter round trip failed")
+  rows = [] of CrystalClick::Row
+  second = db.query_rows(q) { |row| rows << row }
+  check(second.reused? && second.attempt?.not_nil!.query_id != first.attempt?.not_nil!.query_id, "request identity or reuse")
+  columns = [] of CrystalClick::TypedColumn(String)
+  third = db.query_columns(q) do |batch|
+    columns << batch.column("label", String)
+    check(batch.column("counts", Array(Tuple(String, UInt64)))[0] == expected.counts, "map column mismatch")
+  end
+  check(third.reused? && third.delivered_bytes == first.delivered_bytes, "column delivery mismatch")
+  outcome = db.start(q, as: TypedHit) { |hit| hits << hit }.await
+  check(outcome.succeeded? && outcome.reused? && hits == [expected, expected], "typed handle mismatch")
+  single = db.request("SELECT {id:UInt64} AS id", params: {id: UInt64::MAX})
+  check(db.scalar(single, as: UInt64) == expected.id, "scalar precision loss")
+  db.query(single, as: TypedID) { |hit| check(hit.id == expected.id, "record mismatch") }
+  db.query_rows(single) { |row| check(row[0] == expected.id, "row mismatch") }
+  db.query_columns(single) { |batch| check(batch.column(0, UInt64)[0] == expected.id, "column mismatch") }
+  nullable = db.request("SELECT {x:Nullable(String)}", params: {x: nil})
+  check(db.scalar(nullable, as: String?).nil?, "scalar NULL mismatch")
+  more = db.request("SELECT {u:UInt128}, {i:Int128}, {f:Float64}, {b:Bool}, {n:Nullable(UInt64)}, " \
+                    "{a:Array(UInt64)}, {m:Map(String,String)}, {s:Nullable(String)}",
+    params: {u: UInt128::MAX, i: Int128::MIN, f: -0.0_f64, b: true, n: UInt64::MAX,
+             a: [UInt64::MAX], m: [{label, label}, {label, "b"}], s: "\\N"})
+  nested = db.query_rows(more) do |row|
+    check(row[0] == UInt128::MAX && row[1] == Int128::MIN, "128-bit parameter precision loss")
+    check(row.get(2, Float64).unsafe_as(UInt64) == 1_u64 << 63 && row[3] == true, "float or boolean mismatch")
+    check(row[4] == UInt64::MAX && row[5] == [UInt64::MAX], "nested numeric mismatch")
+    check(row[6] == [{label, label}, {label, "b"}] && row[7] == "\\N", "nested string mismatch")
+  end
+  check(nested.delivered_rows == 1, "nested parameters produced no row")
+  numeric = db.request("SELECT {max_threads:UInt8}, {u16:UInt16}, {u32:UInt32}, {i8:Int8}, " \
+                       "{i16:Int16}, {i32:Int32}, {i64:Int64}, {f32:Float32}, {n8:Nullable(UInt8)}",
+    params: {max_threads: UInt8::MAX, u16: UInt16::MAX, u32: UInt32::MAX, i8: Int8::MIN,
+             i16: Int16::MIN, i32: Int32::MIN, i64: Int64::MIN, f32: 0.1_f32, n8: 9_u8})
+  numbers = db.query_rows(numeric) do |row|
+    check(row.get(0, UInt8) == UInt8::MAX && row.get(1, UInt16) == UInt16::MAX &&
+          row.get(2, UInt32) == UInt32::MAX, "unsigned mismatch or setting name collision")
+    check(row.get(3, Int8) == Int8::MIN && row.get(4, Int16) == Int16::MIN &&
+          row.get(5, Int32) == Int32::MIN && row.get(6, Int64) == Int64::MIN, "signed mismatch")
+    check(row.get(7, Float32) == 0.1_f32 && row.get(8, UInt8?) == 9_u8, "Float32 or nullable mismatch")
+  end
+  check(numbers.delivered_rows == 1, "numeric parameters produced no row")
+  parameter_edges(db)
+  duplicate = db.query_rows("SELECT number, number FROM numbers(1)") do |row|
+    check(row.get(0, UInt64) == 0 && row.get(1, UInt64) == 0, "duplicate alias ordinals")
+    begin
+      row["number"]
+      raise "accepted ambiguous name"
+    rescue KeyError
+    end
+  end
+  check(duplicate.delivered_rows == 1, "duplicate alias row missing")
+  one_value(db, true)
+  check(rows.size == 1 && rows[0].get("id", UInt64) == expected.id && rows[0][0] == label, "retained row changed")
+  check(rows[0]["counts"] == expected.counts && rows[0]["maybe"].nil?, "retained map or NULL changed")
+  check(columns.size == 1 && columns[0][0] == label, "retained column changed")
+
+  stream = db.request("SELECT number AS id FROM numbers({num:UInt64}) SETTINGS max_threads=1, max_block_size=1",
+    params: {num: 3_u64})
+  ids = [] of UInt64
+  db.query(stream, as: TypedID) { |hit| ids << hit.id }
+  check(ids == [0_u64, 1_u64, 2_u64], "record mapping across blocks")
+  db.query_rows(stream) do |row|
+    check(row[0] == 0_u64, "unexpected first row")
+    break
+  end
+  one_value(db, false)
+
+  mapping_failure { db.query("SELECT toUInt8(7) AS id WHERE 0", as: TypedID) { raise "empty row" } }
+  mapping_failure { db.scalar("SELECT toUInt64(7) WHERE 0", as: UInt64) }
+  mapping_failure { db.scalar("SELECT number FROM numbers(2) SETTINGS max_block_size=1, max_threads=1", as: UInt64) }
+  mapping_failure { db.scalar("SELECT 1, 2", as: UInt8) }
+  mapping_failure { db.scalar(single, as: Float64) }
+  failure = ProbeConsumerError.new("third row")
+  failed = db.start("SELECT number AS id FROM numbers(5) SETTINGS max_block_size=5, max_threads=1", as: TypedID) do |hit|
+    raise failure if hit.id == 2
+  end.await
+  check(failed.error == failure && failed.delivered_rows == 2 && failed.delivered_bytes == 16, "partial row delivery lost")
+  one_value(db, false)
+end
+
 def metadata(db : CrystalClick::Client) : Nil
   empty = db.query("SELECT toUInt8(7) AS x WHERE 0") { raise "delivered an empty block" }
   check(empty.schema.not_nil![0].name == "x", "empty result lost its schema")
@@ -60,7 +192,7 @@ def metadata(db : CrystalClick::Client) : Nil
   check(result.profile.not_nil!.rows == 2, "incorrect profile row count")
 
   begin
-    db.query("SELECT toUInt64(7)") { raise "delivered an unsupported column" }
+    db.query("SELECT toDate(7)") { raise "delivered an unsupported column" }
     raise "unsupported query succeeded"
   rescue ex : CrystalClick::QueryError
     check(ex.cause.is_a?(CrystalClick::UnsupportedFormatError), "wrong unsupported type error")
@@ -109,9 +241,11 @@ def consumer(db : CrystalClick::Client) : Nil
   one_value(db, false)
 end
 
-def cancel(db : CrystalClick::Client) : Nil
-  job = db.start("SELECT toUInt8(sum(number + sleepEachRow(0.04))) AS value FROM numbers(500) " \
-                 "SETTINGS max_threads=1, max_block_size=1, interactive_delay=100000") do |_batch|
+def cancel(db : CrystalClick::Client, typed : Bool) : Nil
+  source = "SELECT toUInt8(sum(number + sleepEachRow(0.04))) AS value FROM numbers("
+  settings = ") SETTINGS max_threads=1, max_block_size=1, interactive_delay=100000"
+  request = typed ? db.request(source + "{count:UInt64}" + settings, params: {count: 500_u64}) : source + "500" + settings
+  job = db.start(request) do |_batch|
     raise "aggregate produced a result before cancellation"
   end
   deadline = Time.instant + 12.seconds
@@ -119,6 +253,7 @@ def cancel(db : CrystalClick::Client) : Nil
   until snapshot.terminal? || Time.instant >= deadline
     if (snapshot.read_rows || 0_u64) > 0 && (attempt = snapshot.attempt?)
       check(snapshot.delivered_rows == 0, "progress followed result delivery")
+      check(attempt.protocol_revision == (typed ? 54459 : 54429), "unexpected cancel revision")
       puts "PROGRESS #{attempt.query_id}"
       STDOUT.flush
       check(STDIN.gets.try(&.strip) == "cancel", "missing cancellation control")
@@ -165,7 +300,7 @@ tcp = ARGV[0].to_i
 tls = ARGV[1].to_i
 ca = ARGV[2]
 mode = ARGV[3]
-secure = mode.starts_with?("tls") || mode == "cancel-tls"
+secure = mode.starts_with?("tls") || mode.ends_with?("-tls")
 host = secure && mode != "tls-hostname" ? "localhost" : "127.0.0.1"
 trust = secure && mode != "tls-untrusted" ? ca : nil
 db = CrystalClick::Client.new(host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust,
@@ -175,6 +310,8 @@ begin
   case mode
   when "smoke", "tls"
     smoke(db)
+  when "typed", "tls-typed"
+    typed(db)
   when "metadata"
     metadata(db)
   when "tls-auth"
@@ -189,8 +326,8 @@ begin
     late(db)
   when "consumer"
     consumer(db)
-  when "cancel", "cancel-tls"
-    cancel(db)
+  when "cancel", "cancel-tls", "cancel-typed", "cancel-typed-tls"
+    cancel(db, mode.includes?("typed"))
   else
     raise "unknown probe mode"
   end

@@ -4,7 +4,7 @@ These checks anchor the [architecture](00-crystal-click-sdk.md) and
 [query diagnostics](01-query-observability.md) to observed behavior. They ran
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
 on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
-[Native client](#native-client) matrix covers one specific TCP/TLS profile.
+[Native client](#native-client) matrix covers two uncompressed TCP/TLS revisions.
 The direct SQL probes below it are server observations. HTTP streaming,
 Cloud, distributed queries and broader type coverage remain unqualified.
 
@@ -65,8 +65,8 @@ exercise the distinct zero-row Native TCP header.
 
 Run from the repository root. The [driver](../../scripts/check_native_format.py)
 compiles a [Crystal consumer](../../scripts/support/native_format_probe.cr)
-and uses fresh temporary paths for ClickHouse local. Pass `--clickhouse`
-once per binary to repeat the matrix. The default is `clickhouse` on PATH.
+and uses fresh temporary paths for ClickHouse local. Run it once per binary with a single `--clickhouse` option. The default
+is `clickhouse` on PATH.
 
 ```sh
 crystal spec spec/sdk/native_format_spec.cr
@@ -101,8 +101,7 @@ The [focused suite](../../spec/sdk/native_format_spec.cr) passed 19 examples
 in normal and release builds. It cuts the reference at every nonempty
 incomplete prefix, corrupts an offset at a buffer boundary, exercises exact
 and exceeded limits, and checks schema drift, detached buffers, early exit,
-partial output failure and rejection of a bad second block. Repeated names
-are a Crystal-side check only.
+partial output failure and rejection of a bad second block. The S3 server probe below also exercises repeated names.
 
 ### Loader guards
 
@@ -135,6 +134,34 @@ make examples CRYSTAL_FLAGS=--no-codegen BUILD_DIR="$(mktemp -d)"
 The standalone consumers and both combined import orders compiled and ran.
 All 15 top-level legacy examples passed semantic compilation.
 
+## S3 type matrix
+
+Run the [type driver](../../scripts/check_native_types.py) from the repository
+root. It defaults to the two versioned paths below and accepts repeated
+`--clickhouse` options. The [Crystal fixture](../../scripts/support/native_types_probe.cr)
+constructs the writer input independently of the SQL generator.
+
+```sh
+python3 -B scripts/check_native_types.py \
+  --clickhouse "$HOME/.clickhouse/versions/26.9.22.1/clickhouse" \
+  --clickhouse "$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
+```
+
+Both builds passed all [22 shapes](00-crystal-click-sdk.md#s3-type-profile)
+with five rows split 3+2. Check SQL output independently as RowBinary,
+then compare the Crystal reader's ordered schema and values with the oracle.
+Insert an independently constructed zero-row header and cap reads at 1, 3
+and 17 bytes. In the reverse direction, decode the Crystal-written blocks
+with ClickHouse local and compare RowBinary bytes. Cases include 128-bit
+limits, signed zero, NaN payloads, infinities, subnormals, non-UTF-8 strings,
+NULLs, empty arrays and repeated map keys.
+
+Eight malformed blocks failed before publication. They cover truncation,
+invalid Bool and nullable flags, decreasing or excessive offsets, oversized
+string length, short map values and a short UInt128. [Budget tests](../../spec/sdk/native_types_spec.cr)
+also cover the 127/128 string-length boundary, physical NULL slots and a
+preflight failure that leaves the sink empty.
+
 ## Native client
 
 Run the [loopback harness](../../scripts/check_native_client.py) with Python
@@ -143,8 +170,8 @@ binary with `server` and `client` subcommands. Pass `--clickhouse` once per
 build. Without that option the harness uses `clickhouse` on PATH.
 
 ```sh
-crystal spec spec/sdk/
-crystal spec --release spec/sdk/
+crystal spec spec/sdk/ --order 54459
+crystal spec --release spec/sdk/ --order 86019
 python3 -B scripts/check_native_client.py \
   --clickhouse "$HOME/.clickhouse/versions/26.9.22.1/clickhouse" \
   --clickhouse "$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
@@ -155,20 +182,23 @@ starts each official server with fresh directories, loopback listeners,
 a temporary CA and a certificate for `localhost`. It uses no application
 tables. It shuts the server down and removes the temporary root on exit.
 
-| Check | Observed on both builds with client revision 54429 |
+| Check | Observed on both builds |
 | --- | --- |
 | TCP and TLS SELECT | Two ordered rows with scalar, array and nullable values. 26 delivered payload bytes. A second query returned 42 on the reused connection. |
 | Verification | The trusted DNS name passed. Both the SDK and a separate Python TLS control rejected an untrusted issuer and a mismatched IP. A missing database user failed Hello before Query. |
-| Empty SELECT and metadata | Empty result retained its schema. Two result rows, one total, both extremes and ProfileInfo stayed distinct. Unsupported UInt64 failed before a callback. |
+| Empty SELECT and metadata | Empty result retained its schema. Two result rows, one total, both extremes and ProfileInfo stayed distinct. Unsupported Date failed before a callback. |
 | Early exit and failures | A synchronous break, a consumer exception and a late server exception each allowed a fresh SELECT. The consumer kept its original exception. The server failure retained delivered rows. |
-| Cancel before the first result | TCP and TLS each exposed positive read progress with zero delivered rows. A separate `clickhouse client` found the exact attempt in `system.processes`. After two cancel calls, the SDK flushed Cancel, drained to EndOfStream, returned one stopped outcome and served a new SELECT on a replacement connection. The original ID disappeared. |
+| Parameter upgrade and reuse | A fresh ordinary query used 54429. The first parameter request replaced that connection with a 54459 lease. Repeated and ordinary queries on that lease had fresh IDs. All 22 parameter types were exercised over TCP and TLS. |
+| Mapping and ownership | One UInt64 maximum reached scalar, record, row and column APIs. A typed handle and synchronous records agreed. Retained rows and columns survived reuse. Duplicate aliases required ordinal access. Map keys repeated in order. All 256 byte values survived nullable and array string binding. NULL, literal `\N`, empty strings, signed zero, subnormal floats and the largest finite floats stayed distinct. |
+| Failure and cleanup | A mistyped record with zero rows failed on its header. Scalars rejected zero rows, two single-row blocks, multiple columns and a lossy type. A throw on row three retained two rows and 16 bytes. Row-loop break and callback failure allowed a fresh SELECT. |
+| Cancel before the first result | TCP and TLS on both revisions each exposed positive read progress with zero delivered rows. A separate `clickhouse client` found the exact attempt in `system.processes`. After two cancel calls, the SDK flushed Cancel, drained to EndOfStream, returned one stopped outcome and served a new SELECT on a replacement connection. The original ID disappeared. |
 
 The slow aggregate runs over 500 rows with `sleepEachRow(0.04)`, one thread
 and one row per block. The harness waits for a progress marker, checks the
 live ID under the same user and only then releases the cancellation step.
 The probe must return within ten seconds of the signal. Disappearance alone
 would be ambiguous. The harness also accepts a handled Exception as a known
-boundary after cancellation. All four observed cancellations reached
+boundary after cancellation. All eight observed cancellations reached
 EndOfStream. The SDK itself sends no monitoring SQL.
 
 The [wire tests](../../spec/sdk/native_protocol_spec.cr) use independent
@@ -180,7 +210,12 @@ and partial responses over loopback. They check delta sums of 25 read rows
 and 100 estimated rows, unknown estimates, overflow, missed updates, a
 blocked consumer, schema drift, stalled IO, cancellation before dispatch,
 a stale handle on the same socket and one immutable terminal outcome.
-The full SDK suite passed 40 examples in normal and release builds.
+The [binding tests](../../spec/sdk/query_request_spec.cr) check local rejection,
+escaped fields, detached input and byte limits. [Mapping tests](../../spec/sdk/mapping_spec.cr)
+cover field order, ambiguity, type mismatch, empty results and retention.
+The loopback peer also rejects a parameter request on a 54429-only server
+before dispatch and interrupts typed delivery inside one block. The full
+SDK suite passed 62 examples in each build mode (orders 54459 and 86019).
 
 ### Client import guards
 
@@ -321,6 +356,14 @@ invocations once lost the shared `crystal-run-spec.tmp` before execution.
 ```sh
 crystal spec spec/sdk/ spec/offline_catalog_spec.cr spec/compact_columnar_mark_spec.cr
 ```
+
+S3 repeated the combined command with `--order 54459` on a clean export
+of `3eeb511` plus the S3 sources and tests. All 132 examples passed.
+Client and formats isolation and both storage import orders also passed.
+Keep the cache in a directory whose absolute path does not start with the
+checkout path. Crystal 1.22.3 shortened a sibling `export-cache` path
+relative to `export` and failed to emit objects. A separate `guard-cache`
+directory resolved that build failure.
 
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options

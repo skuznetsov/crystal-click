@@ -7,7 +7,8 @@ transformations in Crystal code. The library also writes standalone Wide and
 Compact parts and provides a small embedded MergeTree table. A separate
 [Native format API](#standalone-native-streams) exchanges columnar blocks
 with ClickHouse over Crystal `IO`. The [Native client](#native-select)
-streams a SELECT over TCP or TLS and exposes progress and cancellation.
+streams a parameterized SELECT over TCP or TLS and exposes progress and
+cancellation. Read results as batches, typed columns, rows, records or a scalar.
 
 ## Quick start
 
@@ -113,8 +114,9 @@ for their complete argument lists, profiles, and operational limits.
 ## Standalone Native streams
 
 Use `require "crystal-click/formats"` for uncompressed `FORMAT Native` with
-text type names. This first profile supports `UInt8`, `Array(UInt8)` and
-`Nullable(UInt8)`. Use `require "crystal-click/core"` for owned batches alone.
+text type names. The [22 supported shapes](docs/sdd/00-crystal-click-sdk.md#s3-type-profile)
+include integers through 128 bits, floats, Bool, byte strings and selected
+nullable, array and map types. Use `require "crystal-click/core"` for owned batches alone.
 Both entry points load independently of the storage library.
 
 ```crystal
@@ -148,9 +150,8 @@ and the [bidirectional ClickHouse checks](docs/sdd/02-reference-probes.md#sdk-in
 ## Native SELECT
 
 Use `require "crystal-click/client"` with Crystal's OpenSSL bindings. This
-profile accepts a single SELECT starting with the `SELECT` keyword. Project
-the result as `UInt8`, `Array(UInt8)` or `Nullable(UInt8)`. For a local
-server with a passwordless default user, try the following.
+profile accepts a single SELECT starting with the `SELECT` keyword. For a
+local server with a passwordless default user, try the following.
 
 ```crystal
 require "crystal-click/client"
@@ -185,9 +186,37 @@ with the outcome and cause.
 Set `tls: true` for peer and hostname verification, optionally with
 `ca_file: path`. The default ports are 9000 for TCP and 9440 for TLS.
 A nonempty password requires TLS. Use trusted SQL and an appropriately
-restricted database user. Parameter binding is planned for S3. See the
+restricted database user. See the
 [connection limits](docs/sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
 and [real server checks](docs/sdd/02-reference-probes.md#native-client).
+
+### Typed requests and results
+
+`db.request` binds a Crystal named tuple to ClickHouse value placeholders.
+Values travel in separate Native fields. Each call below executes a new query.
+
+```crystal
+require "crystal-click/client"
+
+record Hit, id : UInt64, label : String
+
+CrystalClick::Client.open(host: "127.0.0.1") do |db|
+  q = db.request("SELECT number AS id, {label:String} AS label " \
+                 "FROM numbers(3) WHERE number >= {min:UInt64}",
+    params: {label: "O'Brien", min: 1_u64})
+  db.query(q, as: Hit) { |hit| puts "#{hit.id} #{hit.label}" }
+  db.query_rows(q) { |row| p row.get("id", UInt64) }
+  db.query_columns(q) { |batch| p batch.column("label", String).to_a }
+  p db.scalar("SELECT count() FROM numbers(3)", as: UInt64)
+end
+```
+
+Use `db.start(q, as: Hit)` for an asynchronous record consumer. A record
+must match all names and types, including nullability. A scalar requires
+exactly one column and one row. Dynamic rows support `row[0]` for repeated
+aliases. A retained row keeps its whole batch alive. See the
+[binding rules](docs/sdd/00-crystal-click-sdk.md#typed-requests-and-delivery)
+for the revision change, supported types and limits.
 
 ## Read and write profiles
 

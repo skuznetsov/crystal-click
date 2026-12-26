@@ -1,14 +1,15 @@
 # CrystalClick SDK architecture
 
-**Status · S2 admitted, 2026-12-26.** [Native SELECT](#native-select-over-tcp-and-tls)
-adds one TCP/TLS connection and a [local query handle](01-query-observability.md)
-to [S1 standalone Native IO](#standalone-native-io). The storage baseline
+**Status · S3 admitted, 2026-12-26.** [Typed requests and delivery](#typed-requests-and-delivery)
+share the [Native SELECT](#native-select-over-tcp-and-tls) executor and
+[local query handle](01-query-observability.md). The [22-type profile](#s3-type-profile)
+also applies to [standalone Native IO](#standalone-native-io). The storage baseline
 is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
 Existing storage contracts still govern their callers.
 
-**Next · S3.** Bind typed parameters and widen the result type matrix with
-exact scalar, row and record mappings. Independent query inspection and
-execution analysis remain in S4.
+**Next · S4.** Inspect a running query by ID over a separate connection.
+Distinguish fresh EXPLAIN plans and pipelines from evidence captured for
+a specific execution.
 
 ## What a user should be able to do
 
@@ -30,7 +31,7 @@ Three choices drive the architecture.
 ## Dependency direction
 
 Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
-the S2 subset of `client` are implemented. The graph includes future modules.
+the S3 subset of `client` are implemented. The graph includes future modules.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -126,9 +127,9 @@ See the [runnable example](../../README.md#standalone-native-streams).
 with column and row counts, then repeats a byte-length-prefixed name,
 byte-length-prefixed canonical text type and its data for each column.
 Counts and lengths use minimal VarUInt within nonnegative Int32 range.
-S1 binds exactly three nominal shapes with `ColumnType`. This keeps the
-storage descriptor graph out of the IO build. Widening requires an explicit
-binding and fixtures for each added type.
+The three original S1 shapes below remain available. [S3](#s3-type-profile)
+widens `ColumnType` without importing the storage descriptor graph.
+Widening requires an explicit binding and fixtures for each added type.
 
 | Type and factory | Physical representation | `column[row]` |
 | --- | --- | --- |
@@ -183,9 +184,9 @@ uses the supplied host for verification. A custom CA can be supplied for
 a private endpoint.
 
 **Exchange.** The [protocol](../../src/crystal_click/native/protocol.cr)
-advertises revision 54429 and requires a server advertising at least that
-revision. Keep the server's own revision in the attempt. Encode with the
-client revision throughout. See the pinned [revision gates](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h)
+uses 54429 for fresh ordinary connections and [54459 for parameters](#typed-requests-and-delivery).
+Require a server advertising at least the selected revision. Keep both
+revisions in the attempt. Encode with the client revision throughout. See the pinned [revision gates](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h)
 and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Server/TCPHandler.cpp).
 
 - Exchange Hello before assigning a query ID. Send one initial Query,
@@ -194,7 +195,7 @@ and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886
   beginning with SELECT. It requests `readonly=2` and `send_logs_level=none`.
   The prefix check is an API guard. Enforce privileges at the server and
   account for [settings constraints](https://clickhouse.com/docs/operations/settings/permissions-for-queries).
-- Read an empty table name and BlockInfo before the S1 column layout. Empty
+- Read an empty table name and BlockInfo before the column layout. Empty
   headers preserve schema. Only nonempty Data reaches the consumer. A 0/0
   block marks the data boundary. Read through EndOfStream or Exception.
   Keep ProfileInfo, Totals and Extremes separate. Reduce the five negotiated
@@ -202,8 +203,8 @@ and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886
 - Enforce `Native::Limits` separately per block, a 64 KiB limit per control
   string and eight nested server errors. Invalid flags, incomplete frames,
   schema drift, unsupported columns and unexpected packets retire the
-  connection. Custom serialization flags, ProfileEvents, server Log packets,
-  compressed frames, parameters, external tables and writes are outside S2.
+  connection. Custom serializations, ProfileEvents, server Log packets,
+  compressed frames, external tables and writes remain unsupported.
 
 **Lifetime.** `Client.open` closes on scope exit. `Client.new` requires
 `close`. One lease serializes exchanges. The defaults are 5 seconds for DNS
@@ -221,10 +222,74 @@ framing all retire the socket, including a cancellation that drained cleanly.
 See [local state and boundaries](01-query-observability.md#s2-local-api)
 and the [server matrix](02-reference-probes.md#native-client).
 
-## Type coverage after S2
+## S3 type profile
 
-Each family needs independent read, write and mapping tests. These are
-targets for the matrix, with no implied support from a part-reader profile.
+The [Native reader and writer](#standalone-native-io) and [client mappings](../../src/crystal_click/mapping.cr)
+admit exactly 22 nominal shapes. The [two-way checks](02-reference-probes.md#s3-type-matrix)
+use canonical textual headers, uncompressed bytes and ordinary serialization.
+
+| ClickHouse type | Crystal representation | Physical constraints |
+| --- | --- | --- |
+| `Int` and `UInt` at 8, 16, 32, 64 and 128 bits | Same signedness and width | Fixed little-endian slots |
+| `Float32`, `Float64`, `Bool` | Same nominal type | Preserve float bits in blocks. Bool bytes must be 0 or 1. |
+| `String` | `String`, possibly invalid UTF-8 | VarUInt byte length and exact bytes |
+| `Nullable(UInt8)`, `Nullable(UInt64)`, `Nullable(String)` | Corresponding `T?` | One flag and one physical slot per row, including NULL |
+| `Array(UInt8)`, `Array(UInt64)`, `Array(String)` | `Bytes` for UInt8, otherwise `Array(T)`. Typed access also accepts `Array(UInt8)`. | UInt64 cumulative ends then flattened values |
+| `Map(String, UInt64)`, `Map(String, String)` | `Array(Tuple(String, T))` | UInt64 cumulative ends, all keys, then all values. Preserve order and duplicate keys. |
+
+Use the [column factories](../../src/crystal_click/batch.cr) with arrays
+of values, for example `Column.uint64("id", [UInt64::MAX])` and
+`Column.map_string_uint64("counts", [[{"x", 1_u64}, {"x", 2_u64}]])`.
+The three original factories above retain their physical buffer arguments.
+Array elements and map pairs share the per-block element budget. Encoded
+bytes include empty strings' length prefixes and slots under NULL.
+
+## Typed requests and delivery
+
+The [runnable example](../../README.md#typed-requests-and-results) uses a
+[QueryRequest](../../src/crystal_click/query_request.cr) with an unchanged
+SQL string and detached values. A request has no live connection or query
+ID. Use trusted SELECT text and `params:` with a Crystal named tuple.
+Parameter names are ASCII identifiers. Declare each as `{name:Type}`.
+The scanner skips SQL comments, quoted text and heredocs. Reusing a name
+requires the same type. Missing, unused, incompatible or unsupported
+bindings raise `ParameterError` before checkout. Raw SQL strings keep
+server-side parsing and supply no parameter list.
+
+- Match the type table exactly. A nullable placeholder accepts `nil` or
+  its underlying type. A byte slice can also bind a String. Float inputs
+  must be finite. Identifier substitution and `_request_body` are excluded.
+  Limit SQL and the sum of encoded names and values separately to 1 MiB.
+- Replace an idle 54429 connection before dispatching a bound query.
+  A 54459 connection also accepts ordinary queries with an empty parameter
+  section. Reject an older Hello before dispatch. Never retry or interpolate.
+  Send the quota addendum, revision-specific ClientInfo and empty interserver
+  hash. Send parameters after SQL as CUSTOM fields containing quoted strings.
+  Escape the inner value for its declared type before quoting the field.
+  See the [server parameter writer](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/Settings.cpp#L11797-L11829)
+  and [value parser](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Interpreters/ReplaceQueryParameterVisitor.cpp#L150-L190).
+- At 54459 consume one serialization flag per column, including empty
+  headers. Only zero is supported. Request `send_profile_events=0`.
+  A peer that still sends an unexpected packet loses its lease. Revision
+  alone cannot qualify a server build.
+- `query(q, as: Hit)` and `start(q, as: Hit)` bind a Crystal `record` once
+  by exact field name. Reject ambiguous, missing, extra and mistyped fields
+  on the first schema, even with zero rows. Check schema drift per block.
+  `scalar(q, as: T)` checks for one column and exactly one row across the
+  whole stream. An empty result differs from one nullable NULL. A synchronous
+  mapping failure raises `QueryError` with a `MappingError` cause.
+- `query_rows` delivers a `Row` retaining its batch. Use `row[ordinal]`,
+  `row[name]` or `row.get(selector, T)`. `query_columns` and ordinary
+  `query` deliver owned batches. `batch.column(selector, T)` retains the
+  column and checks its nominal type. Returned nested values are detached.
+  These are retaining views. Callback-scoped borrowed views remain future
+  work. Each invocation executes again with fresh IDs.
+
+## Further type coverage
+
+Each remaining family needs independent read, write and mapping tests.
+The following matrix includes boundary cases beyond S3. Part-reader
+coverage alone cannot qualify a wire profile.
 
 | Family | First discriminating case |
 | --- | --- |
@@ -237,20 +302,8 @@ targets for the matrix, with no implied support from a part-reader profile.
 
 ## Client contract
 
-The typed API below is proposed for later slices. The S2 methods accept SQL strings and deliver batches.
-
-```crystal
-require "crystal-click/client"
-
-record Hit, id : UInt64, label : String
-CrystalClick::Client.open(ENV["CLICKHOUSE_URL"]) do |db|
-  q = db.request("SELECT id, label FROM hits WHERE id > {min:UInt64}",
-    params: {min: 10_u64})
-  db.query(q, as: Hit) { |hit| puts hit.label }
-  # A separate invocation executes the request again.
-  db.query_columns(q) { |batch| consume(batch.column("id", UInt64)) }
-end
-```
+The implemented subset is described [above](#typed-requests-and-delivery).
+The following contract also includes future transports and request options.
 
 The transport yields an ordered stream of typed events to one execution
 owner. The owner validates the schema, passes data batches to the chosen
@@ -326,8 +379,8 @@ exactly-once guarantee.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-and [S2](02-reference-probes.md#native-client) have executable evidence.
-S3 and later rows describe future admission criteria.
+through [S3](02-reference-probes.md#s3-type-matrix) have executable evidence.
+S4 and later rows describe future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -353,7 +406,9 @@ and the [storage guard](02-reference-probes.md#storage-guard). On Crystal
 1.22.3, S1 passed the [focused suite](../../spec/sdk/native_format_spec.cr)
 and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
 S2 passed [TCP and TLS checks](02-reference-probes.md#native-client) on
-disposable servers from both builds.
+disposable servers from both builds. S3 repeated those checks, added the
+54459 parameter and cancellation paths and verified both directions of the
+[22-type matrix](02-reference-probes.md#s3-type-matrix).
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as

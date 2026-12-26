@@ -32,10 +32,11 @@ module CrystalClick
 
   record AttemptRef, operation_id : String, query_id : String, index : Int32,
     host : String, port : Int32, tls : Bool, database : String, user : String,
-    dispatched_at : Time, server : Native::ServerInfo
+    dispatched_at : Time, server : Native::ServerInfo,
+    protocol_revision : UInt64 = Native::Protocol::REVISION
 
   # Input counters are optional Native progress deltas accumulated for this
-  # attempt. Delivery counts only batches whose consumer returned normally.
+  # attempt. Delivery counts completed batch or row callbacks.
   record QuerySnapshot, operation_id : String, sequence : UInt64, phase : QueryPhase,
     attempt : AttemptRef?, stop_reason : StopReason?, elapsed : Time::Span,
     checkout_duration : Time::Span?, since_dispatch : Time::Span?,

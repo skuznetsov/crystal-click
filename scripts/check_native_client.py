@@ -275,12 +275,14 @@ def main() -> None:
             with Server(binary, base / f"server-{index}") as server:
                 server.check_tls_control()
                 for mode in ("smoke", "tls", "tls-untrusted", "tls-hostname", "tls-auth",
-                             "metadata", "early", "late", "consumer"):
+                             "metadata", "early", "late", "consumer", "typed", "tls-typed"):
                     check_probe(probe, server, mode)
-                boundaries = [check_cancel(probe, server, mode) for mode in ("cancel", "cancel-tls")]
+                modes = ("cancel", "cancel-tls", "cancel-typed", "cancel-typed-tls")
+                boundaries = [check_cancel(probe, server, mode) for mode in modes]
                 print(f"PASS ClickHouse {server.version}: TCP, TLS, trust/hostname rejection, "
-                      f"rows, early exit, late error, progress and cancellation "
-                      f"(TCP {boundaries[0]}, TLS {boundaries[1]})", flush=True)
+                      f"typed parameters and delivery, early exit, late error, progress and cancellation "
+                      f"(54429 TCP/TLS {boundaries[0]}/{boundaries[1]}, "
+                      f"54459 TCP/TLS {boundaries[2]}/{boundaries[3]})", flush=True)
 
 
 if __name__ == "__main__":

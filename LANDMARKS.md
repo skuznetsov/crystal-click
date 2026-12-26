@@ -1,5 +1,16 @@
 # Crystal Click landmarks
 
+## SDK typed requests and delivery
+
+- [S3](docs/sdd/00-crystal-click-sdk.md#typed-requests-and-delivery) sends
+  parameters as CUSTOM fields after SQL at revision 54459. Replace a 54429
+  lease before dispatch. Consume the per-column serialization byte only on
+  the newer profile. Validate record/scalar headers even for zero rows.
+  Keep maps as ordered pairs. Charge completed row callbacks on partial
+  delivery. Rerun the [type oracle](docs/sdd/02-reference-probes.md#s3-type-matrix)
+  and [server matrix](docs/sdd/02-reference-probes.md#native-client) on
+  changes to mapping, escaping, framing, compiler or server build.
+
 ## SDK Native SELECT
 
 - [S2](docs/sdd/00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
