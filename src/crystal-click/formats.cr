@@ -1,0 +1,5 @@
+require "./core"
+require "../crystal_click/native/limits"
+require "../crystal_click/native/array_offsets"
+require "../crystal_click/native/reader"
+require "../crystal_click/native/writer"

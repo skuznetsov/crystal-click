@@ -4,7 +4,9 @@
 Open a local ClickHouse Atomic catalog to inspect tables and parts, read typed
 column batches, and prune granules by primary key. Apply row filters and
 transformations in Crystal code. The library also writes standalone Wide and
-Compact parts and provides a small embedded MergeTree table.
+Compact parts and provides a small embedded MergeTree table. A separate
+[Native format API](#standalone-native-streams) exchanges columnar blocks
+with ClickHouse over Crystal `IO`.
 
 ## Quick start
 
@@ -63,7 +65,7 @@ dependencies:
 shards install
 ```
 
-The public entry point is `require "crystal-click"`. This small program reads
+The storage entry point is `require "crystal-click"`. This small program reads
 a bounded row window from two `UInt64` columns in a local table. Save it as
 `reader.cr` in the consuming application.
 
@@ -106,6 +108,41 @@ build/examples/read_typed_window /path/to/immutable/clickhouse-data-root analyti
 
 Examples load the checkout source directly. See the [examples guide](examples/README.md)
 for their complete argument lists, profiles, and operational limits.
+
+## Standalone Native streams
+
+Use `require "crystal-click/formats"` for uncompressed `FORMAT Native` with
+text type names. This first profile supports `UInt8`, `Array(UInt8)` and
+`Nullable(UInt8)`. Use `require "crystal-click/core"` for owned batches alone.
+Both entry points load independently of the storage library.
+
+```crystal
+require "crystal-click/formats"
+
+batch = CrystalClick::Batch.new([
+  CrystalClick::Column.uint8("id", Bytes[1, 2, 3]),
+  CrystalClick::Column.array_uint8("tags", [2_u64, 2_u64, 3_u64], Bytes[9, 8, 7]),
+  CrystalClick::Column.nullable_uint8("score", Bytes[0, 1, 0], Bytes[6, 42, 5]),
+])
+
+io = IO::Memory.new
+CrystalClick::Native::Writer.new(io).write(batch)
+io.rewind
+CrystalClick::Native::Reader.new(io).each do |block|
+  p block["tags"][1]  # Bytes[]
+  p block["score"][1] # nil
+  p block[0][2]       # 3
+end
+```
+
+Array offsets are cumulative ends. A null flag of `1` hides a physical
+value, so the flag and value buffers have the same length. Keep one reader
+or writer per stream. Blocks can vary in row count and must keep the same
+ordered schema. `reader.read` returns one complete batch or `nil` at clean
+EOF. The caller owns the IO, including flushing and closing it.
+
+See the [limits and failure rules](docs/sdd/00-crystal-click-sdk.md#standalone-native-io)
+and the [bidirectional ClickHouse checks](docs/sdd/02-reference-probes.md#sdk-interoperability).
 
 ## Read and write profiles
 

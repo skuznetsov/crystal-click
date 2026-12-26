@@ -3,9 +3,10 @@
 These checks anchor the [architecture](00-crystal-click-sdk.md) and
 [query diagnostics](01-query-observability.md) to observed behavior. They ran
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
-on macOS arm64. Only the storage guard runs CrystalClick code. The probes
-do not qualify a network driver, TLS, HTTP streaming, cancellation, Cloud,
-distributed queries or general type coverage.
+on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The remaining
+probes exercise ClickHouse directly. They do not qualify a network driver,
+TLS, HTTP streaming, cancellation, Cloud, distributed queries or general
+type coverage.
 
 ## Native block
 
@@ -60,12 +61,79 @@ slot per row. The two rows are `([0,1], NULL)` and `([1,2], 7)`. The empty
 standalone result has zero bytes. A zero-row Native TCP header needs a
 separate protocol fixture.
 
-**First S1 test.** Pass the independently generated block to the Crystal
-reader. Feed the Crystal writer's output to the `--input-format Native`
-command above. Verify both directions and use a second input with an empty
-middle array. Mutate the second offset to 1, truncate the final byte and
-try a declared count above budget. Each bad block must fail before any row
-from that block is published. Run short reads across every header boundary.
+## SDK interoperability
+
+Run from the repository root. The [driver](../../scripts/check_native_format.py)
+compiles a [Crystal consumer](../../scripts/support/native_format_probe.cr)
+and uses fresh temporary paths for ClickHouse local. Pass `--clickhouse`
+once per binary to repeat the matrix. The default is `clickhouse` on PATH.
+
+```sh
+crystal spec spec/sdk/native_format_spec.cr
+crystal spec --release spec/sdk/native_format_spec.cr
+python3 -B scripts/check_native_format.py --clickhouse clickhouse
+```
+
+Both official builds passed the following checks for the default standalone
+text headers, without compression or a negotiated revision.
+
+| Input | ClickHouse to Crystal | Crystal to ClickHouse |
+| --- | --- | --- |
+| Two-row reference | Check the 59-byte layout, ordered fields, both array values and NULL semantics | Build columns independently in Crystal. Inspect headers and compare ClickHouse JSONEachRow with the expected rows. |
+| Three rows followed by two rows | Generate separate blocks with all three types. Check boundaries, empty middle and last arrays, 0, 255 and NULL. | Write both blocks with distinct nonzero NULL placeholders. Inspect both headers and check the decoded rows in order. |
+| Empty standalone stream | No block or inferred schema | An unused writer emits no bytes. ClickHouse returns no rows with an explicit input structure. |
+| Crystal-written zero-row block between ClickHouse blocks | Crystal preserves the mixed stream byte for byte, including the schema block | Check the empty block's header independently. ClickHouse reads all five surrounding rows in order. |
+| 2,049 arrays and a 128-byte name | Check multi-byte counts and read across two full offset buffers and a tail | Re-encode the decoded block byte for byte. Compare ClickHouse RowBinary readback with 2,049 independently constructed rows. |
+
+The first three inputs use read caps of 1, 3 and 17 bytes. The large array
+uses 17. Inspecting real headers prevents an explicit input structure from
+masking a missing column with a default. The driver also rejects decreasing
+offsets, a missing final byte and an oversized count before publication.
+
+**Order control.** With default parallel settings, ClickHouse local sometimes
+returned the second block first on its own two-block input. In 32 repeats per
+build this happened once on 26.9.22.1 and twice on 26.11.1.2919. The JSON
+readback uses `max_threads=1, input_format_parallel_parsing=0`. All 32 repeats
+per build preserved order under these settings. Compare rows without sorting.
+This is a test configuration, with no general SQL ordering guarantee.
+
+The [focused suite](../../spec/sdk/native_format_spec.cr) passed 19 examples
+in normal and release builds. It cuts the reference at every nonempty
+incomplete prefix, corrupts an offset at a buffer boundary, exercises exact
+and exceeded limits, and checks schema drift, detached buffers, early exit,
+partial output failure and rejection of a bad second block. Repeated names
+are a Crystal-side check only.
+
+### Loader guards
+
+Run each import configuration in a fresh compiler process. From the root,
+make the shard's sources visible to consumers. The following commands also
+check the legacy examples without linking them.
+
+```sh
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+crystal eval 'require "crystal-click/core"
+  {% if CrystalClick.has_constant?("Native") || CrystalClick.has_constant?("OfflineCatalog") %}
+    {% raise "unexpected dependency in core" %}
+  {% end %}
+  raise "column" unless CrystalClick::Column.uint8("x", Bytes[1])[0] == 1'
+crystal eval 'require "crystal-click/formats"
+  {% if CrystalClick.has_constant?("OfflineCatalog") || CrystalClick.has_constant?("BinaryDataType") %}
+    {% raise "storage dependency in formats" %}
+  {% end %}
+  raise "EOF" if CrystalClick::Native::Reader.new(IO::Memory.new).read'
+for first in crystal-click crystal-click/formats; do
+  if [ "$first" = crystal-click ]; then second=crystal-click/formats; else second=crystal-click; fi
+  crystal eval "require \"$first\"
+    require \"$second\"
+    raise \"catalog\" unless CrystalClick::OfflineCatalog::MAX_PART_CANDIDATES > 0
+    raise \"EOF\" if CrystalClick::Native::Reader.new(IO::Memory.new).read"
+done
+make examples CRYSTAL_FLAGS=--no-codegen BUILD_DIR="$(mktemp -d)"
+```
+
+The standalone consumers and both combined import orders compiled and ran.
+All 15 top-level legacy examples passed semantic compilation.
 
 ## Live observation
 
@@ -162,7 +230,10 @@ On a clean archive of `040ae91`, Crystal 1.22.3 ran the following checks.
 crystal spec spec/offline_catalog_spec.cr spec/compact_columnar_mark_spec.cr
 ```
 
-Observed 70 examples with zero failures, errors or pending examples.
+Observed 70 examples with zero failures, errors or pending examples. S1
+repeated that guard and also ran both files with `spec/sdk/native_format_spec.cr`
+in one process on a clean export of `329afc8` plus the S1 sources and tests.
+All 89 examples passed.
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options
 or projection of system tables changes.

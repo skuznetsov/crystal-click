@@ -1,11 +1,13 @@
 # CrystalClick project status
 
-## SDK design
+## SDK · S1 standalone Native IO
 
-The [unified SDK frontier](sdd/00-crystal-click-sdk.md) and
-[query observability contract](sdd/01-query-observability.md) are design-only.
-The next SDK slice is an isolated Native format reader and writer with an
-[independent ClickHouse oracle](sdd/02-reference-probes.md). The storage
+The [SDK format profile](sdd/00-crystal-click-sdk.md#standalone-native-io)
+reads and writes owned `UInt8`, `Array(UInt8)` and `Nullable(UInt8)` columns
+over Crystal `IO`. [Bidirectional checks](sdd/02-reference-probes.md#sdk-interoperability)
+passed with ClickHouse local 26.9.22.1 and 26.11.1.2919 for uncompressed
+standalone blocks with textual headers. S2 will introduce the first network
+query and its [observation handle](sdd/01-query-observability.md). The storage
 qualifications below remain scoped to their existing profiles.
 
 ## Current qualification

@@ -1,5 +1,14 @@
 # Crystal Click landmarks
 
+## SDK standalone Native blocks
+
+- [S1](docs/sdd/00-crystal-click-sdk.md#standalone-native-io) keeps the core
+  and formats loaders independent of storage. Ordinary Native arrays carry
+  cumulative UInt64 ends. Nullable columns carry one physical slot per row,
+  including NULL. Rerun the [two-way checks](docs/sdd/02-reference-probes.md#sdk-interoperability)
+  after changes to IO, ownership, type binding, limits or server build.
+  Packet framing and negotiated revisions need separate fixtures in S2.
+
 ## Recursive Compact columnar marks
 
 - `CompactBinaryBulkColumnReader.open(..., columnar: true)` prepares a

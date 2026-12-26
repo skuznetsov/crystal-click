@@ -1,15 +1,15 @@
 # CrystalClick SDK architecture
 
-**Status · design-sealed, 2026-12-26.** The design governs new SDK work.
-The implementation baseline is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
-Existing storage contracts still govern their callers. No network client, new
-entry point or cross-source compatibility is admitted by this document.
+**Status · S1 admitted, 2026-12-26.** [Standalone Native IO](#standalone-native-io)
+and owned batches are available through two narrow loaders. The storage
+baseline is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
+Existing storage contracts still govern their callers. The remaining SDK
+slices are design only.
 
-**First slice · S1.** Read and write a bounded standalone Native stream through
-Crystal `IO`. Start with the [two-row counterexample](02-reference-probes.md#native-block)
-before opening a socket. [Query observability](01-query-observability.md) is part
-of the first client contract, including the ability to identify an attempt
-before it returns a row.
+**Next · S2.** Qualify the negotiated TCP/TLS block and packet layouts for
+one SELECT. [Query observability](01-query-observability.md) starts with an
+attempt handle before the first row, progress, cancellation and a terminal
+outcome. Standalone format evidence does not qualify a transport.
 
 ## What a user should be able to do
 
@@ -30,7 +30,8 @@ Three choices drive the architecture.
 
 ## Dependency direction
 
-Arrows mean “depends on”. The paths are proposed public requires in one shard.
+Arrows mean “depends on”. Only `core` and the Native subset of `formats` are
+implemented among the new public requires in this shard.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -113,7 +114,59 @@ combinations explicitly before yielding the affected block. Discard a network
 connection whose remaining framing cannot be validated. Never guess a new
 encoding from the values seen so far.
 
-### Type coverage after S1
+## Standalone Native IO
+
+The [core loader](../../src/crystal-click/core.cr) exposes [owned batches](../../src/crystal_click/batch.cr).
+The [formats loader](../../src/crystal-click/formats.cr) adds
+[`Native::Reader`](../../src/crystal_click/native/reader.cr) and
+[`Native::Writer`](../../src/crystal_click/native/writer.cr) under `CrystalClick`.
+Both accept `(io : IO, limits : Native::Limits = Native::Limits.new)`.
+See the [runnable example](../../README.md#standalone-native-streams).
+
+**Wire profile.** Concatenate uncompressed standalone blocks. Each starts
+with column and row counts, then repeats a byte-length-prefixed name,
+byte-length-prefixed canonical text type and its data for each column.
+Counts and lengths use minimal VarUInt within nonnegative Int32 range.
+S1 binds exactly three nominal shapes with `ColumnType`. This keeps the
+storage descriptor graph out of the IO build. Widening requires an explicit
+binding and fixtures for each added type.
+
+| Type and factory | Physical representation | `column[row]` |
+| --- | --- | --- |
+| `UInt8` · `Column.uint8(name, values)` | One byte per row | `UInt8` |
+| `Array(UInt8)` · `Column.array_uint8(name, offsets, values)` | Nondecreasing little-endian UInt64 ends from an implicit zero, followed by flattened bytes. The final end equals the byte count. Equal ends encode empty arrays. | Detached `Bytes` |
+| `Nullable(UInt8)` · `Column.nullable_uint8(name, null_map, values)` | One flag (0 or 1) per row, then one byte per row, including a physical slot under each NULL | `nil` for flag 1, otherwise `UInt8` |
+
+**Ownership and streaming.** `Batch.new(columns)` checks row counts. Inputs,
+physical buffer accessors and array cells are detached copies. Use
+`batch[ordinal]` for repeated names. Missing and ambiguous names raise
+`KeyError`. Keep one owner per stream. `read` and `each` consume from the
+current position. A break leaves the next block available. `write(batch)`
+appends one block. The caller manages flushing and closing.
+
+- The first complete block fixes the ordered schema for that reader or
+  writer. Until then `schema` is `nil`. Clean EOF before a new block returns
+  `nil`. A zero-row block with at least one column retains its schema.
+  Zero-column blocks, including a TCP terminator, are outside this profile.
+- [Limits](../../src/crystal_click/native/limits.cr) default to 1,024 columns,
+  1,048,576 rows, 65,536 bytes per name, 16,777,216 flattened array elements
+  across all columns and 64 MiB of encoded bytes including headers per block.
+  Validate sizes before allocating each buffer. Check the last offset as
+  UInt64 before narrowing. Temporary copies and user-retained batches consume
+  additional memory. There is no stream-wide work or process memory cap.
+- Schema or budget rejection during writer preflight emits zero bytes.
+  After a sink failure the prefix may already be visible. Retire the writer.
+  A read failure publishes no part of that block and retires the reader.
+  Earlier batches stay valid. Unsupported type names raise
+  `UnsupportedFormatError`, malformed data raises `Native::FormatError`,
+  and `Native::LimitError` is a subtype for exhausted budgets. Other IO
+  failures propagate to the caller.
+
+**Excluded.** No negotiation, block info, custom serialization flags, binary
+type headers, compressed frames, borrowed views or part adapters. The caller
+selects the input profile. Arbitrary bytes cannot reliably identify it.
+
+## Type coverage after S1
 
 Each family needs independent read, write and mapping tests. These are
 targets for the matrix, with no implied support from a part-reader profile.
@@ -217,7 +270,8 @@ exactly-once guarantee.
 ## Delivery order and falsifiers
 
 Each slice adds evidence for its own surface. A later row cannot certify an
-earlier row by implication. The checks below are future admission criteria.
+earlier row by implication. S1 has [executable evidence](02-reference-probes.md#sdk-interoperability).
+The later rows describe future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -238,21 +292,20 @@ is inferred from existing part-reader benchmarks.
 
 ## Verification and maintenance
 
-Before S1 changes the loader, compile standalone consumers and the legacy
-examples. The first new behavioral gate is
-`crystal spec spec/sdk/native_format_spec.cr` (planned). Run it against
-the [reference probes](02-reference-probes.md) and run the existing
-`crystal spec spec/offline_catalog_spec.cr spec/compact_columnar_mark_spec.cr`
-as a storage guard. Require correct values and expected negative failures.
-A self-round-trip alone is insufficient. Stop at the first incompatible
-profile, isolate the new adapter and keep the existing loaders usable.
-Roll back a failed slice as one scoped change.
+Run the [SDK interoperability and loader checks](02-reference-probes.md#sdk-interoperability)
+and the [storage guard](02-reference-probes.md#storage-guard). On Crystal
+1.22.3, S1 passed the [focused suite](../../spec/sdk/native_format_spec.cr)
+and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
+Require correct values and expected negative failures. A self-round-trip
+alone is insufficient. Stop at the first incompatible profile, isolate the
+adapter and keep the existing loaders usable. Roll back a failed slice as
+one scoped change.
 
 Refresh the affected matrix cells when the server, revision, format settings,
 type parser, ownership or compiler changes. Record the exact build, command,
 scope, controls and residual exclusions here before promoting a slice.
 Keep [project status](../PROJECT_STATUS.md) and the [README](../../README.md)
-aligned. The current seal covers design and reference observations only.
+aligned.
 
 ### Primary references
 
