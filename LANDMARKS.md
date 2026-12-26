@@ -1,5 +1,17 @@
 # Crystal Click landmarks
 
+## SDK deployment
+
+- [S6](docs/sdd/03-deployment.md) allows a route change only during DNS/TCP
+  establishment. Preserve the actual direct endpoint for diagnostics. Never
+  reconstruct a lost pinned session or infer a coordinator from a service DNS
+  name. HTTP requires matching identity and complete validated framing.
+- [Two-build controls](docs/sdd/02-reference-probes.md#s6-deployment) observed
+  applied writes with `Unknown` receipts through Native, HTTP and crystal-db.
+  Count server starts and stored rows independently. Requalify on changes to
+  the scheduler, transport, server, proxy, driver or TLS policy. Managed Cloud
+  service behavior needs its own evidence.
+
 ## SDK Native INSERT
 
 - [S5](docs/sdd/00-crystal-click-sdk.md#writes-and-acknowledgement) binds

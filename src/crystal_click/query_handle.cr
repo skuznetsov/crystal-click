@@ -1,4 +1,5 @@
 module CrystalClick
+  # Local operation phase. Only Succeeded, Failed and Stopped are terminal.
   enum QueryPhase
     Queued
     Acquiring
@@ -15,6 +16,7 @@ module CrystalClick
     end
   end
 
+  # Local reason for stopping. Server execution can outlive a local stop.
   enum StopReason
     Cancelled
     Deadline
@@ -30,10 +32,14 @@ module CrystalClick
     ServerException
   end
 
+  # Immutable identity of one dispatched Native query. The operation ID
+  # exists before checkout. The query ID appears only at dispatch. `host` and
+  # `port` identify the route taken. When `direct` is false, that destination
+  # cannot establish coordinator affinity. Keep user and host details private.
   record AttemptRef, operation_id : String, query_id : String, index : Int32,
     host : String, port : Int32, tls : Bool, database : String, user : String,
     dispatched_at : Time, server : Native::ServerInfo,
-    protocol_revision : UInt64 = Native::Protocol::REVISION
+    protocol_revision : UInt64 = Native::Protocol::REVISION, direct : Bool = true
 
   # Input counters are optional Native progress deltas accumulated for this
   # attempt. Delivery counts completed batch or row callbacks.
@@ -60,16 +66,30 @@ module CrystalClick
     end
   end
 
+  # Final local result of a Native operation. `boundary` describes the last
+  # server evidence independently of delivery. For example, a callback can
+  # fail after earlier rows reached the application. Use `delivered_rows` to
+  # account for that prefix, even when `succeeded?` is false.
   class QueryOutcome
+    # Final counters, durations, stop reason and attempt identity.
     getter snapshot : QuerySnapshot
+    # Strongest protocol boundary observed during work and cleanup.
     getter boundary : QueryBoundary
+    # True when the lease used a previously successful connection.
     getter? reused : Bool
+    # True only after flushing a Native Cancel packet.
     getter? cancel_sent : Bool
+    # Cause of a failure. May contain server details or application data.
     getter error : Exception?
+    # Phase at which the first failure was recorded, if any.
     getter failure_phase : QueryPhase?
+    # Validated result header, including on empty results when available.
     getter schema : Schema?
+    # Final Native ProfileInfo packet, if the server sent one.
     getter profile : Native::ProfileInfo?
+    # Optional totals block, separate from ordinary delivery.
     getter totals : Batch?
+    # Optional extremes block, separate from ordinary delivery.
     getter extremes : Batch?
 
     delegate phase, operation_id, attempt?, stop_reason, delivered_rows, delivered_bytes, to: snapshot
@@ -86,6 +106,7 @@ module CrystalClick
     end
   end
 
+  # A synchronous Native query failed or stopped. Inspect `outcome` for details.
   class QueryError < Error
     getter outcome : QueryOutcome
 
@@ -94,18 +115,54 @@ module CrystalClick
     end
   end
 
-  # An observer and cancellation capability. No row or packet access.
+  # Observes an asynchronous query without consuming its rows or packets.
+  #
+  # ```
+  # handle = db.start("SELECT count() FROM numbers(100000)") { |batch| p batch.row_count }
+  # current = handle.snapshot
+  # until current.terminal?
+  #   current = handle.next_snapshot(after: current.sequence, wait: 250.milliseconds)
+  #   p current.read_rows
+  # end
+  # outcome = handle.await
+  # ```
+  #
+  # A slow observer can skip updates. `skipped` counts the missed sequence
+  # numbers for that read. `await` waits for cleanup and returns the same
+  # terminal outcome to every waiter.
   class QueryHandle
     # :nodoc:
     def initialize(@execution : QueryExecution)
     end
 
-    delegate operation_id, snapshot, next_snapshot, await, to: @execution
+    # Stable local UUID, available even while waiting for a lease.
+    def operation_id : String
+      @execution.operation_id
+    end
 
+    # Read the latest immutable state without network traffic or blocking on IO.
+    def snapshot : QuerySnapshot
+      @execution.snapshot
+    end
+
+    # Wait up to `wait` for a sequence greater than `after`. The sequence can
+    # stay unchanged on timeout. `skipped` counts gaps for this observation.
+    def next_snapshot(*, after : UInt64, wait : Time::Span) : QuerySnapshot
+      @execution.next_snapshot(after: after, wait: wait)
+    end
+
+    # Wait for cleanup and read the terminal result, including stop or failure.
+    # Repeated calls return the same outcome. Check `QueryOutcome#succeeded?`.
+    def await : QueryOutcome
+      @execution.await
+    end
+
+    # Requests cancellation once. Await the outcome to learn what was observed.
     def cancel : Nil
       @execution.stop(StopReason::Cancelled)
     end
 
+    # Show the local UUID without SQL, connection or server data.
     def inspect(io : IO) : Nil
       io << "CrystalClick::QueryHandle(" << operation_id << ")"
     end

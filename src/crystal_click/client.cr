@@ -2,39 +2,65 @@ module CrystalClick
   class TLSError < Error
   end
 
-  # A single Native lease. Only a completely consumed, successful exchange
-  # returns to the idle slot. Query text is never retried.
+  # A bounded Native TCP/TLS pool shared by fibers. Only clean EndOfStream
+  # exchanges return their connection. No dispatched SQL is retried.
+  #
+  # ```
+  # require "crystal-click/client"
+  #
+  # CrystalClick::Client.open(pool_size: 4, checkout_timeout: 2.seconds) do |db|
+  #   puts db.scalar("SELECT count() FROM numbers(10)", as: UInt64)
+  #   p db.pool_stats
+  # end
+  # ```
+  #
+  # Use `session` for temporary tables and settings. For a load balancer or
+  # Cloud service set `proxied: true` to disable node-local inspection.
   class Client
-    private record Connection, tcp : TCPSocket, wire : Native::Protocol, server : Native::ServerInfo
+    private alias Connection = Native::Connection
+    @pool : Native::Pool
+    @endpoints : Array(Endpoint)
+    @session_owner : Fiber?
+    @session_started = false
 
-    @slot = Channel(Nil).new(1)
-    @shutdown = Channel(Nil).new
-    @lock = Mutex.new
-    @active : QueryExecution?
-    @idle : Connection?
-    @closed = false
-    @port : Int32
-
-    def initialize(*, @host : String = "localhost", port : Int32? = nil,
+    # Supply one host/port or a nonempty list of trusted, equivalent replicas.
+    # Defaults to localhost on 9000, or 9440 with TLS. The same credentials and
+    # trust policy apply to every replica. Passwords require TLS.
+    #
+    # `pool_size` bounds active plus idle connections. `max_waiters: 0` rejects
+    # contention immediately. The checkout deadline defaults to `query_timeout`,
+    # which also covers time spent in the queue. Round-robin advances once per
+    # admission. Ordered routing always starts with the first endpoint.
+    # `failover` only handles a failed TCP dial. TLS, Hello and dispatch errors
+    # are terminal. A closed client cannot be reopened.
+    def initialize(*, host : String? = nil, port : Int32? = nil, endpoints : Array(Endpoint)? = nil,
+                   pool_size : Int32 = 1, max_waiters : Int32 = 128, checkout_timeout : Time::Span? = nil,
+                   routing : Routing = :round_robin, @failover : Bool = true,
+                   @proxied : Bool = false, @telemetry : Telemetry? = nil,
                    @user : String = "default", @password : String = "", @database : String = "default",
                    @tls : Bool = false, @ca_file : String? = nil,
                    @connect_timeout : Time::Span = 5.seconds, @io_timeout : Time::Span = 30.seconds,
                    @query_timeout : Time::Span = 60.seconds, @cleanup_timeout : Time::Span = 2.seconds,
                    @limits : Native::Limits = Native::Limits.new)
-      @port = port || (@tls ? 9440 : 9000)
-      raise ArgumentError.new("expected a hostname or IP address") if @host.empty? || @host.matches?(/[\s\x00-\x1f\x7f\/@?#]/)
-      raise ArgumentError.new("invalid port") unless (1..65535).includes?(@port)
+      raise ArgumentError.new("choose host/port or endpoints") if endpoints && (host || port)
+      @endpoints = endpoints.try(&.dup) || [Endpoint.new(host || "localhost", port || (@tls ? 9440 : 9000))]
+      raise ArgumentError.new("expected distinct endpoints") if @endpoints.empty? || @endpoints.uniq.size != @endpoints.size
+      if @endpoints.any?(&.cloud?)
+        raise ArgumentError.new("Cloud endpoints require TLS") unless @tls
+        @proxied = true
+      end
       raise ArgumentError.new("empty user") if @user.empty?
       raise ArgumentError.new("password requires TLS") unless @tls || @password.empty?
       raise ArgumentError.new("ca_file requires TLS") if @ca_file && !@tls
       {@connect_timeout, @io_timeout, @query_timeout, @cleanup_timeout}.each do |duration|
         raise ArgumentError.new("timeouts must be positive") unless duration > Time::Span.zero
       end
-      @slot.send(nil)
+      @pool = Native::Pool.new(pool_size, max_waiters, checkout_timeout || @query_timeout, @endpoints, routing, @telemetry)
     end
 
-    def self.open(**options, &)
-      client = new(**options)
+    # Yields a client and always closes the pool, including on exceptions.
+    def self.open(*, routing : Routing = :round_robin, **options, &)
+      client = new(**options, routing: routing)
       begin
         yield client
       ensure
@@ -42,22 +68,27 @@ module CrystalClick
       end
     end
 
+    # Prints the transport policy without credentials or endpoint details.
     def inspect(io : IO) : Nil
       io << "CrystalClick::Client(tls=" << @tls << ")"
     end
 
+    # A single SELECT or a prevalidated request with typed parameters.
     alias Source = String | QueryRequest
 
+    # Validates placeholders and builds a reusable parameterized SELECT.
     def request(sql : String, *, params : NamedTuple = NamedTuple.new) : QueryRequest
       QueryRequest.new(sql, params)
     end
 
+    # Streams owned batches on a fiber. Await the handle for the terminal outcome.
     def start(sql : Source, &consumer : Batch ->) : QueryHandle
       state, request = prepare(sql)
       spawn { run(state, request) { |batch| consumer.call(batch) } }
       QueryHandle.new(state)
     end
 
+    # Streams mapped records asynchronously. Mapping failures retire the connection.
     def start(sql : Source, *, as type : T.class, &consumer : T ->) : QueryHandle forall T
       state, request = prepare(sql)
       spawn { records(state, request, type) { |record| consumer.call(record) } }
@@ -71,10 +102,12 @@ module CrystalClick
       result(state)
     end
 
+    # Yields owned columnar batches and returns the final outcome.
     def query_columns(sql : Source, & : Batch ->) : QueryOutcome
       query(sql) { |batch| yield batch }
     end
 
+    # Visits rows synchronously. A later failure can follow a delivered prefix.
     def query_rows(sql : Source, & : Row ->) : QueryOutcome
       state, request = prepare(sql)
       run(state, request) do |batch|
@@ -83,6 +116,7 @@ module CrystalClick
       result(state)
     end
 
+    # Maps each row to the requested type and checks even an empty result header.
     def query(sql : Source, *, as type : T.class, & : T ->) : QueryOutcome forall T
       state, request = prepare(sql)
       records(state, request, type) { |record| yield record }
@@ -130,33 +164,33 @@ module CrystalClick
       outcome
     end
 
+    # Stops admission and requests cancellation of active operations, including
+    # pinned sessions. Safe to call repeatedly. Await handles for final outcomes.
     def close : Nil
-      idle, active = @lock.synchronize do
-        return if @closed
-        @closed = true
-        @shutdown.close
-        conn = @idle
-        @idle = nil
-        {conn, @active}
-      end
-      active.try(&.stop(StopReason::ClientClosed))
-      retire(idle)
+      @pool.close
+    end
+
+    # Reads current occupancy and the cumulative number of route changes.
+    def pool_stats : PoolStats
+      @pool.stats
     end
 
     private def prepare(sql : Source)
       # Raw SELECTs keep the original server-side grammar. Only explicit
       # requests opt into local placeholder validation.
       request = sql.is_a?(String) ? QueryRequest.new(sql, nil) : sql
-      state = QueryExecution.new
-      state.stop(StopReason::ClientClosed) if @lock.synchronize { @closed }
+      state = QueryExecution.new(@telemetry)
+      state.stop(StopReason::ClientClosed) if @pool.closed?
       {state, request}
     end
 
     private def run(state : QueryExecution, request : QueryRequest,
                     bind : Proc(Schema, Nil)? = nil, validate : Proc(Nil)? = nil,
-                    *, explain : ExplainOptions? = nil, timeout : Time::Span = @query_timeout, & : Batch ->) : Nil
+                    *, explain : ExplainOptions? = nil, timeout : Time::Span = @query_timeout,
+                    diagnostic : Bool = false, & : Batch ->) : Nil
       revision = request.parameterized? ? Native::Protocol::PARAMETER_REVISION : Native::Protocol::REVISION
-      with_lease(state, revision, timeout) do |connection, attempt|
+      kind = (diagnostic || explain) ? Telemetry::Kind::Diagnostic : Telemetry::Kind::Query
+      with_lease(state, revision, timeout, kind: kind) do |connection, attempt|
         wire = connection.wire
         settings = Native::DiagnosticSettings::None
         sql = request.sql
@@ -173,39 +207,23 @@ module CrystalClick
       end
     end
 
-    # Both exchanges share checkout, Hello, deadline and retirement. Only
-    # a complete successful response can release a reusable socket.
+    # A pinned connection negotiates the parameter profile from its first
+    # Hello. Upgrading by reconnecting would silently lose server-side state.
     private def with_lease(state : QueryExecution, revision : UInt64, timeout : Time::Span,
-                           & : Connection, AttemptRef ->) : Nil
-      leased = false
+                           *, kind : Telemetry::Kind = Telemetry::Kind::Query, & : Connection, AttemptRef ->) : Nil
+      lease = nil
       connection = nil
       spawn { state.watch(timeout, @cleanup_timeout) }
       begin
         return unless state.advance(QueryPhase::Acquiring)
-        select
-        when @slot.receive
-          leased = true
-        when state.stop_signal.receive?
-          return
-        when @shutdown.receive?
-          state.stop(StopReason::ClientClosed)
-          return
-        end
-
-        connection = @lock.synchronize do
-          if @closed
-            state.stop(StopReason::ClientClosed)
-            return
-          end
-          @active = state
-          conn = @idle
-          @idle = nil
-          conn
-        end
-        # The wire revision is fixed by Hello. Upgrade before dispatch and
-        # keep the newer profile available to later ordinary queries.
-        if connection && connection.wire.revision < revision
-          retire(connection)
+        owner = @session_owner
+        raise SessionLostError.new("session belongs to another fiber") if owner && !owner.same?(Fiber.current)
+        lease = @pool.checkout(state)
+        return unless lease
+        connection = lease.connection
+        revision = Native::Protocol::PARAMETER_REVISION if owner
+        if connection && (connection.wire.revision < revision || (!owner && connection.endpoint != @endpoints[lease.index]))
+          connection.retire
           connection = nil
         end
         if connection
@@ -213,29 +231,29 @@ module CrystalClick
           return unless state.attach(connection.tcp)
         else
           return if state.decided?
-          connection = connect(state, revision, Math.min(timeout, @connect_timeout))
+          if owner
+            raise SessionLostError.new("pinned Native connection was lost") if @session_started
+            @session_started = true
+          end
+          connection = connect(state, lease.index, revision, Math.min(timeout, @connect_timeout))
           return unless connection
         end
-
+        target = connection.endpoint
         attempt = AttemptRef.new(state.operation_id, UUID.random.to_s, 1,
-          @host, @port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision)
+          target.host, target.port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision, direct: !@proxied)
         yield connection, attempt
       rescue ex
         state.fail(ex)
       ensure
         state.stop(StopReason::ConsumerBreak) unless state.decided?
-        if leased
-          @lock.synchronize do
-            @active = nil
-            if !@closed && state.successful?
-              @idle = connection
-              connection = nil
-            end
+        if lease
+          unless state.successful?
+            connection.try(&.retire)
+            connection = nil
           end
-          retire(connection)
-          @slot.send(nil)
+          @pool.release(state, connection)
         end
-        state.finish
+        state.finish(kind)
       end
     end
 
@@ -320,40 +338,49 @@ module CrystalClick
       # Preserve the original decision. An unknown boundary always retires.
     end
 
-    private def connect(state : QueryExecution, revision : UInt64, budget : Time::Span) : Connection?
-      timeout = budget.total_seconds
-      tcp = TCPSocket.new(@host, @port, dns_timeout: timeout, connect_timeout: timeout)
-      begin
-        unless state.attach(tcp)
-          tcp.close
-          return nil
+    private def connect(state : QueryExecution, index : Int32, revision : UInt64, budget : Time::Span) : Connection?
+      started = Time.instant
+      @endpoints.size.times do |offset|
+        return if state.decided?
+        endpoint = @endpoints[(index + offset) % @endpoints.size]
+        remaining = (budget - started.elapsed).total_seconds
+        raise IO::TimeoutError.new("Native connection deadline exceeded") unless remaining > 0
+        # A blackholed first address must not consume every replica's budget.
+        dial = @failover ? remaining / (@endpoints.size - offset) : remaining
+        tcp = begin
+          TCPSocket.new(endpoint.host, endpoint.port, dns_timeout: dial, connect_timeout: dial)
+        rescue ex : IO::Error | Socket::Error
+          raise ex unless @failover && offset + 1 < @endpoints.size && !state.decided?
+          @pool.failover
+          next
         end
-        tcp.read_timeout = @io_timeout
-        tcp.write_timeout = @io_timeout
-        io = @tls ? secure(tcp) : tcp
-        wire = Native::Protocol.new(io, @limits, revision)
-        server = wire.handshake(@database, @user, @password)
-        Connection.new(tcp, wire, server)
-      rescue ex
-        tcp.close
-        raise ex
+        begin
+          unless state.attach(tcp)
+            tcp.close
+            return nil
+          end
+          tcp.read_timeout = @io_timeout
+          tcp.write_timeout = @io_timeout
+          io = @tls ? secure(tcp, endpoint.host) : tcp
+          wire = Native::Protocol.new(io, @limits, revision)
+          server = wire.handshake(@database, @user, @password)
+          return Connection.new(tcp, wire, server, endpoint)
+        rescue ex
+          tcp.close
+          raise ex
+        end
       end
+      nil
     end
 
-    private def secure(tcp : TCPSocket) : IO
+    private def secure(tcp : TCPSocket, host : String) : IO
       context = OpenSSL::SSL::Context::Client.new
       if ca = @ca_file
         context.ca_certificates = ca
       end
-      OpenSSL::SSL::Socket::Client.new(tcp, context, sync_close: true, hostname: @host)
+      OpenSSL::SSL::Socket::Client.new(tcp, context, sync_close: true, hostname: host)
     rescue ex
       raise TLSError.new("Native TLS handshake failed", cause: ex)
-    end
-
-    private def retire(connection : Connection?) : Nil
-      connection.try(&.tcp.close)
-    rescue IO::Error
-      # Never reuse a discarded socket, even if close itself fails.
     end
   end
 end

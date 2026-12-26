@@ -28,6 +28,11 @@ module CrystalClick
     @busy_since : Time::Instant?
     @consumer_time = Time::Span.zero
 
+    @first_batch : Time::Span?
+
+    def initialize(@telemetry : Telemetry? = nil)
+    end
+
     # Owner-only response fields. Published together at completion.
     property boundary = QueryBoundary::NotSent
     property reused = false
@@ -61,6 +66,7 @@ module CrystalClick
       end
       result = snapshot
       missed = result.sequence > after ? result.sequence - after - 1 : 0_u64
+      @telemetry.try(&.updates_coalesced(missed)) if missed > 0
       result.copy_with(skipped: missed)
     end
 
@@ -106,6 +112,7 @@ module CrystalClick
       @lock.synchronize do
         return false if @decision
         @completed_prefix = nil
+        @first_batch ||= @started.elapsed
         @busy_since = Time.instant
         publish(QueryPhase::Streaming)
         true
@@ -187,13 +194,17 @@ module CrystalClick
       # The owner can retire the same transport concurrently.
     end
 
-    def finish : Nil
-      @lock.synchronize do
+    def finish(kind : Telemetry::Kind = Telemetry::Kind::Query) : Nil
+      outcome = @lock.synchronize do
         return if @outcome
         @socket = nil
         publish(@decision.not_nil!)
         @outcome = QueryOutcome.new(current, @boundary, @reused, @cancel_sent, @error,
           @failure_phase, @schema, @profile, @totals, @extremes)
+      end
+      begin
+        @telemetry.try(&.record(outcome, kind, first_batch: @first_batch))
+      ensure
         @done.close
       end
     end

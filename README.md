@@ -12,7 +12,9 @@ cancellation. Read results as batches, typed columns, rows, records or a scalar.
 Use the [Inspector](#inspect-a-query) to follow one execution, read its
 logged profile and request a separate plan or pipeline.
 [Native INSERT](#native-insert) writes batches, columns and records with
-one delivery receipt per group.
+one delivery receipt per group. The [SDK guide](docs/sdk-guide.md) covers
+[deployment and API documentation](#deployment-and-sdk-reference), including
+Native pools, HTTP/HTTPS, Cloud, telemetry and optional crystal-db support.
 
 ## Quick start
 
@@ -345,6 +347,49 @@ including failures. Inspect each distinct ticket. A timeout leaves work
 running. Keep the client open and call `close` again to wait for it.
 See [queue limits and delivery semantics](docs/sdd/00-crystal-click-sdk.md#writes-and-acknowledgement)
 and the [server and disconnect checks](docs/sdd/02-reference-probes.md#s5-native-insert).
+
+## Deployment and SDK reference
+
+Start with the [SDK guide](docs/sdk-guide.md). A Native client owns a bounded
+pool. Set `pool_size`, `max_waiters` and `checkout_timeout` for the workload.
+Use the block form to close the pool even on failure.
+
+```crystal
+require "crystal-click/client"
+
+metrics = CrystalClick::Telemetry.new
+CrystalClick::Client.open(pool_size: 4, max_waiters: 32,
+  checkout_timeout: 2.seconds, telemetry: metrics) do |db|
+  puts db.scalar("SELECT count() FROM numbers(10)", as: UInt64)
+  p db.pool_stats
+end
+p metrics.snapshot.pool_wait_seconds
+p metrics.snapshot.insert_count(:native, :unknown)
+metrics.close
+```
+
+- Configure equivalent `endpoints` for round-robin or ordered routing.
+  Only a connection failure before TLS and Hello can select another route.
+  Use `db.session` to pin a temporary table or setting to one connection.
+- Choose `HTTPClient` for bounded, fully validated HTTP responses.
+  `Cloud.new` supplies Native TLS and HTTPS profiles for service DNS.
+  The local checks cover verified transports. Managed Cloud remains untested.
+- Install crystal-db in the application and require `crystal-click/db`
+  for the optional buffered SELECT adapter. Use explicit write receipts.
+  See [limits and recovery](docs/sdd/03-deployment.md) and the
+  [real-server matrix](docs/sdd/02-reference-probes.md#s6-deployment).
+
+Generate the offline guide and searchable Crystal API from the checkout.
+The builder also type-checks the examples and validates guide links.
+
+```sh
+python3 -B scripts/build_sdk_docs.py
+# Include the optional driver when crystal-db is installed in lib/db.
+python3 -B scripts/build_sdk_docs.py --db-src lib/db/src
+```
+
+Open `build/sdk-docs/index.html`. Use `--output` for a separate site.
+The builder refuses to overwrite unrelated or locally modified files.
 
 ## Read and write profiles
 

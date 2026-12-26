@@ -135,7 +135,7 @@ module CrystalClick::Native
       send_initial(sql, query_id, user, parameters, settings, insert: false)
     end
 
-    private def send_initial(sql, query_id, user, parameters, settings, *, insert : Bool) : Nil
+    private def send_initial(sql, query_id, user, parameters, settings, *, insert : Bool, session : Bool = false) : Nil
       if @revision == REVISION && !parameters.empty?
         raise ProtocolError.new("query parameters require client revision 54459")
       end
@@ -174,9 +174,11 @@ module CrystalClick::Native
         put_uint(buffer, 0)     # Current replica
       end
       # Never relax the SELECT guard for an application-supplied query.
-      put_string(buffer, insert ? "async_insert" : "readonly")
-      put_uint(buffer, 1) # IMPORTANT, so an unknown setting cannot be ignored
-      put_string(buffer, insert ? "0" : "2")
+      unless session
+        put_string(buffer, insert ? "async_insert" : "readonly")
+        put_uint(buffer, 1) # IMPORTANT, so an unknown setting cannot be ignored
+        put_string(buffer, insert ? "0" : "2")
+      end
       put_string(buffer, "send_logs_level")
       put_uint(buffer, 0)
       put_string(buffer, "none")

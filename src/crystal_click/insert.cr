@@ -1,28 +1,42 @@
 module CrystalClick
+  # Required acknowledgement policy. Only synchronous delivery is supported.
   enum InsertAck
+    # Disable asynchronous insertion and require a terminal response.
     Sync
   end
 
+  # Evidence for one delivery group. Reconcile ambiguous writes with the
+  # destination before any application retry.
   enum InsertStatus
+    # Dispatch was impossible, for example after a validation or checkout error.
     NotSent
+    # A Native refusal or incompatible sample prevented uploading the group.
     Rejected
+    # The server returned a complete success response for the requested policy.
     Confirmed
+    # Some or all input may be stored. No automatic replay is performed.
     Unknown
   end
 
   # One group, one query, at most one dispatch. Rows and blocks describe the
   # requested group. Only Confirmed attests to a successful terminal response.
   class InsertReceipt
+    # Delivery evidence. Prefer this over inferring success from network IO.
     getter status : InsertStatus
+    # Acknowledgement policy requested by the caller.
     getter ack : InsertAck
+    # Requested input rows, including rows whose delivery remains uncertain.
     getter rows : Int64
+    # Number of input blocks in this group.
     getter blocks : Int32
+    # Underlying Native outcome, absent for HTTP or local preparation failures.
     getter outcome : QueryOutcome?
+    # Optional cause. It may contain server or caller data, so avoid logging it.
     getter error : Exception?
     delegate confirmed?, rejected?, unknown?, not_sent?, to: status
 
     # :nodoc:
-    def initialize(@status, @ack, @rows, @blocks, @outcome = nil, @error = nil)
+    def initialize(@status, @ack, @rows, @blocks, @outcome = nil, @error = nil, @http_query_id : String? = nil)
     end
 
     # :nodoc:
@@ -30,6 +44,13 @@ module CrystalClick
       new(:not_sent, ack, rows, blocks, error: error)
     end
 
+    # The dispatched Native or HTTP query ID, or nil before dispatch.
+    # This is an observation key. It does not make a retry safe.
+    def query_id : String?
+      attempt?.try(&.query_id) || @http_query_id
+    end
+
+    # Native connection identity and negotiated revision, when available.
     def attempt? : AttemptRef?
       @outcome.try(&.attempt?)
     end
@@ -83,15 +104,24 @@ module CrystalClick
   end
 
   class Client
+    private def track_receipt(receipt : InsertReceipt) : InsertReceipt
+      @telemetry.try(&.receipt(Telemetry::Transport::Native, receipt))
+      receipt
+    end
+
+    # Sends one owned batch with an explicit synchronous acknowledgement.
+    # Always inspect the receipt. `Unknown` can mean the rows were applied.
     def insert(table : String, batch : Batch, *, ack : InsertAck) : InsertReceipt
       insert_batches(table, [batch], ack: ack)
     end
 
+    # Validates ordered columns as one batch. Unequal lengths and unsupported
+    # names return `NotSent` before consuming a connection.
     def insert_columns(table : String, columns : Array(Column), *, ack : InsertAck) : InsertReceipt
       batch = begin
         Batch.new(columns)
       rescue ex
-        return InsertReceipt.not_sent(ack, ex)
+        return track_receipt(InsertReceipt.not_sent(ack, ex))
       end
       insert(table, batch, ack: ack)
     end
@@ -119,12 +149,12 @@ module CrystalClick
           Native::Writer.block_bytes(batch, @limits, custom_serialization: true)
         end
       rescue ex
-        return InsertReceipt.not_sent(ack, ex, rows, group.size)
+        return track_receipt(InsertReceipt.not_sent(ack, ex, rows, group.size))
       end
 
-      state = QueryExecution.new
+      state = QueryExecution.new(@telemetry)
       exchange = Native::InsertExchange.new(state, group)
-      with_lease(state, Native::Protocol::REVISION, @query_timeout) do |connection, attempt|
+      with_lease(state, Native::Protocol::REVISION, @query_timeout, kind: Telemetry::Kind::Insert) do |connection, attempt|
         exchange.run(connection.wire, connection.tcp, attempt, statement)
       end
       outcome = state.await
@@ -137,7 +167,7 @@ module CrystalClick
                else
                  InsertStatus::Unknown
                end
-      InsertReceipt.new(status, ack, rows, group.size, outcome, exchange.server_error || outcome.error)
+      track_receipt(InsertReceipt.new(status, ack, rows, group.size, outcome, exchange.server_error || outcome.error))
     end
   end
 end

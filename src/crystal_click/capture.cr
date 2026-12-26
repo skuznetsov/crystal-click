@@ -51,6 +51,10 @@ module CrystalClick
       result.value.try(&.first?).try(&.available) == 1 ? DiagnosticStatus::Present : (result.status.present? ? DiagnosticStatus::Unavailable : result.status)
     end
 
+    # Preflight the requested logging features and return a request for later
+    # dispatch on the matching endpoint. The preflight never runs the target
+    # SELECT. A required feature fails early if unavailable. Inspect the
+    # capture gaps for best-effort features and read history after publication.
     def capture(sql : Client::Source, *, plan : CaptureMode = :off, processors : CaptureMode = :off,
                 metrics : CaptureMode = :off) : QueryRequest
       request = sql.is_a?(String) ? QueryRequest.new(sql) : sql

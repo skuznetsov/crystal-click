@@ -26,9 +26,11 @@ module CrystalClick
     end
   end
 
+  # Direct coordinator and account used for node-local diagnostic lookups.
   record InspectionScope, host : String, port : Int32, tls : Bool, database : String, user : String do
+    # Require the same user, database, TLS policy and direct endpoint.
     def matches?(attempt : AttemptRef) : Bool
-      host == attempt.host && port == attempt.port && tls == attempt.tls &&
+      attempt.direct && host == attempt.host && port == attempt.port && tls == attempt.tls &&
         database == attempt.database && user == attempt.user
     end
 
@@ -90,20 +92,30 @@ module CrystalClick
 
   class Client
     # A dedicated single-slot client with the same authentication and TLS.
-    # Creating an Inspector does not open a socket.
-    def inspector(*, timeout : Time::Span = 3.seconds) : Inspector
+    # With multiple replicas pass the original `AttemptRef`. Credentials,
+    # database and endpoint must match. A proxy cannot prove node affinity.
+    # Close the Inspector or use the block overload. No socket opens here.
+    def inspector(ref : AttemptRef? = nil, *, timeout : Time::Span = 3.seconds) : Inspector
       raise ArgumentError.new("invalid diagnostic timeout") unless Time::Span.zero < timeout <= 30.seconds
-      raise Error.new("client closed") if @lock.synchronize { @closed }
+      raise Error.new("client closed") if @pool.closed?
+      raise ArgumentError.new("node-local inspection requires a direct endpoint") if @proxied
+      raise ArgumentError.new("pass the original AttemptRef for a routed client") if !ref && @endpoints.size > 1
+      target = ref ? Endpoint.new(ref.host, ref.port) : @endpoints.first
+      scope = InspectionScope.new(target.host, target.port, @tls, @database, @user)
+      if ref && (!scope.matches?(ref) || !@endpoints.includes?(target))
+        raise ArgumentError.new("attempt outside the client's direct endpoint scope")
+      end
       limits = Native::Limits.new(max_columns: 64, max_rows: 8192, max_name_bytes: 4096,
         max_array_elements: 131_072, max_block_bytes: 4_i64 * 1024 * 1024)
-      db = Client.new(host: @host, port: @port, tls: @tls, ca_file: @ca_file, database: @database,
+      db = Client.new(host: target.host, port: target.port, telemetry: @telemetry, tls: @tls, ca_file: @ca_file, database: @database,
         user: @user, password: @password, io_timeout: timeout, query_timeout: timeout,
         connect_timeout: Math.min(timeout, @connect_timeout), cleanup_timeout: 100.milliseconds, limits: limits)
-      Inspector.new(db, InspectionScope.new(@host, @port, @tls, @database, @user), timeout)
+      Inspector.new(db, scope, timeout)
     end
 
-    def inspector(*, timeout : Time::Span = 3.seconds, &)
-      observer = inspector(timeout: timeout)
+    # Opens a scoped observer and always closes its separate connection.
+    def inspector(ref : AttemptRef? = nil, *, timeout : Time::Span = 3.seconds, &)
+      observer = inspector(ref, timeout: timeout)
       begin
         yield observer
       ensure
@@ -136,7 +148,7 @@ module CrystalClick
           end
         end
       end
-      run(state, request, bind, timeout: timeout) do |batch|
+      run(state, request, bind, timeout: timeout, diagnostic: true) do |batch|
         batch.each_column { |column| bytes -= column.payload_bytes }
         if bytes < 0 || batch.row_count > limit - rows.size
           raise Native::LimitError.new("diagnostic result limit exceeded")

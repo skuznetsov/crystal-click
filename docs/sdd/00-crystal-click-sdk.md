@@ -1,6 +1,11 @@
 # CrystalClick SDK architecture
 
-**Status · S5 admitted for synchronous Native INSERT, 2026-12-26.**
+**Status · S6 deployment profiles, 2026-12-26.**
+[Deployment](03-deployment.md) adds bounded Native pools, explicit routing,
+pinned sessions, buffered HTTP, verified Cloud transport profiles, optional
+crystal-db and operational telemetry. The [S6 matrix](02-reference-probes.md#s6-deployment)
+uses isolated local servers. A hosted Cloud tenant remains unqualified.
+
 [Writers](#writes-and-acknowledgement) bind ordered blocks to a server sample
 and preserve one receipt per group. The [S5 matrix](02-reference-probes.md#s5-native-insert)
 covers TCP and TLS on two direct servers and lost acknowledgements over TCP.
@@ -18,8 +23,8 @@ also applies to [standalone Native IO](#standalone-native-io). The storage basel
 is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
 Existing storage contracts still govern their callers.
 
-**Next · S6.** Qualify deployment profiles, starting with bounded leases
-and routing. Preserve attempt identity and write certainty through adapters.
+**Next · S7.** Qualify storage and embedded batch adapters, RowBinary and
+file transfers against independent readback and late failures.
 
 ## What a user should be able to do
 
@@ -41,7 +46,7 @@ Three choices drive the architecture.
 ## Dependency direction
 
 Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
-the S5 subset of `client` are implemented. The graph includes future modules.
+`client` and optional `db` are implemented. The graph includes future modules.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -218,7 +223,8 @@ and [TCP handler](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886
   [separate write API](#writes-and-acknowledgement) for inserts.
 
 **Lifetime.** `Client.open` closes on scope exit. `Client.new` requires
-`close`. One lease serializes exchanges. The defaults are 5 seconds for DNS
+`close`. Each lease serializes exchanges. The [pool](03-deployment.md#native-admission-and-routing)
+defaults to one slot. The defaults are 5 seconds for DNS
 and connection establishment, 30 seconds per IO wait, 60 seconds per query
 from submission and 2 seconds for cleanup. All four timeout arguments take
 positive `Time::Span` values. A timer interrupts stalled IO by closing the
@@ -314,7 +320,8 @@ coverage alone cannot qualify a wire profile.
 ## Client contract
 
 The implemented subset includes [reads](#typed-requests-and-delivery) and
-[synchronous writes](#writes-and-acknowledgement).
+[synchronous writes](#writes-and-acknowledgement) under the
+[qualified deployment profiles](03-deployment.md).
 The following contract also includes future transports and request options.
 
 The transport yields an ordered stream of typed events to one execution
@@ -446,8 +453,8 @@ Packet envelopes, application objects and socket buffers are separate.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S5](02-reference-probes.md#s5-native-insert) have executable evidence.
-S6 and later rows describe future admission criteria.
+through [S6](02-reference-probes.md#s6-deployment) have executable evidence
+within the stated profiles. S7 describes future admission criteria.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -480,6 +487,8 @@ client matrix and checked [diagnostics](02-reference-probes.md#s4-native-inspect
 during a slow aggregate and after log publication. S5 repeated these matrices
 and [compared receipts with MergeTree rows and query starts](02-reference-probes.md#s5-native-insert)
 under normal operation, admission pressure and forced disconnects.
+S6 added two-server routing, verified service TLS, late HTTP errors, failed
+exporters and replay controls through the Native, HTTP and DB paths.
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as

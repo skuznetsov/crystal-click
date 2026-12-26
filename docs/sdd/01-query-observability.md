@@ -1,11 +1,13 @@
 # Query observability and execution analysis
 
-**Status · S4 single-coordinator diagnostics admitted, 2026-12-26.** Companion to the
+**Status · S6 operational telemetry, 2026-12-26.** Companion to the
 [SDK architecture](00-crystal-click-sdk.md). The [Native client checks](02-reference-probes.md#native-client)
 exercise progress, cancellation and terminal boundaries on real servers.
 The [S4 matrix](02-reference-probes.md#s4-native-inspector) adds independent
-observation, planning and historical analysis over TCP and TLS. Distributed
-coverage, session reconstruction and telemetry export remain future work.
+observation, planning and historical analysis over TCP and TLS.
+[S6](02-reference-probes.md#s6-deployment) adds a bounded exporter and
+ties inspection to the original direct route. Distributed coverage and
+session reconstruction remain outside this profile.
 
 A user should be able to follow a long aggregation before its first result
 row and investigate that same execution later.
@@ -106,7 +108,9 @@ database, credentials and verified TLS configuration. The non-block form
 requires `i.close`. Reuse one Inspector for repeated work. `db.explain` is
 a convenience that opens a temporary Inspector for that call. Neither
 construction nor a local `job.snapshot` issues SQL. Explicit diagnostics
-run synchronously and use fresh diagnostic IDs.
+run synchronously and use fresh diagnostic IDs. With several configured
+endpoints, use `db.inspector(attempt)` to follow the actual route. A proxied
+service cannot provide the required coordinator affinity.
 
 | Operation | Evidence and limits |
 | --- | --- |
@@ -168,7 +172,7 @@ The [processor profile](../../src/crystal_click/processor_profile.cr) retains
 edges, missing links, work and wait times. Its duration sums can overlap.
 
 The sections below describe the lifecycle contract, including the limits
-for future transports, retries, cluster inspection and telemetry.
+for future transports, retries and cluster inspection.
 
 ## Identity and lifetime
 
@@ -359,27 +363,55 @@ peak memory.
 
 ### Operational visibility and privacy
 
-Export optional spans for operations, attempts and diagnostics. Track pool
-wait, time to first batch, total time, cancellations, errors, bytes, queue
-pressure and coalesced updates. Separate first-row latency from server time
-and application delivery. Use bounded metric labels. Keep query IDs in
-authorized traces or logs only. Exclude SQL, parameters, credentials, raw
-server exceptions, log payloads and plans from exported telemetry by default.
-Sanitize endpoint names. Limit retention by time and bytes. Explicit artifact
-access is separate from export and must respect the caller's access scope.
+Pass one [Telemetry](../../src/crystal_click/telemetry.cr) to a client or
+Cloud profile. Its caller owns it. `snapshot` returns detached cumulative
+counters and duration sums. With a shared meter, totals cover all attached
+clients. Use `Client#pool_stats` for occupancy on a particular pool.
+
+- Count local operations, dispatched attempts and diagnostic operations
+  separately. `operations` includes diagnostics and excludes attempts.
+  `count` partitions the fixed kind, transport, status and scope labels.
+  A Native operation starts before admission. A dispatch creates an attempt.
+  A route rejected during connect has no attempt span.
+- `pool_wait_seconds` measures checkout. Native span `checkout_wait` also
+  includes connection establishment and Hello. Compare the first-batch
+  latency with the operation duration and the snapshot's consumer time.
+  An empty query may have no first batch. Concurrent duration sums overlap.
+  The HTTP first batch follows validation of the complete response.
+- `rows` and `bytes` count delivered data. `confirmed_insert_rows` counts
+  requested input in confirmed groups. `insert_count` separates receipt
+  status by transport, including validation failures before any attempt.
+  Each buffered group contributes one receipt. A local stop and server
+  delivery evidence are independent.
+- `coalesced` sums missed sequence numbers reported by observers. Two readers
+  may report the same gap. Queue depth is the last report from a pool,
+  while the peak is the largest observed depth.
+
+With an exporter block, a dedicated execution context consumes a bounded
+queue (default 256 spans). A full or closed queue increments `export_dropped`.
+An exporter exception increments `export_errors`. `close` stops accepting
+exports and discards pending spans without waiting for a running callback.
+A permanently blocked callback retains its execution context. Give exporters
+their own I/O deadlines. Local counters continue to work.
+
+Exported spans exclude SQL, parameters, endpoint names, credentials, raw
+exceptions, logs and plans. Canonical UUIDs require `include_query_ids: true`.
+Limit trace access and retention. Raw outcomes and diagnostic artifacts can
+contain sensitive data. Treat them separately from operational telemetry.
 
 ## Acceptance cases
 
-The [S2 and S3 controls](02-reference-probes.md#native-client) cover the Native
-local paths in the first three rows. The [S4 checks](02-reference-probes.md#s4-native-inspector)
-qualify single-node Native inspection and logged evidence. Multi-node cases,
-HTTP, live failover, lost transport with continued execution and external
-exporters remain acceptance criteria for future profiles.
+The [S2 and S3 controls](02-reference-probes.md#native-client) cover Native
+local paths. The [S4 checks](02-reference-probes.md#s4-native-inspector)
+qualify single-node inspection and logged evidence. [S6](02-reference-probes.md#s6-deployment)
+covers route affinity, pre-dispatch failover, buffered HTTP and exporter
+isolation. Distributed child attribution and continued execution after
+transport loss need separate evidence.
 
 | Test | Required signal |
 | --- | --- |
 | Aggregate with no early rows, totals initially zero, deltas `10, 15` and estimate increments `20, 80` | Local snapshot before delivery. Read rows 25, estimated input 100. A slow observer sees the same totals and exactly one terminal outcome. |
-| Header and empty block, then rows, then server exception or HTTP 200 with late error | Partial delivery is visible. No successful whole result, replay or poisoned lease. |
+| Header and empty block, then rows, then server exception or HTTP 200 with late error | Native reports any delivered prefix. Buffered HTTP yields zero callbacks. No successful whole result, replay or poisoned lease. |
 | One lease, blocked consumer, simultaneous cancel, timeout and completion | Interruptible I/O, bounded cleanup, one decision and clean next query. An expired attempt cannot cancel its successor. Polls do not queue behind the original lease. |
 | Original connection lost, query still running, delayed finish, denied or disabled logs | Preserve local failure, optional running observation and subsequent server evidence independently. Monitoring failure never terminates data work. |
 | Two nodes with parent and child, a missing replica and an unrelated reused ID | Keep identity and partial coverage. No false success, duplicate accounting or cross-user attribution. |

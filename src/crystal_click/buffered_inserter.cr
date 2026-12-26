@@ -25,10 +25,12 @@ module CrystalClick
       {ticket, ->(receipt : InsertReceipt) { ticket.resolve(receipt) }}
     end
 
+    # Read the shared group receipt without waiting. Returns nil while pending.
     def receipt? : InsertReceipt?
       @lock.synchronize { @receipt }
     end
 
+    # Wait for the group to finish. All admissions in a group share one receipt.
     def await : InsertReceipt
       @done.receive?
       @lock.synchronize { @receipt.not_nil! }
@@ -315,6 +317,9 @@ module CrystalClick
   end
 
   class Client
+    # Groups pending batches by rows, encoded bytes and age. The producer
+    # queue is bounded by `max_pending_groups`. Drain with `close` before
+    # closing this client and inspect the receipt of each distinct ticket.
     def inserter(table : String, *, ack : InsertAck, max_rows : Int32 = 100_000,
                  max_bytes : Int64 = 16_i64 * 1024 * 1024, max_age : Time::Span = 1.second,
                  max_pending_groups : Int32 = 4) : BufferedInserter

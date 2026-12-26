@@ -64,6 +64,9 @@ module CrystalClick
   end
 
   class Client
+    # Requests a fresh plan on a separate, direct connection. Use
+    # `inspector(attempt)` for a routed client. The artifact describes a new
+    # planning request, with no guarantee of matching an earlier execution.
     def explain(sql : Source, *, timeout : Time::Span = 3.seconds, **options) : Diagnostic(PlanArtifact)
       inspector(timeout: timeout) { |observer| observer.explain(sql, **options) }
     end
@@ -103,6 +106,9 @@ module CrystalClick
   end
 
   class Inspector
+    # Plan a fresh SELECT on this Inspector's endpoint. Use `kind: :pipeline`
+    # for pipeline structure. This diagnostic cannot describe measured work
+    # or reconstruct the settings of a previous session.
     def explain(sql : Client::Source, **options) : Diagnostic(PlanArtifact)
       request = sql.is_a?(String) ? QueryRequest.new(sql) : sql
       @db.fresh_plan(request, ExplainOptions.new(**options), @scope)

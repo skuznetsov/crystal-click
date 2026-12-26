@@ -1,6 +1,16 @@
 # CrystalClick project status
 
-## SDK · S5 Native INSERT
+## SDK · S6 deployment
+
+The [SDK guide](sdk-guide.md) covers Native pools, replica routing, pinned
+sessions, HTTP/HTTPS, the Cloud transport profile, operational telemetry and
+the optional crystal-db adapter. The [deployment contract](sdd/03-deployment.md)
+lists defaults, limits and recovery actions. The [two-build checks](sdd/02-reference-probes.md#s6-deployment)
+include real writes with lost acknowledgements and late SELECT failures.
+The service TLS checks ran locally. A managed Cloud tenant remains untested.
+Generate the searchable API with `python3 scripts/build_sdk_docs.py`.
+
+### S5 Native INSERT
 
 The [Native writer](sdd/00-crystal-click-sdk.md#writes-and-acknowledgement)
 accepts typed rows, columns or ordered batches. A bounded inserter groups

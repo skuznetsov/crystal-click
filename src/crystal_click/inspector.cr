@@ -40,6 +40,10 @@ module CrystalClick
   alias Observation = Diagnostic(LiveQuery)
   alias History = Diagnostic(Array(HistoryEvent))
 
+  # A separate connection for live observations, plans and historical evidence.
+  # Create it with `Client#inspector`. For routed queries, pass the original
+  # `AttemptRef` so diagnostics reach the same direct endpoint. Every probe
+  # has its own budget and query ID. Missing evidence is inconclusive.
   class Inspector
     # The dispatch window matches query *starts*, including for long queries.
     private SKEW_US  = 10_000_000_i64
@@ -56,6 +60,7 @@ module CrystalClick
       end
     end
 
+    # Endpoint, TLS, database and user used to match the target.
     getter scope : InspectionScope
     @closed = Channel(Nil).new
     @poll_lock = Mutex.new
@@ -65,6 +70,7 @@ module CrystalClick
     def initialize(@db : Client, @scope, @timeout : Time::Span)
     end
 
+    # Stop watches and close the diagnostic connection. Data queries keep running.
     def close : Nil
       @closed.close
       @db.close
@@ -103,6 +109,9 @@ module CrystalClick
         server_code: failure.error.as?(ServerError).try(&.code))
     end
 
+    # Read one sample from `system.processes`. Prefer a dispatched attempt.
+    # For a raw query ID supply `dispatched_at` to disambiguate reused IDs.
+    # Inspect the status before reading the value. Absence cannot prove success.
     def observe(ref : AttemptRef | String, *, dispatched_at : Time? = nil) : Observation
       observe_target(target(ref, dispatched_at), Time.instant + @timeout)
     end
@@ -144,6 +153,9 @@ module CrystalClick
       reply.project(LiveQuery, status, row, row.node)
     end
 
+    # Fetch bounded `system.query_log` events for one coordinator and start
+    # window. Supply `dispatched_at` with a raw ID. Logging can be delayed,
+    # disabled or sampled. This method never flushes the server logs.
     def history(ref : AttemptRef | String, *, dispatched_at : Time? = nil) : History
       history_for(target(ref, dispatched_at), Time.instant + @timeout)
     end

@@ -79,7 +79,7 @@ module CrystalClick
         raise Native::LimitError.new("too many Native rows") if rows.size > @limits.max_rows
         Batch.from_rows(rows)
       rescue ex
-        return InsertReceipt.not_sent(ack, ex, rows.size.to_i64)
+        return track_receipt(InsertReceipt.not_sent(ack, ex, rows.size.to_i64))
       end
       insert(table, batch, ack: ack)
     end

@@ -5,10 +5,10 @@ These checks anchor the [architecture](00-crystal-click-sdk.md) and
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
 on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
 [Native client](#native-client) matrix covers two uncompressed TCP/TLS revisions.
-The [S4 Inspector](#s4-native-inspector) and [S5 INSERT](#s5-native-insert)
-matrices exercise the SDK. The separate direct SQL probes are server
-observations. HTTP streaming,
-Cloud, distributed queries and broader type coverage remain unqualified.
+The [S4 Inspector](#s4-native-inspector), [S5 INSERT](#s5-native-insert)
+and [S6 deployment](#s6-deployment) matrices exercise the SDK. The separate
+direct SQL probes are server observations. HTTP streaming, managed Cloud
+service behavior and distributed query attribution remain unqualified.
 
 ## Native block
 
@@ -347,6 +347,73 @@ buffers, OpenSSL, scheduler, timeout handling or queue implementation.
 See [delivery semantics](00-crystal-click-sdk.md#writes-and-acknowledgement)
 before interpreting any receipt as evidence of applied rows.
 
+## S6 deployment
+
+Run from the repository root. Set `CH_A` and `CH_B` to absolute paths to the
+two ClickHouse executables and `DB_SRC` to the `src` directory of an installed
+crystal-db shard. The checks used crystal-db 0.13.1. Each driver compiles its
+Crystal probe, creates disposable loopback servers with temporary storage and
+test certificates, then stops them. No credentials or external service are
+required. Keep simultaneous Crystal builds in separate caches.
+
+```sh
+crystal spec spec/sdk --order 86019
+crystal spec spec/sdk --release --order 86019
+python3 -B scripts/check_deployment.py --clickhouse "$CH_A" --clickhouse "$CH_B"
+python3 -B scripts/check_http_client.py --clickhouse "$CH_A" --clickhouse "$CH_B"
+python3 -B scripts/check_db_adapter.py --db-src "$DB_SRC" --clickhouse "$CH_A" --clickhouse "$CH_B"
+mkdir -p build
+python3 -B scripts/check_s6_coverage.py --gate --report build/s6-coverage.json \
+  --db-src "$DB_SRC" --clickhouse "$CH_A" --clickhouse "$CH_B"
+python3 -B scripts/build_sdk_docs.py --db-src "$DB_SRC"
+```
+
+The [deployment contract](03-deployment.md) defines which results may be
+promoted. Both server builds passed these controls.
+
+| Control | Observed result |
+| --- | --- |
+| [Two servers](../../scripts/check_deployment.py) with independent route markers | Repeated reads alternated 1 and 2, including column and record delivery. The second pair reused the matching sockets. Four separate plans reached the intended coordinator. Two stopped consumers occupied two slots. A third request waited with no query ID, then completed. |
+| Ordered failover and terminal failures | A refused dial fell through to the second server only when enabled. Authentication and hostname failures did not advance. A malformed Hello was terminal in the local spec. |
+| Session ownership | A setting, a temporary table, two writes and a parameterized read shared one connection. After a server exception the next call failed before dispatch. The parent saw its original setting and no temporary table. |
+| Lost routed Native acknowledgement | A relay cut the response after the row was visible. The receipt was `Unknown`. Independent row and INSERT start counts were 1 on the selected server and 0 on its alternate. |
+| Service profile | Both verified TLS and HTTPS returned expected values through the Cloud constructors and the [read-only check](../../scripts/check_cloud.cr). Untrusted issuers failed. Proxy inspection was refused. Only local listeners were used. |
+| [HTTP](../../scripts/check_http_client.py) and HTTPS | Real reads returned 0 through 4. Zero rows, quoted and nullable parameters, arrays, literal exception text and binary String bytes survived. A query throwing at row 65,536 returned code 395 with zero callbacks. Both certificate failures were rejected. |
+| HTTP writes | A confirmed write stored 7 and 8. A relay consumed a second successful server response and dropped it. The SDK returned `Unknown`. The final sorted values were 7, 7, 8, 8. The two reads, failed read and two writes each had exactly one logged start by ID. |
+| [DB adapter](../../scripts/check_db_adapter.py) | A late exception exposed zero result sets. The next query succeeded. A confirmed write and a lost response after apply each produced one logged start. The uncertain row was present exactly once. |
+| Operational telemetry | A blocked exporter filled the bounded queue. Queries completed while spans dropped. A throwing exporter incremented its error counter. Tests checked omitted literals and IDs, per-attempt timing, queue pressure, coalescing, and receipt counters independently of local operation status. |
+
+Scripted HTTP peers also exercised chunked framing, missing identity, a
+different ID, an invalid empty result, truncated and unframed responses,
+conflicting schemas, late tagged and legacy errors, redirects, encoding,
+body and block limits, slow delivery, disconnects and consumer failure.
+A valid String containing exception text remained data on both real builds.
+
+### Coverage and documentation checks
+
+The [coverage driver](../../scripts/check_s6_coverage.py) instruments a temporary
+copy of the declared SDK surface and runs the SDK and DB suites plus all
+three deployment checks. The final run observed 83 of 83 explicit public
+method and constructor entries, including overloads, with 143 SDK and four
+DB examples passing. The initial expanded run found two uncovered routed
+read methods. Adding distinct column and record witnesses closed both gaps.
+The gate fails for missed entries, missing inputs and failed commands. It
+refuses to certify a run that skips the integration checks.
+
+The JSON report lists the selected files, classes and methods, hits and
+misses. The scope excludes generated accessors, private, protected and
+`:nodoc:` declarations. Entry counts say nothing about line or branch
+coverage. Require the behavioral assertions above as well. Repeat the
+instrumented run when the SDK, compiler, driver or server changes.
+
+The [documentation builder](../../scripts/build_sdk_docs.py) generates the
+API from the Crystal loaders and comments, type-checks the
+[guide examples](../sdk-guide.md) without network calls, and checks local
+links and anchors across the guide and generated API. In a separate runtime
+check all eight examples ran on both builds with only the loopback ports
+and test CA substituted. Omit `--db-src` for the base profile. Open
+`build/sdk-docs/index.html` locally. Rebuild after source or guide changes.
+
 ## Live observation
 
 Use a disposable, single-node test server with two connections under the same
@@ -472,6 +539,12 @@ Both standalone imports and both storage import orders passed.
 S5 repeated the combined command with `--order 54459` on a clean export
 of `901ee8a` plus the S5 sources and tests. All 185 examples passed.
 Client and formats isolation and both storage import orders passed.
+
+S6 repeated the combined command with `--order 54459` on a clean export
+of `937bfd6` plus the S6 sources and tests. All 213 examples passed, including
+70 storage guards. The 143 SDK examples also passed in release mode with
+`--order 86019`. Client and formats isolation and both storage import orders
+passed.
 
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options
