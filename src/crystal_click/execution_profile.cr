@@ -1,10 +1,16 @@
 module CrystalClick
+  # Independent evidence for one coordinator attempt. Check each diagnostic
+  # status before reading its value. Auxiliary counters are correlated by
+  # ID and time and can be missing even when the query finished.
   record ExecutionProfile, history : History, recorded_plan : Diagnostic(PlanArtifact),
     processors : Diagnostic(ProcessorProfile), metrics : Diagnostic(Array(MetricSample)) do
+    # Return a terminal event only for unambiguous history. A start alone,
+    # missing logs or contradictory timestamps leave the outcome unknown.
     def terminal : HistoryEvent?
       history.value.try(&.find(&.terminal?)) if history.status.present?
     end
 
+    # Render only the history status. Omit plan text, IDs and account data.
     def inspect(io : IO) : Nil
       io << "CrystalClick::ExecutionProfile(" << history.status << ")"
     end

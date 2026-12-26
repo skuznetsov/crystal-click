@@ -66,6 +66,45 @@ module CrystalClick
       HistoryEvent.classify([start, finish.copy_with(start_us: 13_i64)]).ambiguous?.should be_true
     end
 
+    it "matches phase order by event time, preserving conflicting evidence in either input order" do
+      start = HistoryEvent.new("private-node", "QueryStart", 12_i64, 20_i64,
+        0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0, [] of Tuple(String, UInt64))
+      finish = start.copy_with(event: "QueryFinish", event_us: 25_i64)
+      before = start.copy_with(event: "ExceptionBeforeStart", event_us: 26_i64)
+      scope = InspectionScope.new("private-host", 9000, false, "private-db", "private-user")
+      [finish, before, start].each { |row| HistoryEvent.classify([row]).present?.should be_true }
+      [finish, finish.copy_with(event_us: 20_i64), finish.copy_with(event: "ExceptionWhileProcessing")].each do |row|
+        HistoryEvent.classify([start, row]).present?.should be_true
+        HistoryEvent.classify([row, start]).present?.should be_true
+      end
+      [before, finish.copy_with(event_us: 15_i64), finish.copy_with(event: "ExceptionWhileProcessing", event_us: 15_i64),
+       finish.copy_with(event: "Unknown"), finish.copy_with(event_us: 11_i64)].each do |row|
+        [[start, row], [row, start]].each do |events|
+          status = HistoryEvent.classify(events)
+          status.ambiguous?.should be_true
+          history = History.new(:query_log, status, scope, "private-id", value: events)
+          profile = ExecutionProfile.new(history, Diagnostic(PlanArtifact).new(:recorded_plan, status, scope),
+            Diagnostic(ProcessorProfile).new(:processors_profile_log, status, scope),
+            Diagnostic(Array(MetricSample)).new(:query_metric_log, status, scope))
+          profile.history.value.should eq(events)
+          profile.terminal.should be_nil
+          profile.inspect.should eq("CrystalClick::ExecutionProfile(Ambiguous)")
+        end
+      end
+    end
+
+    it "keeps diagnostic endpoint and target data out of inspection output" do
+      Client.open(host: "private-host", database: "private-db", user: "private-user") do |client|
+        client.inspector do |inspector|
+          inspector.inspect.should eq("CrystalClick::Inspector")
+          inspector.scope.inspect.should eq("CrystalClick::InspectionScope(tls=false)")
+          capture = Capture.new(inspector.scope, nil, Native::DiagnosticSettings::LogQueries,
+            {:metrics => DiagnosticStatus::Denied})
+          capture.inspect.should eq("CrystalClick::Capture(LogQueries)")
+        end
+      end
+    end
+
     it "does not reuse a capture on a different server, endpoint or user" do
       scope = InspectionScope.new("host", 9000, false, "db", "user")
       server = Native::ServerInfo.new("ClickHouse", 26_u64, 11_u64, 54459_u64, "UTC", "a", 1_u64)

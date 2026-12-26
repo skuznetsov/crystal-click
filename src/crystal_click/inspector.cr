@@ -4,40 +4,57 @@ module CrystalClick
     read_rows : UInt64, read_bytes : UInt64, total_rows_approx : UInt64,
     written_rows : UInt64, written_bytes : UInt64, memory_usage : Int64,
     peak_memory_usage : Int64, is_cancelled : UInt8 do
+    # Estimated total work, or nil while ClickHouse reports zero (unknown).
+    # An estimate can change between samples and is not a delivery count.
     def estimated_rows : UInt64?
       total_rows_approx unless total_rows_approx.zero?
     end
   end
 
+  # One local query-log entry. Times are Unix microseconds. The start time
+  # groups events for a single coordinator. Counters belong to this event,
+  # so do not add start and terminal samples from the same execution.
   record HistoryEvent, node : String, event : String, start_us : Int64, event_us : Int64,
     duration_ms : UInt64, read_rows : UInt64, read_bytes : UInt64, written_rows : UInt64,
     written_bytes : UInt64, result_rows : UInt64, result_bytes : UInt64, memory_usage : UInt64,
     exception_code : Int32, profile_events : Array(Tuple(String, UInt64)) do
+    # True for a finish or an exception. Inspect the phase and exception
+    # code before treating any terminal record as successful.
     def terminal? : Bool
       event.in?("QueryFinish", "ExceptionBeforeStart", "ExceptionWhileProcessing")
     end
 
-    # Preserve conflicting events as evidence but never select a winner.
+    # Accept a lone start or terminal, or a start followed by one finish or
+    # processing error. Compare timestamps independently of input order.
+    # Tied microseconds are legal. A pre-start failure cannot have a start.
+    # Return Ambiguous on conflict without sorting or discarding evidence.
     def self.classify(events : Array(HistoryEvent)) : DiagnosticStatus
       return DiagnosticStatus::Missing if events.empty?
       first = events.first
-      start = false
-      terminal = false
+      start_us = nil.as(Int64?)
+      terminal = nil.as(HistoryEvent?)
       events.each do |row|
         return DiagnosticStatus::Ambiguous if row.node != first.node || row.start_us != first.start_us || row.event_us < row.start_us
-        if row.event == "QueryStart" && !start
-          start = true
+        if row.event == "QueryStart" && !start_us
+          start_us = row.event_us
         elsif row.terminal? && !terminal
-          terminal = true
+          terminal = row
         else
           return DiagnosticStatus::Ambiguous
         end
+      end
+      if start_us && terminal && (terminal.event == "ExceptionBeforeStart" || terminal.event_us < start_us)
+        return DiagnosticStatus::Ambiguous
       end
       DiagnosticStatus::Present
     end
   end
 
+  # One scoped processes lookup. Absence is inconclusive for short queries.
   alias Observation = Diagnostic(LiveQuery)
+
+  # Query-log entries with their attribution status. Ambiguous entries are
+  # retained for diagnosis and cannot establish a terminal outcome.
   alias History = Diagnostic(Array(HistoryEvent))
 
   # A separate connection for live observations, plans and historical evidence.
@@ -76,6 +93,7 @@ module CrystalClick
       @db.close
     end
 
+    # Return a label without exposing the endpoint, account or query ID.
     def inspect(io : IO) : Nil
       io << "CrystalClick::Inspector"
     end
