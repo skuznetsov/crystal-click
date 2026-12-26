@@ -1686,10 +1686,10 @@ module CrystalClick
     def scan_typed(
       columns : Array(String),
       batch_rows : Int = WidePartTable::DEFAULT_BATCH_ROWS,
-      &block : WidePartTableBatch -> Nil
+      & : WidePartTableBatch -> Nil
     ) : Nil
       if reader = open_typed_reader(columns, batch_rows, "batch")
-        reader.scan_typed(batch_rows: batch_rows, &block)
+        reader.scan_typed(batch_rows: batch_rows) { |batch| yield batch }
       end
     end
 

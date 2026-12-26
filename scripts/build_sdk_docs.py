@@ -24,6 +24,7 @@ REFERENCES = {
     "architecture": ROOT / "docs/sdd/00-crystal-click-sdk.md",
     "observability": ROOT / "docs/sdd/01-query-observability.md",
     "qualification": ROOT / "docs/sdd/02-reference-probes.md",
+    "transfers": ROOT / "docs/sdd/04-transfers.md",
     "deployment": ROOT / "docs/sdd/03-deployment.md",
 }
 TITLES = {
@@ -32,6 +33,7 @@ TITLES = {
     "observability": "Query observability",
     "qualification": "Reference probes",
     "deployment": "Deployment profiles",
+    "transfers": "Batch transfers and recovery",
 }
 API_TYPES = {
     "Client": "Native queries, writes, and bounded connection pools.",
@@ -44,8 +46,25 @@ API_TYPES = {
     "HTTPClient": "Bounded HTTP and HTTPS exchanges.",
     "Cloud": "Verified TLS profiles for a service hostname.",
     "Telemetry": "Bounded metrics and optional sanitized spans.",
+    "Transfer": "Move one ordered stream and retain partial receipts.",
+    "QuerySource": "Stream a Native SELECT with the terminal query outcome.",
+    "InsertSink": "Collect a synchronous Native or HTTP receipt per batch.",
+    "RowBinary/Reader": "Read headerless rows against a supplied schema.",
+    "RowBinary/Writer": "Encode exact types, ordered maps and nullable values.",
+    "FileSource": "Decode files and streams with row and byte positions.",
+    "BatchFile": "Publish a complete new file without overwriting a path.",
+    "PartSource": "Copy typed Wide and Compact batches with mark coordinates.",
+    "OfflineSource": "Read selected columns from a quiescent offline catalog.",
+    "EmbeddedSource": "Read committed parts with physical hash checks.",
+    "EmbeddedSink": "Publish a sorted batch as one embedded part.",
 }
 SOURCE_TYPES = {
+    "src/crystal_click/transfer.cr": "Transfer",
+    "src/crystal_click/client_transfers.cr": "QuerySource",
+    "src/crystal_click/row_binary.cr": "RowBinary/Reader",
+    "src/crystal_click/batch_file.cr": "BatchFile",
+    "src/crystal_click/part_source.cr": "PartSource",
+    "src/crystal_click/embedded_batches.cr": "EmbeddedSource",
     "src/crystal_click/client.cr": "Client",
     "src/crystal_click/query_handle.cr": "QueryHandle",
     "src/crystal_click/inspector.cr": "Inspector",
@@ -105,7 +124,7 @@ def page(title: str, body: str, *, home: str = "index.html") -> str:
 
 def landing(with_db: bool) -> str:
     cards = "".join(
-        f'<section class="card"><h3><a href="api/CrystalClick/{name}.html">{name}</a></h3>'
+        f'<section class="card"><h3><a href="api/CrystalClick/{name}.html">{name.replace("/", "::")}</a></h3>'
         f"<p>{html.escape(description)}</p></section>"
         for name, description in API_TYPES.items()
     )
@@ -125,7 +144,7 @@ def landing(with_db: bool) -> str:
 <p class="lead">Query ClickHouse from Crystal, stream owned columnar batches, manage pinned sessions,
 and inspect the outcome of each operation.</p>
 <div class="links"><a href="guides/getting-started.html">Getting started</a>
-<a href="api/CrystalClick.html">Browse CrystalClick types</a><a href="guides/deployment.html">Deployment boundaries</a></div></section>
+<a href="api/CrystalClick.html">Browse CrystalClick types</a><a href="guides/transfers.html">Move batches</a><a href="guides/deployment.html">Deployment boundaries</a></div></section>
 <h2>Quick start</h2>
 <pre><code>require "crystal-click/client"
 
@@ -294,7 +313,10 @@ def verify_links(site: Path, with_db: bool) -> None:
     def parse(path: Path) -> Links:
         if path not in pages:
             parser = Links()
-            parser.feed(path.read_text(encoding="utf-8"))
+            document = path.read_text(encoding="utf-8")
+            if path.is_relative_to(site / "api") and ":nodoc:" in document:
+                raise ValueError(f"Internal documentation directive exposed in {path.relative_to(site)}")
+            parser.feed(document)
             pages[path] = parser
         return pages[path]
 
@@ -365,12 +387,18 @@ def build(output: Path, db_src: Path | None) -> None:
         )
         site = work / "site"
         (site / "guides").mkdir(parents=True)
-        sources = ["src/crystal-click/client.cr", "src/crystal-click/formats.cr"]
+        # A single entry point preserves require order for subclasses shared
+        # between loaders. Separate docs inputs can visit a subclass first.
+        # Include only the SDK adapters in the searchable index. The examples
+        # above use the actual storage loader with the full storage graph.
+        sources = ["crystal-click/client", "crystal_click/part_source", "crystal_click/embedded_batches"]
         if db_src:
-            sources.append("src/crystal-click/db.cr")
+            sources.append("crystal-click/db")
+        (project / "sdk_api.cr").write_text(
+            "".join(f'require "./src/{name}"\n' for name in sources), encoding="utf-8")
         checked = check_examples(project, bool(db_src), env)
         print(f"Type-checked {checked} Crystal guide examples")
-        run_docs(project, site / "api", sources, env)
+        run_docs(project, site / "api", ["sdk_api.cr"], env)
         for slug, source in REFERENCES.items():
             render_reference(work, site, slug, source, env)
         (site / "index.html").write_text(landing(bool(db_src)), encoding="utf-8")

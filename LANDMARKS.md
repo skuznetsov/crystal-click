@@ -1,5 +1,20 @@
 # Crystal Click landmarks
 
+## SDK batch transfers
+
+- [S7](docs/sdd/04-transfers.md) keeps one source claim, one destination
+  attempt per nonempty batch and original coordinates. Keep publication
+  evidence separate from staging. A lost reply after an independently
+  observed INSERT produced `Unknown` and one stored row. Re-run the
+  [fault probes](docs/sdd/02-reference-probes.md#s7-batch-transfers) on
+  changes to framing, delivery, adapters, the server or the filesystem.
+- [PartSource](src/crystal_click/part_source.cr) inherits size-only checks
+  on the qualified fixtures. A flipped frame checksum byte can survive
+  that policy. [EmbeddedSource](src/crystal_click/embedded_batches.cr)
+  verifies declared physical file hashes per part under the reader lock.
+  Preserve the [same-size corruption witness](spec/integration/embedded_batches_spec.cr)
+  when changing checksum policy, file layout or lock scope.
+
 ## SDK deployment
 
 - [S6](docs/sdd/03-deployment.md) allows a route change only during DNS/TCP

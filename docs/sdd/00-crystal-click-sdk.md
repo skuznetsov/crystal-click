@@ -1,6 +1,12 @@
 # CrystalClick SDK architecture
 
-**Status · S6 deployment profiles, 2026-12-26.**
+**Status · S7 batch transfers, 2026-12-26.**
+[Batch transfers](04-transfers.md) connect a Native SELECT, standalone files,
+selected immutable parts, an offline catalog and embedded tables to owned
+batch consumers. Destinations include synchronous Native and HTTP INSERTs.
+The [S7 matrix](02-reference-probes.md#s7-batch-transfers) checks both directions
+of RowBinary and distinguishes accepted prefixes from terminal success.
+
 [Deployment](03-deployment.md) adds bounded Native pools, explicit routing,
 pinned sessions, buffered HTTP, verified Cloud transport profiles, optional
 crystal-db and operational telemetry. The [S6 matrix](02-reference-probes.md#s6-deployment)
@@ -23,9 +29,6 @@ also applies to [standalone Native IO](#standalone-native-io). The storage basel
 is [`040ae91`](https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da).
 Existing storage contracts still govern their callers.
 
-**Next · S7.** Qualify storage and embedded batch adapters, RowBinary and
-file transfers against independent readback and late failures.
-
 ## What a user should be able to do
 
 Start with arbitrary SQL or a Crystal record. Move one hot path to columns
@@ -45,8 +48,9 @@ Three choices drive the architecture.
 
 ## Dependency direction
 
-Arrows mean “depends on”. The narrow loaders for `core`, Native `formats` and
-`client` and optional `db` are implemented. The graph includes future modules.
+Arrows mean “depends on”. The loaders for `core`, `formats`, `client`,
+`storage` and optional `db` are implemented. The graph also shows where
+future transport compression belongs.
 Keep the existing `CrystalClick` namespace. Use `CrystalClick::Client` as the
 network facade so consumers need no new global constants.
 
@@ -60,7 +64,7 @@ crystal-click/client    -> execution + mapping + transports
 crystal-click/formats   -> Native / RowBinary over IO -> core
 crystal-click/storage   -> existing readers and writers + batch adapters -> core
   embedded              -> existing table and publication rules -> storage
-core                    -> schema, columns, ownership, budgets, errors
+core                    -> schema, columns, ownership, transfers, errors
 ```
 
 The executor takes transport implementations as dependencies. It never calls
@@ -453,8 +457,8 @@ Packet envelopes, application objects and socket buffers are separate.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S6](02-reference-probes.md#s6-deployment) have executable evidence
-within the stated profiles. S7 describes future admission criteria.
+through [S7](02-reference-probes.md#s7-batch-transfers) have executable evidence
+within the stated profiles.
 
 | Slice | Minimum useful result | Falsifier or required control |
 | --- | --- | --- |
@@ -489,6 +493,9 @@ and [compared receipts with MergeTree rows and query starts](02-reference-probes
 under normal operation, admission pressure and forced disconnects.
 S6 added two-server routing, verified service TLS, late HTTP errors, failed
 exporters and replay controls through the Native, HTTP and DB paths.
+S7 adds [ordered readback and fault controls](02-reference-probes.md#s7-batch-transfers)
+for RowBinary, file publication, storage imports, embedded parts and server
+transfers. Each physical reader retains its own admission policy.
 Require correct values and expected negative failures. A self-round-trip
 alone is insufficient. Stop at the first incompatible profile, isolate the
 adapter and keep the existing loaders usable. Roll back a failed slice as

@@ -1,6 +1,17 @@
 # CrystalClick project status
 
-## SDK · S6 deployment
+## SDK · S7 batch transfers
+
+The [transfer guide](sdk-guide.md#batch-transfers) covers one-pass SELECT,
+file, storage and embedded transfers, including synchronous Native and HTTP
+destinations. [Operational limits](sdd/04-transfers.md) describe the
+22-type RowBinary profile, reader-specific storage types, ownership,
+publication and recovery after an uncertain write. The [S7 checks](sdd/02-reference-probes.md#s7-batch-transfers)
+compare ordered bytes and stored rows on two real builds and exercise lost
+acknowledgements, late corruption and a competing file creator. Offline
+catalogs require quiescence. Embedded publication remains macOS-specific.
+
+### S6 deployment
 
 The [SDK guide](sdk-guide.md) covers Native pools, replica routing, pinned
 sessions, HTTP/HTTPS, the Cloud transport profile, operational telemetry and

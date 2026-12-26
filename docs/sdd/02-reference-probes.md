@@ -5,8 +5,9 @@ These checks anchor the [architecture](00-crystal-click-sdk.md) and
 on 2026-12-26 with official ClickHouse 26.9.22.1 and 26.11.1.2919 binaries
 on macOS arm64. The SDK and storage checks use Crystal 1.22.3. The
 [Native client](#native-client) matrix covers two uncompressed TCP/TLS revisions.
-The [S4 Inspector](#s4-native-inspector), [S5 INSERT](#s5-native-insert)
-and [S6 deployment](#s6-deployment) matrices exercise the SDK. The separate
+The [S4 Inspector](#s4-native-inspector), [S5 INSERT](#s5-native-insert),
+[S6 deployment](#s6-deployment) and [S7 transfers](#s7-batch-transfers)
+matrices exercise the SDK. The separate
 direct SQL probes are server observations. HTTP streaming, managed Cloud
 service behavior and distributed query attribution remain unqualified.
 
@@ -414,6 +415,72 @@ check all eight examples ran on both builds with only the loopback ports
 and test CA substituted. Omit `--db-src` for the base profile. Open
 `build/sdk-docs/index.html` locally. Rebuild after source or guide changes.
 
+## S7 batch transfers
+
+The [contract and recovery guide](04-transfers.md) describes what each
+receipt proves. Run the checks in a checkout with the public part fixtures,
+Crystal, Python 3, OpenSSL, libzstd and both official ClickHouse executables.
+The full embedded matrix requires macOS. The tests use disposable local
+stores and isolated loopback servers. No existing service credentials or
+tables are needed. Set `DB_SRC` to a crystal-db source directory containing
+`db.cr` or omit the optional adapter flag.
+
+```sh
+CH_A="$HOME/.clickhouse/versions/26.9.22.1/clickhouse"
+CH_B="$HOME/.clickhouse/versions/26.11.1.2919/clickhouse"
+crystal spec spec/sdk spec/integration --order 54459
+crystal spec spec/sdk spec/integration --release --order 86019
+for check in row_binary part_source embedded_batches transfers; do
+  python3 -B "scripts/check_$check.py" --clickhouse "$CH_A" --clickhouse "$CH_B"
+done
+python3 -B scripts/check_s7_coverage.py --gate --report build/s7-coverage.json \
+  --clickhouse "$CH_A" --clickhouse "$CH_B"
+python3 -B scripts/build_sdk_docs.py --db-src "$DB_SRC"
+python3 -B scripts/check_sdk_examples.py --db-src "$DB_SRC" \
+  --clickhouse "$CH_A" --clickhouse "$CH_B"
+```
+
+| Independent check | Observation on each build |
+| --- | --- |
+| [RowBinary](../../scripts/check_row_binary.py) | All 22 fields and five ordered rows matched in both directions against ClickHouse local and independent fixture bytes. Batch limits of 1, 3 and 17 rows with matching short-read caps in bytes, empty input and 11 malformed records exercised the decoder. |
+| [Part reader](../../scripts/check_part_source.py) | ClickHouse attached and checked copies of two Wide fixtures. Eight nullable strings and seven arrays matched. Each build then created Wide and Compact parts. Five ordered rows per layout and five rows through the quiescent Atomic catalog matched SQL. Compact admitted UInt64, String and Nullable(UInt64). Selecting Array(String) failed before the first row. |
+| [Embedded writer](../../scripts/check_embedded_batches.py) | ClickHouse attached copies of a three-row String part and a two-row JSON part. It read all eleven declared scalar path types, including boundary integers and binary text, and returned success for each part from CHECK TABLE. |
+| [Server transfers](../../scripts/check_transfers.py) | TLS SELECT, Native and RowBinary files, TLS and HTTP INSERT, two-lease direct movement and embedded reopen preserved seven ordered rows. The independent client and Python bytes agreed on NULLs, embedded zero and invalid UTF-8, empty arrays and repeated map keys. |
+| Late input or output failure | Truncating the last RowBinary row preserved six confirmed rows in groups of three. A constraint on the second INSERT left IDs 0 and 1, a stopped source and no busy leases. A late SELECT exception left no published file. A Native sample mismatch was rejected before upload. |
+| Lost response after apply | A separate connection observed the first row before the relay disconnected. The sink reported Unknown, left the next record unread and returned one attempt. The independent readback found exactly the value 22 and one matching query start. No automatic replay. |
+
+The part reader check alone also passed against ClickHouse local 26.7.1.1315.
+The other S7 checks cover the two builds listed above.
+
+[File tests](../../spec/sdk/batch_file_spec.cr) cover nonzero IO positions,
+headerless empty input, schema-only Native output, cuts between records,
+limits, partial writes, dangling symlinks and a competing creator.
+[Transfer tests](../../spec/sdk/transfer_spec.cr) exercise concurrent claims,
+early break, schema drift including terminal metadata, and receipt exhaustion.
+[Storage tests](../../spec/integration/part_source_spec.cr) retain detached
+values across mixed parts and split marks. The [embedded controls](../../spec/integration/embedded_batches_spec.cr)
+flip a checksum byte in a later part without changing its size. Only the
+first part reaches the sink. They also test a refusing sink and two handles
+on the same locked table.
+
+The [coverage gate](../../scripts/check_s7_coverage.py) instruments a private
+copy, runs the SDK and integration suites and repeats all four external
+checks. Its initial run found one missed entry, the checksum evidence
+accessor. The added assertion compares the level with the physical reader.
+The final run exercised 44 of 44 explicit public concrete methods and
+constructors in the S7 scope, counting overloads separately. Each had an
+adjacent API comment. The gate tracks entries and comment presence. It
+excludes abstract, private, protected, generated and `:nodoc:` declarations.
+It does not measure line coverage, branch coverage or comment quality.
+
+The [example driver](../../scripts/check_sdk_examples.py) runs the guide
+against both loopback instances, substitutes the ephemeral listener ports
+and test CA and independently reads the three inserted IDs. The documentation
+builder itself stays offline. Its searchable index includes the SDK storage
+adapters. The examples load the complete storage library. Fresh consumers
+loaded core, formats, client and storage separately and combined client and
+storage in both orders. Repeat after compiler or loader changes.
+
 ## Live observation
 
 Use a disposable, single-node test server with two connections under the same
@@ -545,6 +612,17 @@ of `937bfd6` plus the S6 sources and tests. All 213 examples passed, including
 70 storage guards. The 143 SDK examples also passed in release mode with
 `--order 86019`. Client and formats isolation and both storage import orders
 passed.
+
+S7 extended the guard to embedded table behavior and SDK integration tests.
+On a clean export of `1580a67` plus S7, all 296 examples passed with this
+command, including 183 SDK and integration examples.
+
+```sh
+crystal spec spec/sdk/ spec/integration/ spec/offline_catalog_spec.cr \
+  spec/compact_columnar_mark_spec.cr spec/embedded_merge_tree_table_spec.cr \
+  spec/embedded_merge_tree_json_spec.cr spec/embedded_merge_tree_fault_spec.cr \
+  spec/embedded_merge_tree_pk_range_spec.cr --order 54459
+```
 
 Refresh the guard when the source, fixtures, compiler or loader changes.
 Refresh server observations when the build, configuration, format options

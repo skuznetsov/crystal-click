@@ -71,8 +71,29 @@ module CrystalClick
   class Schema
     @fields : Array(Field)
 
+    # Copy ordered metadata from columns without retaining their values.
     def initialize(columns : Array(Column))
       @fields = columns.map(&.field)
+    end
+
+    # Declare an ordered schema without allocating a dummy data batch. This
+    # is required for headerless RowBinary input. Names may repeat by ordinal.
+    def initialize(fields : Array(Field))
+      raise ArgumentError.new("a schema needs at least one field") if fields.empty?
+      @fields = fields.dup
+    end
+
+    # Materialize an owned zero-row header, preserving all nested lanes and
+    # duplicate names. Useful when a query yields metadata without any rows.
+    def empty_batch : Batch
+      Batch.new(@fields.map do |field|
+        type = field.type
+        Column.from_buffers(field.name, type, Bytes.empty,
+          offsets: type.offsets? ? [] of UInt64 : nil,
+          null_map: type.nullable? ? Bytes.empty : nil,
+          strings: type.width == 0 ? [] of String : nil,
+          keys: type.map? ? [] of String : nil)
+      end)
     end
 
     def_equals_and_hash @fields

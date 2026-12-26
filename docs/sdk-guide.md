@@ -222,6 +222,161 @@ writers over `IO` without a network client or catalog. The
 the supported type profile, ownership and limits. The separate
 storage library remains available through `require "crystal-click"`.
 
+## Batch transfers
+
+Start with the narrowest loader for your source and destination. Import
+`crystal-click/formats` for files, `crystal-click/client` for a server, and
+`crystal-click/storage` for parts or embedded tables. Combine loaders when
+crossing those boundaries. [Transfer](../src/crystal_click/transfer.cr) runs
+synchronously. It pulls the next batch only after the current sink returns.
+Each source is single-use, including after a break or a failed write.
+
+### Read RowBinary with a known schema
+
+Standard RowBinary contains neither names nor types. Keep the exact ordered
+schema alongside the file. Specify the expected row count when the producer
+knows it. A cut between complete rows otherwise looks like normal EOF.
+
+```crystal
+require "crystal-click/formats"
+
+batch = CrystalClick::Batch.new([
+  CrystalClick::Column.uint64("id", [7_u64, 8_u64]),
+  CrystalClick::Column.nullable_string("tag", ["a\0b", nil] of String?),
+])
+buffer = IO::Memory.new
+CrystalClick::RowBinary::Writer.new(buffer, batch.schema).write(batch)
+buffer.rewind
+schema = CrystalClick::Schema.new([
+  CrystalClick::Field.new("id", CrystalClick::ColumnType::UInt64),
+  CrystalClick::Field.new("tag", CrystalClick::ColumnType::NullableString),
+])
+source = CrystalClick::FileSource.new(buffer, :row_binary, schema: schema,
+  batch_rows: 1, expected_rows: 2_u64)
+output = IO::Memory.new
+report = CrystalClick::Transfer.run(source, CrystalClick::IOSink.new(output))
+raise "conversion failed" unless report.success?
+raise "wrong row boundaries" unless report.receipts.map(&.position.byte_offset) == [0, 13]
+output.rewind
+blocks = CrystalClick::Native::Reader.new(output).to_a
+raise "lost a NULL" unless blocks.last["tag"][0].nil?
+```
+
+For sequential decoding without a report, use
+`RowBinary::Reader.new(io, schema, batch_rows: 8192).each`. The
+[codec](../src/crystal_click/row_binary.cr) preserves byte strings and ordered
+map entries. A malformed row invalidates its entire in-progress batch. The
+caller owns open IO, including flush and close. Pass a path to `FileSource`
+to have the adapter open it lazily and close it on every exit.
+
+### Export a SELECT without replacing an existing file
+
+Choose a new name in a trusted local directory. The example creates a private
+directory, reads the published Native file, then removes the directory.
+Use `published?` to decide whether the final name exists from this operation.
+Earlier accepted writes alone describe the temporary file.
+
+```crystal
+require "crystal-click/client"
+require "file_utils"
+
+directory = File.tempname("sdk-export")
+Dir.mkdir(directory, 0o700)
+begin
+  target = File.join(directory, "numbers.native")
+  CrystalClick::Client.open do |db|
+    request = db.request("SELECT number AS id FROM numbers({n:UInt64}) ORDER BY id",
+      params: {n: 7_u64})
+    source = CrystalClick::QuerySource.new(db, request)
+    result = CrystalClick::BatchFile.write(target, source)
+    raise "file unpublished" unless result.published?
+    raise "staging cleanup failed" if result.cleanup_error
+    raise "missing terminal success" unless source.outcome.try(&.succeeded?)
+  end
+  ids = [] of UInt64
+  CrystalClick::FileSource.new(target, expected_rows: 7_u64).each do |block, at|
+    raise "offset mismatch" unless at.source_row_offset == ids.size
+    block.row_count.times { |i| ids << block["id"][i].as(UInt64) }
+  end
+  raise "unexpected result" unless ids == (0_u64...7_u64).to_a
+ensure
+  FileUtils.rm_rf(directory)
+end
+```
+
+### Load a table and inspect delivery
+
+This example writes three rows only when `CLICKHOUSE_SDK_INSERT_TABLE` names
+an existing, disposable table with a single `id UInt64` column. Set it only
+for a table you may change. Each execution appends rows. With a shared Native
+client, the streaming SELECT holds one lease while the INSERT takes a second.
+For concurrent transfers, separate clients avoid contention for those leases.
+An `HTTPClient` can also serve as the INSERT destination.
+
+```crystal
+require "crystal-click/client"
+
+if table = ENV["CLICKHOUSE_SDK_INSERT_TABLE"]?
+  CrystalClick::Client.open(pool_size: 2) do |db|
+    source = CrystalClick::QuerySource.new(db,
+      "SELECT number AS id FROM numbers(3) SETTINGS max_threads=1, max_block_size=2")
+    sink = CrystalClick::InsertSink.new(db, table, ack: :sync)
+    report = CrystalClick::Transfer.run(source, sink)
+    report.receipts.each do |attempt|
+      puts({attempt.position.source_row_offset, attempt.rows, attempt.receipt.status})
+    end
+    raise "reconcile the accepted prefix before retrying" unless report.success?
+    raise "unexpected count" unless report.accepted_rows == 3
+  end
+end
+```
+
+Inspect `source_error`, `sink_error` and the last receipt on failure. For a
+submitted INSERT, `receipt.as(CrystalClick::InsertBatchReceipt).insert`
+retains the native or HTTP evidence. A lost reply can leave rows in the
+table. Keep the application batch identity and reconcile before any retry.
+The [recovery guide](sdd/04-transfers.md#recovery) distinguishes every status.
+
+### Move embedded data into a portable file
+
+Embedded publication uses the existing macOS writer. This example creates
+a fresh table, publishes one part, and exports it as Native. A scan keeps
+the table's shared lock while the consumer runs. Finish the scan before
+writing back to the same table.
+
+```crystal
+require "crystal-click/storage"
+require "crystal-click/formats"
+require "file_utils"
+
+{% if flag?(:darwin) %}
+  directory = File.tempname("sdk-table")
+  Dir.mkdir(directory, 0o700)
+  begin
+    table = CrystalClick::EmbeddedMergeTreeTable.create(File.join(directory, "table"), "pk", "value")
+    batch = CrystalClick::Batch.new([
+      CrystalClick::Column.uint64("pk", [1_u64, 2_u64]),
+      CrystalClick::Column.string("value", ["first", "second"]),
+    ])
+    receipt = CrystalClick::EmbeddedSink.new(table).accept(batch)
+    raise "part publication failed" unless receipt.status.published?
+    source = CrystalClick::EmbeddedSource.new(table, batch_rows: 1)
+    export = CrystalClick::BatchFile.write(File.join(directory, "data.native"), source)
+    raise "file publication failed" unless export.published?
+    attempts = export.transfer.not_nil!.receipts
+    raise "lost provenance" unless attempts.map(&.position.part_row_offset) == [0, 1]
+  ensure
+    FileUtils.rm_rf(directory)
+  end
+{% end %}
+```
+
+For immutable Wide or Compact parts, open a selected typed reader and wrap
+it in `PartSource`. For a resolved offline table, declare the selected names
+and pass `quiescent: true` only when DDL and files stay fixed for the scan.
+The [storage contract](sdd/04-transfers.md#storage-sources) lists the six
+admitted types and distinguishes size checks from content verification.
+
 ## Optional crystal-db adapter
 
 Install crystal-db in the application and require `crystal-click/db`.

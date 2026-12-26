@@ -15,6 +15,8 @@ logged profile and request a separate plan or pipeline.
 one delivery receipt per group. The [SDK guide](docs/sdk-guide.md) covers
 [deployment and API documentation](#deployment-and-sdk-reference), including
 Native pools, HTTP/HTTPS, Cloud, telemetry and optional crystal-db support.
+[Batch transfers](#batch-transfers) connect SELECTs, files, offline parts and
+embedded tables to the SDK with ordered receipts and source coordinates.
 
 ## Quick start
 
@@ -347,6 +349,31 @@ including failures. Inspect each distinct ticket. A timeout leaves work
 running. Keep the client open and call `close` again to wait for it.
 See [queue limits and delivery semantics](docs/sdd/00-crystal-click-sdk.md#writes-and-acknowledgement)
 and the [server and disconnect checks](docs/sdd/02-reference-probes.md#s5-native-insert).
+
+## Batch transfers
+
+Export a Native query to a new file in a trusted local directory. A failed
+query never publishes a partial file. An existing destination stays intact.
+
+```crystal
+require "crystal-click/client"
+
+CrystalClick::Client.open do |db|
+  source = CrystalClick::QuerySource.new(db, "SELECT number AS id FROM numbers(7) ORDER BY id")
+  result = CrystalClick::BatchFile.write("numbers.native", source)
+  raise "export failed" unless result.published?
+  puts result.transfer.not_nil!.accepted_rows
+end
+```
+
+Use `FileSource` with `InsertSink` for synchronous Native or HTTP delivery.
+For headerless RowBinary, supply the ordered schema and keep it alongside
+the bytes. The separate `crystal-click/storage` loader provides `PartSource`,
+`OfflineSource`, `EmbeddedSource` and `EmbeddedSink`. A late failure preserves
+earlier receipts. Reconcile uncertain writes before any retry.
+
+See [runnable recipes](docs/sdk-guide.md#batch-transfers), [storage limits and
+recovery](docs/sdd/04-transfers.md) and the [ClickHouse checks](docs/sdd/02-reference-probes.md#s7-batch-transfers).
 
 ## Deployment and SDK reference
 
