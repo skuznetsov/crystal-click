@@ -2,12 +2,16 @@ module CrystalClick::Native
   # Writes successive standalone blocks to caller-owned IO. Schema and limit
   # failures leave the output untouched. A sink failure retires this writer.
   class Writer
+    # The schema established by the first successful write, or nil before it.
     getter schema : Schema?
     @failed = false
 
+    # Bind caller-owned output. The byte limit here applies to encoded bytes.
     def initialize(@io : IO, @limits : Limits = Limits.new)
     end
 
+    # Append a complete block after schema and wire-limit preflight. A sink
+    # failure may leave a prefix visible and retires this writer.
     def write(batch : Batch) : Nil
       write_packet_block(batch, custom_serialization: false)
     end

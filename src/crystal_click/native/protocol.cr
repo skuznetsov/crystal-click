@@ -4,6 +4,7 @@ module CrystalClick
     getter code : Int32
     getter nested_code : Int32?
 
+    # Retain the server's numeric codes and diagnostic message.
     def initialize(@code : Int32, message : String, @nested_code : Int32? = nil)
       super("ClickHouse error #{@code}: #{message}")
     end
@@ -15,25 +16,35 @@ module CrystalClick
 end
 
 module CrystalClick::Native
+  # An unexpected or incomplete Native TCP packet invalidated the exchange.
   class ProtocolError < CrystalClick::Error
   end
 
+  # Server identity and advertised revision returned by the Hello exchange.
   record ServerInfo, name : String, major : UInt64, minor : UInt64, revision : UInt64,
     timezone : String, display_name : String, patch : UInt64
+  # A Data packet. A nil batch denotes the end-of-data marker.
   record Data, batch : Batch?
+  # Aggregate totals sent separately from ordinary result rows.
   record Totals, batch : Batch?
+  # Boundary values sent separately from ordinary result rows.
   record Extremes, batch : Batch?
+  # Server progress counters for one packet.
   record Progress, rows : UInt64, bytes : UInt64, total_rows : UInt64,
     written_rows : UInt64, written_bytes : UInt64
+  # Server profile counters reported for the current query.
   record ProfileInfo, rows : UInt64, blocks : UInt64, bytes : UInt64,
     applied_limit : Bool, rows_before_limit : UInt64
 
+  # The server completed the exchange successfully.
   struct EndOfStream
   end
 
+  # The server's optional INSERT column-description packet was consumed.
   struct TableColumns
   end
 
+  # Native packets exposed by the supported protocol profile.
   alias Packet = Data | Totals | Extremes | Progress | ProfileInfo | EndOfStream | TableColumns
 
   # Only these query-local changes can be requested by the diagnostics API.
@@ -45,6 +56,7 @@ module CrystalClick::Native
     SampleMetrics
     IndexDetails
 
+    # Return the query-local settings represented by the selected flags.
     def pairs : Array(Tuple(String, String))
       values = [] of Tuple(String, String)
       values << {"log_queries", "1"} if log_queries?
@@ -71,6 +83,8 @@ module CrystalClick::Native
     @password = ""
     getter revision : UInt64
 
+    # Bind an open transport and supported client revision. The caller owns
+    # the transport and must discard it after a protocol failure.
     def initialize(@io : IO, @limits : Limits = Limits.new, @revision : UInt64 = REVISION)
       unless @revision == REVISION || @revision == PARAMETER_REVISION
         raise ProtocolError.new("unsupported client revision")
@@ -81,6 +95,8 @@ module CrystalClick::Native
       io << "CrystalClick::Native::Protocol"
     end
 
+    # Exchange Hello packets and return the server identity. Validate connection
+    # parameters before writing, then check the server revision in its reply.
     def handshake(database : String, user : String, password : String) : ServerInfo
       [database, user, password].each do |value|
         raise ProtocolError.new("connection parameter too long") if value.bytesize > MAX_STRING_BYTES
@@ -222,11 +238,15 @@ module CrystalClick::Native
       put_uint(io, 0) # End of BlockInfo
     end
 
+    # Send a cancellation request and flush it. The caller must still consume
+    # the terminal response or retire the transport.
     def cancel : Nil
       @io.write_byte(3_u8)
       @io.flush
     end
 
+    # Consume one server packet. TableColumns is accepted only when explicitly
+    # enabled for an INSERT sample exchange.
     def read_packet(*, allow_table_columns : Bool = false) : Packet
       case packet = read_uint
       when 1 then Data.new(read_block)

@@ -174,9 +174,17 @@ appends one block. The caller manages flushing and closing.
 - [Limits](../../src/crystal_click/native/limits.cr) default to 1,024 columns,
   1,048,576 rows, 65,536 bytes per name, 16,777,216 flattened array elements
   across all columns and 64 MiB of encoded bytes including headers per block.
-  Validate sizes before allocating each buffer. Check the last offset as
-  UInt64 before narrowing. Temporary copies and user-retained batches consume
-  additional memory. There is no stream-wide work or process memory cap.
+  `max_expanded_bytes` independently limits each decoded Native block and
+  defaults to `max_block_bytes`. Raise it explicitly for compact data with
+  large decoded lanes. The writer checks encoded size independently.
+- Before allocating, the reader charges column and schema metadata, names,
+  value and NULL lanes, string references and nonempty string storage, offsets,
+  keys, ownership copies and offset scratch space. Check the final UInt64
+  offset before narrowing. Pass one `Native::AllocationBudget` through
+  `allocation_budget:` to cap cumulative charges across sequential reads.
+  Discard a failed budget with its reader. Charges are never refunded.
+  Runtime overhead, IO, other operations and user retention still need
+  separate memory headroom. See the [file example](../sdk-guide.md#read-rowbinary-with-a-known-schema).
 - Schema or budget rejection during writer preflight emits zero bytes.
   After a sink failure the prefix may already be visible. Retire the writer.
   A read failure publishes no part of that block and retires the reader.

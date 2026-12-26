@@ -44,12 +44,13 @@ module CrystalClick
       batch = Batch.new([nullable, map])
       io = IO::Memory.new
       Native::Writer.new(io).write(batch)
-      exact = Native::Limits.new(max_block_bytes: io.size.to_i64, max_array_elements: 2)
+      exact = Native::Limits.new(max_block_bytes: io.size.to_i64, max_array_elements: 2,
+        max_expanded_bytes: 4096_i64)
       copy = Native::Reader.new(IO::Memory.new(io.to_slice), exact).read.not_nil!
       again = IO::Memory.new
       Native::Writer.new(again, exact).write(copy)
       again.to_slice.should eq(io.to_slice)
-      [Native::Limits.new(max_block_bytes: io.size.to_i64 - 1), Native::Limits.new(max_array_elements: 1)].each do |limit|
+      [Native::Limits.new(max_block_bytes: io.size.to_i64 - 1, max_expanded_bytes: 4096_i64), Native::Limits.new(max_array_elements: 1)].each do |limit|
         target = IO::Memory.new
         expect_raises(Native::LimitError) { Native::Writer.new(target, limit).write(batch) }
         target.size.should eq(0)

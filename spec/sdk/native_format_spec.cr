@@ -192,7 +192,8 @@ module CrystalClick
       batch = Batch.new([Column.uint8(name, Bytes.new(128) { |i| i.to_u8 })])
       encoded = NativeFixture.encode(batch)
       encoded[0, 5].should eq(Bytes[1, 128, 1, 128, 1])
-      limits = Native::Limits.new(max_name_bytes: 128, max_block_bytes: encoded.size.to_i64)
+      limits = Native::Limits.new(max_name_bytes: 128, max_block_bytes: encoded.size.to_i64,
+        max_expanded_bytes: 1_048_576_i64)
       reader = Native::Reader.new(NativeFixture::ShortInput.new(IO::Memory.new(encoded)), limits)
       reader.read.not_nil![name][127].should eq(127_u8)
       reader.read.should be_nil
@@ -287,7 +288,7 @@ module CrystalClick
   describe Native::Limits do
     it "charges every header and payload byte, resetting inclusive limits per block" do
       limits = Native::Limits.new(max_columns: 2, max_rows: 2, max_array_elements: 4,
-        max_name_bytes: 1, max_block_bytes: 59_i64)
+        max_name_bytes: 1, max_block_bytes: 59_i64, max_expanded_bytes: 4096_i64)
       io = IO::Memory.new
       writer = Native::Writer.new(io, limits)
       2.times { writer.write(NativeFixture.batch) }
@@ -318,7 +319,8 @@ module CrystalClick
     end
 
     it "checks declared header and offset sizes before reading those buffers" do
-      limits = Native::Limits.new(max_name_bytes: 16, max_block_bytes: 32_i64)
+      limits = Native::Limits.new(max_name_bytes: 16, max_block_bytes: 32_i64,
+        max_expanded_bytes: 4096_i64)
       expect_raises(Native::LimitError, /name/) { Native::Reader.new(IO::Memory.new(Bytes[1, 1, 17]), limits).read }
       header = IO::Memory.new(NativeFixture.reference[0, 17])
       expect_raises(Native::LimitError, /byte/) { Native::Reader.new(header, limits).read }

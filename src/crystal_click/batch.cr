@@ -24,6 +24,7 @@ module CrystalClick
     MapStringUInt64
     MapStringString
 
+    # Return the canonical ClickHouse type name used in Native headers.
     def type_name : ::String
       case self
       when ArrayUInt8      then "Array(UInt8)"
@@ -38,14 +39,17 @@ module CrystalClick
       end
     end
 
+    # True when values have a separate null-flag lane.
     def nullable? : ::Bool
       self == NullableUInt8 || self == NullableUInt64 || self == NullableString
     end
 
+    # True when the column contains ordered key and value pairs.
     def map? : ::Bool
       self == MapStringUInt64 || self == MapStringString
     end
 
+    # True when row ends index a flattened array or map lane.
     def offsets? : ::Bool
       map? || self == ArrayUInt8 || self == ArrayUInt64 || self == ArrayString
     end
@@ -63,6 +67,8 @@ module CrystalClick
     end
   end
 
+  # A column name and its exact ClickHouse type at one schema position.
+  # Names may repeat. Use the ordinal to distinguish duplicate names.
   record Field, name : String, type : ColumnType do
     delegate type_name, to: type
   end
@@ -99,10 +105,12 @@ module CrystalClick
     def_equals_and_hash @fields
     delegate size, to: @fields
 
+    # Return the field at this ordinal. Negative indices count from the end.
     def [](ordinal : Int) : Field
       @fields[ordinal]
     end
 
+    # Find a unique name. Raises KeyError for missing or duplicate names.
     def index(name : String) : Int32
       found = nil
       @fields.each_with_index do |field, i|
@@ -186,14 +194,19 @@ module CrystalClick
       new(Field.new(name, type), values.dup, offsets.try(&.dup), null_map.try(&.dup), strings.try(&.dup), keys.try(&.dup))
     end
 
+    # Copy one byte per row into an owned UInt8 column.
     def self.uint8(name : String, values : Bytes) : self
       from_buffers(name, ColumnType::UInt8, values)
     end
 
+    # Copy flattened bytes and cumulative row ends. Ends must be monotone and
+    # the last must equal the number of bytes.
     def self.array_uint8(name : String, offsets : Array(UInt64), values : Bytes) : self
       from_buffers(name, ColumnType::ArrayUInt8, values, offsets)
     end
 
+    # Copy equal-length flags and values. Flags must be 0 or 1 and values
+    # include a physical slot for every NULL row.
     def self.nullable_uint8(name : String, null_map : Bytes, values : Bytes) : self
       from_buffers(name, ColumnType::NullableUInt8, values, null_map: null_map)
     end
@@ -208,24 +221,29 @@ module CrystalClick
     end
 
     {% for t in [UInt16, UInt32, UInt64, UInt128, Int8, Int16, Int32, Int64, Int128, Float32, Float64] %}
+      # Encode each value as an owned little-endian fixed-width slot.
       def self.{{t.stringify.downcase.id}}(name : String, values : Array({{t}})) : self
         new(Field.new(name, ColumnType::{{t}}), pack(values))
       end
     {% end %}
 
+    # Encode each Boolean as one owned byte.
     def self.bool(name : String, values : Array(Bool)) : self
       new(Field.new(name, ColumnType::Bool), Bytes.new(values.size) { |i| values[i] ? 1_u8 : 0_u8 })
     end
 
+    # Copy the array of immutable strings, preserving arbitrary byte content.
     def self.string(name : String, values : Array(String)) : self
       new(Field.new(name, ColumnType::String), Bytes.empty, strings: values.dup)
     end
 
+    # Build a null map and string slots, using an empty physical slot for NULL.
     def self.nullable_string(name : String, values : Array(String?)) : self
       flags = Bytes.new(values.size) { |i| values[i].nil? ? 1_u8 : 0_u8 }
       new(Field.new(name, ColumnType::NullableString), Bytes.empty, null_map: flags, strings: values.map { |v| v || "" })
     end
 
+    # Build a null map and little-endian slots, using zero for NULL.
     def self.nullable_uint64(name : String, values : Array(UInt64?)) : self
       flags = Bytes.new(values.size) { |i| values[i].nil? ? 1_u8 : 0_u8 }
       new(Field.new(name, ColumnType::NullableUInt64), pack(values.map { |v| v || 0_u64 }), null_map: flags)
@@ -240,43 +258,51 @@ module CrystalClick
       {ends, values}
     end
 
+    # Flatten rows into little-endian values and cumulative row ends.
     def self.array_uint64(name : String, rows : Array(Array(UInt64))) : self
       ends, values = flatten(rows)
       new(Field.new(name, ColumnType::ArrayUInt64), pack(values), offsets: ends)
     end
 
+    # Flatten string rows while preserving order and empty arrays.
     def self.array_string(name : String, rows : Array(Array(String))) : self
       ends, values = flatten(rows)
       new(Field.new(name, ColumnType::ArrayString), Bytes.empty, offsets: ends, strings: values)
     end
 
+    # Flatten ordered key/value pairs. Repeated keys remain distinct.
     def self.map_string_uint64(name : String, rows : Array(Array(Tuple(String, UInt64)))) : self
       ends, pairs = flatten(rows)
       new(Field.new(name, ColumnType::MapStringUInt64), pack(pairs.map(&.[1])), offsets: ends, keys: pairs.map(&.[0]))
     end
 
+    # Flatten ordered string pairs. Repeated keys and raw bytes are preserved.
     def self.map_string_string(name : String, rows : Array(Array(Tuple(String, String)))) : self
       ends, pairs = flatten(rows)
       new(Field.new(name, ColumnType::MapStringString), Bytes.empty, offsets: ends, strings: pairs.map(&.[1]), keys: pairs.map(&.[0]))
     end
 
+    # Number of logical rows, including NULL and empty-array rows.
     def row_count : Int32
       @offsets.try(&.size) || value_count
     end
 
+    # Number of physical value slots after flattening arrays and maps.
     def value_count : Int32
       @strings.try(&.size) || @values.size // type.width
     end
 
-    # Fixed-width value bytes including physical slots under NULL.
+    # Return detached fixed-width bytes, including physical slots under NULL.
     def values : Bytes
       @values.dup
     end
 
+    # Return detached cumulative row ends, or nil for non-nested columns.
     def offsets : Array(UInt64)?
       @offsets.try(&.dup)
     end
 
+    # Return detached null flags, or nil for non-nullable columns.
     def null_map : Bytes?
       @null_map.try(&.dup)
     end
@@ -291,6 +317,8 @@ module CrystalClick
       IO::ByteFormat::LittleEndian.decode(T, @values[index * sizeof(T), sizeof(T)])
     end
 
+    # Decode one logical value. NULL returns nil and array/map results are
+    # detached. Raises IndexError for an out-of-range row.
     def [](row : Int)
       raise IndexError.new unless 0 <= row < row_count
       return nil if (flags = @null_map) && flags[row] == 1
@@ -333,6 +361,8 @@ module CrystalClick
     getter row_count : Int32
     @columns : Array(Column)
 
+    # Snapshot the column list and validate equal row counts. Empty lists or
+    # unequal lengths raise ArgumentError. Columns may have duplicate names.
     def initialize(columns : Array(Column))
       raise ArgumentError.new("a batch needs at least one column") if columns.empty?
       @columns = columns.dup
@@ -343,18 +373,22 @@ module CrystalClick
       @schema = Schema.new(@columns)
     end
 
+    # Number of columns in ordinal order.
     def column_count : Int32
       @columns.size
     end
 
+    # Return the column at this ordinal. Negative indices count from the end.
     def [](ordinal : Int) : Column
       @columns[ordinal]
     end
 
+    # Return a uniquely named column. Missing or duplicate names raise KeyError.
     def [](name : String) : Column
       @columns[@schema.index(name)]
     end
 
+    # Yield columns in schema order, including repeated names.
     def each_column(& : Column ->) : Nil
       @columns.each { |column| yield column }
     end

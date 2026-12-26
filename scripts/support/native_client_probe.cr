@@ -20,6 +20,20 @@ def one_value(db : CrystalClick::Client, reused : Bool) : Nil
   check(values == [42_u8], "follow-up SELECT returned unexpected values")
 end
 
+def expanded_limit(db : CrystalClick::Client) : Nil
+  sql = "SELECT CAST('' AS String) AS s FROM numbers(1000) SETTINGS max_threads=1, max_block_size=1000"
+  calls = 0
+  job = db.start(sql) { calls += 1 }
+  outcome = job.await
+  error = outcome.error
+  check(outcome.failed? && error.is_a?(CrystalClick::Native::LimitError) &&
+        error.message.to_s.includes?("expanded"), "wrong expanded limit outcome: #{error}")
+  check(calls == 0 && outcome.delivered_rows == 0, "oversized block delivered")
+  check(db.pool_stats.busy == 0 && db.pool_stats.idle == 0, "failed lease retained")
+  one_value(db, false)
+  check(db.pool_stats.busy == 0 && db.pool_stats.idle == 1, "successor lease not reusable")
+end
+
 def smoke(db : CrystalClick::Client) : Nil
   sql = "SELECT toUInt8(number) AS id, [toUInt8(number), toUInt8(number + 1)] AS a, " \
         "if(number = 0, CAST(NULL, 'Nullable(UInt8)'), CAST(7, 'Nullable(UInt8)')) AS n " \
@@ -303,11 +317,14 @@ mode = ARGV[3]
 secure = mode.starts_with?("tls") || mode.ends_with?("-tls")
 host = secure && mode != "tls-hostname" ? "localhost" : "127.0.0.1"
 trust = secure && mode != "tls-untrusted" ? ca : nil
-db = CrystalClick::Client.new(host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust,
+limits = mode == "expanded" ? CrystalClick::Native::Limits.new(max_block_bytes: 4096_i64, max_expanded_bytes: 1100_i64) : CrystalClick::Native::Limits.new
+db = CrystalClick::Client.new(limits: limits, host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust,
   user: mode == "tls-auth" ? "missing_test_user" : "default",
   connect_timeout: 3.seconds, io_timeout: 5.seconds, query_timeout: 30.seconds, cleanup_timeout: 2.seconds)
 begin
   case mode
+  when "expanded"
+    expanded_limit(db)
   when "smoke", "tls"
     smoke(db)
   when "typed", "tls-typed"
