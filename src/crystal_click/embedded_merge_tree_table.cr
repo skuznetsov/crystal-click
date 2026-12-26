@@ -6,7 +6,7 @@ module CrystalClick
   # either String payloads or declared scalar JSON typed paths.
   #
   # Visibility is selected by an empty directory under `committed/`. This is
-  # process-atomic for cooperating writers on a local Darwin filesystem; it is
+  # process-atomic for cooperating writers on supported local filesystems; it is
   # not a ClickHouse server table or a power-loss durability protocol.
   class EmbeddedMergeTreeTable
     FORMAT_VERSION          =         1
@@ -25,14 +25,7 @@ module CrystalClick
     TABLE_STAGE_PREFIX      = ".crystal-click-embedded-table-"
     LOCK_FILE               = "writer.lock"
     MANIFEST_FILE           = "manifest.json"
-    RENAME_EXCL             = 0x0000_0004_u32
-
-    {% if flag?(:darwin) %}
-      @[Link("c")]
-      lib LibEmbeddedMergeTreeTableAtomicPublish
-        fun renamex_np(old_path : UInt8*, new_path : UInt8*, flags : UInt32) : Int32
-      end
-    {% end %}
+    RENAME_EXCL             = PartWriterInfrastructure::RENAME_EXCL
 
     private struct PhysicalPart
       getter name : String
@@ -98,7 +91,7 @@ module CrystalClick
       raise ArgumentError.new("root must not already exist") if File.exists?(target) || File.symlink?(target)
       parent = File.dirname(target)
       raise ArgumentError.new("root parent must exist") unless Dir.exists?(parent)
-      raise UnsupportedFormatError.new("atomic exclusive table publication is supported only on Darwin") unless darwin?
+      ensure_supported_platform!
 
       stage = create_stage(parent)
       begin
@@ -133,7 +126,7 @@ module CrystalClick
       raise ArgumentError.new("root must not already exist") if File.exists?(target) || File.symlink?(target)
       parent = File.dirname(target)
       raise ArgumentError.new("root parent must exist") unless Dir.exists?(parent)
-      raise UnsupportedFormatError.new("atomic exclusive table publication is supported only on Darwin") unless darwin?
+      ensure_supported_platform!
 
       stage = create_stage(parent)
       begin
@@ -1077,7 +1070,7 @@ module CrystalClick
     end
 
     private def with_advisory_lock(operation : LibC::FlockOp, access_mode : String, owner : String, &)
-      {% if flag?(:darwin) %}
+      {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
         validate_lock_path!
         File.open(File.join(@root, LOCK_FILE), access_mode) do |lock_file|
           descriptor = lock_file.fd.to_i32
@@ -1091,7 +1084,7 @@ module CrystalClick
           end
         end
       {% else %}
-        raise UnsupportedFormatError.new("advisory embedded table #{owner} locks are supported only on Darwin")
+        raise UnsupportedFormatError.new("advisory embedded table #{owner} locks are unsupported on this platform")
       {% end %}
     end
 
@@ -1310,24 +1303,16 @@ module CrystalClick
     end
 
     private def self.publish_root_exclusively(stage : String, target : String) : Nil
-      {% if flag?(:darwin) %}
-        result = LibEmbeddedMergeTreeTableAtomicPublish.renamex_np(stage.to_unsafe, target.to_unsafe, RENAME_EXCL)
-        if result != 0
-          raise ArgumentError.new("root already exists") if Errno.value == Errno::EEXIST
-          raise IO::Error.from_errno("atomic embedded table publish failed")
-        end
-      {% else %}
-        raise UnsupportedFormatError.new("atomic exclusive table publication is supported only on Darwin")
-      {% end %}
+      unless PartWriterInfrastructure::PartDirectoryPublisher.rename_if_absent(stage, target, "atomic embedded table publish failed")
+        raise ArgumentError.new("root already exists")
+      end
       nil
     end
 
-    private def self.darwin? : Bool
-      {% if flag?(:darwin) %}
-        true
-      {% else %}
-        false
-      {% end %}
+    private def self.ensure_supported_platform! : Nil
+      unless PartWriterInfrastructure::PartDirectoryPublisher.supported?
+        raise UnsupportedFormatError.new("atomic exclusive table publication is unsupported on this platform")
+      end
     end
   end
 end

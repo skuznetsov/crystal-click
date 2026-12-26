@@ -60,7 +60,7 @@ module CrystalClick
         compress_marks : Bool = false,
         compress_primary_key : Bool = false,
       ) : WidePartPublicationInput
-        ensure_supported_platform!
+        PartDirectoryPublisher.ensure_supported_platform!
         validate_column_name!(key_name)
         raise ArgumentError.new("metadata version must be nonnegative") if metadata_version < 0
         unless rows_per_mark > 0 && rows_per_mark <= WidePartWriter::MAX_ROWS_PER_MARK
@@ -369,14 +369,6 @@ module CrystalClick
           raise UnsupportedFormatError.new("Wide physical filename exceeds checksums name limit")
         end
         nil
-      end
-
-      private def self.ensure_supported_platform! : Nil
-        {% if flag?(:darwin) %}
-          nil
-        {% else %}
-          raise UnsupportedFormatError.new("atomic exclusive Wide-part publication is unsupported on this platform")
-        {% end %}
       end
     end
   end

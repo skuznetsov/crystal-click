@@ -23,7 +23,7 @@ module CrystalClick
         # Keep the common prefix ahead of nominal type admission. In
         # particular, the legacy Nested wrapper used to reject malformed part
         # envelopes before consulting the Nested descriptor guard.
-        ensure_supported_platform!
+        PartDirectoryPublisher.ensure_supported_platform!
         validate_column_name!(key_name)
         validate_column_name!(value_name)
         raise ArgumentError.new("key and #{family} column names must differ") if key_name == value_name
@@ -203,14 +203,6 @@ module CrystalClick
           raise ArgumentError.new("column name must be a bounded ASCII identifier")
         end
         nil
-      end
-
-      private def self.ensure_supported_platform! : Nil
-        {% if flag?(:darwin) %}
-          nil
-        {% else %}
-          raise UnsupportedFormatError.new("atomic exclusive Wide-part publication is unsupported on this platform")
-        {% end %}
       end
     end
   end

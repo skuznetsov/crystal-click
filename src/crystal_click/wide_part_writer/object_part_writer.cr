@@ -144,7 +144,7 @@ module CrystalClick
         metadata_version : Int64,
         limits : BinaryCodecLimits,
       ) : InputPlan
-        ensure_supported_platform!
+        PartDirectoryPublisher.ensure_supported_platform!
         validate_column_name!(key_name)
         validate_column_name!(value_name)
         raise ArgumentError.new("key and Object column names must differ") if key_name == value_name
@@ -634,14 +634,6 @@ module CrystalClick
           compare_value!(actual.child_at(index), expected.child_at(index))
         end
         nil
-      end
-
-      private def self.ensure_supported_platform! : Nil
-        {% if flag?(:darwin) %}
-          nil
-        {% else %}
-          raise UnsupportedFormatError.new("atomic exclusive Wide-part publication is unsupported on this platform")
-        {% end %}
       end
     end
   end

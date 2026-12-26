@@ -109,7 +109,7 @@ describe "shared writer infrastructure contract" do
       target = File.join(parent, "part")
       Dir.mkdir(target)
       File.write(File.join(target, "keep.txt"), "preserve")
-      {% if flag?(:darwin) %}
+      {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
         expect_raises(ArgumentError, "destination already exists") do
           CrystalClick::WidePartWriter.refactor_root_publish(stage, target)
         end
@@ -121,6 +121,29 @@ describe "shared writer infrastructure contract" do
       File.read(File.join(target, "keep.txt")).should eq("preserve")
       File.read(File.join(stage, "candidate.txt")).should eq("candidate")
     end
+  end
+
+  it "preserves an empty directory and a dangling symlink created after staging" do
+    {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
+      with_writer_refactor_root do |parent|
+        stage = CrystalClick::WidePartWriter.refactor_root_create_stage(parent)
+        File.write(File.join(stage, "candidate.txt"), "candidate")
+        empty = File.join(parent, "empty")
+        link = File.join(parent, "link")
+        Dir.mkdir(empty)
+        File.symlink(File.join(parent, "missing"), link)
+
+        {empty, link}.each do |target|
+          expect_raises(ArgumentError, "destination already exists") do
+            CrystalClick::WidePartWriter.refactor_root_publish(stage, target)
+          end
+          File.read(File.join(stage, "candidate.txt")).should eq("candidate")
+        end
+        Dir.children(empty).should be_empty
+        File.symlink?(link).should be_true
+        File.readlink(link).should eq(File.join(parent, "missing"))
+      end
+    {% end %}
   end
 
   it "rejects a dangling destination symlink before staging" do

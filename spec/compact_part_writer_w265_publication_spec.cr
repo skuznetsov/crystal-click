@@ -104,6 +104,9 @@ class CrystalClick::CompactBinaryBulkColumnReader
     transport_limits : CompressedStreamLimits = CompressedStreamLimits.new,
     codec_budget : BinaryCodecBudget? = nil,
     transport_budget : CompressedStreamBudget? = nil,
+    context : CompactPartPhysicalContext? = nil,
+    *,
+    columnar : Bool = false,
   ) : CompactBinaryBulkColumnReader
     reader = previous_def(
       part_path,
@@ -113,6 +116,8 @@ class CrystalClick::CompactBinaryBulkColumnReader
       transport_limits,
       codec_budget,
       transport_budget,
+      context,
+      columnar: columnar,
     )
     if CompactPartWriterW265Probe.reader_open_probe_enabled && CompactPartWriterW265Probe.staged_part?(part_path)
       CompactPartWriterW265Probe.reader_open_events << String.new(column_name.to_slice)

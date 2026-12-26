@@ -2,7 +2,7 @@ require "spec"
 require "file_utils"
 require "../../src/crystal-click/storage"
 
-{% if flag?(:darwin) %}
+{% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
   private def with_embedded_batch_table(&)
     parent = File.tempname("crystal-click-embedded-batch")
     Dir.mkdir(parent)
