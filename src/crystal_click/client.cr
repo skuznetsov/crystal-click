@@ -1,4 +1,7 @@
+require "./deadline_dialer"
+
 module CrystalClick
+  # A Native TLS handshake failed before a query was dispatched.
   class TLSError < Error
   end
 
@@ -213,6 +216,7 @@ module CrystalClick
                            *, kind : Telemetry::Kind = Telemetry::Kind::Query, & : Connection, AttemptRef ->) : Nil
       lease = nil
       connection = nil
+      state.start_deadline(timeout)
       spawn { state.watch(timeout, @cleanup_timeout) }
       begin
         return unless state.advance(QueryPhase::Acquiring)
@@ -235,7 +239,9 @@ module CrystalClick
             raise SessionLostError.new("pinned Native connection was lost") if @session_started
             @session_started = true
           end
-          connection = connect(state, lease.index, revision, Math.min(timeout, @connect_timeout))
+          state.expire_if_due
+          return if state.decided?
+          connection = connect(state, lease.index, revision, Math.min(state.remaining, @connect_timeout))
           return unless connection
         end
         target = connection.endpoint
@@ -243,6 +249,7 @@ module CrystalClick
           target.host, target.port, @tls, @database, @user, Time.utc, connection.server, connection.wire.revision, direct: !@proxied)
         yield connection, attempt
       rescue ex
+        state.expire_if_due
         state.fail(ex)
       ensure
         state.stop(StopReason::ConsumerBreak) unless state.decided?
@@ -348,7 +355,7 @@ module CrystalClick
         # A blackholed first address must not consume every replica's budget.
         dial = @failover ? remaining / (@endpoints.size - offset) : remaining
         tcp = begin
-          TCPSocket.new(endpoint.host, endpoint.port, dns_timeout: dial, connect_timeout: dial)
+          DeadlineDialer.new.dial(endpoint.host, endpoint.port, dial.seconds, state.stop_signal)
         rescue ex : IO::Error | Socket::Error
           raise ex unless @failover && offset + 1 < @endpoints.size && !state.decided?
           @pool.failover

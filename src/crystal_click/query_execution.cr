@@ -18,6 +18,7 @@ module CrystalClick
     @attempt : AttemptRef?
     @socket : TCPSocket?
     @started = Time.instant
+    @deadline : Time::Instant?
     @acquiring : Time::Instant?
     @dispatch : Time::Instant?
     @last_progress : Time::Instant?
@@ -84,8 +85,31 @@ module CrystalClick
       end
     end
 
+    # Establish the same monotonic deadline for checkout, transport and dispatch.
+    def start_deadline(timeout : Time::Span) : Nil
+      @lock.synchronize { @deadline = @started + timeout }
+    end
+
+    def remaining : Time::Span
+      @lock.synchronize { @deadline.try { |deadline| deadline - Time.instant } || Time::Span.zero }
+    end
+
+    def expire_if_due : Nil
+      @lock.synchronize { expire_locked }
+    end
+
+    private def expire_locked : Nil
+      if !@decision && (deadline = @deadline) && Time.instant >= deadline
+        @decision = QueryPhase::Stopped
+        @reason = StopReason::Deadline
+        @stop_signal.close
+        publish(QueryPhase::Draining)
+      end
+    end
+
     def dispatch(attempt : AttemptRef) : Bool
       @lock.synchronize do
+        expire_locked
         return false if @decision
         @attempt = attempt
         @dispatch = Time.instant

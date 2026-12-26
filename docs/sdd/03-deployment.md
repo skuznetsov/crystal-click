@@ -38,11 +38,26 @@ consistency across servers.
 | `failover` | `true` | Try the next endpoint only after an eligible DNS or TCP connection error. Each configured route is visited at most once per acquisition. |
 | `proxied` | `false` | Set true for a proxy or service alias. Managed `clickhouse.cloud` names require TLS and disable node-local inspection automatically. |
 
-The connect budget defaults to five seconds. Each dial receives a share of
-the remaining budget based on the number of remaining routes. DNS and TCP
-use the socket constructor's individual timeouts. See the
-[Native deadlines](00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
-for overall and cleanup behavior. TLS validation, Hello, authentication,
+The connect budget defaults to five seconds capped by the remaining query
+time. One monotonic deadline covers DNS and all TCP attempts. Divide the
+remaining time between eligible routes, then between addresses returned
+for that route. Early failures leave the unused time for later attempts.
+Native and HTTP both check expiry again before dispatch, independently of
+the watchdog. See [Native deadlines](00-crystal-click-sdk.md#native-select-over-tcp-and-tls)
+for overall and cleanup behavior.
+
+Both transports share eight concurrent DNS lookups per process. A waiter
+uses its existing dial budget. Literal IPs without a zone bypass the resolver.
+Blocking OS resolution runs in an isolated Crystal execution context. On a
+timeout or cancellation the owner stops waiting. The lookup retains its
+slot until the OS returns, and its late result cannot connect or dispatch.
+If all eight stall, subsequent hostname dials can expire while waiting.
+Use a runtime with execution contexts for DNS. Builds without that facility
+fail hostname resolution rather than blocking the calling scheduler. IPs
+still require a matching certificate for TLS. These timers depend on runtime
+scheduling and do not preempt user callbacks.
+
+TLS validation, Hello, authentication,
 an unsupported protocol and any failure after dispatch end the operation.
 A failure on a reused socket also ends it. No SELECT or INSERT is replayed.
 Only a successful, completely drained exchange can be reused on its route.

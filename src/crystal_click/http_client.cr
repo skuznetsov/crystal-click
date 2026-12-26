@@ -191,8 +191,8 @@ module CrystalClick
       phase = :connect
       status : Int32? = nil
       begin
-        timeout = Math.min(@connect_timeout.total_seconds, @query_timeout.total_seconds)
-        socket = TCPSocket.new(@host, @port, dns_timeout: timeout, connect_timeout: timeout)
+        remaining = @query_timeout - (Time.instant - started)
+        socket = DeadlineDialer.new.dial(@host, @port, Math.min(@connect_timeout, remaining))
         tcp = socket
         remaining = @query_timeout - (Time.instant - started)
         raise HTTPError.new(query_id, :deadline, false) unless remaining > Time::Span.zero
@@ -224,6 +224,8 @@ module CrystalClick
         path = "/?#{URI::Params.encode(params)}"
         req = HTTP::Request.new("POST", path, headers, payload)
         phase = :send
+        # The watchdog may not have been scheduled yet, especially during TLS.
+        raise HTTPError.new(query_id, :deadline, false) if Time.instant - started >= @query_timeout
         dispatched = true
         on_dispatch.call
         req.to_io(io)

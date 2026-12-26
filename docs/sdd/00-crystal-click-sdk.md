@@ -244,8 +244,10 @@ defaults to one slot. The defaults are 5 seconds for DNS
 and connection establishment, 30 seconds per IO wait, 60 seconds per query
 from submission and 2 seconds for cleanup. All four timeout arguments take
 positive `Time::Span` values. A timer interrupts stalled IO by closing the
-raw transport. During DNS and connect the underlying socket constructor
-has its own timeouts. A running callback must return cooperatively.
+raw transport. DNS, TCP address attempts and route failover share one
+monotonic dial budget bounded by the remaining query time. Dispatch also
+checks expiry synchronously. See [resolver limits](03-deployment.md#native-admission-and-routing).
+A running callback must return cooperatively.
 
 Use `start(sql)` for a handle or `query(sql)` to consume inline and obtain
 a `QueryOutcome`. The latter raises `QueryError` on a failed or stopped
