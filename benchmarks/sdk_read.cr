@@ -19,11 +19,27 @@ private class CheckRows
     @count += 1
   end
 
+  def add(id : UInt64, score : UInt64, tag : Bytes) : Nil
+    @first ||= @start.elapsed
+    expected = id.even? ? "even" : "odd!"
+    unless id == @count && score == id * 3 + 1 && tag == expected.to_slice
+      raise "value or order changed at row #{@count}"
+    end
+    @count += 1
+  end
+
   def batch(batch : CrystalClick::Batch) : Nil
     ids = batch.column(0, UInt64)
     scores = batch.column(1, UInt64)
     tags = batch.column(2, String)
     batch.row_count.times { |i| add(ids[i], scores[i], tags[i]) }
+  end
+
+  def batch_views(batch : CrystalClick::Batch) : Nil
+    ids = batch.column(0, UInt64)
+    scores = batch.column(1, UInt64)
+    tags = batch[2]
+    batch.row_count.times { |i| add(ids[i], scores[i], tags.string_view(i)) }
   end
 end
 
@@ -37,13 +53,16 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
   # section. This path includes the input buffer in process high-water RSS.
   data = IO::Memory.new
   schema = nil
-  if mode == "native" || mode == "row_binary"
-    format = mode == "native" ? CrystalClick::BatchFormat::Native : CrystalClick::BatchFormat::RowBinary
+  if mode == "native" || mode == "buffered" || mode == "row_binary"
+    format = mode == "row_binary" ? CrystalClick::BatchFormat::RowBinary : CrystalClick::BatchFormat::Native
     destination = CrystalClick::IOSink.new(data, format)
     report = CrystalClick::Transfer.run(CrystalClick::QuerySource.new(client, sql), destination)
     raise "fixture failed" unless report.success? && report.accepted_rows == rows
     schema = report.schema.not_nil!
   end
+  # The String overload retains the immutable Native payload as its backing.
+  # Construct it once, outside the timed section.
+  immutable = mode == "buffered" ? data.to_s : nil
   (repeats + 2).times do |i|
     data.rewind
     before = GC.stats.total_bytes
@@ -53,6 +72,8 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     outcome = case mode
               when "columns"
                 client.query_columns(sql) { |batch| check.batch(batch) }
+              when "views"
+                client.query_columns(sql) { |batch| check.batch_views(batch) }
               when "rows"
                 client.query_rows(sql) do |row|
                   check.add(row[0].as(UInt64), row[1].as(UInt64), row[2].as(String))
@@ -61,6 +82,9 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
                 client.query(sql, as: ReadRow) { |record| check.add(record.id, record.score, record.tag) }
               when "native"
                 CrystalClick::Native::Reader.new(data).each { |batch| check.batch(batch) }
+                nil
+              when "buffered"
+                CrystalClick::Native::Reader.new(immutable.not_nil!).each { |batch| check.batch_views(batch) }
                 nil
               when "row_binary"
                 CrystalClick::RowBinary::Reader.new(data, schema.not_nil!, 8192).each { |batch| check.batch(batch) }

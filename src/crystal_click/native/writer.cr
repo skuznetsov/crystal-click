@@ -62,8 +62,12 @@ module CrystalClick::Native
     end
 
     private def write_string(value : String) : Nil
-      write_count(value.bytesize)
-      @io.write(value.to_slice)
+      write_bytes(value.to_slice)
+    end
+
+    private def write_bytes(value : Bytes) : Nil
+      write_count(value.size)
+      @io.write(value)
     end
 
     private def emit(batch : Batch, custom_serialization : Bool) : Nil
@@ -73,13 +77,23 @@ module CrystalClick::Native
         write_string(column.name)
         write_string(column.type_name)
         @io.write_byte(0_u8) if custom_serialization
-        if offsets = column.offsets
-          ArrayOffsets.write(@io, offsets)
-        elsif flags = column.null_map
+        if offsets = column.@offsets
+          if offsets.is_a?(Column::WireOffsets)
+            bytes = offsets.bytes
+            @io.write(Bytes.new(bytes.to_unsafe, bytes.size, read_only: true))
+          else
+            ArrayOffsets.write(@io, offsets)
+          end
+        elsif flags = column.null_map_view
           @io.write(flags)
         end
-        column.each_string { |string| write_string(string) }
-        @io.write(column.values)
+        if column.type.map?
+          column.value_count.times { |i| write_bytes(column.key_view(i)) }
+        end
+        if column.type.width == 0
+          column.value_count.times { |i| write_bytes(column.string_view(i)) }
+        end
+        @io.write(column.values_view)
       end
     rescue ex
       @failed = true

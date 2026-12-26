@@ -109,18 +109,17 @@ module CrystalClick
         body = exchange(params, request.sql.to_slice, query_id, result_format: true) { dispatch = Time.instant }
         # Validate every block before exposing any data. The response and block
         # count are bounded independently of Native's per-block allocation limits.
-        input = IO::Memory.new(body)
         budget = Native::AllocationBudget.new(@max_response_bytes)
-        reader = Native::Reader.new(input, @limits, allocation_budget: budget)
+        reader = Native::Reader.new(body, @limits, allocation_budget: budget)
         batches = [] of Batch
         begin
-          while input.pos < input.size
+          until reader.buffered_end?
             raise Native::LimitError.new("HTTP block limit exceeded") if batches.size >= @max_blocks
             batch = reader.read || raise Native::FormatError.new("missing HTTP Native block")
             batches << batch
           end
         rescue ex : Native::FormatError | UnsupportedFormatError
-          if ex.is_a?(Native::FormatError) && !ex.is_a?(Native::LimitError) && (code = legacy_error_code(String.new(body)))
+          if ex.is_a?(Native::FormatError) && !ex.is_a?(Native::LimitError) && (code = legacy_error_code(body))
             raise HTTPError.new(query_id, :server, true, 200, server_code: code, cause: ex)
           end
           raise HTTPError.new(query_id, :decode, true, 200, cause: ex)
@@ -196,7 +195,7 @@ module CrystalClick
       {"database" => @database, "query_id" => query_id, "wait_end_of_query" => "1"}
     end
 
-    private def exchange(params : Hash(String, String), payload : Bytes, query_id : String, *, result_format : Bool, &on_dispatch : ->) : Bytes
+    private def exchange(params : Hash(String, String), payload : Bytes, query_id : String, *, result_format : Bool, &on_dispatch : ->) : String
       started = Time.instant
       tcp : TCPSocket? = nil
       done = Channel(Nil).new
@@ -244,7 +243,7 @@ module CrystalClick
         req.to_io(io)
         io.flush
         phase = :response
-        result = Bytes.empty
+        result = ""
         HTTP::Client::Response.from_io(io, decompress: false) do |response|
           status = response.status_code
           h = response.headers
@@ -268,11 +267,13 @@ module CrystalClick
             size = length.to_i64?
             raise HTTPError.new(query_id, :length, true, status) unless size && size >= 0 && size <= @max_response_bytes
           end
-          output = IO::Memory.new
+          # Freeze one application-owned slab only after the transport has
+          # finished. Its interior slices never alias a reusable socket buffer.
+          output = String::Builder.new
           buffer = Bytes.new(16 * 1024)
           stream = response.body_io
           while (n = stream.read(buffer)) > 0
-            raise HTTPError.new(query_id, :limit, true, status) if output.size.to_i64 + n > @max_response_bytes
+            raise HTTPError.new(query_id, :limit, true, status) if output.bytesize.to_i64 + n > @max_response_bytes
             output.write(buffer[0, n])
           end
           # ChunkedContent publishes trailers only after EOF. Check even
@@ -290,9 +291,9 @@ module CrystalClick
             end
           end
           if length = h["Content-Length"]?
-            raise HTTPError.new(query_id, :truncated, true, status) unless output.size.to_i64 == length.to_i64
+            raise HTTPError.new(query_id, :truncated, true, status) unless output.bytesize.to_i64 == length.to_i64
           end
-          result = output.to_slice
+          result = output.to_s
           if result_format && result.empty?
             # Native emits no block for a zero-row result. Require the server's
             # completed summary to distinguish this from an empty response.
@@ -307,11 +308,10 @@ module CrystalClick
           end
           # Tagged exceptions cannot be confused with ordinary Native data
           # unless the data contains the server's per-response random tag.
-          text = String.new(result)
           tag = h["X-ClickHouse-Exception-Tag"]?
-          tagged = tag && text.includes?("\r\n__exception__\r\n#{tag}\r\n")
-          if tagged || (!result_format && (code = legacy_error_code(text)))
-            code ||= legacy_error_code(text)
+          tagged = tag && result.includes?("\r\n__exception__\r\n#{tag}\r\n")
+          if tagged || (!result_format && (code = legacy_error_code(result)))
+            code ||= legacy_error_code(result)
             raise HTTPError.new(query_id, :server, true, status, server_code: code)
           end
         end

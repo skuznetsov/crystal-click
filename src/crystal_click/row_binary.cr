@@ -225,10 +225,9 @@ module CrystalClick::RowBinary
       end
       wire = Layout.budget(@limits)
       expanded = Layout.budget(@limits)
-      columns = Array(ColumnData).new(batch.column_count) { |i| ColumnData.new(batch[i]) }
       output = IO::Memory.new
       batch.row_count.times do |row|
-        columns.each { |column| write_cell(output, column, row, wire, expanded) }
+        batch.each_column { |column| write_cell(output, column, row, wire, expanded) }
       end
       output
     end
@@ -248,42 +247,42 @@ module CrystalClick::RowBinary
       output.write_byte(value.to_u8)
     end
 
-    private def write_string(output : IO, text : String, wire : Native::BlockBudget,
+    private def write_string(output : IO, text : Bytes, wire : Native::BlockBudget,
                              expanded : Native::BlockBudget) : Nil
-      expanded.charge_bytes(sizeof(Pointer(Void)).to_i64 + text.bytesize)
-      write_varuint(output, text.bytesize.to_u64, wire)
-      write_bytes(output, text.to_slice, wire)
+      expanded.charge_bytes(sizeof(Pointer(Void)).to_i64 + text.size)
+      write_varuint(output, text.size.to_u64, wire)
+      write_bytes(output, text, wire)
     end
 
-    private def write_scalar(output : IO, column : ColumnData, index : Int32,
+    private def write_scalar(output : IO, column : Column, index : Int32,
                              wire : Native::BlockBudget, expanded : Native::BlockBudget) : Nil
       if column.type.width == 0
-        write_string(output, column.text(index), wire, expanded)
+        write_string(output, column.string_view(index), wire, expanded)
       else
         width = column.type.width
         expanded.charge_bytes(width.to_i64)
-        write_bytes(output, column.values[index * width, width], wire)
+        write_bytes(output, column.values_view[index * width, width], wire)
       end
     end
 
-    private def write_cell(output : IO, column : ColumnData, row : Int32,
+    private def write_cell(output : IO, column : Column, row : Int32,
                            wire : Native::BlockBudget, expanded : Native::BlockBudget) : Nil
       type = column.type
       if type.offsets?
         expanded.charge_bytes(8)
-        first = row == 0 ? 0_u64 : column.offsets.not_nil![row - 1]
-        last = column.offsets.not_nil![row]
+        first = row == 0 ? 0_u64 : column.@offsets.not_nil![row - 1]
+        last = column.@offsets.not_nil![row]
         count = last - first
         wire.charge_elements(count)
         write_varuint(output, count, wire)
         count.to_i.times do |i|
           index = (first + i.to_u64).to_i
-          write_string(output, column.key(index), wire, expanded) if type.map?
+          write_string(output, column.key_view(index), wire, expanded) if type.map?
           write_scalar(output, column, index, wire, expanded)
         end
       elsif type.nullable?
         expanded.charge_bytes(1)
-        flag = column.nulls.not_nil![row]
+        flag = column.null_map_view.not_nil![row]
         wire.charge_bytes(1)
         output.write_byte(flag)
         if flag == 1
@@ -354,35 +353,9 @@ module CrystalClick::RowBinary
     end
 
     def finish : Column
-      Column.from_buffers(@field.name, @type, @values.to_slice,
+      Column.from_owned(@field.name, @type, @values.to_slice,
         @type.offsets? ? @offsets : nil, @type.nullable? ? @nulls.to_slice : nil,
         @type.width == 0 ? @strings : nil, @type.map? ? @keys : nil)
-    end
-  end
-
-  # :nodoc:
-  private class ColumnData
-    getter type : ColumnType
-    getter values : Bytes
-    getter offsets : Array(UInt64)?
-    getter nulls : Bytes?
-    @strings = [] of String
-
-    def initialize(column : Column)
-      @type = column.type
-      @values = column.values
-      @offsets = column.offsets
-      @nulls = column.null_map
-      column.each_string { |text| @strings << text }
-      @count = column.value_count
-    end
-
-    def key(index : Int32) : String
-      @strings[index]
-    end
-
-    def text(index : Int32) : String
-      @strings[(@type.map? ? @count : 0) + index]
     end
   end
 end

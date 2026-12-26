@@ -39,6 +39,40 @@ Use `query_rows` for individual rows or `query(sql, as: RecordType)` for
 checked Crystal record mapping. `scalar` requires exactly one column and one
 row of the requested type.
 
+## Keep a slice without copying its payload
+
+Use `batch["tag"].string_view(i)` for a binary string or
+`batch["id"].values_view` for an entire fixed-width little-endian lane.
+Both return a read-only `Bytes` (Crystal's `Slice(UInt8)`). A slice may
+outlive the callback, reader, batch and connection. No manual release is
+required. Drop the last reference to let the garbage collector reclaim
+its storage. Never mutate a read-only slice through a raw pointer.
+
+| Need | Accessor | What it keeps |
+| --- | --- | --- |
+| Fixed-width payload | `values_view` | Physical slots, including slots under NULL |
+| Nullable flags | `null_map_view` | One byte per row, or `nil` for a non-nullable column |
+| String payload | `string_view(slot)` | One length-delimited value without the length prefix |
+| Map key | `key_view(slot)` | One key in original order, including duplicates |
+| Independent storage | `view.dup`, `values`, `offsets`, `null_map` | A detached copy suitable for mutation |
+
+A slot is a physical index. For arrays and maps, the row's range starts
+at the preceding cumulative offset (zero for the first row) and ends just
+before the current offset. For `Nullable(String)`, check the flag before
+reading a slot. An empty string and a NULL can have identical payloads.
+When iterating nested rows, fetch `column.offsets` once outside the loop.
+Each call returns a fresh array.
+Use `column[row]` for logical values with NULL handling and materialized
+strings, arrays or maps.
+
+A tiny slice can keep a whole allocation alive. Native TCP and TLS use
+append-only 16 KiB receive slabs. A lane spanning slabs may need a separate
+contiguous allocation. HTTP retains the bounded response. With
+`Native::Reader.new(binary_string)`, the backing allocation is the entire
+immutable input, even if only one field survives. Copy a small field with
+`.dup` before putting it in a long-lived cache. When reading from arbitrary
+mutable IO, the decoder fills private storage and isolates later writes.
+
 ## Remote services and routing
 
 Use a verified TLS connection for remote services. A Cloud profile uses Native
@@ -175,7 +209,7 @@ drops spans and increments the drop count. Exporter exceptions are counted.
 require "crystal-click/client"
 
 telemetry = CrystalClick::Telemetry.new(capacity: 128) do |span|
-  puts "#{span.kind} #{span.status} #{span.duration.total_seconds}s"
+  STDERR.puts "#{span.kind} #{span.status} #{span.duration.total_seconds}s"
 end
 begin
   CrystalClick::Client.open(telemetry: telemetry) do |db|
@@ -286,11 +320,22 @@ budget = CrystalClick::Native::AllocationBudget.new(16384_i64)
 blocks = CrystalClick::Native::Reader.new(output, limits, allocation_budget: budget).to_a
 raise "wrong IDs" unless blocks.map { |block| block["id"][0] } == [7_u64, 8_u64]
 raise "lost a NULL" unless blocks.last["tag"][0].nil?
+
+# If the input is already a binary String, pass it directly. This fixture
+# makes one snapshot because the preceding example wrote to mutable IO.
+frozen_input = output.to_s
+first = CrystalClick::Native::Reader.new(frozen_input, limits).read.not_nil!
+tag = first["tag"]
+raise "unexpected NULL" unless tag.null_map_view.not_nil![0] == 0
+view = tag.string_view(0)
+raise "wrong bytes" unless view.read_only? && view == Bytes[97, 0, 98]
 ```
 
-The final Native read retains both blocks. Each has its own wire and
-expanded limit. The shared budget charges all decoded blocks and temporary
-copies, with no refunds. Use one budget per sequential operation. On a
+The call to `.to_a` retains both blocks. Each has its own wire and
+expanded limit. The shared budget includes conservative allowances for
+temporary copies, with no refunds. The separate reader over `frozen_input`
+retains the original input and reads only its first block.
+Use one budget per sequential operation. On a
 decode error discard the reader and its budget. Previously delivered
 batches remain valid. Process memory also includes runtime overhead,
 application retention, IO and other concurrent work.
@@ -372,7 +417,8 @@ The [recovery guide](sdd/04-transfers.md#recovery) distinguishes every status.
 
 ### Move embedded data into a portable file
 
-Embedded publication uses the existing macOS writer. This example creates
+Embedded publication supports macOS and Linux with glibc and a compatible
+filesystem. This example creates
 a fresh table, publishes one part, and exports it as Native. A scan keeps
 the table's shared lock while the consumer runs. Finish the scan before
 writing back to the same table.
@@ -382,7 +428,7 @@ require "crystal-click/storage"
 require "crystal-click/formats"
 require "file_utils"
 
-{% if flag?(:darwin) %}
+{% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
   directory = File.tempname("sdk-table")
   Dir.mkdir(directory, 0o700)
   begin

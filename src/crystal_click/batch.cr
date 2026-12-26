@@ -122,16 +122,42 @@ module CrystalClick
     end
   end
 
-  # Owned physical lanes. Integer and floating point lanes use the exact
-  # little-endian payload. Arbitrary strings retain their byte lengths.
+  # Owned or retained physical lanes. Integer and floating point lanes use the
+  # exact little-endian payload. A column can outlive its batch and reader.
+  # Read-only views share the backing storage. Retaining one can pin the whole
+  # input slab. Use the detached accessors for independent mutable copies.
   class Column
     getter field : Field
     delegate name, type, type_name, to: field
     getter payload_bytes : Int64
 
-    private def initialize(@field : Field, @values : Bytes, @offsets : Array(UInt64)? = nil,
-                           @null_map : Bytes? = nil, @strings : Array(String)? = nil,
-                           @keys : Array(String)? = nil)
+    # :nodoc:
+    # Wire offsets need not be aligned on a machine word. Decode in place.
+    struct WireOffsets
+      include Indexable(UInt64)
+      getter bytes : Bytes
+
+      def initialize(@bytes : Bytes)
+        raise ArgumentError.new("invalid offset lane") unless @bytes.size % 8 == 0
+      end
+
+      def size : Int32
+        @bytes.size // 8
+      end
+
+      def unsafe_fetch(index : Int) : UInt64
+        IO::ByteFormat::LittleEndian.decode(UInt64, @bytes[index * 8, 8])
+      end
+    end
+
+    private alias Strings = Array(String) | Array(Bytes)
+    private alias Ends = Array(UInt64) | WireOffsets
+
+    # Retain the allocation base as well as interior pointers, even if only
+    # one column escapes the callback. No slab is ever reset or recycled.
+    private def initialize(@field : Field, @values : Bytes, @offsets : Ends? = nil,
+                           @null_map : Bytes? = nil, @strings : Strings? = nil,
+                           @keys : Strings? = nil, @backing : String? = nil)
       @payload_bytes = prefix_bytes(row_count)
     end
 
@@ -150,7 +176,7 @@ module CrystalClick
       {@keys, @strings}.each do |strings|
         next unless strings
         count.times do |i|
-          length = strings[i].bytesize
+          length = bytes_of(strings[i]).size
           size += length.to_i64 + 1
           while length >= 128
             size += 1
@@ -166,6 +192,21 @@ module CrystalClick
     def self.from_buffers(name : String, type : ColumnType, values : Bytes,
                           offsets : Array(UInt64)? = nil, null_map : Bytes? = nil,
                           strings : Array(String)? = nil, keys : Array(String)? = nil) : self
+      validate_lanes(type, values, offsets, null_map, strings, keys)
+      new(Field.new(name, type), values.dup, offsets.try(&.dup), null_map.try(&.dup), strings.try(&.dup), keys.try(&.dup))
+    end
+
+    # :nodoc:
+    # Decoder-only ownership transfer. Destinations are fresh private allocations
+    # or read-only slices of backing. No producer may mutate them after this call.
+    def self.from_owned(name : String, type : ColumnType, values : Bytes,
+                        offsets : Ends?, null_map : Bytes?, strings : Strings?, keys : Strings?,
+                        backing : String? = nil) : self
+      validate_lanes(type, values, offsets, null_map, strings, keys)
+      new(Field.new(name, type), values, offsets, null_map, strings, keys, backing)
+    end
+
+    private def self.validate_lanes(type, values, offsets, null_map, strings, keys) : Nil
       width = type.width
       unless type.offsets? == !offsets.nil? && type.nullable? == !null_map.nil? &&
              type.map? == !keys.nil? && (width == 0) == !strings.nil?
@@ -191,7 +232,6 @@ module CrystalClick
       if type == ColumnType::Bool && !values.all? { |byte| byte <= 1 }
         raise ArgumentError.new("invalid boolean")
       end
-      new(Field.new(name, type), values.dup, offsets.try(&.dup), null_map.try(&.dup), strings.try(&.dup), keys.try(&.dup))
     end
 
     # Copy one byte per row into an owned UInt8 column.
@@ -299,7 +339,7 @@ module CrystalClick
 
     # Return detached cumulative row ends, or nil for non-nested columns.
     def offsets : Array(UInt64)?
-      @offsets.try(&.dup)
+      @offsets.try { |ends| ends.is_a?(WireOffsets) ? ends.to_a : ends.dup }
     end
 
     # Return detached null flags, or nil for non-nullable columns.
@@ -307,10 +347,49 @@ module CrystalClick
       @null_map.try(&.dup)
     end
 
+    # Borrow the read-only little-endian value lane, including slots under
+    # NULL. String payloads have a separate variable-width lane.
+    def values_view : Bytes
+      readonly(@values)
+    end
+
+    # Borrow the read-only null flags, or nil for a non-nullable column.
+    def null_map_view : Bytes?
+      @null_map.try { |flags| readonly(flags) }
+    end
+
+    # Return the bytes of a physical string slot without building a String.
+    # Array and Map slots are flattened. Inspect null_map_view for NULLs.
+    # Raises ArgumentError for a non-string value lane and IndexError for
+    # an invalid slot. The read-only slice can outlive this column.
+    def string_view(slot : Int) : Bytes
+      lane = @strings || raise ArgumentError.new("column has no string values")
+      bytes_of(lane[slot])
+    end
+
+    # Borrow one flattened Map key as read-only bytes. Duplicate keys and
+    # input order are preserved. Raises ArgumentError for a non-Map column.
+    def key_view(slot : Int) : Bytes
+      lane = @keys || raise ArgumentError.new("column has no map keys")
+      bytes_of(lane[slot])
+    end
+
+    private def readonly(bytes : Bytes) : Bytes
+      Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
+    end
+
+    private def bytes_of(value : String | Bytes) : Bytes
+      value.is_a?(String) ? value.to_slice : readonly(value)
+    end
+
+    private def text(value : String | Bytes) : String
+      value.is_a?(String) ? value : String.new(value)
+    end
+
     # :nodoc:
     def each_string(& : String ->) : Nil
-      @keys.try &.each { |s| yield s }
-      @strings.try &.each { |s| yield s }
+      @keys.try &.each { |s| yield text(s) }
+      @strings.try &.each { |s| yield text(s) }
     end
 
     private def unpack(index : Int, target : T.class) : T forall T
@@ -328,17 +407,17 @@ module CrystalClick
         case type
         when ColumnType::ArrayUInt8  then return @values[first, size].dup
         when ColumnType::ArrayUInt64 then return Array(UInt64).new(size) { |i| unpack(first + i, UInt64) }
-        when ColumnType::ArrayString then return @strings.not_nil![first, size]
+        when ColumnType::ArrayString then return Array(String).new(size) { |i| text(@strings.not_nil![first + i]) }
         when ColumnType::MapStringUInt64
-          return Array.new(size) { |i| {@keys.not_nil![first + i], unpack(first + i, UInt64)} }
+          return Array.new(size) { |i| {text(@keys.not_nil![first + i]), unpack(first + i, UInt64)} }
         when ColumnType::MapStringString
-          return Array.new(size) { |i| {@keys.not_nil![first + i], @strings.not_nil![first + i]} }
+          return Array.new(size) { |i| {text(@keys.not_nil![first + i]), text(@strings.not_nil![first + i])} }
         end
       end
       case type
       when ColumnType::UInt8, ColumnType::NullableUInt8   then @values[row]
       when ColumnType::UInt64, ColumnType::NullableUInt64 then unpack(row, UInt64)
-      when ColumnType::String, ColumnType::NullableString then @strings.not_nil![row]
+      when ColumnType::String, ColumnType::NullableString then text(@strings.not_nil![row])
       when ColumnType::Bool                               then @values[row] == 1
       when ColumnType::UInt16                             then unpack(row, UInt16)
       when ColumnType::UInt32                             then unpack(row, UInt32)

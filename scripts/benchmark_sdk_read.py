@@ -22,7 +22,7 @@ import time
 
 from check_native_client import ROOT, Server
 
-MODES = ("columns", "rows", "records", "native", "row_binary")
+MODES = ("columns", "views", "rows", "records", "native", "buffered", "row_binary")
 
 
 def measure(probe, mode, port, rows, repeats):

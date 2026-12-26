@@ -28,8 +28,13 @@ module CrystalClick::Native
     def insert_pending?(tcp : TCPSocket) : Bool
       # IO::Buffered#peek can block. Account for packets already read ahead
       # by Crystal or OpenSSL before testing readiness of the raw transport.
+      io = @io
+      if io.is_a?(ReceiveSlabs)
+        return true if io.pending?
+        io = io.transport
+      end
       return true unless tcp.@in_buffer_rem.empty?
-      if (io = @io).is_a?(OpenSSL::SSL::Socket)
+      if io.is_a?(OpenSSL::SSL::Socket)
         return true unless io.@in_buffer_rem.empty?
         return true if InsertPoll.pending(io.@ssl) > 0
       end

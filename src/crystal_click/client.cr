@@ -375,7 +375,10 @@ module CrystalClick
           tcp.read_timeout = @io_timeout
           tcp.write_timeout = @io_timeout
           io = @tls ? secure(tcp, endpoint.host) : tcp
-          wire = Native::Protocol.new(io, @limits, revision)
+          # Receive into append-only SDK storage instead of a reusable IO
+          # read buffer. TLS still owns its record and decryption buffers.
+          io.read_buffering = false if io.is_a?(IO::Buffered)
+          wire = Native::Protocol.new(Native::ReceiveSlabs.new(io), @limits, revision)
           server = wire.handshake(@database, @user, @password)
           return Connection.new(tcp, wire, server, endpoint)
         rescue ex

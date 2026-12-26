@@ -1,3 +1,5 @@
+require "./receive_slabs"
+
 module CrystalClick::Native
   # Single-pass, standalone Native input. Each successful read owns a complete
   # block. The caller owns the IO and must discard the stream after an error.
@@ -11,6 +13,7 @@ module CrystalClick::Native
 
     # The schema established by the first complete block, or nil before it.
     getter schema : Schema?
+    @backing : String?
     @finished = false
     @failed = false
 
@@ -18,6 +21,22 @@ module CrystalClick::Native
     # shared allocation budget also bounds cumulative decoded buffers across
     # blocks and readers. Failed reads can consume that budget.
     def initialize(@io : IO, @limits : Limits = Limits.new, *, @allocation_budget : AllocationBudget? = nil)
+    end
+
+    # Read a frozen Native stream without copying its payload lanes. The
+    # String can contain arbitrary binary data. Every returned column keeps
+    # the input alive independently, including after reader failure or EOF.
+    # For mutable input use the IO overload, which isolates decoded values.
+    def initialize(data : String, @limits : Limits = Limits.new, *, @allocation_budget : AllocationBudget? = nil)
+      @backing = data
+      @io = IO::Memory.new(data)
+    end
+
+    # :nodoc:
+    # HTTP checks its block ceiling before beginning the next decode.
+    def buffered_end? : Bool
+      io = @io.as(IO::Memory)
+      io.pos == io.size
     end
 
     # Yield complete blocks until EOF or a nonlocal break. Consumer exceptions
@@ -117,6 +136,16 @@ module CrystalClick::Native
 
     private def read_buffer(budget : BlockBudget, size : Int32) : Bytes
       budget.charge_bytes(size.to_i64)
+      if input = @io.as?(ReceiveSlabs)
+        return input.take_bytes(size)
+      end
+      if backing = @backing
+        input = @io.as(IO::Memory)
+        start = input.pos
+        raise IO::EOFError.new if size > input.size - start
+        input.pos = start + size
+        return backing.to_slice[start, size]
+      end
       bytes = Bytes.new(size)
       @io.read_fully(bytes)
       bytes
@@ -129,7 +158,7 @@ module CrystalClick::Native
 
     # Read directly into the immutable string. Empty strings use the literal
     # and have no per-value allocation. The lane's reference slots are charged
-    # separately, including the ownership copy in Column.from_buffers.
+    # separately using the conservative compatibility charge below.
     private def read_string(budget : BlockBudget, expanded : AllocationBudget, size : Int32) : String
       budget.charge_bytes(size.to_i64)
       return "" if size == 0
@@ -152,25 +181,58 @@ module CrystalClick::Native
       raise UnsupportedFormatError.new("unsupported Native type #{name.inspect}")
     end
 
-    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Array(String)
+    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Array(Bytes)
       # At least one length byte per element, even for empty strings.
       budget.check_bytes(count.to_i64)
-      # One reference array is built here and one is copied into the column.
-      charge_expanded(expanded, 2_i64 * instance_sizeof(Array(String)) + 2_i64 * count * sizeof(String))
-      Array(String).new(count) do
+      # Preserve the S8 logical ceiling even when fewer bytes are allocated.
+      # A slice index replaces the former pair of String reference arrays.
+      charge_expanded(expanded, 2_i64 * instance_sizeof(Array(String)) + count.to_i64 * Math.max(sizeof(Bytes), 2 * sizeof(String)))
+      if @backing || @io.is_a?(ReceiveSlabs)
+        return Array(Bytes).new(count) do
+          size = read_count(budget)
+          charge_expanded(expanded, size.to_i64 + String::HEADER_SIZE + 1) if size > 0
+          read_buffer(budget, size)
+        end
+      end
+      # Caller-owned IO may be mutable. Read into private slabs, keeping
+      # each slot contiguous even when a read is fragmented. Reuse only the
+      # unfilled tail. The cumulative logical charge includes the historical
+      # per-string overhead, so slab capacity never exceeds bytes admitted
+      # so far. Large individual slots get their own allocation.
+      tail = Bytes.empty
+      allowance = 0_i64
+      Array(Bytes).new(count) do
         size = read_count(budget)
-        read_string(budget, expanded, size)
+        budget.charge_bytes(size.to_i64)
+        next Bytes.empty if size == 0
+        charge = size.to_i64 + String::HEADER_SIZE + 1
+        charge_expanded(expanded, charge)
+        allowance += charge
+        if size > tail.size
+          capacity = Math.max(size, Math.min(allowance, 16_384_i64).to_i)
+          tail = Bytes.new(capacity)
+          allowance -= capacity
+        end
+        slot = tail[0, size]
+        @io.read_fully(slot)
+        tail += size
+        slot
       end
     end
 
     private def read_column(budget : BlockBudget, expanded : AllocationBudget, name : String, type : ColumnType, rows : Int32) : Column
       count = rows
       if type.offsets?
-        budget.charge_bytes(rows.to_i64 * 8)
-        # Offsets are built, copied on admission, and read through a bounded
-        # scratch buffer of at most 1,024 UInt64 values.
+        # Keep the historical logical allowance, including offset scratch.
+        bytes = rows.to_i64 * 8
+        raise LimitError.new("Native offset buffer exceeds Int32") if bytes > Int32::MAX
         charge_expanded(expanded, 2_i64 * instance_sizeof(Array(UInt64)) + rows.to_i64 * 16 + Math.min(rows, 1024).to_i64 * 8)
-        offsets = ArrayOffsets.read(@io, rows)
+        offsets = Column::WireOffsets.new(read_buffer(budget, bytes.to_i))
+        previous = 0_u64
+        offsets.each do |offset|
+          raise FormatError.new("decreasing Native array offsets") if offset < previous
+          previous = offset
+        end
         last = offsets.last? || 0_u64
         budget.charge_elements(last)
         count = last.to_i
@@ -188,13 +250,13 @@ module CrystalClick::Native
         keys = read_strings(budget, expanded, count)
       end
       strings = read_strings(budget, expanded, count) if width == 0
-      # The input buffer and the owned copy coexist during admission.
+      # Keep the same logical ceiling for both stream and retained input.
       charge_expanded(expanded, size * 2)
       values = read_buffer(budget, size.to_i)
       if type == ColumnType::Bool && !values.all? { |byte| byte <= 1 }
         raise FormatError.new("invalid Native boolean")
       end
-      Column.from_buffers(name, type, values, offsets, flags, strings, keys)
+      Column.from_owned(name, type, values, offsets, flags, strings, keys, @backing)
     end
   end
 end

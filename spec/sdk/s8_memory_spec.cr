@@ -3,7 +3,7 @@ require "../../src/crystal-click/formats"
 
 module CrystalClick
   describe "S8 Native allocation bounds" do
-    it "bounds physical lanes, copied references and string payloads at the exact limit" do
+    it "bounds physical lanes, reference slots and string payloads at the exact limit" do
       cases = [
         Column.uint8("u", Bytes[1, 2, 3]),
         Column.nullable_uint8("n", Bytes[1, 0, 1], Bytes[7, 8, 9]),
@@ -18,8 +18,8 @@ module CrystalClick
         shared = Native::AllocationBudget.new(1_000_000_i64)
         Native::Reader.new(IO::Memory.new(bytes), allocation_budget: shared).read.not_nil!
         charged = 1_000_000_i64 - shared.remaining_bytes
-        # Admission copies physical values, offsets, null maps and reference
-        # vectors. Check a lower bound independent of the accounting code.
+        # The logical budget retains the previous double charge even for
+        # adopted buffers. Check a lower bound independent of the decoder.
         minimum = 2_i64 * column.row_count if column.type.nullable?
         lower = (minimum || 0_i64) + (column.type.offsets? ? 16_i64 * column.row_count : 0_i64)
         lower += 2_i64 * column.value_count * column.type.width
