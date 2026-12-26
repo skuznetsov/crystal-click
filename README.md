@@ -17,6 +17,9 @@ one delivery receipt per group. The [SDK guide](docs/sdk-guide.md) covers
 Native pools, HTTP/HTTPS, Cloud, telemetry and optional crystal-db support.
 [Batch transfers](#batch-transfers) connect SELECTs, files, offline parts and
 embedded tables to the SDK with ordered receipts and source coordinates.
+The [SDK production audit](docs/sdd/05-production-audit.md) covers S1–S7,
+including the ClickHouse 27.1 testing build, measured read performance and
+known limits on HTTP acknowledgements, memory and query diagnostics.
 
 ## Quick start
 

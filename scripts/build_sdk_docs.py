@@ -26,6 +26,7 @@ REFERENCES = {
     "qualification": ROOT / "docs/sdd/02-reference-probes.md",
     "transfers": ROOT / "docs/sdd/04-transfers.md",
     "deployment": ROOT / "docs/sdd/03-deployment.md",
+    "readiness": ROOT / "docs/sdd/05-production-audit.md",
 }
 TITLES = {
     "getting-started": "Getting started",
@@ -34,6 +35,7 @@ TITLES = {
     "qualification": "Reference probes",
     "deployment": "Deployment profiles",
     "transfers": "Batch transfers and recovery",
+    "readiness": "Production readiness audit",
 }
 API_TYPES = {
     "Client": "Native queries, writes, and bounded connection pools.",

@@ -1,0 +1,84 @@
+# One isolated, validated read path. Run via scripts/benchmark_sdk_read.py.
+require "json"
+require "../src/crystal-click/client"
+
+private record ReadRow, id : UInt64, score : UInt64, tag : String
+
+private class CheckRows
+  getter count = 0_u64
+  getter first : Time::Span?
+
+  def initialize(@start : Time::Instant)
+  end
+
+  def add(id : UInt64, score : UInt64, tag : String) : Nil
+    @first ||= @start.elapsed
+    unless id == @count && score == id * 3 + 1 && tag == (id.even? ? "even" : "odd!")
+      raise "value or order changed at row #{@count}"
+    end
+    @count += 1
+  end
+
+  def batch(batch : CrystalClick::Batch) : Nil
+    ids = batch.column(0, UInt64)
+    scores = batch.column(1, UInt64)
+    tags = batch.column(2, String)
+    batch.row_count.times { |i| add(ids[i], scores[i], tags[i]) }
+  end
+end
+
+mode, port, rows, repeats = ARGV[0], ARGV[1].to_i, ARGV[2].to_i, ARGV[3].to_i
+raise "nonpositive workload" unless rows > 0 && repeats > 0
+sql = "SELECT number AS id, number * 3 + 1 AS score, CAST(if(number % 2 = 0, 'even', 'odd!') AS String) AS tag " \
+      "FROM numbers(#{rows}) SETTINGS max_threads=1, max_block_size=8192"
+
+CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
+  # For decoder-only runs obtain the bytes from the server outside the timed
+  # section. This path includes the input buffer in process high-water RSS.
+  data = IO::Memory.new
+  schema = nil
+  if mode == "native" || mode == "row_binary"
+    format = mode == "native" ? CrystalClick::BatchFormat::Native : CrystalClick::BatchFormat::RowBinary
+    destination = CrystalClick::IOSink.new(data, format)
+    report = CrystalClick::Transfer.run(CrystalClick::QuerySource.new(client, sql), destination)
+    raise "fixture failed" unless report.success? && report.accepted_rows == rows
+    schema = report.schema.not_nil!
+  end
+  (repeats + 2).times do |i|
+    data.rewind
+    before = GC.stats.total_bytes
+    cpu = Process.times
+    start = Time.instant
+    check = CheckRows.new(start)
+    outcome = case mode
+              when "columns"
+                client.query_columns(sql) { |batch| check.batch(batch) }
+              when "rows"
+                client.query_rows(sql) do |row|
+                  check.add(row[0].as(UInt64), row[1].as(UInt64), row[2].as(String))
+                end
+              when "records"
+                client.query(sql, as: ReadRow) { |record| check.add(record.id, record.score, record.tag) }
+              when "native"
+                CrystalClick::Native::Reader.new(data).each { |batch| check.batch(batch) }
+                nil
+              when "row_binary"
+                CrystalClick::RowBinary::Reader.new(data, schema.not_nil!, 8192).each { |batch| check.batch(batch) }
+                nil
+              else
+                raise "unknown read path"
+              end
+    elapsed = start.elapsed
+    after = Process.times
+    allocated = GC.stats.total_bytes - before
+    raise "short read" unless check.count == rows
+    if outcome
+      raise "delivery mismatch" unless outcome.succeeded? && outcome.delivered_rows == rows
+      raise "unexpected reconnect" if i >= 2 && !outcome.reused?
+    end
+    next if i < 2
+    puts({elapsed_ms: elapsed.total_milliseconds, first_ms: check.first.not_nil!.total_milliseconds,
+          cpu_ms: (after.utime + after.stime - cpu.utime - cpu.stime) * 1000,
+          allocated: allocated, rows: check.count}.to_json)
+  end
+end

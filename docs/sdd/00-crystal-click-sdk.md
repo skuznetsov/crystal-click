@@ -1,5 +1,9 @@
 # CrystalClick SDK architecture
 
+The [production audit](05-production-audit.md) maps the seven slices to
+measured coverage, remaining release risks and the 27.1 testing profile.
+Consult it before relying on the target limits or HTTP acknowledgements.
+
 **Status · S7 batch transfers, 2026-12-26.**
 [Batch transfers](04-transfers.md) connect a Native SELECT, standalone files,
 selected immutable parts, an offline catalog and embedded tables to owned

@@ -17,6 +17,7 @@ VERSIONS = {
     "ClickHouse local version 26.7.1.1315 (official build).",
     "ClickHouse local version 26.9.22.1 (official build).",
     "ClickHouse local version 26.11.1.2919 (official build).",
+    "ClickHouse local version 27.1.1.2331 (official build).",
 }
 ARRAY_SCHEMA = ", ".join(
     ["pk UInt64"]

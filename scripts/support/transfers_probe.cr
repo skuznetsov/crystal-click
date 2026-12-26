@@ -68,7 +68,21 @@ end
 
 private def normal(port : Int32, tls : Int32, ca : String, http : Int32, root : String) : Nil
   Client.open(host: "localhost", port: tls, tls: true, ca_file: ca, pool_size: 2) do |db|
-    request = db.request("SELECT number AS id, if(number % 2 = 0, NULL, concat('b', unhex('00FF'))) AS note, " \
+    note = "if(number % 2 = 0, NULL, concat('b', unhex('00FF')))"
+    if db.scalar("SELECT version()", as: String) == "27.1.1.2331"
+      # Keep the original inference visible even though the positive transfer
+      # needs an explicit projection to the admitted destination type.
+      inferred = db.scalar("SELECT toTypeName(#{note}) FROM numbers(1)", as: String)
+      check(inferred == "LowCardinality(Nullable(String))", "unexpected note type #{inferred}")
+      begin
+        db.query("SELECT #{note} AS note FROM numbers(7)") { raise "unsupported note delivered" }
+        raise "unexpected LowCardinality success"
+      rescue ex : QueryError
+        check(ex.cause.is_a?(UnsupportedFormatError) && ex.outcome.delivered_rows == 0, "wrong LowCardinality rejection")
+      end
+      note = "CAST(#{note} AS Nullable(String))"
+    end
+    request = db.request("SELECT number AS id, #{note} AS note, " \
                          "if(number % 3 = 0, [], [number, number+10]) AS items, map('k',number,'k',number+1) AS attrs " \
                          "FROM numbers({n:UInt64}) SETTINGS max_threads=1, max_block_size=2", params: {n: 7_u64})
     query = QuerySource.new(db, request)

@@ -1,5 +1,14 @@
 # CrystalClick project status
 
+## SDK release assessment · 2026-12-26
+
+The [production audit](sdd/05-production-audit.md) records S1–S7 checks on
+26.9.22.1, 26.11.1.2919 and 27.1.1.2331-testing. Restrict pilots to bounded,
+qualified profiles. The audit includes HTTP acknowledgement and decoding
+counterexamples, memory and deadline limits, measured read costs, generated
+API coverage and release criteria. The slice reports below retain their
+original scope.
+
 ## SDK · S7 batch transfers
 
 The [transfer guide](sdk-guide.md#batch-transfers) covers one-pass SELECT,

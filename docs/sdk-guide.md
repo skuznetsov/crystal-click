@@ -5,6 +5,8 @@ format readers and writers for ClickHouse. Start with the [SDK architecture](sdd
 for the data contract and [deployment profiles](sdd/03-deployment.md) for
 transport limits. The [query observability guide](sdd/01-query-observability.md)
 explains the separate local, live and historical views.
+Check the [release assessment](sdd/05-production-audit.md) for tested builds,
+unsupported inferred types and current limits on HTTP write acknowledgement.
 
 ## Getting started
 

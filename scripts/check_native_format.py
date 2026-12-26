@@ -163,7 +163,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clickhouse", default="clickhouse", help="ClickHouse binary (default: clickhouse)")
     args = parser.parse_args()
-    print(local(args.clickhouse).decode().strip(), flush=True)
+    version = local(args.clickhouse).decode().strip()
+    print(version, flush=True)
 
     with tempfile.TemporaryDirectory(prefix="crystal-native-probe-") as scratch:
         executable = str(Path(scratch) / "native-format-probe")
@@ -193,12 +194,25 @@ def main():
             require(part, "ragged block unexpectedly empty")
             parts.append(part)
         ragged = b"".join(parts)
-        empty = local(args.clickhouse, "SELECT toUInt8(number) AS id FROM numbers(0) FORMAT Native")
-        require(empty == b"", "empty standalone stream unexpectedly contains a block")
+        # Check the server-specific representation independently of clean EOF.
+        # A real zero-row header establishes a schema. An unused writer does not.
+        result = local(args.clickhouse, "SELECT toUInt8(number) AS id FROM numbers(0) FORMAT Native")
+        if version == "ClickHouse local version 27.1.1.2331 (official build).":
+            expected_header = b"\x01\x00\x02id\x05UInt8"
+            require(result == expected_header, "empty SELECT lost or changed its Native header")
+            for limit in (1, 3, 17):
+                actual = json_rows(run([executable, "read", str(limit)], result))
+                require(actual == [{"schema": [["id", "UInt8"]], "rows": []}],
+                        "Crystal failed to preserve the empty SELECT schema")
+            require(run([executable, "copy"], result) == expected_header,
+                    "Crystal changed the standalone zero-row header")
+            print("empty SELECT: exact zero-row id UInt8 header preserved", flush=True)
+        else:
+            require(result == b"", "empty standalone stream unexpectedly contains a block")
 
         for fixture, encoded, expected in (("reference", reference, REFERENCE_ROWS),
                                            ("ragged", ragged, RAGGED_ROWS),
-                                           ("empty", empty, [])):
+                                           ("empty", b"", [])):
             blocks = expected_blocks(fixture, expected)
             for limit in (1, 3, 17):
                 actual = json_rows(run([executable, "read", str(limit)], encoded))
@@ -219,8 +233,7 @@ def main():
         check_large_array(args.clickhouse, executable)
         print("2049 rows: multi-byte counts, chunked array offsets and RowBinary readback passed", flush=True)
 
-        # SQL over numbers(0) emitted no bytes. Exercise the distinct case of
-        # a Crystal-written zero-row block between two ordinary data blocks.
+        # Exercise a Crystal-written zero-row block between two data blocks.
         header = run([executable, "write", "schema"])
         expected_header = bytes([3, 0]) + b"".join(
             bytes([len(s)]) + s.encode("ascii") for pair in SCHEMAS["ragged"] for s in pair)

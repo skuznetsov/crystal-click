@@ -11,12 +11,17 @@ matrices exercise the SDK. The separate
 direct SQL probes are server observations. HTTP streaming, managed Cloud
 service behavior and distributed query attribution remain unqualified.
 
+The [production audit](05-production-audit.md) repeats all twelve SDK
+drivers with a third binary, **27.1.1.2331-testing**, and records the
+differences. The two-build results and earlier example counts below retain
+their original scope. The testing build adds no blanket release guarantee.
+
 ## Native block
 
 Run the following with Python 3 and `clickhouse` on PATH, or set `CLICKHOUSE`
 to an individual binary. Each local invocation uses its own disposable path.
-The assertions target these two default format profiles. A new version that
-changes the bytes requires inspection before broadening the fixture.
+The assertions target the three audited default format profiles. Inspect
+any new version that changes the bytes before broadening the fixture.
 
 ```sh
 python3 - <<'PY'
@@ -27,7 +32,8 @@ import subprocess
 import tempfile
 
 ch = os.environ.get("CLICKHOUSE", "clickhouse")
-print(subprocess.check_output([ch, "local", "--version"], text=True).strip())
+version = subprocess.check_output([ch, "local", "--version"], text=True).strip()
+print(version)
 
 def local(sql, *options, data=b""):
     with tempfile.TemporaryDirectory() as path:
@@ -47,22 +53,28 @@ assert local(query + " FORMAT RowBinary") == expected
 assert local("SELECT a, n FROM table FORMAT RowBinary", "--input-format",
              "Native", "--structure", "a Array(UInt8), n Nullable(UInt8)",
              "--file", "-", data=block) == expected
-assert local("SELECT toUInt8(number) AS k FROM numbers(0) FORMAT Native") == b""
+empty = local("SELECT toUInt8(number) AS k FROM numbers(0) FORMAT Native")
+if version == "ClickHouse local version 27.1.1.2331 (official build).":
+    assert empty == bytes.fromhex("0100016b0555496e7438")
+else:
+    assert empty == b""
 sql = "SELECT number % 4 AS k, sum(number) FROM numbers(64) GROUP BY k FORMAT TSVRaw"
 plan = json.loads(local("EXPLAIN PLAN json=1 " + sql))[0]["Plan"]
 assert "Node Type" in plan and "Plans" in plan
 graph = local("EXPLAIN PIPELINE graph=1, compact=0 " + sql)
 assert graph.lstrip().startswith(b"digraph") and b"->" in graph
-print("Native layout, reciprocal readback, empty stream, plan and pipeline passed")
+print("Native layout, reciprocal readback, empty result, plan and pipeline passed")
 PY
 ```
 
-Both builds produced the same 59-byte block. The NULL slot has a physical
+The three builds produced the same 59-byte block. The NULL slot has a physical
 value of 7 in this fixture. Another valid encoder may choose a different
 placeholder. Compare decoded values across writers and require one physical
 slot per row. The two rows are `([0,1], NULL)` and `([1,2], 7)`. The empty
-standalone result has zero bytes. The [client fixtures](#native-client)
-exercise the distinct zero-row Native TCP header.
+standalone result has zero bytes on the two 26.x builds. The 27.1 testing
+build emits a zero-row schema block of 10 bytes for `k` or 11 bytes for `id`.
+The [client fixtures](#native-client) exercise the distinct zero-row Native
+TCP header.
 
 ## SDK interoperability
 
@@ -77,14 +89,15 @@ crystal spec --release spec/sdk/native_format_spec.cr
 python3 -B scripts/check_native_format.py --clickhouse clickhouse
 ```
 
-Both official builds passed the following checks for the default standalone
+All three binaries passed the following checks for the default standalone
 text headers, without compression or a negotiated revision.
 
 | Input | ClickHouse to Crystal | Crystal to ClickHouse |
 | --- | --- | --- |
 | Two-row reference | Check the 59-byte layout, ordered fields, both array values and NULL semantics | Build columns independently in Crystal. Inspect headers and compare ClickHouse JSONEachRow with the expected rows. |
 | Three rows followed by two rows | Generate separate blocks with all three types. Check boundaries, empty middle and last arrays, 0, 255 and NULL. | Write both blocks with distinct nonzero NULL placeholders. Inspect both headers and check the decoded rows in order. |
-| Empty standalone stream | No block or inferred schema | An unused writer emits no bytes. ClickHouse returns no rows with an explicit input structure. |
+| Clean EOF | No block or inferred schema | An unused writer emits no bytes. ClickHouse returns no rows with an explicit input structure. |
+| Empty SELECT | Verify the exact version-specific bytes and the 27.1 schema under short reads | Re-encode the 27.1 header byte for byte. |
 | Crystal-written zero-row block between ClickHouse blocks | Crystal preserves the mixed stream byte for byte, including the schema block | Check the empty block's header independently. ClickHouse reads all five surrounding rows in order. |
 | 2,049 arrays and a 128-byte name | Check multi-byte counts and read across two full offset buffers and a tail | Re-encode the decoded block byte for byte. Compare ClickHouse RowBinary readback with 2,049 independently constructed rows. |
 
@@ -411,8 +424,8 @@ The [documentation builder](../../scripts/build_sdk_docs.py) generates the
 API from the Crystal loaders and comments, type-checks the
 [guide examples](../sdk-guide.md) without network calls, and checks local
 links and anchors across the guide and generated API. In a separate runtime
-check all eight examples ran on both builds with only the loopback ports
-and test CA substituted. Omit `--db-src` for the base profile. Open
+check all eight examples available at S6 ran on both builds with only the
+loopback ports and test CA substituted. Omit `--db-src` for the base profile. Open
 `build/sdk-docs/index.html` locally. Rebuild after source or guide changes.
 
 ## S7 batch transfers
