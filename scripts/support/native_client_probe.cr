@@ -63,10 +63,16 @@ def retained_views(db : CrystalClick::Client) : Array(Bytes)
     check(i == batch.row_count, "wrong number of string slots")
   end
   check(outcome.reused? && seen == 16_401 && blocks > 1, "missing multi-block delivery on reused connection")
-  db.query_columns("SELECT number FROM numbers(65536) SETTINGS max_threads=1, max_block_size=65536") do |batch|
+  wide = "SELECT number, CAST(if(number % 2 = 0, 'even', 'odd-value') AS String) AS tag " \
+         "FROM numbers(65536) SETTINGS max_threads=1, max_block_size=65536"
+  outcome = db.query_columns(wide) do |batch|
     check(batch.row_count == 65_536, "wide lane split")
     held << batch[0].values_view[524_276, 12][4, 8]
+    # Keep interior bytes from different parts of the large string lane.
+    held << batch[1].string_view(10_001)[4, 5]
+    held << batch[1].string_view(40_000)[1, 2]
   end
+  check(outcome.succeeded? && outcome.delivered_rows == 65_536, "incomplete wide query")
   one_value(db, true)
   held
 end
@@ -394,6 +400,7 @@ if views = held
   expected = ["ab", "", "x" * 65_535, "y" * 65_536, "ab", "b", "ab"].map(&.to_slice)
   expected.unshift(Bytes[13, 0, 0, 0, 0, 0, 0, 0])
   expected << Bytes[255, 255, 0, 0, 0, 0, 0, 0]
+  expected << "value".to_slice << "ve".to_slice
   # Use a different client after shutdown. Exceed every idle cache.
   CrystalClick::Client.open(host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust) do |other|
     sql = "SELECT number + 100 AS id, number + 200 AS score, " \

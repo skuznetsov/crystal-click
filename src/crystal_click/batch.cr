@@ -132,6 +132,8 @@ module CrystalClick
   # With Native TCP and TLS, a live slice (even a sub-slice) keeps its
   # receive storage alive across later queries and client shutdown. There
   # is no release call. Keep the Slice itself if native code uses a pointer.
+  # A short string can pin a 16 KiB slab or a 64 KiB buffer in a long
+  # string lane. A value spanning windows can have its own allocation.
   # To cache a small part of a large lane, use `column.string_view(i).dup`
   # or `column.values_view[start, count].dup` and drop the original views.
   # The SDK may recycle unreachable 16, 64 and 512 KiB buffers after GC.

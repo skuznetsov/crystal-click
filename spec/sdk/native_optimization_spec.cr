@@ -325,6 +325,40 @@ module CrystalClick
       end
     end
 
+    it "resumes buffered runs after a split, a width change and a wide dedicated payload" do
+      values = Array(String).new(65_536) do |i|
+        case i
+        when 0...8_001 then "same"
+        when 8_001     then ""
+        when 8_002     then "x" * 127
+        when 8_003     then "y" * 128
+        when 32_767    then "z" * 65_536
+        else                i.even? ? "even" : "odd\0\xff"
+        end
+      end
+      output = IO::Memory.new
+      writer = Native::Writer.new(output)
+      writer.write(Batch.new([Column.string("s", values)]))
+      writer.write(Batch.new([Column.string("s", ["next"])]))
+
+      {257, Native::ReceiveSlabs::CAPACITY, Int32::MAX}.each do |fragment|
+        source = NativeOptimizationFragmentedIO.new(output.to_slice, fragment)
+        reader = Native::Reader.new(Native::ReceiveSlabs.new(source))
+        column = reader.read.not_nil!["s"]
+        reader.read.not_nil!["s"].string_view(0).should eq("next".to_slice)
+        reader.read.should be_nil
+        GC.collect
+        i = 0
+        column.each_string_view do |view|
+          view.should eq(values[i].to_slice)
+          view.read_only?.should be_true
+          view.to_unsafe.should eq(column.string_view(i - values.size).to_unsafe)
+          i += 1
+        end
+        i.should eq(values.size)
+      end
+    end
+
     it "commits only complete admitted TCP slots and leaves the next packet intact" do
       values = ["", "a", "x" * 127, "y" * 128, "", "b", "last"]
       wire = IO::Memory.new

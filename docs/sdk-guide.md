@@ -76,10 +76,12 @@ Each call returns a fresh array.
 Use `column[row]` for logical values with NULL handling and materialized
 strings, arrays or maps.
 
-A tiny slice can keep a whole allocation alive. Native TCP and TLS use
-16 KiB receive slabs. A lane spanning slabs can have its own contiguous
-allocation. Keep the slice or any sub-slice as long as needed, even after
-the callback, a later query or client shutdown. No release call is needed.
+A tiny slice can keep a whole allocation alive. Native TCP and TLS normally
+use 16 KiB receive slabs. Long string lanes can also use 64 KiB buffers,
+so retaining a single tag can pin 64 KiB. A value spanning windows can
+have its own contiguous allocation. Keep the slice or any sub-slice as
+long as needed, even after the callback, a later query or client shutdown.
+No release call is needed.
 For example, `batch[0].values_view[8, 8]` can retain a full numeric lane.
 Use `.dup` for a small long-lived field and let the original views go.
 
@@ -89,7 +91,9 @@ The process shares up to 32 idle buffers of 16 KiB, 32 of 64 KiB and
 four of 512 KiB (4.5 MiB of idle payload in total). Active views, allocations
 awaiting GC and heap overhead can take more memory. Builds with
 `-Dcrystal_click_no_receive_cache` skip this cache. The same query,
-budget checks and slice lifetime apply in either build.
+budget checks and slice lifetime apply in either build. Compare
+[CPU, allocation traffic and peak RSS](sdd/08-native-read-cost.md#wide-string-windows-on-linux)
+at the block size and view lifetime your application uses.
 
 HTTP retains the bounded response. With
 `Native::Reader.new(binary_string)`, the backing allocation is the entire

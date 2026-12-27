@@ -74,6 +74,19 @@ packet bytes and independent Totals and Extremes. Check fragmentation,
 mixed consumers, retained values, failure and cancellation, and exact
 budget limits. Fall back to owned storage when eligibility is uncertain.
 
+### Linux CPU on wide blocks
+
+The regression case is a validated Native TCP scan of 655,360 rows
+with mixed tags and `max_block_size=65536`. Compare `650ee73`, its
+cache-disabled build and the candidate against the same real server.
+Profile client work separately from timing. Require lower client CPU
+than the recycling reader, check against the uncached control and keep
+the allocation advantage. Also measure fixed tags and 8,192-row blocks.
+Keep the idle cache bound, GC reachability of interior slices, the
+unchanged wire and allocation budgets, and the scalar error path for
+split and invalid slots. Reject a gain from skipping row validation,
+omitting collection time, or limiting the lifetime of returned views.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -920,12 +933,13 @@ CPU. Peak RSS increased in every case. Lower allocation traffic does
 not imply less resident memory. With wide blocks the Linux mixed
 profile used more CPU in nine of ten pairs on both 26.11 and 27.1.
 The 26.9 mixed median favors reuse, but five slow control processes
-dominate that difference. Treat wide-block Linux CPU as a deployment
-trade-off. On Linux 27.1, a repeat with the new reader first in
+dominate that difference. These results describe the initial cache in
+`650ee73`. See the [follow-up](#wide-string-windows-on-linux) for the
+current reader. On Linux 27.1, a repeat with the recycling reader first in
 the initial group and 12 groups of 13 measurements took 14.15 → 17.35
 ms for wide mixed tags. The size of the regression varied with load.
 A separate Linux 27.1 comparison toggled only
-`-Dcrystal_click_no_receive_cache` on the new code. Across ten pairs
+`-Dcrystal_click_no_receive_cache` on `650ee73`. Across ten pairs
 of eleven measurements, enabling the cache changed mixed CPU from
 12.62 to 13.30 ms at 65,536 rows and from 13.99 to 13.67 ms at
 8,192 rows. For wide, CPU-bound workloads, compare both builds.
@@ -1051,10 +1065,218 @@ after changes to GC, runtime, block size, transport, retention, schema
 or cache capacity. For memory-constrained deployments compare with the
 disabled build under the actual concurrency and view lifetimes.
 
+## Wide string windows on Linux
+
+### Why the block size matters
+
+At `650ee73` the same 655,360-row mixed query made about 300 small
+receive requests at either block size. The numeric columns needed 160
+direct 64 KiB lanes at 8,192 rows per block and only 20 direct 512 KiB
+lanes at 65,536. Counting allocated bytes alone missed the cost of
+checking out and clearing storage, registering finalizers and collecting
+the resulting heap.
+
+To separate those costs, a diagnostic build switched reuse on and off
+at runtime in the **same executable** on Linux 27.1.1.1. It timed
+`ReceiveSlabs.storage` with `CLOCK_PROCESS_CPUTIME_ID` and subtracted
+overlapping Boehm collection intervals (`GC_EVENT_START` to
+`GC_EVENT_END`). The event count matched the change in
+`GC.prof_stats.gc_no` for each recorded query. The following figures
+are medians of 12 process means, each over 21 measured queries after
+two warmups. All columns are milliseconds of client CPU per query.
+The timers add overhead. Individual column medians need not sum to
+the median total.
+
+| Rows/block | Reuse | 16 KiB storage | Direct lanes | GC | Total |
+| --- | --- | --- | --- | --- | --- |
+| 8,192 | off | 0.17 | 0.18 | 3.00 | 14.32 |
+| 8,192 | on | 0.35 | 0.27 | 2.07 | 14.06 |
+| 65,536 | off | 0.21 | 0.12 | 1.38 | 12.74 |
+| 65,536 | on | 0.43 | 0.20 | 1.33 | 13.19 |
+
+For wide blocks the 0.05 ms reduction in GC time covered little of the
+extra 0.30 ms in storage calls. The remaining difference was outside
+those intervals. The size of the gap varied with load, and a short
+initial comparison even reversed its sign. With a single GC marker
+the wide mixed penalty persisted (12.14 to 12.51 ms in a separate
+same-binary run). The SDK leaves GC and scheduling settings alone.
+
+### What changed
+
+In a separate 320-query Linux profile, `perf record -e cpu-clock` put
+13.1% of samples in `StringLane#append` and 8.0% in the slab scanner.
+Both were hot with reuse disabled too. Two changes address different
+costs.
+
+* The [reader](../../src/crystal_click/native/reader.cr) checks the
+  backing allocation at the first complete short string in a buffered
+  run. No IO, refill or dedicated value can intervene before that loop
+  ends. Every slot still passes length, wire and expanded checks and
+  updates its stride or end. A split or long slot goes through the
+  scalar decoder, then the next run checks storage again.
+* When at least 16,384 slots remain, even empty strings require a full
+  ordinary slab of length bytes. If the remaining wire budget also
+  admits 65,535 bytes, the [receiver](../../src/crystal_click/native/receive_slabs.cr)
+  can replace an exhausted published slab with an existing 64 KiB
+  buffer class. The window omits the last byte so that even an end
+  exactly at the window boundary fits in `UInt16`. Actual reads may
+  be shorter. Pending bytes always take precedence, and a normal
+  rotation returns to 16 KiB. A dedicated payload can still widen
+  the index.
+
+The cache still clears every checkout, re-arms each reused allocation
+and holds at most 4.5 MiB of idle payload. A single live tag can now
+pin 64 KiB. Copy small long-lived selections with `.dup` when this
+matters. Disabling the cache leaves the window sizes unchanged.
+
+### Matched scans after both changes
+
+The Linux arm64 matrix used Ubuntu 24.04.5, Crystal 1.21.0 and the same
+three server binaries, affinity, [query and validation](../../benchmarks/sdk_read.cr)
+as the preceding comparison. Each group ran five fresh release processes
+in rotating and reversed order. The builds were `650ee73` and the
+candidate with reuse enabled and disabled, plus the earlier `4064f57`
+with the same harness. Each process ran two warmups and eleven measured
+queries of 655,360 rows. The table gives medians of ten process medians
+and median peak RSS including warmups. Arrows compare `650ee73` to this
+reader. Wins count lower **cached** CPU in paired groups. The final column
+compares the two builds with `-Dcrystal_click_no_receive_cache`.
+
+| ClickHouse | Rows/block | Tags | CPU ms | Wins | GC B/row | Peak MiB | CPU ms without cache |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | 65,536 | mixed | 12.71 → 11.19 | 10/10 | 9.09 → 6.88 | 16.89 → 21.25 | 12.05 → 11.35 |
+| 26.9.59.12 | 65,536 | fixed | 10.05 → 8.91 | 10/10 | 7.23 → 7.30 | 19.05 → 19.00 | 9.87 → 9.48 |
+| 26.11.32.9 | 65,536 | mixed | 12.57 → 11.22 | 10/10 | 8.83 → 7.23 | 16.92 → 21.25 | 12.15 → 11.45 |
+| 26.11.32.9 | 65,536 | fixed | 10.15 → 8.94 | 10/10 | 7.23 → 6.47 | 19.12 → 19.00 | 9.78 → 9.48 |
+| 27.1.1.1 | 65,536 | mixed | 12.71 → 11.30 | 10/10 | 8.96 → 6.87 | 16.92 → 21.25 | 12.24 → 11.60 |
+| 27.1.1.1 | 65,536 | fixed | 9.81 → 8.93 | 9/10 | 7.51 → 6.47 | 19.12 → 19.00 | 9.80 → 9.25 |
+| 26.9.59.12 | 8,192 | mixed | 13.54 → 12.99 | 10/10 | 3.32 → 3.18 | 10.50 → 9.92 | 13.61 → 13.10 |
+| 26.9.59.12 | 8,192 | fixed | 10.25 → 9.73 | 10/10 | 3.45 → 3.28 | 12.20 → 12.12 | 11.15 → 10.68 |
+| 26.11.32.9 | 8,192 | mixed | 13.54 → 12.55 | 9/10 | 3.19 → 3.21 | 10.50 → 9.94 | 13.85 → 13.37 |
+| 26.11.32.9 | 8,192 | fixed | 10.31 → 9.92 | 10/10 | 3.89 → 3.69 | 12.17 → 12.19 | 11.70 → 10.99 |
+| 27.1.1.1 | 8,192 | mixed | 13.56 → 12.58 | 9/10 | 3.20 → 3.12 | 11.31 → 9.93 | 13.81 → 13.18 |
+| 27.1.1.1 | 8,192 | fixed | 10.05 → 9.55 | 9/10 | 3.43 → 3.26 | 12.12 → 12.12 | 11.01 → 10.58 |
+
+The new cached reader beat its uncached build in 7–10 of ten groups
+per wide profile. Without reuse it allocated 25.56 B/row for mixed tags
+and 21.06 for fixed tags. The older `4064f57` used 25.65 and 21.10.
+Allocation traffic varied with collection timing, including a small
+increase for 26.9 fixed tags relative to `650ee73`. Wide mixed peak
+RSS increased on every server. Measure the full process under the
+application's retention pattern before choosing a memory limit.
+
+On Linux 27.1.1.1, changing the index loop alone left a wide mixed
+penalty for enabling the cache (10.80 to 11.43 ms in an earlier
+12-group comparison). A separate prototype kept four 16 KiB windows
+in a shared 64 KiB allocation. It still needed the smaller transport
+reads and took 11.35 ms versus 11.30 for a single larger window in
+the repeat. That small timing difference alone cannot rank the two.
+The single window needs no queue of spare slices.
+
+In a separate run of the timing diagnostics on Linux 27.1, ten groups
+of 21 wide mixed queries showed the effect of the new layout. Median
+CPU in all storage calls outside collections fell from 0.78 to 0.48 ms
+per query. Collection CPU fell from 1.45 to 0.99 ms. The new reader
+with reuse switched off in the same executable spent 0.33 ms in storage
+and 1.82 ms in collection. Finalizer registrations fell from 320 to
+140 with reuse on. These intervals explain part of the CPU difference.
+Use the uninstrumented results above for end-to-end comparisons.
+
+The [receive meter](../../benchmarks/sdk_receive_meter.cr) counted
+60 small windows, 60 large windows and 20 direct numeric lanes per
+wide mixed query, down from 300 small windows and 20 direct lanes.
+In six groups of 13 queries, mean transport reads fell from 644 to
+223 and short prefix copies from 870 to 150 bytes. More of the next
+numeric lane could already be buffered. Its copied prefixes grew from
+4,876 to 14,071 bytes per query, about 0.13% of the 10 MiB of numeric
+payload after the change. A separate four-group run also showed an
+increase (3,856 to 15,243 bytes). For fixed tags the six-group run
+gave 444 to 163 reads and 14,624 to 13,062 large prefix bytes.
+Transport fragmentation affects both counts.
+
+On the same 27.1 development build, allowing the client three vCPUs
+(3–5, server 0–2) gave 14.76 → 12.97 ms for wide mixed tags in ten
+groups of 21 queries. A separate check at 32,749 rows per block gave
+13.80 → 12.45 ms mixed and 10.84 → 9.60 fixed in eight groups of
+eleven. At 65,536 rows, six groups of nine gave 19.02 → 16.25 ms
+for indexed mixed `views` and 25.97 → 24.11 for fixed `records`.
+These are client process times on loopback. They do not predict
+server CPU or performance after changing the compiler, collector,
+server build, network, schema or distribution of string lengths.
+
+On macOS arm64 with Crystal 1.22.3 and ClickHouse 27.1.1.2331
+(development), the cached reader used less CPU in all eight pairs
+per profile at 65,536 rows. With eleven queries per process, mixed
+CPU fell from 18.08 to 15.51 ms and fixed from 14.57 to 10.57 ms.
+Reversing the starting order and measuring 25 queries per process
+gave 20.34 to 15.79 ms and 15.29 to 11.95 ms. Fixed tags showed a
+memory cost. Peak RSS rose from about 18 to 22 MiB both times.
+Their median allocation traffic rose from 7.52 to 9.67 B/row in
+the short run and from 7.52 to 7.67 in the repeat. The repeat's
+mean across all 200 queries went from 7.92 to 7.75 B/row. Treat
+the size and direction of that allocation difference as uncertain.
+
+### Lifetime and framing checks
+
+The [receiver tests](../../spec/sdk/receive_slabs_spec.cr) record the
+transport's actual destination at the last compact end. They check
+the pointer, the original bytes after GC, exact wire and expanded
+limits, each limit one byte short, and a tail of empty values sharing
+a window with the next packet. The [mixed lane test](../../spec/sdk/native_optimization_spec.cr)
+compares every indexed and sequential view through split prefixes,
+the first change of width and a dedicated 65,536-byte payload.
+Three deliberate changes failed these tests independently. They
+discarded pending bytes, used a 65,536-byte window, or rotated at
+the old constant capacity instead of the actual window size.
+
+The [TCP and TLS probe](../../scripts/support/native_client_probe.cr)
+kept interior slices of two mixed tags and the last UInt64 from a
+65,536-row block after closing the client. Four collections and
+four queries through a second client left their bytes and read-only
+status intact on all six builds. The cache capacity and reuse checks
+also passed in three release processes per platform, with hits only
+when reuse was enabled.
+
+All 232 SDK and integration examples passed in release mode on both
+platforms, with four workers in three Linux debug runs and with reuse
+enabled and disabled on macOS. The GC-free receiver suite passed 15
+examples. The API gate observed entry to all 263 explicit concrete
+methods and found documentation for 129 types and 264 methods. It
+does not measure branch coverage. All 12 guide examples passed on
+each macOS server.
+
+The [180-second Linux smoke run](../../scripts/soak_sdk.py) completed
+6,948, 6,926 and 6,951 Native queries on 26.9, 26.11 and 27.1
+respectively, plus 180 HTTP queries and six cancellations per client.
+Readback verified 44,288, 44,032 and 44,288 distinct inserted rows
+with no bad tags. This mixed workload checks integration. Use the
+wide scan above to estimate memory for large string blocks.
+
 ## Reproduce
 
 Point `CH_C` at the selected ClickHouse executable. Use a clean checkout
 of the version being measured and the same compiler for both builds.
+
+For a paired check of the wide mixed regression, run the following
+from the current checkout. This compares the two cached readers using
+the host's default scheduling. The five-build matrix above also pinned
+the server and client separately and interleaved three controls.
+
+```sh
+work=$(mktemp -d)
+git archive 650ee73 | tar -x -C "$work"
+(cd "$work" && crystal build --release benchmarks/sdk_read.cr -o "$work/before")
+python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+  --baseline-probe "$work/before" --mode scan --rows 655360 \
+  --block-size 65536 --profile mixed --groups 10 --repeats 11 \
+  --report "$work/wide.json"
+```
+
+Repeat with `--profile fixed` and with `--block-size 8192`, using
+distinct report names. To count transport reads and copies, add
+`-Dsdk_receive_meter` to the baseline build and `--receive-meter` to
+the runner. Keep the instrumented results separate from timings.
+
 To repeat the streaming comparison, compare this checkout with `a716008`
 and select `native_unbuffered`. To repeat the earlier comparison, run
 from `a716008`, substitute `dece283` below and include the other modes.

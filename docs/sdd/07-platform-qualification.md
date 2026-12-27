@@ -31,7 +31,7 @@ boundary is the allocation carrying those bytes.
 
 | Input | Where a view points | When data moves |
 | --- | --- | --- |
-| Native TCP or TLS | An immutable interval of a 16 KiB [receive slab](../../src/crystal_click/native/receive_slabs.cr) or a dedicated lane | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
+| Native TCP or TLS | An immutable interval of a 16 KiB [receive slab](../../src/crystal_click/native/receive_slabs.cr), a [64 KiB string buffer](08-native-read-cost.md#wide-string-windows-on-linux) or a dedicated allocation | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
 | Immutable Native input | An interval of the original binary Crystal String | Decode unaligned UInt64 array ends in place. Allocate schema, headers and indexes separately. |
 | HTTP | An interval of the bounded, completed response | Assemble the body, check framing and trailers and validate every block before delivery. The transport and TLS have their own buffers. |
 | Arbitrary IO | Private storage filled by the [reader](../../src/crystal_click/native/reader.cr) | Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage. |
@@ -83,7 +83,7 @@ Values are changes from a warmed baseline in `GC.stats.heap_size` minus
 `free_bytes`, after three forced collections per sample. The Linux
 processes retained some additional heap even with detached copies.
 The comparison illustrates allocation lifetime for an entire frozen input.
-It does not estimate the cost of one tag from a 16 KiB receive slab or
+It does not estimate the cost of one tag from a 16 or 64 KiB buffer or
 promise when the collector will return memory to the operating system.
 
 ## Platform and build identity

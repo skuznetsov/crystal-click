@@ -223,6 +223,65 @@ module CrystalClick
       end
     end
 
+    it "fills a large string window to the last compact end and returns to ordinary slabs" do
+      # The 13-byte header, empty slot and 3,274 five-byte slots exactly
+      # fill the first slab. The next 13,107 slots end at offset 65,535.
+      tags = Array(String).new(65_536, "abcd")
+      tags[0] = ""
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([Column.string("s", tags)]))
+      bytes = wire.size.to_i64
+      wire.write_byte(0xff_u8)
+      budget = Native::AllocationBudget.new(8_000_000_i64)
+      Native::Reader.new(wire.to_s, allocation_budget: budget).read
+      charge = 8_000_000_i64 - budget.remaining_bytes
+      [{bytes, charge}, {bytes - 1, charge}, {bytes, charge - 1}].each do |limit, expanded|
+        transport = FragmentedTransport.new(wire.to_slice, Int32::MAX)
+        input = Native::ReceiveSlabs.new(transport)
+        limits = Native::Limits.new(max_block_bytes: limit, max_expanded_bytes: expanded)
+        reader = Native::Reader.new(input, limits)
+        if limit == bytes && expanded == charge
+          column = reader.read.not_nil!["s"]
+          start, n = transport.destinations[1]
+          n.should eq(65_535)
+          transport.destinations.last[1].should be <= Native::ReceiveSlabs::CAPACITY
+          ends = column.@strings.as(Column::StringLane).@ends.as(Slice(UInt16))
+          ends[16_381].should eq(UInt16::MAX)
+          kept = column.string_view(16_381)
+          kept.to_unsafe.address.should eq(start + n - 4)
+          input.read_byte.should eq(0xff_u8)
+          GC.collect
+          kept.should eq("abcd".to_slice)
+          kept.read_only?.should be_true
+        else
+          expect_raises(Native::LimitError, /byte limit/) { reader.read }
+          input.read_byte.should eq('a'.ord.to_u8)
+          reader.schema.should be_nil
+        end
+      end
+    end
+
+    it "preserves pending bytes when the last wide run shrinks to empty strings" do
+      # After a full ordinary slab the remaining length bytes fit in one
+      # large window together with the beginning of the next packet.
+      tags = Array(String).new(65_536, "")
+      tags[0] = "abc"
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([Column.string("s", tags)]))
+      next_bytes = Bytes.new(70_000) { |i| (i % 251).to_u8 }
+      wire.write(next_bytes)
+      transport = FragmentedTransport.new(wire.to_slice, Int32::MAX)
+      input = Native::ReceiveSlabs.new(transport)
+      column = Native::Reader.new(input).read.not_nil!["s"]
+      column.string_view(-1).should be_empty
+      input.pending?.should be_true
+      transport.destinations[1][1].should eq(65_535)
+      input.take_bytes(next_bytes.size).should eq(next_bytes)
+      input.read_byte.should be_nil
+      column.string_view(0).should eq("abc".to_slice)
+      column.string_view(-1).should be_empty
+    end
+
     it "treats a short final refill as a hint when string widths change abruptly" do
       rows = 8192
       tags = Array(String).new(rows) { |i| i < 7_000 ? "abcd" : (i.even? ? "" : "p" * 128) }

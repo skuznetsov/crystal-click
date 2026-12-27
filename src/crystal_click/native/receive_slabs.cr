@@ -4,6 +4,8 @@ module CrystalClick::Native
   # the last interior slice dies, independently of the socket and its lease.
   class ReceiveSlabs < IO
     CAPACITY = 16 * 1024
+    # Keep every end offset in a string window representable by UInt16.
+    STRING_WINDOW = UInt16::MAX.to_i
     # Direct lanes for 8,192 or 65,536 64-bit values. Never round up a request.
     private LANE_SIZE = 64 * 1024
     private WIDE_SIZE = 512 * 1024
@@ -125,8 +127,18 @@ module CrystalClick::Native
       @cursor < @filled
     end
 
-    private def refill(limit : Int32 = CAPACITY) : Bool
-      if @filled == CAPACITY
+    # Replace only an exhausted, published slab. The next scalar read
+    # fills this window normally, including on a short transport read.
+    # Use the existing 64 KiB allocation class and leave one byte unused.
+    def prepare_string_window : Nil
+      return unless @cursor == @slab.size && @published
+      @slab = ReceiveSlabs.storage(LANE_SIZE)[0, STRING_WINDOW]
+      @published = false
+      @cursor = @filled = 0
+    end
+
+    private def refill(limit : Int32 = Int32::MAX) : Bool
+      if @filled == @slab.size
         # Reads into caller-owned destinations never borrowed this buffer.
         @slab = ReceiveSlabs.storage(CAPACITY) if @published
         @published = false
@@ -184,7 +196,7 @@ module CrystalClick::Native
     # Return the actual allocation and position for the compact string index.
     # The index only publishes the admitted interval, never the unused tail.
     def take_region(size : Int32) : Tuple(Bytes, Int32)
-      if size <= CAPACITY - @cursor
+      if size <= @slab.size - @cursor
         finish = @cursor + size
         while @filled < finish
           raise IO::EOFError.new unless refill
@@ -201,7 +213,7 @@ module CrystalClick::Native
       # just that suffix. All earlier borrowed intervals remain untouched.
       # Rotate on small straddling slots. Reusing a tiny remainder for
       # every next prefix can otherwise force a transport read per slot.
-      if size > CAPACITY
+      if size > @slab.size
         @filled = @cursor
       else
         @cursor = @filled

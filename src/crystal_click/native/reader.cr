@@ -303,7 +303,9 @@ module CrystalClick::Native
                 break if charged + cost > allowance
                 charged += cost
               end
-              lane.append(i, buffer, pos + 1, size)
+              # No refill or scalar slot can intervene inside this loop.
+              # Even an empty value advances pos past its length byte.
+              lane.append(i, buffer, pos + 1, size, same_segment: pos != start)
               pos += size + 1
               i += 1
             end
@@ -313,11 +315,14 @@ module CrystalClick::Native
           end
           break if i == count
         end
-        # The last String refill can otherwise pull the next block's large
-        # first lane into this slab. Estimate the tail once from complete
-        # wire slots. Allow a short next header and modest width variation.
-        # A miss only changes the size of this read. Never skip a prefix.
-        if bound_tail && !input.pending? && i > 0 && budget.remaining_bytes > 0
+        # Even empty strings need one byte each. Request a larger window
+        # only when at least one ordinary slab of prefixes remains.
+        if count - i >= ReceiveSlabs::CAPACITY && budget.remaining_bytes >= ReceiveSlabs::STRING_WINDOW
+          input.prepare_string_window
+        elsif bound_tail && !input.pending? && i > 0 && budget.remaining_bytes > 0
+          # Limit the last refill to avoid pulling in the next large lane.
+          # Estimate from complete slots, allowing room for a short header.
+          # A miss only changes the read size. Never skip a prefix.
           used = before - budget.remaining_bytes
           # The product of two nonnegative Int32 values fits in Int64.
           if ReceiveSlabs::CAPACITY <= used <= Int32::MAX

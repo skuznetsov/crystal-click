@@ -20,10 +20,7 @@ module CrystalClick
       def initialize(@size : Int32, @prefixed : Bool, @compact : Bool = false)
       end
 
-      # Append only while decoding. Equal-width values have no per-slot
-      # index. Once the width varies, record ends relative to their own
-      # allocation, leaving the preceding uniform prefix implicit.
-      def append(index : Int32, buffer : Bytes, start : Int32, length : Int32) : Nil
+      private def ensure_segment(index : Int32, buffer : Bytes, start : Int32, length : Int32) : Nil
         if index == 0
           @width = length
           @stride = length.to_i64
@@ -39,6 +36,15 @@ module CrystalClick
         if index == 0 || @segments.last.buffer.to_unsafe != buffer.to_unsafe
           @segments << Segment.new(index, buffer, start)
         end
+      end
+
+      # Append only while decoding. Set same_segment only after appending
+      # the first complete slot in the same uninterrupted receive window.
+      # Equal-width values have no per-slot index. Once the width varies,
+      # record ends relative to their allocation, leaving the prefix implicit.
+      @[AlwaysInline]
+      def append(index : Int32, buffer : Bytes, start : Int32, length : Int32, *, same_segment : Bool = false) : Nil
+        ensure_segment(index, buffer, start, length) unless same_segment
         if index == @uniform && length == @width
           @uniform += 1
         else

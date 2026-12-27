@@ -26,6 +26,12 @@
   refill from the sizes of complete slots. Never use that estimate as a
   length, a cursor or a budget. Check [read destinations](spec/sdk/receive_slabs_spec.cr)
   and count receive-buffer copies separately from client CPU after framing changes.
+- [Wide string windows](docs/sdd/08-native-read-cost.md#wide-string-windows-on-linux)
+  can pin 64 KiB for a single tag. Rotate only after consuming the
+  entire window. Its last compact end is 65,535. Skip the allocation
+  check only inside a single uninterrupted run of admitted slots.
+  Recheck both block sizes with the cache on and off when changing
+  refill, index width, compiler or GC.
 - For [sequential string scans](docs/sdd/08-native-read-cost.md#sequential-string-views),
   keep traversal state local. One slab can hold disjoint runs on either
   side of a dedicated value. Walk by segment boundaries, preserving the
