@@ -73,6 +73,9 @@ def measure(probe, mode, port, rows, repeats, profile="fixed", block_size=8192):
         raise ValueError(f"incomplete samples for {mode}")
     if any(s.get("block_size", 8192) != block_size for s in samples):
         raise ValueError("probe ignored the requested block size, rebuild it with the current harness")
+    if mode == "scan" and any((s.get("full_blocks"), s.get("tail_rows")) != divmod(rows, block_size)
+                              for s in samples):
+        raise ValueError("unexpected or missing observed scan blocks, rebuild both probes with this harness")
     elapsed = sorted(s["elapsed_ms"] for s in samples)
     median = statistics.median(elapsed)
     return {"mode": mode, "rows": rows, "samples": samples, "median_ms": median,

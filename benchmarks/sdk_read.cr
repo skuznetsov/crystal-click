@@ -109,13 +109,26 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     cpu = Process.times
     start = Time.instant
     check = CheckRows.new(start, odd)
+    full_blocks = tail_rows = 0
     outcome = case mode
               when "columns"
                 client.query_columns(sql) { |batch| check.batch(batch) }
               when "views"
                 client.query_columns(sql) { |batch| check.batch_views(batch) }
               when "scan"
-                client.query_columns(sql) { |batch| check.batch_scan(batch) }
+                client.query_columns(sql) do |batch|
+                  # max_block_size is only a ceiling. Ignore schema-only blocks
+                  # and allow a partial block only at the end of this workload.
+                  unless batch.row_count == 0
+                    raise "data after partial scan block" unless tail_rows == 0
+                    if batch.row_count == block_size
+                      full_blocks += 1
+                    else
+                      tail_rows = batch.row_count
+                    end
+                  end
+                  check.batch_scan(batch)
+                end
               when "rows"
                 client.query_rows(sql) do |row|
                   check.add(row[0].as(UInt64), row[1].as(UInt64), row[2].as(String))
@@ -153,7 +166,8 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     sample = {elapsed_ms: elapsed.total_milliseconds, first_ms: check.first.not_nil!.total_milliseconds,
               cpu_ms: (after.utime + after.stime - cpu.utime - cpu.stime) * 1000,
               user_ms: (after.utime - cpu.utime) * 1000, system_ms: (after.stime - cpu.stime) * 1000,
-              allocated: allocated, rows: check.count, block_size: block_size}
+              allocated: allocated, rows: check.count, block_size: block_size,
+              full_blocks: full_blocks, tail_rows: tail_rows}
     {% if flag?(:sdk_receive_meter) %}
       sample = sample.merge(receive: CrystalClick::Native::ReceiveSlabs.snapshot)
     {% end %}

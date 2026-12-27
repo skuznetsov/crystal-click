@@ -34,8 +34,10 @@
   refill, index width, compiler or GC.
 - For [sequential string scans](docs/sdd/08-native-read-cost.md#sequential-string-views),
   keep traversal state local. One slab can hold disjoint runs on either
-  side of a dedicated value. Walk by segment boundaries, preserving the
-  shared slot decoder for random access. Repeat `--compare-scans` on
+  side of a dedicated value. [Start at the recorded first payload](docs/sdd/08-native-read-cost.md#reading-short-strings-in-a-wide-block)
+  because its prefix can straddle slabs. Check the indexed address
+  and byte value across GC and compare against the same harness with
+  observed block counts. Repeat `--compare-scans` on
   compiler or harness changes. Inlining the validator differently can
   change the indexed control's CPU cost.
 - [Platform qualification](docs/sdd/07-platform-qualification.md) records

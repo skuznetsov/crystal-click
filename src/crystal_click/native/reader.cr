@@ -293,22 +293,7 @@ module CrystalClick::Native
             if shared = @allocation_budget
               allowance = Math.min(allowance, shared.remaining_bytes)
             end
-            charged = 0_i64
-            pos = start
-            while i < count && pos < stop
-              size = buffer[pos].to_i
-              break if size >= 128 || size >= stop - pos
-              if size > 0
-                cost = size + String::HEADER_SIZE + 1
-                break if charged + cost > allowance
-                charged += cost
-              end
-              # No refill or scalar slot can intervene inside this loop.
-              # Even an empty value advances pos past its length byte.
-              lane.append(i, buffer, pos + 1, size, same_segment: pos != start)
-              pos += size + 1
-              i += 1
-            end
+            i, pos, charged = lane.append_short_run(i, buffer, start, stop, allowance)
             budget.charge_bytes((pos - start).to_i64)
             charge_expanded(expanded, charged)
             pos

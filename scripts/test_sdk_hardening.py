@@ -1,5 +1,6 @@
 """Fast negative controls for the S8 coverage and offline HTML checks."""
 import copy
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -13,6 +14,22 @@ import build_sdk_docs as docs
 
 
 class ScanBenchmarkTest(unittest.TestCase):
+    def test_scan_checks_observed_blocks_including_a_final_partial_block(self):
+        def run(rows, full, tail):
+            sample = dict(rows=rows, block_size=65536, elapsed_ms=3, first_ms=1,
+                          cpu_ms=2, allocated=rows, full_blocks=full, tail_rows=tail)
+            proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(sample) + "\n",
+                                               stderr="100 maximum resident set size")
+            with patch.object(benchmark_sdk_read.subprocess, "run", return_value=proc):
+                return benchmark_sdk_read.measure("probe", "scan", 9000, rows, 1, block_size=65536)
+
+        self.assertEqual(run(655360, 10, 0)["rows"], 655360)
+        self.assertEqual(run(655361, 10, 1)["rows"], 655361)
+        self.assertEqual(run(5, 0, 5)["rows"], 5)
+        for full, tail in ((9, 32768), (10, 2), (None, None)):
+            with self.assertRaisesRegex(ValueError, "observed scan blocks"):
+                run(655360, full, tail)
+
     def test_old_probe_cannot_silently_use_the_default_block_size(self):
         result = subprocess.CompletedProcess([], 0, stdout='{"rows":5}\n',
                                              stderr="100 maximum resident set size")

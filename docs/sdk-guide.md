@@ -129,11 +129,14 @@ For a tight scan, bind the column once outside the loop. For example,
 `ids[i]` decodes the retained little-endian bytes at that row. Use
 `column.string_view(i)` for selected slots. For a full scan, use
 `column.each_string_view { |bytes| ... }` as in the first example.
-Each traversal visits the segments in order, so it can skip the search
-for the segment of every slot. You can stop early with `break`, start
-again or perform indexed lookups inside the block. For a Map, the key
-and value scans use the same flattened order. Both scans yield nothing
-for an empty lane and raise `ArgumentError` for a missing lane.
+Each traversal visits the segments in order. When the reader retains
+the Native wire bytes, the scan starts at the first payload of each
+segment and reads subsequent short lengths directly from those bytes.
+It yields the same read-only slices as indexed access. You can stop
+early with `break`, start again or perform indexed lookups inside the
+block. For a Map, the key and value scans use the same flattened
+order. Both scans yield nothing for an empty lane and raise
+`ArgumentError` for a missing lane.
 Repeated logical access to a decoded string can allocate a new Crystal
 String each time.
 Equal byte lengths allow the reader to locate each slot by stride. A

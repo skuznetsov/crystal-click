@@ -38,13 +38,11 @@ module CrystalClick
         end
       end
 
-      # Append only while decoding. Set same_segment only after appending
-      # the first complete slot in the same uninterrupted receive window.
       # Equal-width values have no per-slot index. Once the width varies,
       # record ends relative to their allocation, leaving the prefix implicit.
       @[AlwaysInline]
-      def append(index : Int32, buffer : Bytes, start : Int32, length : Int32, *, same_segment : Bool = false) : Nil
-        ensure_segment(index, buffer, start, length) unless same_segment
+      def append(index : Int32, buffer : Bytes, start : Int32, length : Int32) : Nil
+        ensure_segment(index, buffer, start, length)
         if index == @uniform && length == @width
           @uniform += 1
         else
@@ -69,6 +67,58 @@ module CrystalClick
         end
       end
 
+      # Consume only complete one-byte-prefixed slots within the receive
+      # window and both budgets. Leave the first other slot to the reader.
+      def append_short_run(index : Int32, buffer : Bytes, start : Int32, stop : Int32, allowance : Int64)
+        pos = start
+        charged = 0_i64
+        if index == @uniform && pos < stop
+          width = index == 0 ? buffer[pos].to_i : @width
+          if width < 128
+            # Bound the whole run first, then verify every length byte.
+            # Empty slots cost one wire byte and no expanded bytes.
+            stride = width + 1
+            cost = width == 0 ? 0 : stride + String::HEADER_SIZE
+            slots = Math.min(@size - index, (stop - pos) // stride)
+            slots = Math.min(slots, allowance // cost).to_i if cost > 0
+            limit = pos + slots * stride
+            while pos < limit && buffer[pos] == width
+              pos += stride
+            end
+            if pos > start
+              ensure_segment(index, buffer, start + 1, width)
+              n = (pos - start) // stride
+              index += n
+              @uniform = index
+              charged = n.to_i64 * cost
+            end
+          end
+        end
+
+        # A dedicated payload can widen the lane, but a receive window
+        # admits only compact ends. Resolve the segment at its first slot.
+        ends = @ends.as?(Slice(UInt16))
+        while index < @size && pos < stop
+          length = buffer[pos].to_i
+          break if length >= 128 || length >= stop - pos
+          if length > 0
+            cost = length + String::HEADER_SIZE + 1
+            break if charged + cost > allowance
+            charged += cost
+          end
+          finish = pos + 1 + length
+          if ends && pos != start
+            ends[index] = finish.to_u16
+          else
+            append(index, buffer, pos + 1, length)
+            ends = @ends.as?(Slice(UInt16))
+          end
+          pos = finish
+          index += 1
+        end
+        {index, pos, charged}
+      end
+
       def unsafe_fetch(index : Int) : Bytes
         segments = @segments
         segment = segments.first
@@ -89,7 +139,32 @@ module CrystalClick
         segments = @segments
         segments.each_with_index do |segment, n|
           stop = segments[n + 1]?.try(&.first) || @size
-          (segment.first...stop).each { |i| yield bytes_at(segment, i) }
+          unless @prefixed
+            (segment.first...stop).each { |i| yield bytes_at(segment, i) }
+            next
+          end
+
+          # Only the first prefix can live in another allocation. Inside
+          # the segment the already validated wire lengths are contiguous.
+          bytes = segment.buffer
+          pos = segment.start
+          i = segment.first
+          length = i < @uniform ? @width : @ends.not_nil![i].to_i - pos
+          loop do
+            yield bytes[pos, length]
+            i += 1
+            break if i == stop
+            pos += length
+            length = bytes[pos].to_i
+            pos += 1
+            if length >= 128
+              while bytes[pos] >= 128
+                pos += 1
+              end
+              pos += 1
+              length = i < @uniform ? @width : @ends.not_nil![i].to_i - pos
+            end
+          end
         end
       end
 

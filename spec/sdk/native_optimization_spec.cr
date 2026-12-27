@@ -391,6 +391,64 @@ module CrystalClick
       end
     end
 
+    it "starts a scan segment at its payload when the length straddles two slabs" do
+      # Eleven header bytes and a two-byte first length put the next
+      # VarUInt's continuation byte at the start of the second slab.
+      values = ["a" * 16_370, "b" * 128, "", "c" * 129, "end"]
+      wire = IO::Memory.new
+      writer = Native::Writer.new(wire)
+      writer.write(Batch.new([Column.string("s", values)]))
+      writer.write(Batch.new([Column.string("s", ["next"])]))
+      wire.to_slice[Native::ReceiveSlabs::CAPACITY - 1, 2].should eq(Bytes[0x80, 0x01])
+      wire.rewind
+      reader = Native::Reader.new(Native::ReceiveSlabs.new(wire))
+      column = reader.read.not_nil!["s"]
+      reader.read.not_nil!["s"].string_view(0).should eq("next".to_slice)
+      i = 0
+      column.each_string_view do |view|
+        view.should eq(values[i].to_slice)
+        view.to_unsafe.should eq(column.string_view(i).to_unsafe)
+        i += 1
+      end
+      i.should eq(values.size)
+    end
+
+    it "stops a uniform TCP run at the exact shared allowance, including empty slots and a width change" do
+      {"", "a", "b" * 127}.each do |tag|
+        # The final payload either continues a full run or changes its
+        # width. The empty prefix run costs no expanded payload bytes.
+        {tag.empty? ? "x" : tag, "last"}.each do |last|
+          values = Array(String).new(65_536, tag)
+          values[-1] = last
+          wire = IO::Memory.new
+          Native::Writer.new(wire).write(Batch.new([Column.string("s", values)]))
+          exact = Native::AllocationBudget.new(32_000_000_i64)
+          Native::Reader.new(wire.to_s, allocation_budget: exact).read
+          charge = 32_000_000_i64 - exact.remaining_bytes
+          wire.write_byte(0xff_u8)
+
+          {charge, charge - 1}.each do |limit|
+            shared = Native::AllocationBudget.new(limit)
+            input = Native::ReceiveSlabs.new(IO::Memory.new(wire.to_slice))
+            reader = Native::Reader.new(input, allocation_budget: shared)
+            if limit == charge
+              column = reader.read.not_nil!["s"]
+              column.string_view(-2).should eq(tag.to_slice)
+              column.string_view(-1).should eq(last.to_slice)
+              column.@strings.as(Column::StringLane).@uniform.should eq(tag == last ? values.size : values.size - 1)
+              shared.remaining_bytes.should eq(0)
+              input.read_byte.should eq(0xff_u8)
+            else
+              expect_raises(Native::LimitError, /expanded byte/) { reader.read }
+              shared.remaining_bytes.should eq(last.bytesize + String::HEADER_SIZE)
+              input.read_byte.should eq(last.byte_at(0))
+              reader.schema.should be_nil
+            end
+          end
+        end
+      end
+    end
+
     it "validates malformed lengths and truncated payloads after a buffered TCP run" do
       first = "\x01\x04\x01s\x06String\x01a\x00\x02bc"
       {"\x80\x00" => /noncanonical/, "\xff\xff\xff\xff\x08" => /VarUInt/,

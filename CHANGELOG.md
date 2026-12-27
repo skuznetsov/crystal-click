@@ -1,5 +1,12 @@
 # CrystalClick releases
 
+## Unreleased
+
+- Reduce work when decoding equal-width short strings from Native TCP
+  and TLS. Sequential string and Map key scans now follow validated
+  lengths within a receive buffer. Returned slices keep the same
+  read-only lifetime. See the [Linux measurements and limitations](docs/sdd/08-native-read-cost.md#reading-short-strings-in-a-wide-block).
+
 ## 0.10.0
 
 The first tagged release brings the ClickHouse client, binary formats and

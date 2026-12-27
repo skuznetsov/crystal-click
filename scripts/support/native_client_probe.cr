@@ -68,9 +68,20 @@ def retained_views(db : CrystalClick::Client) : Array(Bytes)
   outcome = db.query_columns(wide) do |batch|
     check(batch.row_count == 65_536, "wide lane split")
     held << batch[0].values_view[524_276, 12][4, 8]
-    # Keep interior bytes from different parts of the large string lane.
-    held << batch[1].string_view(10_001)[4, 5]
-    held << batch[1].string_view(40_000)[1, 2]
+    # Retain only interior slices from the sequential walk. Collect
+    # between the two windows, then continue with the same cursor.
+    tags = batch[1]
+    i = 0
+    tags.each_string_view do |tag|
+      check(tag.read_only? && tag == (i.even? ? "even" : "odd-value").to_slice, "wide scan changed")
+      if i == 10_001 || i == 40_000
+        check(tag.to_unsafe == tags.string_view(i).to_unsafe, "wide scan copied a tag")
+        held << (i == 10_001 ? tag[4, 5] : tag[1, 2])
+      end
+      GC.collect if i == 32_768
+      i += 1
+    end
+    check(i == batch.row_count, "wide scan lost a slot")
   end
   check(outcome.succeeded? && outcome.delivered_rows == 65_536, "incomplete wide query")
   one_value(db, true)

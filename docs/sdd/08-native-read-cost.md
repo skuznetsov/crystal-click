@@ -87,6 +87,14 @@ unchanged wire and allocation budgets, and the scalar error path for
 split and invalid slots. Reject a gain from skipping row validation,
 omitting collection time, or limiting the lifetime of returned views.
 
+For the follow-up against `2268a41`, verify the actual block counts on
+every scan. Require ten full blocks at 65,536 rows, plus separate
+small-block and partial-tail controls. Compare both tag profiles with
+the same harness, alternate process order, and report client CPU,
+wall time, peak RSS and GC allocation including refill-heavy samples.
+Keep the allocation advantage over a cache-disabled build. Changing
+slab ownership or shortening a returned slice's lifetime is out of scope.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -1252,28 +1260,197 @@ Readback verified 44,288, 44,032 and 44,288 distinct inserted rows
 with no bad tags. This mixed workload checks integration. Use the
 wide scan above to estimate memory for large string blocks.
 
+## Reading short strings in a wide block
+
+The follow-up baseline is `2268a41`, which already includes wide
+receive windows. On Linux arm64 against ClickHouse 27.1.1.2387,
+`perf record -e cpu-clock -F 3200` attributed 16.4% of mixed and
+14.7% of fixed client samples to `Reader#read_slab_strings`. The
+kernel copy to user space accounted for 15.4% and 18.4%. Inlined
+traversal and row validation shared a symbol, so its cost cannot
+be attributed to the SDK alone. Reusing the previous end while
+still consulting the index for every slot gave no clear improvement
+in an initial four-pair trial.
+
+The [decoder](../../src/crystal_click/string_lane.cr) now bounds an
+equal-width run by the rows left, the available wire bytes and the
+remaining expanded allocation allowance. It checks each length byte
+before advancing by a stride. An empty slot consumes one byte on the
+wire and no expanded payload allowance. The first width change creates
+the index. Later short slots in the same receive window can write
+compact ends directly. A split payload, long length or limit still
+goes through the scalar reader, including its original error order.
+
+For sequential access, each segment starts at its recorded payload.
+Its prefix may be in another allocation. Subsequent short lengths are
+available directly in the validated wire bytes. Multi-byte lengths
+use the stored width or end after skipping the prefix. Stop at the
+next segment even if an earlier allocation recurs. Packed mutable IO
+and indexed access still use the original slot lookup. This changes
+neither the slab sizes nor when an allocation can be recycled.
+
+### Matched Linux measurements
+
+The [scan harness](../../benchmarks/sdk_read.cr) counts actual full
+blocks and the final partial block, ignoring empty schema packets.
+It rejects data after a partial block. The [runner](../../scripts/benchmark_sdk_read.py)
+requires the observed counts to match the quotient and remainder of
+the row count divided by the requested block size. This is a control
+for this single-threaded `numbers` query. Applications must still
+allow ClickHouse to return smaller blocks.
+
+Ubuntu 24.04.5 arm64 ran in a six-vCPU VM with Crystal 1.21.0 in
+release mode. The client ran on CPU 5 and the loopback server on
+CPUs 0–3. The host was shared and busy. Compare builds **within**
+each row only. The 27.1 server was a development build at ClickHouse
+commit `6bc6b16080f0`. The other two were `e7f915036750` (26.9) and
+`c8f5e28b9f2d` (26.11).
+
+Across 12 groups we rotated and reversed the launch order of three
+fresh processes using the same harness. They ran two warmups and
+eleven measured queries each. All 2,376 samples returned ten full
+blocks of 65,536 rows.
+The client checked both UInt64s, the tag and the order of every row.
+Arrows compare the cached baseline to the cached candidate. CPU and
+elapsed milliseconds are medians of process medians. Wins count paired
+reductions in CPU. GC bytes per row are **means across all measured
+queries**, including cache misses. Off uses the candidate built with
+`-Dcrystal_click_no_receive_cache`. RSS is the median process peak
+including warmups.
+
+| ClickHouse | Tags | CPU ms | Wins | Elapsed ms | GC B/row | Off B/row | Peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 13.09 → 11.98 | 12/12 | 16.00 → 15.11 | 6.38 → 6.62 | 25.56 | 21.25 → 21.25 |
+| 26.11.32.9 | mixed | 18.59 → 17.48 | 8/12 | 22.82 → 20.93 | 6.71 → 7.16 | 25.56 | 21.19 → 21.20 |
+| 27.1.1.2387 | mixed | 20.91 → 18.99 | 11/12 | 26.19 → 25.73 | 5.27 → 6.20 | 25.56 | 21.25 → 21.25 |
+| 26.9.59.12 | fixed | 11.67 → 11.18 | 6/12 | 15.71 → 14.33 | 6.97 → 7.14 | 21.06 | 19.00 → 19.00 |
+| 26.11.32.9 | fixed | 17.82 → 18.09 | 5/12 | 24.49 → 23.38 | 7.45 → 7.37 | 21.06 | 19.05 → 19.00 |
+| 27.1.1.2387 | fixed | 10.35 → 10.13 | 9/12 | 17.17 → 19.01 | 7.27 → 7.06 | 21.06 | 19.00 → 19.00 |
+
+Mixed CPU fell 6.0–9.2% in this matrix. Fixed CPU varied from
+−4.2% to +1.5%. A separate 12-group run on 26.11 with 13 measured
+queries per process gave 15.52 → 15.42 ms for fixed tags, with six
+wins. A third variant with a dedicated stride loop took 15.70 ms and
+was discarded. There is no reliable fixed-width speedup here. On
+27.1 fixed tags, lower median CPU also came with higher elapsed time.
+
+We repeated the comparison with only the two cached builds, running
+six pairs of processes per case. Each process ran two warmups and 55
+measured queries. All 3,960 measured queries returned the same ten
+full blocks.
+
+| ClickHouse | Tags | CPU ms | Wins | Elapsed ms | GC B/row |
+| --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 12.76 → 11.63 | 6/6 | 16.02 → 15.44 | 5.56 → 6.13 |
+| 26.11.32.9 | mixed | 12.85 → 12.09 | 5/6 | 16.69 → 16.00 | 6.23 → 6.39 |
+| 27.1.1.2387 | mixed | 19.92 → 18.24 | 5/6 | 23.78 → 23.46 | 5.95 → 6.68 |
+| 26.9.59.12 | fixed | 10.81 → 10.23 | 5/6 | 15.43 → 15.01 | 6.30 → 6.59 |
+| 26.11.32.9 | fixed | 10.21 → 9.80 | 5/6 | 13.83 → 13.13 | 6.57 → 6.28 |
+| 27.1.1.2387 | fixed | 12.82 → 13.99 | 2/6 | 15.44 → 17.21 | 6.46 → 6.56 |
+
+For mixed tags, median CPU fell 5.9–8.9% in this repeat, with 47
+wins in 54 pairs across both runs. The 27.1 fixed case reversed
+direction. Its median CPU rose 9.1% while mean CPU across all queries
+fell from 14.47 to 13.13 ms. Elapsed time increased in both runs
+for that case. A third run confined to 27.1 fixed tags (24 pairs,
+31 measured queries per process) gave 16.54 → 15.86 ms CPU, 15 wins,
+24.02 → 21.15 ms elapsed and 6.56 → 6.70 B/row. The change in sign
+leaves a possible regression under load unresolved.
+
+In the three-way comparison the candidate allocated 65–76% fewer
+bytes than the uncached control. The mixed profile allocated more
+than the **cached** baseline in both runs. Cache reuse is sensitive
+to GC timing. The uncached control also had a lower peak RSS
+(12.38–13.75 MiB). Keep these trade-offs in mind when holding views
+or running several clients.
+
+To separate cache misses from index allocations, a second pair of
+release builds used [receive counters](../../benchmarks/sdk_receive_meter.cr)
+on 27.1. Each variant ran 33 measured queries per profile across three
+processes. The table subtracts the payload capacity of fresh 16, 64
+and 512 KiB allocations from the GC delta. The remainder includes
+headers, segment metadata, index storage and any other allocations.
+All figures are bytes per row. The last column counts copies inside
+`ReceiveSlabs`, including prefixes of split values. It excludes the
+kernel's socket copy. Do not compare metered CPU with the main run.
+
+| Tags | GC total | Fresh buffer capacity | Remainder | Receive copies |
+| --- | --- | --- | --- | --- |
+| mixed | 6.1564 → 6.2275 | 4.0848 → 4.1561 | 2.0715 → 2.0714 | 0.04434 → 0.04044 |
+| fixed | 7.4220 → 7.2766 | 7.3553 → 7.2098 | 0.0667 → 0.0668 | 0.02884 → 0.02746 |
+
+Both mixed builds requested 1,980 ordinary slabs, 1,980 string windows
+and 660 wide numeric buffers. Fresh payload capacity accounts for the
+observed GC difference to within 0.001 B/row in this run. The mixed
+index still needs two bytes per slot. No timing run collected these
+counters, so the fraction attributable to misses there is unknown.
+
+The 8,192-row control checked 80 blocks in all 792 samples. Across
+six groups per case, mixed CPU changed by +5.2%, −1.7% and −13.3%
+on 26.9, 26.11 and 27.1 respectively. Do not generalize the wide
+result to smaller blocks. On 27.1 all 40 partial-tail samples had
+20 blocks of 32,749 rows and a final 380 rows. Indexed TCP reads on
+the same server took 26.72 → 25.41 ms (mixed) and 21.84 → 20.00 ms
+(fixed) across six groups.
+
+### Limits and escaped slices
+
+The [reader tests](../../spec/sdk/native_optimization_spec.cr) split
+a two-byte length at a slab boundary, compare sequential and indexed
+addresses and vary the shared allowance by a single byte at the end
+of a 65,536-slot run. Removing the run's allowance bound in an isolated
+copy caused the latter test to report 344,133 remaining bytes instead
+of 13. The real [TCP and TLS probe](../../scripts/support/native_client_probe.cr)
+compared every tag, kept only interior slices from rows 10,001 and
+40,000 (zero-based) and forced collection halfway through traversal.
+The slices matched indexed addresses, remained read-only and survived
+client close, four more collections and four queries through another
+client on each Linux server.
+
+On Linux, 234 SDK and integration examples passed in debug mode.
+The release suite passed 233 before the split-prefix example was
+added. All 32 decoder and receiver examples including that case then
+passed in release mode and in a separate cache-disabled debug build.
+All 15 receiver examples passed without GC. The macOS API audit
+observed entry to 263/263 explicit concrete methods and documentation
+for 129/129 types and 264/264 methods. These counts do not establish
+line or branch coverage.
+
+The [90-second smoke run](../../scripts/soak_sdk.py) completed 3,389,
+3,385 and 3,395 Native queries on 26.9, 26.11 and 27.1 respectively,
+plus 90 HTTP queries and three cancellations per client. Readback
+verified 22,016 distinct inserted rows with no bad tags on each
+server. This short mixed workload does not qualify sustained load.
+
 ## Reproduce
 
 Point `CH_C` at the selected ClickHouse executable. Use a clean checkout
 of the version being measured and the same compiler for both builds.
 
-For a paired check of the wide mixed regression, run the following
-from the current checkout. This compares the two cached readers using
-the host's default scheduling. The five-build matrix above also pinned
-the server and client separately and interleaved three controls.
+For a paired check of short string scans, run the following from the
+current checkout. Use `650ee73` instead of `2268a41` to include the
+earlier receive-window change. Copy the current harness into each
+checkout so that both executables report actual block counts. These
+commands use the host's default scheduling.
 
 ```sh
 work=$(mktemp -d)
-git archive 650ee73 | tar -x -C "$work"
+git archive 2268a41 | tar -x -C "$work"
+cp benchmarks/sdk_read.cr "$work/benchmarks/"
 (cd "$work" && crystal build --release benchmarks/sdk_read.cr -o "$work/before")
 python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
   --baseline-probe "$work/before" --mode scan --rows 655360 \
-  --block-size 65536 --profile mixed --groups 10 --repeats 11 \
+  --block-size 65536 --profile mixed --groups 12 --repeats 11 \
   --report "$work/wide.json"
 ```
 
 Repeat with `--profile fixed` and with `--block-size 8192`, using
-distinct report names. To count transport reads and copies, add
+distinct report names. Use `--block-size 32749` for a partial tail.
+For the longer paired run use `--groups 6 --repeats 55` at 65,536 rows
+per block for both profiles.
+To compare reuse, build the current probe with
+`-Dcrystal_click_no_receive_cache` and use it as `--baseline-probe`.
+To count transport reads and copies, add
 `-Dsdk_receive_meter` to the baseline build and `--receive-meter` to
 the runner. Keep the instrumented results separate from timings.
 
