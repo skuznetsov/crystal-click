@@ -70,6 +70,84 @@ private def with_numeric_direct_frames(&)
   end
 end
 
+# Substitute an owned image in one reader after admission. This exercises
+# the frame checks independently of the earlier filesystem guard, without
+# a writer racing a live mapping.
+class CrystalClick::WideScanImage
+  property spec_numeric_input : Bytes?
+
+  def bytes_for(path : String) : Bytes
+    @spec_numeric_input || previous_def(path)
+  end
+end
+
+class CrystalClick::WidePart::ReusableNumericReader
+  def spec_numeric_input=(bytes : Bytes)
+    @image.spec_numeric_input = bytes
+  end
+end
+
+class CrystalClick::WidePart
+  def self.spec_reuse_frames
+    ReuseFrames.new
+  end
+end
+
+describe "Retained Wide numeric frames" do
+  it "stops admitting at each independent storage limit and keeps earlier frames intact" do
+    # Fill each budget exactly, then offer one more frame that fits the other two.
+    [{32, 32, 8}, {2, 65536, 8}, {2, 32, 524288}].each do |count, encoded, decoded|
+      frames = CrystalClick::WidePart.spec_reuse_frames
+      data = Bytes.new((count + 1) * encoded, 3_u8)
+      output = Bytes.new(decoded, 7_u8)
+      first = CrystalClick::CompressedBlock::Frame.new(encoded.to_i64, output)
+      frames.remember(data, 0_i64, first)
+      frames.lookup(data, 0_i64).should be_nil
+      frames.admitting = true
+      (count + 1).times do |i|
+        offset = i.to_i64 * encoded
+        frames.remember(data, offset, CrystalClick::CompressedBlock::Frame.new(offset + encoded, output))
+      end
+      frames.lookup(data, count.to_i64 * encoded).should be_nil
+      output.fill(99_u8)
+      count.times do |i|
+        frames.lookup(data, i.to_i64 * encoded).not_nil!.output.should eq(Bytes.new(decoded, 7_u8))
+      end
+      data[0] ^= 1_u8
+      expect_raises(CrystalClick::CorruptPartError, /frame changed/) { frames.lookup(data, 0_i64) }
+    end
+  end
+
+  it "rechecks the live checksum and rejects even a valid different frame after warmup" do
+    with_numeric_direct_frames do |part, data_path, _, frames|
+      {false, true}.each do |valid|
+        CrystalClick::WidePart.open_reusable_numeric(part, "value") do |reader|
+          dst = Slice(UInt32).new(5)
+          4.times do
+            dst.fill(999_u32)
+            reader.read_numeric_mark_range_into("value", 0, 5, dst)
+            dst.to_a.should eq(DIRECT_FRAME_VALUES)
+          end
+          reader.read_numeric_mark_range("value", 1, 3, UInt32).should eq(DIRECT_FRAME_VALUES[1, 3])
+          image = File.read(data_path).to_slice.dup
+          replacement = numeric_direct_frame([123_u32, 456_u32])
+          replacement.size.should eq(frames.first.size)
+          replacement.copy_to(image)
+          image[0] ^= 1_u8 unless valid
+          reader.spec_numeric_input = image
+          dst.fill(999_u32)
+          message = valid ? /frame changed/ : /checksum mismatch/
+          expect_raises(CrystalClick::CorruptPartError, message) do
+            reader.read_numeric_mark_range_into("value", 0, 5, dst)
+          end
+          dst.to_a.should eq(Array.new(5, 999_u32))
+          expect_raises(CrystalClick::CorruptPartError, /invalid/) { reader.mark_count }
+        end
+      end
+    end
+  end
+end
+
 describe "Wide numeric frame destinations" do
   it "preserves checked ZSTD and MULTIPLE results on complete and bounded ranges" do
     {"wide_u64_zstd_cmrk2", "wide_u64_delta_zstd"}.each do |fixture|

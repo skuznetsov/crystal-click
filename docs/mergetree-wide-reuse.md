@@ -11,7 +11,11 @@ API in the [complete batch test](#complete-batches).
 [Raw samples](../benchmarks/mergetree_types/wide-reuse.json.gz) ·
 [Reproduce](#reproduce)
 
-For C++ timings, see [WidePart and ClickHouse 27.1 with warm marks](mergetree-wide-warm.md).
+The tables below describe the original reader before decoded frame reuse.
+See [the current comparison against a retained ClickHouse 27.1 reader](mergetree-wide-hot.md)
+for the updated read costs and the price of populating the cache. The
+[earlier comparison](mergetree-wide-warm.md) also measured fresh C++ readers
+with a warm MarkCache.
 
 ## Use the reader
 
@@ -68,6 +72,29 @@ this guarantee. There is no global cache or unchecked reuse mode.
 private offline copy or read-only snapshot. File status checks cannot
 synchronize writers or provide an atomic snapshot. Concurrent truncation
 can fault a mapped read. Never point this reader at a live mutating part.
+
+## What can be reused
+
+A writer can publish a completed immutable part for many independent
+readers. Each reader needs its own block, fiber and output. Keep the
+published version available until the last reader closes. A replacement
+under the same name invalidates the old reader. The SDK does not provide
+publication or reclamation coordination.
+
+On Linux x86-64 and ARM64 and on macOS ARM64, the reader can hold one
+additional directory descriptor. It resolves the original directory path
+on every read and checks each direct child with a no-follow lookup relative
+to the verified descriptor. The full-path checks remain the fallback.
+
+The third consecutive read of a range can retain copies of complete frames,
+including frames sliced by a mark boundary. Later overlapping ranges can
+use them. Each lookup still verifies the live frame checksum and compares
+the full encoded bytes to the saved copy before copying the selected
+decoded bytes. A mismatch invalidates the reader. Each reader keeps at
+most 32 entries, 128 KiB encoded and 1 MiB decoded, plus bookkeeping.
+Other frames take the ordinary decode path. No entry retains a mapped
+view or the caller's storage. Invalidation or leaving the block drops
+the references. Garbage collection can reclaim the memory later.
 
 ## Complete batches
 
@@ -156,13 +183,13 @@ compressed marks, multiple ranges, ZSTD and Delta.
 
 ## Reproduce
 
-Replay the archive and compare both CSV tables. Omit `--check-source`
-after changing the SDK or harness to check historical observations.
+Replay the archive and compare both CSV tables. Use `--check-source`
+only from the original measured checkout.
 Add `--fixtures PATH` and `--fixtures27 PATH` to verify both original
 sets of physical inputs.
 
 ```sh
-python3 -B scripts/report_wide_reuse.py --check --check-source
+python3 -B scripts/report_wide_reuse.py --check
 python3 -B -m unittest discover -s scripts -p 'test_mergetree_types*.py'
 ```
 

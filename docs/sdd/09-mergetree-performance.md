@@ -123,3 +123,13 @@ and decoded blocks for both. Compare the complete typed bytes after each
 timed read and isolate the effect of running RowBinary writers between
 scans. Keep preparation separate and also sum it with read per observation.
 Repeat on identical copies of each generator's parts on both native hosts.
+
+For [repeated reads with both readers retained](../mergetree-wide-hot.md),
+compare the prior SDK, the current SDK and the same 27.1 reader on each
+host. Rotate all six launch orders. Reject reopened readers, extra mark
+lookups or C++ file-descriptor reads after warmup. Keep the two generator
+versions separate. Record admission and cumulative costs on a separate
+probe, including the third read. Check decoded reuse against a valid
+replacement frame and a corrupt checksum independently of the filesystem
+guard. A cached entry must own both representations, remain within the
+reader's byte and entry limits and never escape to the caller.

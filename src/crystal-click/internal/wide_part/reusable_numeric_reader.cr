@@ -17,6 +17,9 @@ module CrystalClick
     # catch ordinary changes between reads but cannot synchronize writers.
     # Each read verifies the compressed frames it touches, without verifying
     # whole-file hashes in checksums.txt. Reopen after any source change.
+    # Repeated ranges can retain up to 1 MiB of decoded data and
+    # 128 KiB of encoded frames privately until invalidation or block exit.
+    # Each hit also compares the exact encoded bytes after checksum verification.
     # Only the calling fiber may read. The block result can own values,
     # but the reader itself expires on every block exit, including errors.
     def self.open_reusable_numeric(path : String, column : String, & : ReusableNumericReader -> T) : T forall T
@@ -38,8 +41,10 @@ module CrystalClick
       image = WideScanImage.open_bound(reader.data_path, source.data_info(reader.data_path))
       primary = nil.as(Exception?)
       begin
-        source.validate!
-        yield ReusableNumericReader.new(reader, image, source)
+        source.with_directory do
+          source.validate!
+          yield ReusableNumericReader.new(reader, image, source)
+        end
       rescue ex
         primary = ex
         raise ex
@@ -56,14 +61,61 @@ module CrystalClick
       end
     end
 
+    {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) || flag?(:darwin) && flag?(:aarch64) %}
+      private lib DirectoryStatus
+        fun fstatat(fd : LibC::Int, path : LibC::Char*, stat : LibC::Stat*, flags : LibC::Int) : LibC::Int
+      end
+    {% end %}
+
+    # One admitted numeric stream per reader. Keep an owned copy of
+    # both representations, never a view of the mapping or caller storage.
+    # Entry limits also bound overhead for streams with many tiny frames.
+    private class ReuseFrames
+      MAX_ENTRIES = 32
+      MAX_ENCODED = 128 * 1024
+      MAX_DECODED = 1024 * 1024
+
+      @frames = {} of Int64 => Tuple(Bytes, CompressedBlock::Frame)
+      property admitting = false
+      @encoded = 0
+      @decoded = 0
+
+      # Called only after rechecking the live frame checksum. Equality
+      # includes the header and digest, binding the exact decode input.
+      def lookup(data : Bytes, offset : Int64) : CompressedBlock::Frame?
+        if entry = @frames[offset]?
+          encoded, frame = entry
+          unless data[offset.to_i, encoded.size] == encoded
+            raise CorruptPartError.new("reusable Wide frame changed")
+          end
+          frame
+        end
+      end
+
+      def remember(data : Bytes, offset : Int64, frame : CompressedBlock::Frame) : Nil
+        return unless admitting
+        length = (frame.end_offset - offset).to_i
+        size = frame.output.size
+        return if @frames.size >= MAX_ENTRIES || size > MAX_DECODED - @decoded || length > MAX_ENCODED - @encoded
+        @frames[offset] = {data[offset.to_i, length].dup, CompressedBlock::Frame.new(frame.end_offset, frame.output.dup)}
+        @encoded += length
+        @decoded += size
+      end
+    end
+
     # The directory stamp guards the name set, including absent optional
     # metadata, alternate stream names and competing mark extensions.
     # Capture the actual resolved pair before the reader parses its marks.
     private class ReuseSource
       @directory : PartScanSourceStamp
       @sources = {} of String => PartScanSourceStamp
+      @children = [] of Tuple(String, PartScanSourceStamp)
+      @directory_fd : Int32?
       @owner = Fiber.current
       @valid = true
+      @last_range : Tuple(Mark, Mark)?
+      @repeats = 0
+      @frames : ReuseFrames?
 
       def initialize(@path : String)
         @directory = directory_stamp
@@ -83,8 +135,65 @@ module CrystalClick
         @sources.fetch(path) { raise CorruptPartError.new("unbound Wide data path") }.info
       end
 
+      # Keep resolving the part path on every read. Only direct children
+      # can use the shorter lookup relative to this verified directory.
+      def with_directory(&)
+        {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) || flag?(:darwin) && flag?(:aarch64) %}
+          @sources.each do |path, stamp|
+            name = File.basename(path)
+            return yield unless path == File.join(@path, name)
+            @children << {name, stamp}
+          end
+          flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
+          fd = LibC.open(@path, flags)
+          # Preserve the path-based guard on search-only directories or
+          # when no extra descriptor is available.
+          return yield if fd < 0
+          primary = nil.as(Exception?)
+          begin
+            unless LibC.fstat(fd, out stat) == 0 && @directory.matches?(
+                     PartScanSourceStamp.from_stat(stat, directory: true, label: "Wide part"))
+              raise CorruptPartError.new("reusable Wide source changed")
+            end
+            @directory_fd = fd
+            yield
+          rescue ex
+            primary = ex
+            raise ex
+          ensure
+            @directory_fd = nil
+            begin
+              MMapDataSource::ScopedDescriptor.new(fd).close
+            rescue ex : IO::Error
+              cleanup = CorruptPartError.new(ex.message || "cannot close Wide part directory")
+              if original = primary
+                raise MMapCleanupError.new(original, cleanup)
+              end
+              raise cleanup
+            end
+          end
+        {% else %}
+          yield
+        {% end %}
+      end
+
+      # Avoid retaining decoded data for one-off or sequential scans.
+      # Admit after three consecutive visits to the same range.
+      def frames_for(first : Mark, last : Mark) : ReuseFrames?
+        if @last_range == {first, last}
+          @repeats += 1 if @repeats < 2
+          @frames ||= ReuseFrames.new if @repeats == 2
+        else
+          @last_range = {first, last}
+          @repeats = 0
+        end
+        @frames.try &.admitting = (@repeats == 2)
+        @frames
+      end
+
       def invalidate! : Nil
         @valid = false
+        @frames = nil
       end
 
       def check_open! : Nil
@@ -94,7 +203,7 @@ module CrystalClick
 
       def validate! : Nil
         check_open!
-        unless @directory.matches?(directory_stamp) && @sources.all? { |path, stamp| stamp.matches?(file_stamp(path)) }
+        unless @directory.matches?(directory_stamp) && files_match?
           raise CorruptPartError.new("reusable Wide source changed")
         end
       end
@@ -105,6 +214,18 @@ module CrystalClick
       rescue ex : CorruptPartError
         invalidate!
         raise ex
+      end
+
+      private def files_match? : Bool
+        {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) || flag?(:darwin) && flag?(:aarch64) %}
+          if fd = @directory_fd
+            return @children.all? do |name, stamp|
+              DirectoryStatus.fstatat(fd, name, out stat, LibC::AT_SYMLINK_NOFOLLOW) == 0 &&
+                stamp.matches?(PartScanSourceStamp.from_stat(stat, label: "Wide source file"))
+            end
+          end
+        {% end %}
+        @sources.all? { |path, stamp| stamp.matches?(file_stamp(path)) }
       end
 
       private def directory_stamp

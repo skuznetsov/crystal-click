@@ -19,6 +19,61 @@ private def with_reusable_part(&)
 end
 
 describe CrystalClick::WidePart do
+  it "rechecks a redirected parent after warming and invalidates every copy" do
+    with_reusable_part do |path, _|
+      root = File.dirname(path)
+      other = File.join(root, "other")
+      Dir.mkdir(other)
+      write_reusable_part(File.join(other, "part"), 11)
+      link = File.join(root, "link")
+      File.symlink(root, link)
+      CrystalClick::WidePart.open_reusable_numeric(File.join(link, "part"), "value") do |reader|
+        copy = reader.dup
+        dst = Slice(UInt32).new(6)
+        3.times { reader.read_numeric_mark_range_into("value", 0, 3, dst) }
+        File.delete(link)
+        File.symlink(other, link)
+        dst.fill(99_u32)
+        expect_raises(CrystalClick::CorruptPartError) { copy.read_numeric_mark_range_into("value", 0, 3, dst) }
+        dst.to_a.should eq(Array.new(6, 99_u32))
+        expect_raises(CrystalClick::CorruptPartError, /invalid/) { reader.mark_count }
+      end
+    end
+  end
+
+  it "keeps warmed multi-frame data independent across outputs, readers and ranges" do
+    path = File.tempname("wide-hot-")
+    begin
+      keys = Slice(UInt64).new(65536) { |i| i.to_u64 }
+      values = Slice(UInt32).new(keys.size) { |i| (i % 73).to_u32 }
+      CrystalClick::WidePartWriter.write_uint64_typed_pair(path, "pk", keys, "value", values, rows_per_mark: 8192)
+      CrystalClick::WidePart.open_reusable_numeric(path, "value") do |reader|
+        dst = Slice(UInt32).new(values.size + 2, 777_u32)
+        3.times do
+          reader.read_numeric_mark_range_into("value", 0, 8, dst[1, values.size])
+          dst[1, values.size].should eq(values)
+          dst.fill(777_u32)
+        end
+        saved = reader.read_numeric_mark_range("value", 0, 8, UInt32)
+        saved.fill(999_u32)
+        reader.read_numeric_mark_range("value", 1, 2, UInt32).should eq(values[8192, 16384].to_a)
+        CrystalClick::WidePart.open_reusable_numeric(path, "value") do |other|
+          other.read_numeric_mark_range("value", 0, 8, UInt32).should eq(values.to_a)
+        end
+        expect_raises(CrystalClick::BoundsError) { reader.read_numeric_mark_range_into("value", 0, 8, dst) }
+        readonly = Slice.new(dst.to_unsafe, values.size, read_only: true)
+        expect_raises(CrystalClick::BoundsError) { reader.read_numeric_mark_range_into("value", 0, 8, readonly) }
+        expect_raises(CrystalClick::UnsupportedFormatError) { reader.read_numeric_mark_range("value", 0, 8, Int32) }
+        reader.dup.read_numeric_mark_range_into("value", 0, 8, dst[1, values.size])
+        dst[1, values.size].should eq(values)
+        {dst.first, dst.last}.should eq({777_u32, 777_u32})
+        saved.all?(&.==(999_u32)).should be_true
+      end
+    ensure
+      FileUtils.rm_rf(path)
+    end
+  end
+
   it "refuses a valid same-shape replacement before touching the destination and stays invalid" do
     with_reusable_part do |path, _|
       other = path + "-next"
@@ -127,6 +182,7 @@ describe CrystalClick::WidePart do
         File.utime(stamp, stamp, file)
         original = File.read(file)
         CrystalClick::WidePart.open_reusable_numeric(path, "value") do |reader|
+          3.times { reader.read_numeric_mark_range("value", 0, 1, UInt32) }
           # Cross a filesystem clock tick before restoring mtime.
           sleep 10.milliseconds
           File.open(file, "r+b") { |io| io.write_byte(original.byte_at(0) ^ 1_u8) }
@@ -185,9 +241,11 @@ describe CrystalClick::WidePart do
       CrystalClick::WidePart.open_reusable_numeric(path, "value") do |reader|
         marks = reader.mark_row_counts
         dst = Slice(UInt64).new(marks[1].to_i)
-        reader.read_numeric_mark_range_into("value", 1, 1, dst)
-        dst.to_a.should eq(expected[marks.first.to_i, dst.size])
-        reader.read_numeric_mark_range("value", 0, reader.mark_count, UInt64).should eq(expected)
+        4.times do
+          reader.read_numeric_mark_range_into("value", 1, 1, dst)
+          dst.to_a.should eq(expected[marks.first.to_i, dst.size])
+        end
+        4.times { reader.read_numeric_mark_range("value", 0, reader.mark_count, UInt64).should eq(expected) }
       end
     end
   end

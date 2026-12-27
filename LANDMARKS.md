@@ -45,7 +45,7 @@
   identity and expire all reader copies together. A concurrent truncation
   remains unsafe. Repeat both the complete warm batches and separate
   setup measurements on lifetime, guard, compiler, data or host changes.
-  Replay with `python3 -B scripts/report_wide_reuse.py --check --check-source`.
+  Replay the original campaign with `python3 -B scripts/report_wide_reuse.py --check`.
 
 - [Warm MarkCache and reader reuse](docs/mergetree-wide-warm.md) have
   different costs. A fresh 27.1 reader records a hit. Repeating mark zero
@@ -53,7 +53,16 @@
   decompression on the single-frame inputs. Keep both controls and
   direct byte checks. Recheck on lifetime, data, compiler, cache, harness
   or host changes with `python3 -B scripts/report_wide_warm.py --check
-  --check-source --check-original` and new paired runs.
+  --check-original` and new paired runs.
+
+- [Retained Wide frames](docs/mergetree-wide-hot.md) belong to one
+  immutable column and reader. Verify the current source, checksum and
+  exact encoded bytes before copying from owned decoded storage. Keep
+  admission costs and short batches visible. Recheck after changes to
+  guards, frame sizes, data, access order, CPU or compiler with
+  `python3 -B scripts/report_wide_hot.py --check --check-source`,
+  `python3 -B scripts/report_wide_hot_phases.py --check` and the
+  [Graviton replay](docs/mergetree-wide-hot.md#reproduce).
 
 ## SDK buffer lifetime and platform checks
 

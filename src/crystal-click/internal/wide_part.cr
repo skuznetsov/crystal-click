@@ -11771,7 +11771,7 @@ module CrystalClick
       compressed_projection_child : Bool = false,
       verify_data_checksums : Bool = false,
       shared_primitive_metadata : WidePartSharedPrimitiveNumericMetadata? = nil,
-      reuse_source : ReuseSource? = nil,
+      @reuse_source : ReuseSource? = nil,
     )
       @path = path
       @flattened_nested_context = flattened_nested_context
@@ -11808,7 +11808,7 @@ module CrystalClick
       physical_streams.each do |stream_name|
         PartMetadataTextParser.validate_selected_stream_name(stream_name)
         data_path, mark_path, compressed_marks = resolve_stream(stream_name)
-        reuse_source.try &.watch_stream(data_path, mark_path)
+        @reuse_source.try &.watch_stream(data_path, mark_path)
         authenticated_canonical_marks = nil.as(Bytes?)
         if strict_projection_mark_profile && (compressed_projection_child || compressed_marks)
           unless projection_mark_source
@@ -16840,6 +16840,7 @@ module CrystalClick
           raise BoundsError.new("numeric source and destination must be disjoint")
         end
         workspace = decode_workspace
+        retained = @reuse_source.try &.frames_for(start_mark, end_mark) if numeric_output && @verify_data_checksums
         {% unless flag?(:big_endian) %}
           direct_output = numeric_output if @verify_data_checksums && direct_primitive_numeric
         {% end %}
@@ -16905,9 +16906,10 @@ module CrystalClick
             end
           end
           current = frame_offset.to_u64
-          frame = nil
+          frame = retained.try &.lookup(data, frame_offset)
+          cached = !frame.nil?
           {% unless flag?(:big_endian) %}
-            if direct_output && (current != start_offset || start_mark.decompressed_offset == 0)
+            if !frame && direct_output && (current != start_offset || start_mark.decompressed_offset == 0)
               frame = decode_complete_numeric_frame(data, frame_offset, end_mark, direct_output, selected_bytes)
             end
           {% end %}
@@ -16921,6 +16923,7 @@ module CrystalClick
               MAX_FRAME_DECOMPRESSED_BYTES
             )
           end
+          retained.try &.remember(data, frame_offset, frame) unless cached
           started ||= current == start_offset
           raise CorruptPartError.new("mark does not start at a frame") unless started
           local_start = current == start_offset ? start_mark.decompressed_offset : 0_u64
