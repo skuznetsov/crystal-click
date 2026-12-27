@@ -74,6 +74,21 @@ module CrystalClick
           after = segments.bsearch_index { |s| s.first > index }.not_nil!
           segment = segments[after - 1]
         end
+        bytes_at(segment, index)
+      end
+
+      # Visit each segment once. The same allocation can recur after a
+      # dedicated value, so the next segment's slot bounds this run.
+      def each(& : Bytes ->) : Nil
+        segments = @segments
+        segments.each_with_index do |segment, n|
+          stop = segments[n + 1]?.try(&.first) || @size
+          (segment.first...stop).each { |i| yield bytes_at(segment, i) }
+        end
+      end
+
+      @[AlwaysInline]
+      private def bytes_at(segment : Segment, index : Int) : Bytes
         first = segment.first
         bytes = segment.buffer
         if index < @uniform

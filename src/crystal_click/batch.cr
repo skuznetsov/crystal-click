@@ -389,6 +389,26 @@ module CrystalClick
       bytes_of(lane[slot])
     end
 
+    # Yield read-only string payloads in physical slot order without building
+    # Strings. For a full scan this visits each Native segment once. Use
+    # `#string_view` for random access. Array and Map values are flattened.
+    # Nullable strings include the payload under each NULL. Check `#null_map_view`
+    # to distinguish those slots. A slice may outlive the query and column.
+    # Raises ArgumentError if the column has no string value lane.
+    def each_string_view(& : Bytes ->) : Nil
+      lane = @strings || raise ArgumentError.new("column has no string values")
+      lane.each { |value| yield bytes_of(value) }
+    end
+
+    # Yield read-only Map key payloads in flattened order, including duplicates.
+    # Use `#offsets` to locate row boundaries and `#key_view` for random access.
+    # Like `#each_string_view`, each traversal is independent and the slices may
+    # outlive the column. Raises ArgumentError for a non-Map column.
+    def each_key_view(& : Bytes ->) : Nil
+      lane = @keys || raise ArgumentError.new("column has no map keys")
+      lane.each { |value| yield bytes_of(value) }
+    end
+
     private def readonly(bytes : Bytes) : Bytes
       Bytes.new(bytes.to_unsafe, bytes.size, read_only: true)
     end

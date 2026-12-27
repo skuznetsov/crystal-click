@@ -40,6 +40,22 @@ explain a timing difference. Preserve typed bounds and nominal checks,
 retained read-only slices, canonical prefixes, the next packet and
 exact wire, expanded and cumulative limits even on fragmented reads.
 
+### First-lane copies and segment lookup
+
+Use `ab6525e` as the control for this follow-up. Reduce the bytes copied
+when a final String column reads into the next Data block. A prediction
+may shorten a refill only. It must never change the logical cursor,
+budget, validation or ownership of any byte. Check a sudden change of
+string width and fragmented, truncated or differently shaped tails.
+Require fewer measured copies without a systematic increase in transport
+reads on the repeated mixed and fixed scans. Check CPU on unmetered builds.
+
+For string lookup keep random indexing, negative indices and independent
+concurrent readers. Exercise the existing `string_view(i)` loop, segment
+transitions and an allocation reused after a dedicated value. Reject
+shared mutable cursors and an added per-slot directory. Keep a change
+only if the measured benefit survives a matched comparison.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -580,6 +596,210 @@ Refresh both measurements after changes to framing, slab size, mapping,
 index representation, workload, runtime or deployment. Validate the
 reported bounds with the [fragmentation and limit tests](../../spec/sdk/native_optimization_spec.cr)
 and [typed mapping checks](../../spec/sdk/mapping_spec.cr).
+
+## Reading through the end of a TCP block
+
+The remaining large prefix often came from the **preceding** block. The
+last refill for a String lane could include much of the next packet's
+first UInt64 lane. The reader then had to join those bytes to the rest
+of the lane in a contiguous allocation. Bounding a header read after the
+bytes had already arrived could not recover that copy.
+
+For a packet with a large first value buffer and a final plain String
+column, the [reader](../../src/crystal_click/native/reader.cr) can shorten
+one empty-buffer refill. After at least 16 KiB of complete string slots,
+the estimate is the mean wire width so far times the number of remaining
+slots, rounded down, plus 128 bytes for variation and a short next header.
+The multiplication uses Int64 and is skipped beyond Int32 input sizes.
+Only an estimate below the slab capacity can limit a read. A short read,
+a longer value or a different next packet needs no rollback. The normal
+decoder still checks every length, allowance and boundary. An inaccurate
+estimate can leave a larger prefix or require another read. It cannot
+make a borrowed allocation reusable.
+
+The [transport tests](../../spec/sdk/receive_slabs_spec.cr) check the
+actual destination address, both packet header layouts, a jump to a
+65,536-byte payload, a tail that shrinks to empty, a different successor,
+EOF and a one-byte-short limit. Full reads used to leave an 8,156-byte
+prefix on the first fixed-tag fixture. The new bound in this fixture is
+256 bytes. This is a test on that stream, not a TCP fragmentation limit.
+
+### Sequential string views
+
+Three replacements for the [indexed lookup](../../src/crystal_click/string_lane.cr)
+failed to improve both profiles on Linux 27.1.1.2357. In eight groups of
+nine queries, the mixed and fixed CPU medians were 17.96 and 14.30 ms
+for the control, 18.50 and 14.79 for a binary loop, 18.00 and 14.55
+for a linear finish over at most eight segments and 18.12 and 14.87 for
+a first-segment shortcut followed by a binary loop. The refill change
+alone measured 18.05 → 18.09 and 14.32 → 14.32 ms in a separate paired
+run. Copy avoidance alone did not establish a CPU improvement.
+
+For a full column scan, `Column#each_string_view` and `#each_key_view`
+visit the segments in slot order. Each run stops at the next segment's
+first slot, even when a previous allocation is used again. Indexing and
+iteration share the stride, prefix and end-offset logic. There is no
+shared cursor or new per-row table. The [Native writer](../../src/crystal_click/native/writer.cr)
+uses these scans automatically. The [guide](../sdk-guide.md#keep-a-slice-without-copying-its-payload)
+explains physical slots, NULLs, flattened keys and retained slices.
+
+Two six-second macOS profiles at 1 ms intervals used the same release
+binary on 27.1.1.2331 with mixed tags. The indexed loop had 553 leaf
+samples in `StringLane#unsafe_fetch`. The sequential profile had no stack
+entry for that method. Appending slots, socket reads and GC marking were
+still visible. Some of the scanning and validation code was inlined.
+Use the samples to locate work and the unprofiled runs to compare CPU.
+
+### Comparing indexed and sequential reads
+
+Build both versions with the same [harness](../../benchmarks/sdk_read.cr).
+An initial comparison was confounded by LLVM inlining the byte validator
+only in the old indexed build. The harness now inlines that validator
+explicitly. On Linux arm64 the two indexed validation loops then had the
+same code size and neither called an out-of-line byte validator.
+
+The control uses `ab6525e`. Each process reused one uncompressed Native
+connection for two warmups and eleven measured queries. Each query
+checked IDs, scores and tags for all 655,360 rows in order, with one
+server thread and 8,192-row blocks. Mixed tags alternate between four
+and nine bytes. Fixed tags use four bytes. The CPU columns give the
+median of twelve process medians in milliseconds per query. Each group
+ran all three paths. Each of the six orders occurred twice. The last
+two columns compare the scan with indexing in the **same** binary.
+
+Linux arm64 used Crystal 1.21.0 with guest CPUs 0–3 for the server and
+5 for the client. macOS arm64 used Crystal 1.22.3 with default scheduling.
+Compare paths within a row. Both 27.1 servers are testing snapshots.
+The new Linux snapshot reported revision 54518 and source
+`8ad6748f3a8a55df16dbaa786b476ffd7b4c8210`. Its executable SHA-256 was
+`8b64237f2c0b1f1ea6f3ecc7c22d8ecf30b139ffc2a59bad69d3d9eaf5fe1990`.
+
+| Host | ClickHouse | Tags | Control ms | Indexed ms | Scan ms | CPU change | Lower CPU groups |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Linux | 26.9.59.12 | mixed | 20.87 | 19.91 | 14.86 | −25.4% | 12/12 |
+| Linux | 26.9.59.12 | fixed | 18.09 | 17.11 | 16.05 | −6.2% | 8/12 |
+| Linux | 26.11.32.9 | mixed | 19.11 | 20.36 | 14.52 | −28.7% | 12/12 |
+| Linux | 26.11.32.9 | fixed | 15.71 | 17.98 | 12.34 | −31.4% | 11/12 |
+| Linux | 27.1.1.2357 | mixed | 23.08 | 21.79 | 17.80 | −18.3% | 10/12 |
+| Linux | 27.1.1.2357 | fixed | 15.62 | 16.05 | 14.30 | −10.9% | 8/12 |
+| macOS | 26.9.22.1 | mixed | 37.31 | 37.37 | 31.18 | −16.6% | 11/12 |
+| macOS | 26.9.22.1 | fixed | 25.89 | 27.79 | 21.43 | −22.9% | 9/12 |
+| macOS | 26.11.1.2919 | mixed | 41.69 | 40.83 | 32.50 | −20.4% | 10/12 |
+| macOS | 26.11.1.2919 | fixed | 26.19 | 28.81 | 19.97 | −30.7% | 11/12 |
+| macOS | 27.1.1.2331 | mixed | 36.73 | 41.22 | 30.28 | −26.5% | 11/12 |
+| macOS | 27.1.1.2331 | fixed | 31.77 | 31.62 | 25.62 | −19.0% | 12/12 |
+
+The scan used less CPU in 125 of 144 groups compared with current
+indexing and 116 of 144 compared with the control. The host also had
+unrelated work running. Across the twelve rows the indexed path moved
+between −5.6% and +14.4% against the control, with no consistent gain.
+The measured benefit requires a sequential consumer. GC allocation
+stayed in the same range across all three paths, 25.78 B/row for mixed
+tags and about 21.24 B/row for fixed tags.
+
+Three indexed medians were at least 10% higher than the control.
+Each was retested in 18 balanced groups with two copies of the same
+control executable and one updated executable, 15 measured queries
+per process. For each group, divide the absolute gap between controls
+and the signed change of the update by the mean of the two controls.
+The table reports medians of those percentages. The large increases
+did not repeat. The spread rules out a precise estimate of small changes.
+
+| Host | ClickHouse | Tags | Absolute control gap | Indexed change |
+| --- | --- | --- | ---: | ---: |
+| Linux | 26.11.32.9 | fixed | 7.7% | +0.4% |
+| macOS | 26.11.1.2919 | fixed | 12.9% | −7.1% |
+| macOS | 27.1.1.2331 | mixed | 6.4% | −0.3% |
+
+To isolate the consumer on 27.1, a separate check retained the 80
+decoded batches from one query per profile, closed the client and
+collected garbage. It alternated the harness's `batch_views` and
+`batch_scan` on those same batches, validating all three columns on
+every pass. After four warmup pairs, the scan used less CPU in all
+40 pairs per profile on each host. The median paired CPU reductions
+for mixed and fixed tags were 33.7% and 34.4% on Linux and 36.8% and
+37.1% on macOS. This isolates repeated traversal and validation.
+It excludes fetching and decoding the blocks.
+
+### Receive copies at packet boundaries
+
+Separate diagnostic builds ran 15 measured indexed queries per case.
+Each entry compares the control with the updated reader. The meter
+adds the large and small prefixes copied to contiguous allocations and
+ordinary copies inside `ReceiveSlabs` for each query before taking the
+median. It excludes kernel and TLS work, index promotion and subsequent
+materialization. These figures depend on socket fragmentation.
+
+| Host | ClickHouse | Tags | Copied B/row | Reduction | Transport reads/query |
+| --- | --- | --- | ---: | ---: | ---: |
+| Linux | 27.1.1.2357 | mixed | 1.007 → 0.034 | 96.6% | 922 → 922 |
+| Linux | 27.1.1.2357 | fixed | 1.023 → 0.042 | 95.9% | 722 → 722 |
+| macOS | 27.1.1.2331 | mixed | 1.002 → 0.032 | 96.8% | 922 → 922 |
+| macOS | 27.1.1.2331 | fixed | 1.025 → 0.039 | 96.2% | 722 → 723 |
+
+On Linux with mixed tags the large-prefix component fell from 1.002 to
+0.029 B/row. The remaining copies include the first packet, inaccurate
+predictions and small values crossing a slab boundary. Reducing copies
+does not remove the allocation that holds the contiguous value lane.
+
+### Repeating the scan comparison
+
+Use the build commands in [the TCP comparison](#repeat-the-tcp-comparison)
+with `ab6525e` as the archive revision. Keep the metered command separate.
+For each server, run the following timing comparison with the resulting
+unmetered control. Each group includes the old indexed path, the current
+indexed path and the current sequential path. Six groups cover every
+order once. Omit `--baseline-probe` for a two-way comparison inside the
+current binary.
+
+```sh
+for profile in mixed fixed; do
+  python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+    --baseline-probe "$work/control" --compare-scans --rows 655360 \
+    --profile "$profile" --groups 12 --repeats 11 \
+    --report "build/sdk-lanes/compare-$profile.json"
+done
+```
+
+### Scan regression checks
+
+The SDK and integration suites passed 225 examples in debug and release
+on both platforms and in each of three four-worker orders (2712331,
+642671 and 480209). The macOS audit observed entry to 263 of 263 explicit
+concrete methods and comments for 129 of 129 types and 264 of 264
+explicit methods. The audit does not measure line or branch coverage.
+All 12 guide examples ran on each of the three macOS servers.
+
+On all six builds, the [live probe](../../scripts/support/native_client_probe.cr)
+compared each sequential slice with its indexed counterpart over TCP and
+TLS. It kept selected slices through another query, client close and GC.
+On macOS 27.1.1.2331 a separate mixed run with a partial final block
+(131,071 rows, six orders, five measurements per process) used 7.95,
+7.50 and 6.04 ms of client CPU for the control, current indexed and
+sequential paths. Both current paths had a median of 186 transport reads
+in separate metered runs.
+
+The [120-second Linux smoke run](../../scripts/soak_sdk.py) completed
+4,620, 4,614 and 4,623 Native queries on 26.9.59.12, 26.11.32.9 and
+27.1.1.2357 respectively. Each client completed 120 HTTP queries, four
+cancellations and 115 INSERT batches. Independent readback found 29,440
+distinct IDs from 0 through 29,439 and zero bad tags on each server.
+Peak client RSS stayed below 9.5 MiB. The earlier 30-minute
+[platform qualification](07-platform-qualification.md#linux-rerun-for-the-streaming-reader)
+used an earlier reader. This check covers two minutes on the updated code.
+
+The [slot tests](../../spec/sdk/native_optimization_spec.cr) cover
+reentrant iteration, early exit, missing lanes, retained addresses,
+negative indexing, exact re-encoding and values under NULL. An additional
+seeded check (54459) used 24 randomly fragmented blocks with four readers
+per column and 875,108 slot visits. Each reader compared the forward
+scan and reverse indexed bytes with the original values. Re-encoding
+matched both header layouts. Each exact shared budget reached zero and
+each one-byte-short budget failed before schema publication.
+
+Repeat these checks when changing the slab size, block layout, IO
+implementation, segment boundaries, compiler, validator or workload.
+Refresh the server matrix for a new ClickHouse build.
 
 ## Reproduce
 

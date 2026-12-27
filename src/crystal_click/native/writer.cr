@@ -88,10 +88,10 @@ module CrystalClick::Native
           @io.write(flags)
         end
         if column.type.map?
-          column.value_count.times { |i| write_bytes(column.key_view(i)) }
+          column.each_key_view { |key| write_bytes(key) }
         end
         if column.type.width == 0
-          column.value_count.times { |i| write_bytes(column.string_view(i)) }
+          column.each_string_view { |value| write_bytes(value) }
         end
         @io.write(column.values_view)
       end

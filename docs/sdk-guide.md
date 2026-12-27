@@ -29,6 +29,13 @@ CrystalClick::Client.open(pool_size: 4, checkout_timeout: 2.seconds) do |db|
     puts batch["id"][0] if batch.row_count > 0
   end
   puts outcome.delivered_rows
+
+  # Scan raw bytes without constructing a String for every tag.
+  matches = 0
+  db.query_columns("SELECT toString(number) AS tag FROM numbers(10000)") do |batch|
+    batch["tag"].each_string_view { |tag| matches += 1 if tag == "42".to_slice }
+  end
+  raise "wrong match count" unless matches == 1
   p db.pool_stats
 end
 ```
@@ -56,6 +63,8 @@ its storage. Never mutate a read-only slice through a raw pointer.
 | Nullable flags | `null_map_view` | One byte per row, or `nil` for a non-nullable column |
 | String payload | `string_view(slot)` | One length-delimited value without the length prefix |
 | Map key | `key_view(slot)` | One key in original order, including duplicates |
+| All string values | `each_string_view` | One read-only payload per physical slot, including slots under NULL |
+| All Map keys | `each_key_view` | Flattened read-only keys in input order, including duplicates |
 | Independent storage | `view.dup`, `values`, `offsets`, `null_map` | A detached copy suitable for mutation |
 
 A slot is a physical index. For arrays and maps, the row's range starts
@@ -79,8 +88,15 @@ mutable IO, the decoder fills private storage and isolates later writes.
 For a tight scan, bind the column once outside the loop. For example,
 `ids = batch.column("id", UInt64)` checks the nominal type once. Each
 `ids[i]` decodes the retained little-endian bytes at that row. Use
-`column.string_view(i)` to compare or forward bytes. Repeated logical
-access to a decoded string can allocate a new Crystal String each time.
+`column.string_view(i)` for selected slots. For a full scan, use
+`column.each_string_view { |bytes| ... }` as in the first example.
+Each traversal visits the segments in order, so it can skip the search
+for the segment of every slot. You can stop early with `break`, start
+again or perform indexed lookups inside the block. For a Map, the key
+and value scans use the same flattened order. Both scans yield nothing
+for an empty lane and raise `ArgumentError` for a missing lane.
+Repeated logical access to a decoded string can allocate a new Crystal
+String each time.
 Equal byte lengths allow the reader to locate each slot by stride. A
 variable-width column also needs an index. Native TCP and TLS use two
 bytes per slot when the ends fit, widening to four when required.

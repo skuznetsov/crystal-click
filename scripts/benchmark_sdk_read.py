@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure validated SDK reads on an isolated loopback ClickHouse server.
 
-Each case starts a fresh process with two warmups. Groups alternate the
-variant order. Report samples, latency percentiles and peak RSS in JSON.
+Each case starts a fresh process with two warmups. Groups cycle through
+all variant orders. Report samples, latency percentiles and peak RSS in JSON.
 The opt-in meter counts only copies inside ReceiveSlabs. Its extra IO
 dispatch changes timing, so compare CPU only in ordinary builds.
 Requires macOS time or GNU time at /usr/bin/time.
@@ -10,6 +10,7 @@ Requires macOS time or GNU time at /usr/bin/time.
 from __future__ import annotations
 
 import argparse
+from itertools import permutations
 import json
 import math
 import os
@@ -26,6 +27,18 @@ from check_native_client import ROOT, Server
 
 MODES = ("columns", "views", "rows", "records", "native", "native_views",
          "native_stream", "native_unbuffered", "buffered", "row_binary")
+
+
+def variant_orders(mode, probe, baseline, compare_scans, reverse):
+    variants = [("current", probe, mode)]
+    if baseline:
+        variants.insert(0, ("baseline", baseline, mode))
+    if compare_scans:
+        # Only the current SDK needs to implement the sequential API.
+        variants.append(("current", probe, "scan"))
+    if reverse:
+        variants.reverse()
+    return list(permutations(variants))
 
 
 def measure(probe, mode, port, rows, repeats, profile="fixed"):
@@ -58,18 +71,23 @@ def main():
     parser.add_argument("--rows", type=int, action="append", help="repeat to measure scaling")
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--groups", type=int, default=1,
-                        help="fresh processes per path, alternating baseline and current order")
+                        help="fresh processes per path, rotating through variant orders")
     parser.add_argument("--profile", choices=("fixed", "mixed"), default="fixed",
                         help="alternate four-byte tags or four- and nine-byte tags")
-    parser.add_argument("--mode", choices=MODES, action="append", help="repeat to select read paths")
+    parser.add_argument("--mode", choices=(*MODES, "scan"), action="append",
+                        help="repeat to select read paths, including opt-in sequential TCP scan")
     parser.add_argument("--baseline-probe", type=Path,
                         help="compare against the same benchmark built with the previous SDK")
+    parser.add_argument("--compare-scans", action="store_true",
+                        help="interleave current views and scan, optionally with baseline views")
     parser.add_argument("--receive-meter", action="store_true",
                         help="count Native TCP reads and receive-buffer copies in a separate diagnostic build")
     parser.add_argument("--reverse", action="store_true", help="reverse path and variant order")
     args = parser.parse_args()
-    modes = args.mode or (("views",) if args.receive_meter else MODES)
-    if args.receive_meter and any(mode not in ("views", "columns", "rows", "records") for mode in modes):
+    if args.compare_scans and args.mode:
+        parser.error("--compare-scans already selects views and scan")
+    modes = args.mode or (("views",) if args.receive_meter or args.compare_scans else MODES)
+    if args.receive_meter and any(mode not in ("views", "scan", "columns", "rows", "records") for mode in modes):
         parser.error("the receive meter requires a live TCP read mode")
     baseline = args.baseline_probe.resolve(strict=True) if args.baseline_probe else None
     workloads = args.rows or [65536, 655360]
@@ -86,18 +104,14 @@ def main():
         subprocess.run(["crystal", "build", "--release", *flags, "benchmarks/sdk_read.cr", "-o", str(probe)],
                        cwd=ROOT, env=dict(os.environ, CRYSTAL_CACHE_DIR=str(base / "cache")), check=True)
         result["fresh_cache_build_s"] = time.monotonic() - start
-        variants = [("current", probe)]
-        if baseline:
-            variants.insert(0, ("baseline", baseline))
-        if args.reverse:
-            variants.reverse()
         with Server(args.clickhouse.resolve(strict=True), base / "server") as server:
             result["clickhouse"] = server.version
             for rows in workloads:
-                for mode in (reversed(modes) if args.reverse else modes):
-                    medians = {name: [] for name, _ in variants}
+                for selected in (reversed(modes) if args.reverse else modes):
+                    orders = variant_orders(selected, probe, baseline, args.compare_scans, args.reverse)
+                    medians = {(name, mode): [] for name, _, mode in orders[0]}
                     for group in range(args.groups):
-                        for variant, binary in (reversed(variants) if group % 2 else variants):
+                        for variant, binary, mode in orders[group % len(orders)]:
                             case = measure(binary, mode, server.tcp, rows, args.repeats, args.profile)
                             if any(("receive" in sample) != args.receive_meter for sample in case["samples"]):
                                 raise ValueError(f"{variant} probe has a different receive meter configuration")
@@ -111,13 +125,13 @@ def main():
                                 print(f"{server.version} {rows} {mode} {variant} {group + 1}/{args.groups} "
                                       f"{reads:g} transport reads, {copies / rows:.5f} B/row copied by ReceiveSlabs", flush=True)
                                 continue
-                            medians[variant].append(case["median_cpu_ms"])
+                            medians[variant, mode].append(case["median_cpu_ms"])
                             print(f"{server.version} {rows:>8} {mode:>17} {variant:>8} {group + 1}/{args.groups} "
                                   f"{case['allocated_per_row']:.2f} B/row, mean CPU {case['mean_cpu_ms']:.2f} ms, "
                                   f"{case['million_rows_per_s']:.2f} M rows/s, median {case['median_ms']:.2f} ms, "
                                   f"p95 {case['p95_ms']:.2f} ms", flush=True)
                     if args.groups > 1 and not args.receive_meter:
-                        for variant, times in medians.items():
+                        for (variant, mode), times in medians.items():
                             cpu = statistics.median(times)
                             print(f"{rows} {mode} {variant} median of group CPU medians {cpu:.2f} ms", flush=True)
     args.report.parent.mkdir(parents=True, exist_ok=True)

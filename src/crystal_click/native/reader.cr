@@ -109,7 +109,9 @@ module CrystalClick::Native
         if expected && expected[ordinal] != Field.new(name, type)
           raise FormatError.new("Native schema changed at column #{ordinal}")
         end
-        columns << read_column(budget, expanded, name, type, rows)
+        bound_tail = packet && ordinal > 0 && ordinal + 1 == count && type == ColumnType::String &&
+                     columns.first.values_view.size > ReceiveSlabs::CAPACITY
+        columns << read_column(budget, expanded, name, type, rows, bound_tail)
       end
       batch = Batch.new(columns)
       @schema ||= batch.schema
@@ -129,7 +131,7 @@ module CrystalClick::Native
       type = field.type
       width = type.offsets? ? 8 : (type.nullable? ? 1 : type.width)
       return if rows.to_i64 * width <= ReceiveSlabs::CAPACITY || field.name.bytesize >= 128
-      input.prefetch_header(field.name.bytesize + field.type_name.bytesize + 2 + (custom ? 1 : 0))
+      input.prefetch_at_most(field.name.bytesize + field.type_name.bytesize + 2 + (custom ? 1 : 0))
     end
 
     # Every count in this profile indexes a Crystal array or slice. Stop at
@@ -245,7 +247,7 @@ module CrystalClick::Native
       lane
     end
 
-    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane
+    private def read_strings(budget : BlockBudget, expanded : AllocationBudget, count : Int32, bound_tail : Bool = false) : Column::StringLane
       # Even empty strings need one length byte. Keep the conservative S8
       # reference and payload charges independent of index compression.
       budget.check_bytes(count.to_i64)
@@ -253,7 +255,7 @@ module CrystalClick::Native
       input = @io
       backing = @backing
       if input.is_a?(ReceiveSlabs)
-        return read_slab_strings(input, budget, expanded, count)
+        return read_slab_strings(input, budget, expanded, count, bound_tail)
       end
       unless backing
         if count > 0 && (packed = read_short_strings(input, budget, expanded, count))
@@ -279,7 +281,7 @@ module CrystalClick::Native
     # Scan only complete, canonical one-byte lengths in the current slab.
     # At a split, long prefix or budget boundary the scalar decoder handles
     # exactly one slot, including its normal error and charge order.
-    private def read_slab_strings(input : ReceiveSlabs, budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane
+    private def read_slab_strings(input : ReceiveSlabs, budget : BlockBudget, expanded : AllocationBudget, count : Int32, bound_tail : Bool) : Column::StringLane
       before = budget.remaining_bytes
       lane = Column::StringLane.new(count, true, compact: true)
       i = 0
@@ -310,6 +312,21 @@ module CrystalClick::Native
             pos
           end
           break if i == count
+        end
+        # The last String refill can otherwise pull the next block's large
+        # first lane into this slab. Estimate the tail once from complete
+        # wire slots. Allow a short next header and modest width variation.
+        # A miss only changes the size of this read. Never skip a prefix.
+        if bound_tail && !input.pending? && i > 0 && budget.remaining_bytes > 0
+          used = before - budget.remaining_bytes
+          # The product of two nonnegative Int32 values fits in Int64.
+          if ReceiveSlabs::CAPACITY <= used <= Int32::MAX
+            window = used * (count - i) // i + 128
+            if window < ReceiveSlabs::CAPACITY
+              input.prefetch_at_most(window.to_i)
+              bound_tail = false
+            end
+          end
         end
         size = read_count(budget)
         budget.charge_bytes(size.to_i64)
@@ -363,7 +380,7 @@ module CrystalClick::Native
       lane
     end
 
-    private def read_column(budget : BlockBudget, expanded : AllocationBudget, name : String, type : ColumnType, rows : Int32) : Column
+    private def read_column(budget : BlockBudget, expanded : AllocationBudget, name : String, type : ColumnType, rows : Int32, bound_tail : Bool) : Column
       count = rows
       if type.offsets?
         # Keep the historical logical allowance, including offset scratch.
@@ -392,7 +409,7 @@ module CrystalClick::Native
         budget.check_bytes(count.to_i64 * (1 + Math.max(1, width)))
         keys = read_strings(budget, expanded, count)
       end
-      strings = read_strings(budget, expanded, count) if width == 0
+      strings = read_strings(budget, expanded, count, bound_tail) if width == 0
       # Keep the same logical ceiling for both stream and retained input.
       charge_expanded(expanded, size * 2)
       values = read_buffer(budget, size.to_i)

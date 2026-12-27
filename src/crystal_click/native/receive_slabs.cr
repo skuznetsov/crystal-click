@@ -33,7 +33,7 @@ module CrystalClick::Native
 
     # A prediction only bounds one transport read. The normal decoder
     # handles short reads, a different header and the actual lane size.
-    def prefetch_header(size : Int32) : Nil
+    def prefetch_at_most(size : Int32) : Nil
       raise IO::EOFError.new unless pending? || refill(size)
     end
 

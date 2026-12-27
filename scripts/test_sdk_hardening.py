@@ -5,8 +5,31 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import audit_sdk
+import benchmark_sdk_read
 import check_sdk_examples
 import build_sdk_docs as docs
+
+
+class ScanBenchmarkTest(unittest.TestCase):
+    def test_each_scan_position_is_balanced_without_a_baseline_scan(self):
+        orders = benchmark_sdk_read.variant_orders("views", "new", "old", True, False)
+        expected = {("baseline", "old", "views"), ("current", "new", "views"), ("current", "new", "scan")}
+        self.assertEqual(len(set(orders)), 6)
+        for order in orders:
+            self.assertEqual(set(order), expected)
+        for position in zip(*orders):
+            for variant in expected:
+                self.assertEqual(position.count(variant), 2)
+
+    def test_two_paths_still_alternate_and_can_start_in_reverse(self):
+        for baseline, scans in (("old", False), (None, True)):
+            orders = benchmark_sdk_read.variant_orders("views", "new", baseline, scans, False)
+            reverse = benchmark_sdk_read.variant_orders("views", "new", baseline, scans, True)
+            self.assertEqual(len(orders), 2)
+            self.assertEqual(orders[0], orders[1][::-1])
+            self.assertEqual(orders, reverse[::-1])
+        self.assertEqual(benchmark_sdk_read.variant_orders("rows", "new", None, False, False),
+                         [(("current", "new", "rows"),)])
 
 
 class CoverageGateTest(unittest.TestCase):

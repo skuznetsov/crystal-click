@@ -132,6 +132,49 @@ module CrystalClick
   end
 
   describe "Native string lane decoding" do
+    it "scans physical slots in order with independent, restartable traversals" do
+      original = native_optimization_batch(8_193)
+      wire = IO::Memory.new
+      writer = Native::Writer.new(wire)
+      2.times { writer.write(original) }
+      [:string, :io, :fragmented, :slabs].each do |mode|
+        decoded, _ = native_optimization_read(wire.to_s, mode)
+        {"s", "n", "a", "m"}.each do |name|
+          column = decoded[name]
+          i = 0
+          column.each_string_view do |bytes|
+            bytes.read_only?.should be_true
+            bytes.should eq(original[name].string_view(i))
+            bytes.to_unsafe.should eq(column.string_view(i).to_unsafe)
+            if i == 12
+              column.string_view(-1).should eq(original[name].string_view(-1))
+              column.each_string_view do |nested|
+                nested.should eq(original[name].string_view(0))
+                break
+              end
+            end
+            i += 1
+          end
+          i.should eq(original[name].value_count)
+        end
+        i = 0
+        decoded["m"].each_key_view do |bytes|
+          bytes.read_only?.should be_true
+          bytes.should eq(original["m"].key_view(i))
+          i += 1
+        end
+        i.should eq(original["m"].value_count)
+      end
+    end
+
+    it "distinguishes an empty lane from a missing lane before yielding" do
+      empty = native_optimization_batch(0)
+      empty["s"].each_string_view { fail "empty string lane" }
+      empty["m"].each_key_view { fail "empty key lane" }
+      expect_raises(ArgumentError, /no string values/) { empty["u"].each_string_view { } }
+      expect_raises(ArgumentError, /no map keys/) { empty["s"].each_key_view { } }
+    end
+
     it "reads short strings in at most one IO call per slot plus framing and slab boundaries" do
       count = 8192
       values = Array(String).new(count) { |i| i.even? ? "even" : "odd-value" }

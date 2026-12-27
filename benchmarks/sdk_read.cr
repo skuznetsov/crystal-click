@@ -30,6 +30,9 @@ private class CheckRows
     @count += 1
   end
 
+  # Keep validation inlined in both binaries. Adding the second byte-view
+  # consumer otherwise changes LLVM's decision for the indexed control.
+  @[AlwaysInline]
   def add(id : UInt64, score : UInt64, tag : Bytes) : Nil
     @first ||= @start.elapsed
     expected = id.even? ? "even" : @odd
@@ -51,6 +54,23 @@ private class CheckRows
     scores = batch.column(1, UInt64)
     tags = batch[2]
     batch.row_count.times { |i| add(ids[i], scores[i], tags.string_view(i)) }
+  end
+
+  def batch_scan(batch : CrystalClick::Batch) : Nil
+    ids = batch.column(0, UInt64)
+    scores = batch.column(1, UInt64)
+    tags = batch[2]
+    if tags.responds_to?(:each_string_view)
+      i = 0
+      tags.each_string_view do |tag|
+        add(ids[i], scores[i], tag)
+        i += 1
+      end
+      raise "wrong slot count" unless i == batch.row_count
+    else
+      # Keep this harness buildable against older SDKs for indexed controls.
+      raise "scan requires Column#each_string_view"
+    end
   end
 end
 
@@ -93,6 +113,8 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
                 client.query_columns(sql) { |batch| check.batch(batch) }
               when "views"
                 client.query_columns(sql) { |batch| check.batch_views(batch) }
+              when "scan"
+                client.query_columns(sql) { |batch| check.batch_scan(batch) }
               when "rows"
                 client.query_rows(sql) do |row|
                   check.add(row[0].as(UInt64), row[1].as(UInt64), row[2].as(String))

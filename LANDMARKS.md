@@ -20,8 +20,16 @@
   when changing the stride, IO windows, segment ownership or counts.
 - On [Native TCP](docs/sdd/08-native-read-cost.md#native-tcp-with-a-reused-connection),
   the previous schema can bound one read ahead of a large lane. Always
-  validate the wire header. Check [read destinations](spec/sdk/receive_slabs_spec.cr)
+  validate the wire header. A final String lane can also limit one
+  refill from the sizes of complete slots. Never use that estimate as a
+  length, a cursor or a budget. Check [read destinations](spec/sdk/receive_slabs_spec.cr)
   and count receive-buffer copies separately from client CPU after framing changes.
+- For [sequential string scans](docs/sdd/08-native-read-cost.md#sequential-string-views),
+  keep traversal state local. One slab can hold disjoint runs on either
+  side of a dedicated value. Walk by segment boundaries, preserving the
+  shared slot decoder for random access. Repeat `--compare-scans` on
+  compiler or harness changes. Inlining the validator differently can
+  change the indexed control's CPU cost.
 - [Platform qualification](docs/sdd/07-platform-qualification.md) records
   the actual arm64 builds, logical memory limits, local filesystem contract
   and workload. Recheck exclusive directory publication, locking, readback

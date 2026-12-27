@@ -100,6 +100,90 @@ module CrystalClick
       end
     end
 
+    it "bounds read-ahead into the next large first lane without splitting the last string read" do
+      rows = 8192
+      ids = Column.uint64("id", Array(UInt64).new(rows) { |i| i.to_u64 })
+      {"odd!", "odd-value"}.each do |odd|
+        tags = Array(String).new(rows) { |i| i.even? ? "even" : odd }
+        batch = Batch.new([ids, Column.string("tag", tags)])
+        {false, true}.each do |custom|
+          wire = IO::Memory.new
+          writer = Native::Writer.new(wire)
+          2.times { writer.write_packet_block(batch, custom_serialization: custom) }
+          transport = FragmentedTransport.new(wire.to_slice, Int32::MAX)
+          input = Native::ReceiveSlabs.new(transport)
+          first = Native::Reader.new(input).read_packet_block(custom_serialization: custom).not_nil!
+          # A small read-ahead covers the next header. With a full transport
+          # read, almost all the next id lane should arrive at its final address.
+          input.pending?.should be_true
+          reads = transport.destinations.size
+          second = Native::Reader.new(input).read_packet_block(custom_serialization: custom, layout: first.schema).not_nil!
+          lane = second["id"].values_view
+          dest, n = transport.destinations[reads]
+          (lane.size - n).should be <= 256
+          dest.should eq(lane.to_unsafe.address + (lane.size - n))
+          # Count full or shortened slab reads in the first block only.
+          # A straddling value can also require a tiny direct suffix read.
+          capacity = Native::ReceiveSlabs::CAPACITY
+          tag_slabs = (tags.sum(&.bytesize) + rows + capacity - 1) // capacity
+          transport.destinations.first(reads).count { |_, size| 256 < size <= capacity }.should eq(1 + tag_slabs)
+          lane.should eq(ids.values_view)
+          first["tag"].string_view(-1).should eq(odd.to_slice)
+          second["tag"].string_view(0).should eq("even".to_slice)
+          input.read_byte.should be_nil
+        end
+      end
+    end
+
+    it "treats a short final refill as a hint when string widths change abruptly" do
+      rows = 8192
+      tags = Array(String).new(rows) { |i| i < 7_000 ? "abcd" : (i.even? ? "" : "p" * 128) }
+      tags[-1] = "z" * 65_536
+      ids = Column.uint64("id", Array(UInt64).new(rows) { |i| i.to_u64 })
+      batch = Batch.new([ids, Column.string("tag", tags)])
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(batch)
+      bytes = wire.size.to_i64
+      wire.write_byte(0xff_u8)
+      [7, 4093, Int32::MAX].each do |fragment|
+        truncated = Native::ReceiveSlabs.new(FragmentedTransport.new(wire.to_slice[0...-2], fragment))
+        broken = Native::Reader.new(truncated)
+        expect_raises(Native::FormatError, /truncated/) { broken.read_packet_block }
+        broken.schema.should be_nil
+        expect_raises(Native::FormatError, /failed earlier/) { broken.read_packet_block }
+        [bytes, bytes - 1].each do |limit|
+          transport = FragmentedTransport.new(wire.to_slice, fragment)
+          input = Native::ReceiveSlabs.new(transport)
+          reader = Native::Reader.new(input, Native::Limits.new(max_block_bytes: limit, max_expanded_bytes: 2_000_000_i64))
+          if limit == bytes
+            copy = reader.read_packet_block.not_nil!
+            copy["id"].values_view.should eq(ids.values_view)
+            tags.each_with_index { |tag, i| copy["tag"].string_view(i).should eq(tag.to_slice) }
+            input.read_byte.should eq(0xff_u8)
+          else
+            expect_raises(Native::LimitError, /block byte/) { reader.read_packet_block }
+            input.read_byte.should eq('z'.ord.to_u8)
+            reader.schema.should be_nil
+          end
+        end
+      end
+    end
+
+    it "leaves the next packet intact when the last strings shrink to empty" do
+      rows = 8192
+      ids = Column.uint64("id", Array(UInt64).new(rows, 42_u64))
+      tags = Array(String).new(rows) { |i| i < 6600 ? "abcd" : "" }
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([ids, Column.string("tag", tags)]))
+      Native::Writer.new(wire).write(Batch.new([Column.string("different", ["ok"])]))
+      input = Native::ReceiveSlabs.new(FragmentedTransport.new(wire.to_slice, Int32::MAX))
+      first = Native::Reader.new(input).read_packet_block.not_nil!
+      first["tag"].string_view(-1).should be_empty
+      next_batch = Native::Reader.new(input).read_packet_block(layout: first.schema).not_nil!
+      next_batch["different"].string_view(0).should eq("ok".to_slice)
+      input.read_byte.should be_nil
+    end
+
     it "uses an earlier schema only as a read hint, even with fragmented, changed headers" do
       values = Array(String).new(4096) { |i| i.even? ? "a" : "bb" }
       wire = IO::Memory.new

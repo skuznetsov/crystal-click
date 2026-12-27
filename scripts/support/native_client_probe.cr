@@ -49,11 +49,15 @@ def retained_views(db : CrystalClick::Client) : Array(Bytes)
     successors = batch.column(1, UInt64)
     tags = batch[2]
     blocks += 1
-    batch.row_count.times do |i|
+    i = 0
+    tags.each_string_view do |tag|
       check(ids[i] == seen && successors[i] == seen + 1, "large lane value changed")
-      held << tags.string_view(i) if seen < 5 || seen == 16_400
+      check(tag.read_only? && tag == tags.string_view(i), "sequential string view changed")
+      held << tag if seen < 5 || seen == 16_400
+      i += 1
       seen += 1
     end
+    check(i == batch.row_count, "wrong number of string slots")
   end
   check(outcome.reused? && seen == 16_401 && blocks > 1, "missing multi-block delivery on reused connection")
   one_value(db, true)
