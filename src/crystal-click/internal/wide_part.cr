@@ -1922,8 +1922,9 @@ module CrystalClick
     # Read consecutive data marks into an owned array of the exact numeric type.
     # The first mark is zero-based and the count must be positive. The result
     # remains valid after later reads and after the scan image is released.
-    # On little-endian hosts each decoded span is copied into the aligned array
-    # before its workspace can be reused. The reader's checksum policy applies.
+    # On little-endian hosts, complete checksummed LZ4 and ZSTD frames can
+    # decode directly into the array. Partial frames use private scratch space.
+    # The reader's checksum policy applies on both paths.
     #
     # Raises `BoundsError` for an empty or invalid range and
     # `UnsupportedFormatError` for a different column or numeric type.
@@ -1936,35 +1937,73 @@ module CrystalClick
     ) : Array(T) forall T
       expected_type = WidePart.numeric_type_name(type)
       element_width = numeric_type_width(expected_type)
-      raise UnsupportedFormatError.new("typed accessor does not match selected column type") unless expected_type == @column_type
-
       start_mark, end_mark, expected_bytes = checked_numeric_mark_range(column, first_mark, mark_count, expected_type, element_width)
-      {% unless flag?(:big_endian) %}
-        # Primitive numeric types have the same representation as their
-        # little-endian on-disk words. Copy into an owned, aligned Array buffer
-        # while each_mark_range_bytes validates and borrows each decoded frame.
-        # In particular, do not cast the potentially unaligned frame pointer to T*.
-        return Array(T).build(expected_bytes // element_width) do |destination|
-          offset = 0
-          each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image) do |bytes|
-            raise CorruptPartError.new("selected byte count exceeds allocation") if bytes.size > expected_bytes - offset
-            bytes.copy_to(destination.as(UInt8*) + offset, bytes.size)
-            offset += bytes.size
+      count = expected_bytes // element_width
+      Array(T).build(count) do |pointer|
+        fill_numeric_range(start_mark, end_mark, expected_bytes, element_width, Slice.new(pointer, count), scan_image)
+        count
+      end
+    end
+
+    # Read consecutive marks into a reusable slice of the exact numeric type.
+    # Use `mark_row_counts` to size the slice for a subset of marks.
+    #
+    # ```
+    # values = Slice(UInt64).new(reader.row_count.to_i)
+    # reader.read_numeric_mark_range_into("value", 0, reader.mark_count, values)
+    # ```
+    #
+    # The caller owns the memory. Provide exclusive, writable storage separate
+    # from the input files. The reader neither retains the slice nor writes
+    # outside it. Consume or copy the values before reusing the same storage.
+    # Discard the contents if a read fails, since earlier frames may already
+    # have been written. For a new independent result use `read_numeric_mark_range`.
+    #
+    # Raises `BoundsError` for null or read-only storage, a length different from the
+    # selected row count or an invalid range. A column or type mismatch raises
+    # `UnsupportedFormatError`. The reader's checksum policy applies.
+    def read_numeric_mark_range_into(
+      column : String,
+      first_mark : Int,
+      mark_count : Int,
+      destination : Slice(T),
+      scan_image : WideScanImage? = nil,
+    ) : Nil forall T
+      expected_type = WidePart.numeric_type_name(T)
+      element_width = numeric_type_width(expected_type)
+      start_mark, end_mark, expected_bytes = checked_numeric_mark_range(column, first_mark, mark_count, expected_type, element_width)
+      raise BoundsError.new("numeric destination must be writable") if destination.read_only? || destination.to_unsafe.null?
+      raise BoundsError.new("numeric destination length must match selected rows") unless destination.size == expected_bytes // element_width
+      fill_numeric_range(start_mark, end_mark, expected_bytes, element_width, destination, scan_image)
+    end
+
+    private def fill_numeric_range(
+      start_mark : Mark?,
+      end_mark : Mark,
+      expected_bytes : Int32,
+      element_width : Int32,
+      destination : Slice(T),
+      scan_image : WideScanImage?,
+    ) : Nil forall T
+      offset = 0
+      output = destination.to_unsafe_bytes
+      each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image,
+        numeric_output: output) do |bytes|
+        raise CorruptPartError.new("selected byte count exceeds allocation") if bytes.size > expected_bytes - offset
+        {% if flag?(:big_endian) %}
+          index = 0
+          while index < bytes.size
+            destination[(offset + index) // element_width] = decode_numeric_value(bytes, index, T)
+            index += element_width
           end
-          raise CorruptPartError.new("selected byte count mismatch") unless offset == expected_bytes
-          offset // element_width
-        end
-      {% else %}
-        values = Array(T).new
-        each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image) do |bytes|
-          offset = 0
-          while offset < bytes.size
-            values << decode_numeric_value(bytes, offset, type)
-            offset += element_width
-          end
-        end
-        values
-      {% end %}
+        {% else %}
+          # Only workspace-backed spans still need a copy.
+          target = output.to_unsafe + offset
+          bytes.copy_to(target, bytes.size) unless bytes.to_unsafe == target
+        {% end %}
+        offset += bytes.size
+      end
+      raise CorruptPartError.new("selected byte count mismatch") unless offset == expected_bytes
     end
 
     # Preserve the exact nominal QBit descriptor and raw element bytes. Range
@@ -16606,6 +16645,7 @@ module CrystalClick
       element_width : Int32,
       scan_image : WideScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      numeric_output : Bytes? = nil,
       & : Bytes -> Nil
     ) : Nil
       raise BoundsError.new("empty mark range") unless start_mark
@@ -16618,6 +16658,7 @@ module CrystalClick
         element_width,
         scan_image: scan_image,
         decode_workspace: decode_workspace,
+        numeric_output: numeric_output,
       ) do |bytes|
         yield bytes
       end
@@ -16632,6 +16673,7 @@ module CrystalClick
       exact_bytes : Bool = true,
       scan_image : WideScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
+      numeric_output : Bytes? = nil,
       & : Bytes -> Nil
     ) : Nil
       mapped_data = nil.as(Bytes?)
@@ -16790,7 +16832,13 @@ module CrystalClick
         selected_bytes = 0_i64
         frame_offset = start_offset.to_i64
         started = false
-        workspace = decode_workspace || CompressedBlock::DecodeWorkspace.new(padded_lz4: @verify_data_checksums && direct_primitive_numeric)
+        if numeric_output && LZ4.overlapping_buffers?(data, numeric_output)
+          raise BoundsError.new("numeric source and destination must be disjoint")
+        end
+        workspace = decode_workspace
+        {% unless flag?(:big_endian) %}
+          direct_output = numeric_output if @verify_data_checksums && direct_primitive_numeric
+        {% end %}
         {% if flag?(:read_rows_profile) %}
           dispatch_started = Time.instant
         {% end %}
@@ -16852,14 +16900,23 @@ module CrystalClick
               raise UnsupportedFormatError.new(message)
             end
           end
-          frame = CompressedBlock.decode_frame_into(
-            data,
-            frame_offset,
-            workspace,
-            MAX_FRAME_COMPRESSED_BYTES,
-            MAX_FRAME_DECOMPRESSED_BYTES
-          )
           current = frame_offset.to_u64
+          frame = nil
+          {% unless flag?(:big_endian) %}
+            if direct_output && (current != start_offset || start_mark.decompressed_offset == 0)
+              frame = decode_complete_numeric_frame(data, frame_offset, end_mark, direct_output, selected_bytes)
+            end
+          {% end %}
+          unless frame
+            workspace ||= CompressedBlock::DecodeWorkspace.new(padded_lz4: @verify_data_checksums && direct_primitive_numeric)
+            frame = CompressedBlock.decode_frame_into(
+              data,
+              frame_offset,
+              workspace,
+              MAX_FRAME_COMPRESSED_BYTES,
+              MAX_FRAME_DECOMPRESSED_BYTES
+            )
+          end
           started ||= current == start_offset
           raise CorruptPartError.new("mark does not start at a frame") unless started
           local_start = current == start_offset ? start_mark.decompressed_offset : 0_u64
@@ -16893,6 +16950,36 @@ module CrystalClick
           frame_offset = next_offset
         end
         raise CorruptPartError.new("mark range byte count mismatch") if exact_bytes && selected_bytes != expected_bytes
+      end
+    end
+
+    # Called only after validating the frame checksum and header. Limit the
+    # target to remaining output storage, even for inconsistent mark sizes.
+    # The caller still validates alignment, the sentinel and the total length.
+    private def decode_complete_numeric_frame(
+      data : Bytes,
+      offset : Int64,
+      end_mark : Mark,
+      output : Bytes,
+      written : Int64,
+    ) : CompressedBlock::Frame?
+      header = offset.to_i + CompressedBlock::CHECKSUM_SIZE
+      size = u32(data, header + 5)
+      return if offset == end_mark.compressed_offset && end_mark.decompressed_offset != size
+      return if size > output.size - written
+
+      case data[header]
+      when CompressedBlock::METHOD_LZ4, CompressedBlock::METHOD_ZSTD
+        frame = CompressedBlock.decode_frame_into_destination(
+          data, offset, output[written.to_i, size.to_i],
+          MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
+        {% if flag?(:nested_columnar_profile) %}
+          if prof = NestedColumnarProfile.current?
+            prof.direct_decode_calls += 1
+            prof.direct_decode_bytes += size
+          end
+        {% end %}
+        frame
       end
     end
 

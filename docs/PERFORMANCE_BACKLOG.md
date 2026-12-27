@@ -12,8 +12,10 @@ against the 27.1 testing build. They describe the selected paths.
 1. **Wide primitive numbers.** On `UInt64` the generic path took 1,207 µs
    versus 107 µs through the checked numeric range API and 62 µs in the
    corresponding C++ control. The [paired follow-up](mergetree-wide-rowbinary.md)
-   measures both optimized paths, allocations and p95. Next, isolate the
-   cost of the remaining generic scalar objects and output conversions.
+   measures both optimized paths, allocations and p95. The [direct
+   destination study](mergetree-wide-direct.md) separates typed output
+   ownership from scan cost and tracks GC over a full iteration. Next,
+   isolate the cost of the remaining generic scalar objects and output conversions.
    Keep the typed API explicit and preserve detached public bytes.
 2. **Compact tail latency.** The ten primitive numeric columns all won
    at the combined median. Only two won at both p50 and p95. Separate

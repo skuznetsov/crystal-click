@@ -10,6 +10,13 @@
   [nested-column series](docs/mergetree-benchmark.md) uses a different
   reader lifetime and workload.
 
+- [Wide numeric reuse](docs/mergetree-wide-direct.md) keeps the owned
+  array independent. Only `read_numeric_mark_range_into` borrows the
+  caller's exact writable slice. Consume before reuse and discard contents
+  after errors. The C++ control starts with empty column slots. Recheck
+  both scan and whole-iteration GC on reader, allocator or harness changes.
+  [Replay](docs/mergetree-wide-direct.md#reproduce) on the same parts.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

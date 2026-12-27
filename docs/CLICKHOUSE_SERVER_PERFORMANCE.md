@@ -199,6 +199,39 @@ outside the plain timing run. Repeat on more marks at the same row count.
 If the difference disappears, keep the conclusion local to the harness.
 Check actual server read ranges before proposing a MergeTree change.
 
+## 03 · Output ownership in the single-mark control
+
+In the [follow-up study](mergetree-wide-direct.md), Linux x86-64 with
+the 27.1 reference read one 65,536-row UInt64 mark in **68.6 µs** at
+p50 in C++. CrystalClick took **80.6 µs** with a fresh result array
+and **38.2 µs** with a caller-supplied buffer. These are read intervals
+before serialization. Matching the part and number of calls still
+leaves different output ownership contracts.
+
+The [C++ harness](../benchmarks/clickhouse_read_rows/read_rows.cpp)
+starts the `scanMatrixOnce` read timer before constructing the vector
+of `MutableColumns`, resizing each to one empty column slot and creating
+`shared_scratch`. It then calls `readRowsCompat` and checks the result
+shape. Crystal's reuse path allocates its destination before warmup.
+These measurements cannot tell us how much C++ would save by reusing
+capacity, or how often the server pipeline can do so safely.
+
+**Next experiment in the harness.** Keep the same one-mark part and
+reader setup. First verify that the chosen revision supports a supplied
+empty column with retained capacity. Compare untouched empty slots with
+a uniquely owned, correctly typed column reset to zero logical rows.
+Check the destination identity and capacity before and after each call.
+Make sure no downstream reference still observes a prior batch. Require
+identical row counts, checksums and full ordered bytes on every pass.
+Track allocation counts separately from plain timings. Include the
+cost of resetting the destination in the comparison. If the reader
+replaces the column or the gain disappears, record that result before
+considering any change in the server. No server code was modified.
+
+See the [new CSV](../benchmarks/mergetree_types/wide-direct.csv) and
+[replay instructions](mergetree-wide-direct.md#reproduce) for this
+experiment. The archive below covers sections 01 and 02.
+
 ## Evidence and replay
 
 [Full method and build commands](mergetree-wide-rowbinary.md) ·

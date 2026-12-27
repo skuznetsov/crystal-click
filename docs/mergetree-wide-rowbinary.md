@@ -9,6 +9,10 @@ the results against real servers on both native architectures.
 [Raw samples and build records](../benchmarks/mergetree_types/wide-rowbinary.json.gz) ·
 [Reproduce](#reproduce)
 
+See [Wide numeric reads into reusable buffers](mergetree-wide-direct.md)
+for the next experiment, including direct frame decoding and GC costs
+outside the timed scan. The numbers below describe the earlier builds.
+
 ## Findings
 
 Across 80 matched cases the typed scan improved in **80 at p50 and 77 at

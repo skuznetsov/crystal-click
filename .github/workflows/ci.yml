@@ -36,8 +36,9 @@ jobs:
       - name: Test numeric Wide reads and the independent scalar fallback
         run: |
           for flag in "" "-Dcrystal_click_no_numeric_batches"; do
-            crystal spec $flag spec/binary_bulk_primitive_numeric_spec.cr spec/wide_numeric_range_bulk_spec.cr --no-debug --threads 2 --order 86019
+            crystal spec $flag spec/binary_bulk_primitive_numeric_spec.cr spec/wide_numeric_range_bulk_spec.cr spec/wide_numeric_direct_frames_spec.cr --no-debug --threads 2 --order 86019
           done
+          crystal spec -Dnested_columnar_profile spec/wide_numeric_range_bulk_spec.cr --no-debug --threads 2 --order 86019
       - name: Test the offline catalog with public fixtures
         run: crystal spec spec/offline_catalog_spec.cr --no-debug --threads 2 --order 86019
       - name: Test the optional crystal-db adapter

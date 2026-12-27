@@ -377,6 +377,11 @@ The [Wide and RowBinary study](docs/mergetree-wide-rowbinary.md) compares
 two CrystalClick builds on the same numeric columns and measures ClickHouse's
 formatter separately from the storage reader and the complete HTTP query.
 
+The [Wide numeric buffer guide](docs/mergetree-wide-direct.md) shows how to
+read into a reusable `Slice(T)` on the development branch. It compares
+independent arrays and caller-owned memory, including allocations, GC and
+the cost of opening a part.
+
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary

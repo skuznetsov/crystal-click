@@ -41,6 +41,8 @@ class SiteTests(unittest.TestCase):
             "wide-numeric.json.gz", "wide-rowbinary.csv", "wide-rowbinary.json.gz", "NativeReadAllocations.h",
             "build_wide_rowbinary.py", "benchmark_wide_rowbinary.py", "mergetree_rowbinary_server.py",
             "report_wide_rowbinary.py", "parallel_scan_benchmark.py",
+            "mergetree_wide_direct.cr", "wide-direct.csv", "wide-direct.json.gz",
+            "build_wide_direct.py", "benchmark_wide_direct.py", "report_wide_direct.py",
             *(f"scans-linux-x86_64-{v}-{allocator}.csv"
               for v in ("26.12", "27.1") for allocator in ("jemalloc", "musl")),
             *(f"{host}-{v}.json.gz" for host in ("linux-x86_64", "macos-arm64") for v in ("26.12", "27.1")),
