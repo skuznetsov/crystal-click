@@ -277,7 +277,7 @@ module CrystalClick
       begin
         until state.decided?
           at_boundary = false
-          packet = wire.read_packet
+          packet = wire.read_packet(state.schema)
           at_boundary = true
           case packet
           when Native::Data

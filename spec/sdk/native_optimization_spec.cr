@@ -252,6 +252,82 @@ module CrystalClick
       end
     end
 
+    it "uses small segment-relative ends on TCP and widens exactly when needed" do
+      # More than 65,535 slots, including a multi-byte prefix, empty values
+      # and a late change of stride. Neither the row nor the stream offset
+      # fits in a UInt16. Only the end within its own allocation needs to.
+      small = Array(String).new(65_540) { |i| i < 4_000 ? "a" : (i.even? ? "" : "bb") }
+      small[4_128] = "c" * 128
+      small[4_129] = "d" * 65_535
+      [small, small + ["e" * 65_536, "after", ""], ["a", "f" * 65_536, "last"]].each_with_index do |values, trial|
+        wire = IO::Memory.new
+        original = Batch.new([Column.string("s", values)])
+        Native::Writer.new(wire).write(original)
+        input = Native::ReceiveSlabs.new(NativeOptimizationFragmentedIO.new(wire.to_slice, 4093))
+        copy = Native::Reader.new(input).read.not_nil!
+        column = copy["s"]
+        ends = column.@strings.as(Column::StringLane).@ends
+        if trial == 0
+          ends.is_a?(Slice(UInt16)).should be_true
+        else
+          ends.is_a?(Slice(Int32)).should be_true
+        end
+        values.size.times do |i|
+          slot = values.size - i - 1
+          column.string_view(slot).should eq(values[slot].to_slice)
+        end
+        encoded = IO::Memory.new
+        Native::Writer.new(encoded).write(copy)
+        encoded.to_slice.should eq(wire.to_slice)
+      end
+    end
+
+    it "commits only complete admitted TCP slots and leaves the next packet intact" do
+      values = ["", "a", "x" * 127, "y" * 128, "", "b", "last"]
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([Column.string("s", values)]))
+      source = wire.to_s + "\xff"
+      budget = Native::AllocationBudget.new(1_000_000_i64)
+      Native::Reader.new(wire.to_s, allocation_budget: budget).read
+      charge = 1_000_000_i64 - budget.remaining_bytes
+      bytes = wire.size.to_i64
+      [1, 7, 137, Int32::MAX].each do |fragment|
+        [{bytes, charge, charge}, {bytes - 1, charge, charge},
+         {bytes, charge - 1, charge}, {bytes, charge, charge - 1}].each_with_index do |(limit, expanded, total), trial|
+          input = Native::ReceiveSlabs.new(NativeOptimizationFragmentedIO.new(source.to_slice, fragment))
+          limits = Native::Limits.new(max_block_bytes: limit, max_expanded_bytes: expanded)
+          shared = Native::AllocationBudget.new(total)
+          reader = Native::Reader.new(input, limits, allocation_budget: shared)
+          if trial == 0
+            column = reader.read.not_nil!["s"]
+            values.each_with_index { |v, i| column.string_view(i).should eq(v.to_slice) }
+            shared.remaining_bytes.should eq(0)
+            input.read_byte.should eq(0xff_u8)
+          else
+            expect_raises(Native::LimitError) { reader.read }
+            input.read_byte.should eq('l'.ord.to_u8)
+            shared.remaining_bytes.should eq(total - charge + String::HEADER_SIZE + 1 + 4)
+            reader.schema.should be_nil
+            expect_raises(Native::FormatError, /failed earlier/) { reader.read }
+          end
+        end
+      end
+    end
+
+    it "validates malformed lengths and truncated payloads after a buffered TCP run" do
+      first = "\x01\x04\x01s\x06String\x01a\x00\x02bc"
+      {"\x80\x00" => /noncanonical/, "\xff\xff\xff\xff\x08" => /VarUInt/,
+       "\x80" => /truncated/, "\x03xy" => /truncated/}.each do |tail, message|
+        [1, 3, Int32::MAX].each do |fragment|
+          io = NativeOptimizationFragmentedIO.new((first + tail).to_slice, fragment)
+          reader = Native::Reader.new(Native::ReceiveSlabs.new(io))
+          expect_raises(Native::FormatError, message) { reader.read }
+          reader.schema.should be_nil
+          expect_raises(Native::FormatError, /failed earlier/) { reader.read }
+        end
+      end
+    end
+
     it "charges the short memory path like streaming IO and never skips the next block" do
       values = Array(String).new(4_097) { |i| i % 3 == 0 ? "" : "binary\0\xff" * (i % 10) }
       batch = Batch.new([Column.string("s", values)])

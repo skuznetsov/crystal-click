@@ -142,7 +142,21 @@ describe "Exact typed mapping" do
     hit.f32.unsafe_as(UInt32).should eq(0x7fc0002a_u32)
     hit.f64.unsafe_as(UInt64).should eq(0x8000000000000000_u64)
     hit.flag.should be_true
-    batch.column("u64", UInt64)[0].should eq(hit.u64)
+    {% for name, type in {u16: UInt16, u32: UInt32, u64: UInt64, u128: UInt128, i8: Int8, i16: Int16, i32: Int32, i64: Int64, i128: Int128, f32: Float32, f64: Float64, flag: Bool} %}
+      lane = batch.column({{name.stringify}}, {{type}})
+      {% if type == Float32 %}
+        lane[0].unsafe_as(UInt32).should eq(0x7fc0002a_u32)
+      {% elsif type == Float64 %}
+        lane[0].unsafe_as(UInt64).should eq(0x8000000000000000_u64)
+      {% else %}
+        lane[0].should eq(hit.{{name}})
+      {% end %}
+      expect_raises(IndexError) { lane[-1] }
+      expect_raises(IndexError) { lane[1_u64] }
+    {% end %}
+    expect_raises(IndexError) { CrystalClick::Mapping.read(batch["u64"], -1, UInt64) }
+    expect_raises(IndexError) { CrystalClick::Mapping.read(batch["u64"], 1, UInt64) }
+    expect_raises(CrystalClick::MappingError) { batch.column("u64", Int64) }
     batch.row(0).get("u128", UInt128).should eq(hit.u128)
     expect_raises(CrystalClick::MappingError) { batch.row(0).get("u64", Float64) }
     expect_raises(CrystalClick::MappingError) { batch.column("u64", UInt64?) }

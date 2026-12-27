@@ -250,8 +250,15 @@ module CrystalClick::Native
     # Consume one server packet. TableColumns is accepted only when explicitly
     # enabled for an INSERT sample exchange.
     def read_packet(*, allow_table_columns : Bool = false) : Packet
+      read_packet(nil, allow_table_columns: allow_table_columns)
+    end
+
+    # :nodoc:
+    # Only ordinary Data packets can reuse the current query's layout
+    # as a read-ahead hint. Totals and Extremes have their own headers.
+    def read_packet(layout : Schema?, *, allow_table_columns : Bool = false) : Packet
       case packet = read_uint
-      when 1 then Data.new(read_block)
+      when 1 then Data.new(read_block(layout))
       when 2 then raise_server_error
       when 3 then Progress.new(read_uint, read_uint, read_uint, read_uint, read_uint)
       when 5 then EndOfStream.new
@@ -277,7 +284,7 @@ module CrystalClick::Native
       raise ProtocolError.new("truncated server packet", cause: ex)
     end
 
-    private def read_block : Batch?
+    private def read_block(layout : Schema? = nil) : Batch?
       raise ProtocolError.new("unexpected temporary table") unless read_string.empty?
       seen = 0_u8
       loop do
@@ -296,7 +303,7 @@ module CrystalClick::Native
           raise ProtocolError.new("unexpected BlockInfo field #{field}")
         end
       end
-      Reader.new(@io, @limits).read_packet_block(custom_serialization: @revision == PARAMETER_REVISION)
+      Reader.new(@io, @limits).read_packet_block(custom_serialization: @revision == PARAMETER_REVISION, layout: layout)
     end
 
     private def raise_server_error : NoReturn

@@ -29,6 +29,17 @@ and never consume bytes from the next lane or block. Exercise short reads,
 truncated and noncanonical lengths, empty slots and a one-byte-short budget.
 Keep the long Linux TCP/HTTP workload separate from the direct IO check.
 
+### Native TCP follow-up
+
+Use `69fd718` as the control. Profile a reused connection, then alternate
+release builds against the same server with the same validated rows.
+Measure mixed and fixed tags separately on 26.9, 26.11 and 27.1. Require
+lower client CPU on both profiles and lower GC bytes for mixed tags.
+Count copies in a separate instrumented run so the counters cannot
+explain a timing difference. Preserve typed bounds and nominal checks,
+retained read-only slices, canonical prefixes, the next packet and
+exact wire, expanded and cumulative limits even on fragmented reads.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -66,7 +77,8 @@ The live TCP results below measure GC bytes directly.
 * [StringLane](../../src/crystal_click/string_lane.cr) retains one
   segment per consecutive interval in a backing allocation. Equal byte
   lengths use a stride. At the first different length the lane allocates
-  one Int32 end per slot. Ends are relative to each segment, so a whole
+  an end per slot, originally Int32 and now also UInt16 on TCP.
+  Ends are relative to each segment, so a whole
   stream need not fit in an Int32. The uniform prefix remains implicit.
   A segment starts at a payload even if its length prefix was in a
   different slab. Later payloads skip the already validated wire prefix.
@@ -355,6 +367,219 @@ accepted 512 inputs (second length zero or one), rejected 128
 noncanonical lengths and hit the wire limit for the other 64,896.
 The logical cursor and schema publication matched the expected outcome
 in every case.
+
+## Native TCP with a reused connection
+
+### Profile and decisions
+
+The control is `69fd718`. On macOS, sample the release client process for
+six seconds at 1 ms intervals during repeated `views` queries on
+27.1.1.2331. The mixed profile had 541 leaf samples in
+`StringLane#unsafe_fetch`, 350 in `Column#[]`, 265 in `StringLane#append`,
+206 in `Reader#read_count` and 185 in `Column#unpack`. These stack counts
+include scheduling effects. They identify code to isolate and cannot be
+converted to percentages of client CPU. In the updated profile the main
+SDK leaf was still string lookup. GC marking, socket reads and validation
+also remained visible.
+
+On Linux 27.1.1.2354, an exploratory run compared successive prototypes
+in eight groups of nine scans, reversing a shuffled order every other
+group. With mixed tags, client CPU medians went from 24.15 ms to 19.92 ms
+with direct typed numeric access, then to 18.42 ms with buffered string
+runs. The corresponding fixed-tag medians were 21.08, 17.33 and 14.83 ms.
+The compact index saved memory with little further CPU change. Rolling
+short straddling values into a fresh slab saved less than 0.07 B/row
+and slowed both profiles in that run. The receiver keeps the dedicated
+straddling allocation.
+
+* [Typed access](../../src/crystal_click/mapping.cr) checks nominal
+  types at binding, retains the row bounds check and decodes non-nullable
+  numbers from their little-endian byte lane. It accepts unaligned starts.
+  Dynamic access, nullable flags, Bool and nested mappings retain their
+  existing semantics.
+* The [decoder](../../src/crystal_click/native/reader.cr) consumes complete
+  one-byte-length slots already available in a receive slab. It checks each
+  slot against the wire, block and shared allocation allowances and commits
+  a run together. A split value, multi-byte prefix or limit boundary goes
+  through the scalar decoder. It retains canonical VarUInt validation and
+  the order of charges on failure. The next packet remains available.
+* The [index](../../src/crystal_click/string_lane.cr) uses a stride for
+  equal widths. A varying TCP or TLS lane starts with UInt16 ends when
+  possible. Each end is relative to its own backing allocation. The first
+  end above 65,535 selects or promotes to Int32. Promotion copies only
+  initialized ends and can temporarily hold both tables. An earlier
+  uniform prefix has no stored entries to read. The S8 logical budget
+  stays conservative.
+* The [client](../../src/crystal_click/client.cr) passes the current
+  query's observed schema as a hint for ordinary Data packets. At an
+  empty buffer before a predicted large physical lane, the first refill
+  asks for just the expected column header, including the serialization
+  byte at revision 54459. The name and type must have one-byte lengths.
+  The decoder still reads and validates the actual header. Totals,
+  Extremes and INSERT keep their own packet handling. A blanket 64-byte
+  cap after every large lane cost an extra read per block when the next
+  column was a String. The [destination test](../../spec/sdk/receive_slabs_spec.cr)
+  checks the large-to-large and large-to-small transitions in one block.
+
+### Matched CPU and allocation
+
+The same [release harness](../../benchmarks/sdk_read.cr) ran against
+both source trees. Each query checked all 655,360 rows in order on one
+reused, uncompressed TCP connection. The server used one query thread
+and 8,192-row blocks. The table shows process CPU in milliseconds per
+query, using the median of ten process medians per build, with two
+warmups and eleven measured queries per process. Each pair used the
+same isolated server and alternated build order. Linux arm64 used
+Crystal 1.21.0 with guest CPUs 0–3 for the server and 5 for the client.
+macOS arm64 used Crystal 1.22.3 with default scheduling. Compare builds
+within a row. The scheduling and compiler differences preclude a host
+ranking. Both 27.1 builds are testing snapshots. The Linux 27.1 binary
+reported revision 54518 and source `eeced53cd905a65c55660dc66819d25b6428d0e1`
+with executable SHA-256 `6e3ff5e7aca31eb0b06df336a42f3167caa23bc2dd73385f4249a0e559952b5b`.
+
+| Host | ClickHouse | Tags | CPU ms, control → updated | Change | Lower CPU pairs |
+| --- | --- | --- | ---: | ---: | ---: |
+| Linux | 26.9.59.12 | mixed | 23.07 → 18.63 | −19.3% | 9/10 |
+| Linux | 26.9.59.12 | fixed | 20.15 → 14.81 | −26.5% | 10/10 |
+| Linux | 26.11.32.9 | mixed | 22.86 → 18.60 | −18.6% | 10/10 |
+| Linux | 26.11.32.9 | fixed | 19.84 → 14.24 | −28.2% | 10/10 |
+| Linux | 27.1.1.2354 | mixed | 22.26 → 17.94 | −19.4% | 10/10 |
+| Linux | 27.1.1.2354 | fixed | 19.89 → 14.52 | −27.0% | 10/10 |
+| macOS | 26.9.22.1 | mixed | 53.03 → 45.13 | −14.9% | 10/10 |
+| macOS | 26.9.22.1 | fixed | 37.27 → 31.01 | −16.8% | 9/10 |
+| macOS | 26.11.1.2919 | mixed | 54.75 → 39.75 | −27.4% | 10/10 |
+| macOS | 26.11.1.2919 | fixed | 41.63 → 33.32 | −20.0% | 9/10 |
+| macOS | 27.1.1.2331 | mixed | 54.01 → 42.88 | −20.6% | 8/10 |
+| macOS | 27.1.1.2331 | fixed | 43.42 → 31.31 | −27.9% | 10/10 |
+
+On Linux 27.1, mixed user CPU fell from 19.14 to 15.02 ms while
+system CPU was 3.01 and 3.04 ms. For fixed tags those figures were
+17.49 → 11.94 and 2.54 → 2.50 ms. The component medians are independent.
+Elapsed time went from 23.27 to 18.92 ms mixed and 21.03 to 15.54 ms
+fixed. On macOS 27.1, mixed user CPU went from 23.99 to 18.64 ms and
+system CPU from 30.19 to 24.66 ms. These are process-wide totals,
+including GC workers. System CPU cannot be attributed to socket reads
+alone. Neither wall time nor CPU predicts remote or TLS throughput.
+Across the six builds, GC allocation was about 27.78 → 25.78
+B/row mixed and about 21.24 B/row for both fixed builds. Retained
+payloads still need storage. The mixed wire data alone takes 23.5 B/row.
+
+### Cost of constructing a String
+
+A separate macOS 27.1.1.2331 check used six alternating pairs per mode
+and profile with nine measured queries per process. The following are
+medians for the updated client. The `columns` and `views` modes bind
+the same two numeric columns. They differ in how they read and compare
+the tag. Materializing one short String per row added about 32 GC bytes
+per row on this runtime. The same difference appears in records and
+dynamic rows. The allocation size depends on the runtime and tag length.
+
+| Mode | Mixed GC B/row | Fixed GC B/row | Mixed CPU ms | Fixed CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| `views` | 25.78 | 21.24 | 49.23 | 31.49 |
+| `columns` | 57.78 | 53.25 | 99.98 | 70.93 |
+| `records` | 57.77 | 53.24 | 106.70 | 81.83 |
+| `rows` | 57.77 | 53.24 | 115.14 | 83.25 |
+
+Run all four modes in the same experiment when comparing consumers.
+The repeated mixed `views` measurement varied from the main table.
+Process scheduling, GC and other host activity can affect CPU medians.
+
+### Receive-buffer copies
+
+The [optional meter](../../benchmarks/sdk_receive_meter.cr) counts bytes
+copied by `ReceiveSlabs#read` and pending prefixes copied into dedicated
+allocations by `take_region`. It counts transport reads including those
+inside `read_fully`. Dedicated bytes are allocation sizes, not extra
+copies. The meter excludes kernel and TLS copies, scalar decoding, index
+promotion and materializing Crystal strings or collections. Its IO wrapper
+is compiled only for diagnostic runs. All timings above used ordinary
+builds.
+
+Separate runs gave the following medians over 15 queries per build.
+
+| Host and server | Mixed copied B/row | Fixed copied B/row | Mixed / fixed transport reads per query, both builds |
+| --- | ---: | ---: | ---: |
+| Linux 27.1.1.2354 | 2.007 → 1.005 | 2.042 → 1.024 | 922 / 722 |
+| macOS 27.1.1.2331 | 1.998 → 1.002 | 2.043 → 1.025 | 922 / 722 |
+
+Of the updated mixed cost on macOS, 0.997 B/row came from large prefixes,
+0.001 from short ones and 0.004 from ordinary reads. A Data packet can arrive with
+part of its first column already buffered. A fragmented header, long name,
+a small nullable flag lane or an offsets lane ahead of large flattened
+values can also leave a prefix. Contiguous views require joining such a
+prefix with its suffix. Socket fragmentation can change these numbers.
+
+### TCP regression checks
+
+The SDK and integration suites passed 220 examples in debug and release
+on Linux with Crystal 1.21.0 and macOS with 1.22.3. On each platform the
+[four-worker check](05-production-audit.md#reproduce-the-audit) passed
+all 220 examples in each of three orders (2712331, 642671 and 480209).
+The debug suite also passed on macOS with 1.21.0. The macOS 1.22.3 audit
+recorded entry to 261 of 261 explicit concrete methods and comments for 129 of 129 types
+and 262 of 262 explicit methods. It does not measure line or branch
+coverage. The 12 guide examples with crystal-db ran on all three macOS
+server builds.
+
+The [live probe](../../scripts/support/native_client_probe.cr) used both
+TCP and TLS on all six builds. It held only read-only slices from a
+16,401-row query, including empty, 65,535-byte and 65,536-byte values,
+through later blocks, a follow-up query, client close and GC. Both 27.1
+snapshots inferred `LowCardinality(String)` for the probe's original
+`multiIf` expression. The reader rejected that unsupported type. The
+probe casts the expression to `String` to exercise the supported lane.
+
+A separate bounded check put every possible two-byte tail after the
+slots `abc`, empty and `z`, with two wire bytes left for the fourth slot.
+Both builds accepted 512 inputs, rejected 128 noncanonical lengths and
+hit the wire limit on 64,896 inputs. The next byte and schema publication
+matched the expected result for each input.
+
+The [Linux smoke workload](../../scripts/soak_sdk.py) ran the three
+servers concurrently for 120 seconds on Crystal 1.21.0. Each client
+completed 120 HTTP queries, four cancellations and 115 INSERT batches.
+Readback on each server confirmed 29,440 distinct IDs in the expected
+range with no bad tags. This short run does not repeat the earlier
+[30-minute qualification](07-platform-qualification.md#linux-rerun-for-the-streaming-reader).
+
+| Linux server | Native queries | Client peak RSS, MiB | Median RSS drift, MiB |
+| --- | ---: | ---: | ---: |
+| 26.9.59.12 | 4,688 | 8.52 | +0.02 |
+| 26.11.32.9 | 4,682 | 9.39 | +0.93 |
+| 27.1.1.2354 | 4,688 | 8.54 | +0.02 |
+
+### Repeat the TCP comparison
+
+Set `CH_C` to the server executable. The following uses default host
+scheduling. For the Linux CPU control, restrict the server to guest
+CPUs 0–3 and each benchmark child to CPU 5 before starting them.
+
+```sh
+work=$(mktemp -d)
+git archive 69fd718 | tar -x -C "$work"
+cp benchmarks/sdk_read.cr benchmarks/sdk_receive_meter.cr "$work/benchmarks/"
+(cd "$work" && crystal build --release benchmarks/sdk_read.cr -o "$work/control")
+(cd "$work" && crystal build --release -Dsdk_receive_meter benchmarks/sdk_read.cr -o "$work/meter")
+for profile in mixed fixed; do
+  python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+    --baseline-probe "$work/control" --mode views --rows 655360 --profile "$profile" \
+    --groups 10 --repeats 11 --report "build/sdk-tcp/time-$profile.json"
+  python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+    --baseline-probe "$work/meter" --receive-meter --mode views --rows 655360 \
+    --profile "$profile" --repeats 15 --report "build/sdk-tcp/copies-$profile.json"
+done
+```
+
+For the consumer comparison, use `--groups 6 --repeats 9` and repeat
+`--mode` for `views`, `columns`, `records` and `rows` in the timing command.
+Run `python3 -B scripts/check_native_client.py --clickhouse "$CH_C"`
+for the live lifetime, cancellation and TLS checks.
+
+Refresh both measurements after changes to framing, slab size, mapping,
+index representation, workload, runtime or deployment. Validate the
+reported bounds with the [fragmentation and limit tests](../../spec/sdk/native_optimization_spec.cr)
+and [typed mapping checks](../../spec/sdk/mapping_spec.cr).
 
 ## Reproduce
 

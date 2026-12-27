@@ -2,6 +2,10 @@
 require "json"
 require "../src/crystal-click/client"
 
+{% if flag?(:sdk_receive_meter) %}
+  require "./sdk_receive_meter"
+{% end %}
+
 private record ReadRow, id : UInt64, score : UInt64, tag : String
 
 # Keep the same bounded stream while withholding the optional peek window.
@@ -77,6 +81,9 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
   immutable = mode == "buffered" ? data.to_s : nil
   (repeats + 2).times do |i|
     data.rewind
+    {% if flag?(:sdk_receive_meter) %}
+      CrystalClick::Native::ReceiveSlabs.reset_meter
+    {% end %}
     before = GC.stats.total_bytes
     cpu = Process.times
     start = Time.instant
@@ -120,8 +127,13 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
       raise "unexpected reconnect" if i >= 2 && !outcome.reused?
     end
     next if i < 2
-    puts({elapsed_ms: elapsed.total_milliseconds, first_ms: check.first.not_nil!.total_milliseconds,
-          cpu_ms: (after.utime + after.stime - cpu.utime - cpu.stime) * 1000,
-          allocated: allocated, rows: check.count}.to_json)
+    sample = {elapsed_ms: elapsed.total_milliseconds, first_ms: check.first.not_nil!.total_milliseconds,
+              cpu_ms: (after.utime + after.stime - cpu.utime - cpu.stime) * 1000,
+              user_ms: (after.utime - cpu.utime) * 1000, system_ms: (after.stime - cpu.stime) * 1000,
+              allocated: allocated, rows: check.count}
+    {% if flag?(:sdk_receive_meter) %}
+      sample = sample.merge(receive: CrystalClick::Native::ReceiveSlabs.snapshot)
+    {% end %}
+    puts sample.to_json
   end
 end

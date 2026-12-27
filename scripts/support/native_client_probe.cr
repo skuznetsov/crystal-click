@@ -34,6 +34,32 @@ def expanded_limit(db : CrystalClick::Client) : Nil
   check(db.pool_stats.busy == 0 && db.pool_stats.idle == 1, "successor lease not reusable")
 end
 
+# Return only the views. The first block must survive later Data packets,
+# connection reuse, client shutdown and GC without retaining the Batch.
+def retained_views(db : CrystalClick::Client) : Array(Bytes)
+  sql = "SELECT number AS id, number + 1 AS next_id, " \
+        "CAST(multiIf(number = 2, repeat('x', 65535), number = 3, repeat('y', 65536), " \
+        "number % 2 = 0, 'ab', '') AS String) AS tag FROM numbers(16401) " \
+        "SETTINGS max_threads=1, max_block_size=8192"
+  held = [] of Bytes
+  seen = 0
+  blocks = 0
+  outcome = db.query_columns(sql) do |batch|
+    ids = batch.column(0, UInt64)
+    successors = batch.column(1, UInt64)
+    tags = batch[2]
+    blocks += 1
+    batch.row_count.times do |i|
+      check(ids[i] == seen && successors[i] == seen + 1, "large lane value changed")
+      held << tags.string_view(i) if seen < 5 || seen == 16_400
+      seen += 1
+    end
+  end
+  check(outcome.reused? && seen == 16_401 && blocks > 1, "missing multi-block delivery on reused connection")
+  one_value(db, true)
+  held
+end
+
 def smoke(db : CrystalClick::Client) : Nil
   sql = "SELECT toUInt8(number) AS id, [toUInt8(number), toUInt8(number + 1)] AS a, " \
         "if(number = 0, CAST(NULL, 'Nullable(UInt8)'), CAST(7, 'Nullable(UInt8)')) AS n " \
@@ -321,12 +347,14 @@ limits = mode == "expanded" ? CrystalClick::Native::Limits.new(max_block_bytes: 
 db = CrystalClick::Client.new(limits: limits, host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust,
   user: mode == "tls-auth" ? "missing_test_user" : "default",
   connect_timeout: 3.seconds, io_timeout: 5.seconds, query_timeout: 30.seconds, cleanup_timeout: 2.seconds)
+held = nil
 begin
   case mode
   when "expanded"
     expanded_limit(db)
   when "smoke", "tls"
     smoke(db)
+    held = retained_views(db)
   when "typed", "tls-typed"
     typed(db)
   when "metadata"
@@ -350,6 +378,11 @@ begin
   end
 ensure
   db.close
+end
+if views = held
+  GC.collect
+  expected = ["ab", "", "x" * 65_535, "y" * 65_536, "ab", "ab"]
+  check(views.all?(&.read_only?) && views == expected.map(&.to_slice), "retained TCP/TLS views changed")
 end
 puts "PASS #{mode}"
 STDOUT.flush

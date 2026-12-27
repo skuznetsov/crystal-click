@@ -86,7 +86,12 @@ module CrystalClick
         column[index].as(Bytes).to_a
       {% elsif T == UInt8 || T == UInt16 || T == UInt32 || T == UInt64 || T == UInt128 ||
                  T == Int8 || T == Int16 || T == Int32 || T == Int64 || T == Int128 ||
-                 T == Float32 || T == Float64 || T == Bool || T == String ||
+                 T == Float32 || T == Float64 %}
+        # Binding established the exact type. Decode the little-endian wire
+        # lane directly, including unaligned starts inside a receive slab.
+        raise IndexError.new unless 0 <= index < column.row_count
+        IO::ByteFormat::LittleEndian.decode(T, column.values_view[index * sizeof(T), sizeof(T)])
+      {% elsif T == Bool || T == String ||
                  T == UInt8? || T == UInt64? || T == String? || T == Bytes ||
                  T == Array(String) || T == Array(UInt64) ||
                  T == Array(Tuple(String, UInt64)) || T == Array(Tuple(String, String)) %}
@@ -111,7 +116,9 @@ module CrystalClick
       @column.row_count
     end
 
-    # Read one row, rejecting negative and out-of-range indices.
+    # Read one row, rejecting negative and out-of-range indices. Fixed-width
+    # numeric types decode directly from the retained little-endian lane.
+    # Nullable values still consult the null map before decoding a slot.
     def [](index : Int) : T
       raise IndexError.new unless 0 <= index < size
       Mapping.read_unchecked(@column, index.to_i32, T)

@@ -61,11 +61,11 @@ module CrystalClick::Native
     # :nodoc:
     # A TCP packet requires a block, including an explicit 0/0 marker.
     # At 54459 each column also declares its serialization before any data.
-    def read_packet_block(*, custom_serialization : Bool = false) : Batch?
-      read_block(packet: true, custom_serialization: custom_serialization)
+    def read_packet_block(*, custom_serialization : Bool = false, layout : Schema? = nil) : Batch?
+      read_block(packet: true, custom_serialization: custom_serialization, layout: layout)
     end
 
-    private def read_block(*, packet : Bool, custom_serialization : Bool = false) : Batch?
+    private def read_block(*, packet : Bool, custom_serialization : Bool = false, layout : Schema? = nil) : Batch?
       raise FormatError.new("Native reader failed earlier") if @failed
       return nil if @finished
       unless first = @io.read_byte
@@ -92,7 +92,11 @@ module CrystalClick::Native
       per_column = instance_sizeof(Column) + 2 * sizeof(Column) + sizeof(Field)
       charge_expanded(expanded, metadata.to_i64 + count.to_i64 * per_column)
       columns = Array(Column).new(count)
+      input = @io.as?(ReceiveSlabs)
       count.times do |ordinal|
+        if input && !input.pending? && layout && layout.size == count && budget.remaining_bytes > 0
+          prefetch_header(input, layout[ordinal], rows, custom_serialization)
+        end
         name_size = read_count(budget)
         @limits.check_name(name_size)
         name = read_string(budget, expanded, name_size)
@@ -116,6 +120,16 @@ module CrystalClick::Native
     rescue ex
       @failed = true
       raise ex
+    end
+
+    # A full speculative slab before a large physical lane would be
+    # copied straight into its dedicated allocation. Predict only short
+    # headers with one-byte name and type lengths. Always parse the wire.
+    private def prefetch_header(input : ReceiveSlabs, field : Field, rows : Int32, custom : Bool) : Nil
+      type = field.type
+      width = type.offsets? ? 8 : (type.nullable? ? 1 : type.width)
+      return if rows.to_i64 * width <= ReceiveSlabs::CAPACITY || field.name.bytesize >= 128
+      input.prefetch_header(field.name.bytesize + field.type_name.bytesize + 2 + (custom ? 1 : 0))
     end
 
     # Every count in this profile indexes a Crystal array or slice. Stop at
@@ -238,7 +252,10 @@ module CrystalClick::Native
       charge_expanded(expanded, 2_i64 * instance_sizeof(Array(String)) + count.to_i64 * Math.max(sizeof(Bytes), 2 * sizeof(String)))
       input = @io
       backing = @backing
-      if !backing && !input.is_a?(ReceiveSlabs)
+      if input.is_a?(ReceiveSlabs)
+        return read_slab_strings(input, budget, expanded, count)
+      end
+      unless backing
         if count > 0 && (packed = read_short_strings(input, budget, expanded, count))
           return packed
         end
@@ -246,19 +263,60 @@ module CrystalClick::Native
       end
       before = budget.remaining_bytes
       lane = Column::StringLane.new(count, true)
+      memory = input.as(IO::Memory)
       count.times do |i|
         size = read_count(budget)
         budget.charge_bytes(size.to_i64)
         charge_expanded(expanded, size.to_i64 + String::HEADER_SIZE + 1) if size > 0
-        if backing
-          memory = input.as(IO::Memory)
-          start = memory.pos
-          memory.skip(size)
-          lane.append(i, backing.to_slice, start, size)
-        else
-          region, start = input.as(ReceiveSlabs).take_region(size)
-          lane.append(i, region, start, size)
+        start = memory.pos
+        memory.skip(size)
+        lane.append(i, backing.to_slice, start, size)
+      end
+      lane.wire_bytes = before - budget.remaining_bytes
+      lane
+    end
+
+    # Scan only complete, canonical one-byte lengths in the current slab.
+    # At a split, long prefix or budget boundary the scalar decoder handles
+    # exactly one slot, including its normal error and charge order.
+    private def read_slab_strings(input : ReceiveSlabs, budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane
+      before = budget.remaining_bytes
+      lane = Column::StringLane.new(count, true, compact: true)
+      i = 0
+      while i < count
+        if input.pending?
+          input.consume_buffered do |buffer, start, filled|
+            stop = start + Math.min(filled - start, budget.remaining_bytes).to_i
+            allowance = expanded.remaining_bytes
+            if shared = @allocation_budget
+              allowance = Math.min(allowance, shared.remaining_bytes)
+            end
+            charged = 0_i64
+            pos = start
+            while i < count && pos < stop
+              size = buffer[pos].to_i
+              break if size >= 128 || size >= stop - pos
+              if size > 0
+                cost = size + String::HEADER_SIZE + 1
+                break if charged + cost > allowance
+                charged += cost
+              end
+              lane.append(i, buffer, pos + 1, size)
+              pos += size + 1
+              i += 1
+            end
+            budget.charge_bytes((pos - start).to_i64)
+            charge_expanded(expanded, charged)
+            pos
+          end
+          break if i == count
         end
+        size = read_count(budget)
+        budget.charge_bytes(size.to_i64)
+        charge_expanded(expanded, size.to_i64 + String::HEADER_SIZE + 1) if size > 0
+        region, start = input.take_region(size)
+        lane.append(i, region, start, size)
+        i += 1
       end
       lane.wire_bytes = before - budget.remaining_bytes
       lane

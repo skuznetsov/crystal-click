@@ -3,6 +3,8 @@
 
 Each case starts a fresh process with two warmups. Groups alternate the
 variant order. Report samples, latency percentiles and peak RSS in JSON.
+The opt-in meter counts only copies inside ReceiveSlabs. Its extra IO
+dispatch changes timing, so compare CPU only in ordinary builds.
 Requires macOS time or GNU time at /usr/bin/time.
 """
 from __future__ import annotations
@@ -62,21 +64,26 @@ def main():
     parser.add_argument("--mode", choices=MODES, action="append", help="repeat to select read paths")
     parser.add_argument("--baseline-probe", type=Path,
                         help="compare against the same benchmark built with the previous SDK")
+    parser.add_argument("--receive-meter", action="store_true",
+                        help="count Native TCP reads and receive-buffer copies in a separate diagnostic build")
     parser.add_argument("--reverse", action="store_true", help="reverse path and variant order")
     args = parser.parse_args()
-    modes = args.mode or MODES
+    modes = args.mode or (("views",) if args.receive_meter else MODES)
+    if args.receive_meter and any(mode not in ("views", "columns", "rows", "records") for mode in modes):
+        parser.error("the receive meter requires a live TCP read mode")
     baseline = args.baseline_probe.resolve(strict=True) if args.baseline_probe else None
     workloads = args.rows or [65536, 655360]
     if min(workloads) <= 0 or min(args.repeats, args.groups) < 1:
         parser.error("rows, repeats and groups must be positive")
-    result = {"profile": args.profile, "reverse": args.reverse, "platform": platform.platform(), "machine": platform.machine(),
+    result = {"receive_meter": args.receive_meter, "profile": args.profile, "reverse": args.reverse, "platform": platform.platform(), "machine": platform.machine(),
               "crystal": subprocess.check_output(["crystal", "version"], text=True).strip(),
               "warmups": 2, "repeats": args.repeats, "groups": args.groups, "cases": []}
     with tempfile.TemporaryDirectory(prefix="sdk-read-") as tmp:
         base = Path(tmp).resolve()
         probe = base / "probe"
         start = time.monotonic()
-        subprocess.run(["crystal", "build", "--release", "benchmarks/sdk_read.cr", "-o", str(probe)],
+        flags = ["-Dsdk_receive_meter"] if args.receive_meter else []
+        subprocess.run(["crystal", "build", "--release", *flags, "benchmarks/sdk_read.cr", "-o", str(probe)],
                        cwd=ROOT, env=dict(os.environ, CRYSTAL_CACHE_DIR=str(base / "cache")), check=True)
         result["fresh_cache_build_s"] = time.monotonic() - start
         variants = [("current", probe)]
@@ -92,14 +99,24 @@ def main():
                     for group in range(args.groups):
                         for variant, binary in (reversed(variants) if group % 2 else variants):
                             case = measure(binary, mode, server.tcp, rows, args.repeats, args.profile)
+                            if any(("receive" in sample) != args.receive_meter for sample in case["samples"]):
+                                raise ValueError(f"{variant} probe has a different receive meter configuration")
                             case.update(variant=variant, group=group + 1)
                             result["cases"].append(case)
+                            if args.receive_meter:
+                                counters = [sample["receive"] for sample in case["samples"]]
+                                reads = statistics.median(c["transport_reads"] for c in counters)
+                                copies = statistics.median(c["large_prefix"] + c["short_prefix"] + c["read_copy"]
+                                                           for c in counters)
+                                print(f"{server.version} {rows} {mode} {variant} {group + 1}/{args.groups} "
+                                      f"{reads:g} transport reads, {copies / rows:.5f} B/row copied by ReceiveSlabs", flush=True)
+                                continue
                             medians[variant].append(case["median_cpu_ms"])
                             print(f"{server.version} {rows:>8} {mode:>17} {variant:>8} {group + 1}/{args.groups} "
                                   f"{case['allocated_per_row']:.2f} B/row, mean CPU {case['mean_cpu_ms']:.2f} ms, "
                                   f"{case['million_rows_per_s']:.2f} M rows/s, median {case['median_ms']:.2f} ms, "
                                   f"p95 {case['p95_ms']:.2f} ms", flush=True)
-                    if args.groups > 1:
+                    if args.groups > 1 and not args.receive_meter:
                         for variant, times in medians.items():
                             cpu = statistics.median(times)
                             print(f"{rows} {mode} {variant} median of group CPU medians {cpu:.2f} ms", flush=True)

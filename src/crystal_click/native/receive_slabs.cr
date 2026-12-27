@@ -18,15 +18,32 @@ module CrystalClick::Native
       @cursor < @filled
     end
 
-    private def refill : Bool
+    private def refill(limit : Int32 = CAPACITY) : Bool
       if @filled == CAPACITY
         # Callers consume the entire slab before rotating it.
         @slab = Bytes.new(CAPACITY)
         @cursor = @filled = 0
       end
-      n = @transport.read(@slab + @filled)
+      window = @slab + @filled
+      window = window[0, limit] if window.size > limit
+      n = @transport.read(window)
       @filled += n
       n > 0
+    end
+
+    # A prediction only bounds one transport read. The normal decoder
+    # handles short reads, a different header and the actual lane size.
+    def prefetch_header(size : Int32) : Nil
+      raise IO::EOFError.new unless pending? || refill(size)
+    end
+
+    # The decoder can consume a run without reading ahead. It may only
+    # publish complete slots inside this window and must not perform IO
+    # until it returns the new cursor.
+    def consume_buffered(& : Bytes, Int32, Int32 -> Int32) : Nil
+      finish = yield @slab, @cursor, @filled
+      raise IndexError.new unless @cursor <= finish <= @filled
+      @cursor = finish
     end
 
     def read_byte : UInt8?

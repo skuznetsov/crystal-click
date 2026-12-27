@@ -18,6 +18,10 @@
   A successful read must leave the next block untouched.
   Re-run both tag profiles and the [lifetime and budget checks](spec/sdk/native_optimization_spec.cr)
   when changing the stride, IO windows, segment ownership or counts.
+- On [Native TCP](docs/sdd/08-native-read-cost.md#native-tcp-with-a-reused-connection),
+  the previous schema can bound one read ahead of a large lane. Always
+  validate the wire header. Check [read destinations](spec/sdk/receive_slabs_spec.cr)
+  and count receive-buffer copies separately from client CPU after framing changes.
 - [Platform qualification](docs/sdd/07-platform-qualification.md) records
   the actual arm64 builds, logical memory limits, local filesystem contract
   and workload. Recheck exclusive directory publication, locking, readback
