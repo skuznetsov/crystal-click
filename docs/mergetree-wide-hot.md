@@ -13,6 +13,9 @@ every host in the primary run.
 [Both Graviton5 runs](../benchmarks/mergetree_types/wide-graviton.json.gz) ·
 [Reproduce](#reproduce)
 
+For one publisher and multiple readers, see [parallel Wide reads](mergetree-wide-scale.md).
+The throughput comparison there includes checking the output of every worker.
+
 ## Warmed reads
 
 These are paired reads of the same 65,536-row mark in a single LZ4

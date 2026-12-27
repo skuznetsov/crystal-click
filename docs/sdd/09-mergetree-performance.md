@@ -133,3 +133,21 @@ probe, including the third read. Check decoded reuse against a valid
 replacement frame and a corrupt checksum independently of the filesystem
 guard. A cached entry must own both representations, remain within the
 reader's byte and entry limits and never escape to the caller.
+
+## One writer and independent Wide readers
+
+Measure one to many readers of a single immutable published generation.
+Each reader owns a native thread, a retained checked reader and a private
+output. The ClickHouse threads share the attached part and MarkCache.
+Keep a writer-free baseline and overlap a single real part writer with
+reads of an earlier generation. Publish only into new paths. Reject any
+changed input, incorrect ordered output, lost worker, missing overlap,
+or failure to consume a completed publication. Never mutate a mapped part.
+
+Use a common elapsed window for aggregate throughput, including the same
+byte verification on both sides. Track the read call and tail separately.
+Pair both implementations on identical parts and concurrency, alternate
+order and compare against each implementation's own one-reader result.
+Identify oversubscription and writer progress explicitly. This experiment
+does not measure a parallel scan split across workers, SQL queries, merges
+or an atomic switch of all readers to the latest version.

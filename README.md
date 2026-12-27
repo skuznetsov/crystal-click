@@ -400,7 +400,10 @@ The [ClickHouse 27.1 comparison](docs/mergetree-wide-warm.md) measures
 both a new C++ reader with a verified MarkCache hit and repeated calls
 on the same C++ reader. The [follow-up on EPYC, M2 Max and Graviton5](docs/mergetree-wide-hot.md)
 compares both retained readers after adding bounded frame reuse. It
-separates warmed reads from the cost of filling the cache.
+separates warmed reads from the cost of filling the cache. The
+[parallel reader study](docs/mergetree-wide-scale.md) measures throughput
+with one part writer, compares the two physical layouts for the same
+UInt64 values and includes a writer-free baseline on each host.
 
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw

@@ -64,6 +64,15 @@
   `python3 -B scripts/report_wide_hot_phases.py --check` and the
   [Graviton replay](docs/mergetree-wide-hot.md#reproduce).
 
+- [One writer and parallel readers](docs/mergetree-wide-scale.md) use
+  separate retained readers over immutable generations. Count wall time
+  through the last worker and require a publication during the shared
+  interval. For identical UInt64 values the writer changes the frame
+  layout and the retained C++ reader's descriptor activity. Keep the two
+  cases separate. Replay with `python3 -B scripts/report_wide_scale.py
+  --check --check-source`. Remeasure after changes to packing, reader
+  lifetime, writer pacing, checks, CPU allocation or host load.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

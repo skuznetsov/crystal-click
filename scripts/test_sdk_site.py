@@ -54,6 +54,8 @@ class SiteTests(unittest.TestCase):
             "mergetree_wide_hot_phases.cr", "report_wide_hot_phases.py", "wide-hot-phases.csv",
             "wide-hot-phases.json.gz", "benchmark_wide_graviton.py", "report_wide_graviton.py",
             "wide-graviton.csv", "wide-graviton.json.gz",
+            "wide-scale.csv", "wide-scale.json.gz", "benchmark_wide_scale.py", "wide_scale_build.py",
+            "report_wide_scale.py", "mergetree_wide_scale.cr", "mergetree_wide_scale_writer.cr",
             "benchmark_wide_match_copy.py", "benchmark_wide_server_cache.py", "wide_lz4_compare.py",
             "profile_compact_lz4_sequences.py",
             "WidePhases.h", "wide-phases.csv", "wide-phases.json.gz",
