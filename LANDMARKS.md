@@ -23,6 +23,13 @@
   total collections fall. Recheck process CPU and whole iterations on
   runtime or lifetime changes. Never reclaim a published result.
 
+- The [single-mark phase study](docs/mergetree-wide-phases.md) uses the
+  ownership binaries and part. C++ can load marks inside the first read.
+  CrystalClick opens and parses them beforehand. Keep both boundaries,
+  ordinary timings and the build without allocator timers. Replay with
+  `python3 -B scripts/report_wide_phases.py --check --check-source` and
+  remeasure on reader, cache, geometry, allocator, host or compiler changes.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

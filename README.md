@@ -384,6 +384,11 @@ the cost of opening a part. The [ownership study](docs/mergetree-wide-ownership.
 shows how to keep independent arrays while reusing the RowBinary sink. It
 also compares both readers with preallocated output on the same Wide mark.
 
+[Inside a Wide readRows call](docs/mergetree-wide-phases.md) separates
+LZ4, CityHash, allocation requests, copies and stream setup for one
+65,536-row UInt64 mark. It shows how the result changes when the timer
+includes reader preparation on Linux x86-64 and macOS arm64.
+
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary

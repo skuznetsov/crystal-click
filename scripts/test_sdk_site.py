@@ -43,6 +43,9 @@ class SiteTests(unittest.TestCase):
             "report_wide_rowbinary.py", "parallel_scan_benchmark.py",
             "mergetree_wide_ownership.cr", "wide-ownership.csv", "wide-ownership.json.gz",
             "benchmark_wide_ownership.py", "report_wide_ownership.py",
+            "WidePhases.h", "wide-phases.csv", "wide-phases.json.gz",
+            "benchmark_wide_phases.py", "report_wide_phases.py", "wide_phase_build.py",
+            "wide_phase_compression.py", "wide_phase_allocations.py",
             "mergetree_wide_direct.cr", "wide-direct.csv", "wide-direct.json.gz",
             "build_wide_direct.py", "benchmark_wide_direct.py", "report_wide_direct.py",
             *(f"scans-linux-x86_64-{v}-{allocator}.csv"

@@ -245,21 +245,82 @@ C++ won all 20 Linux read p95 comparisons. This is a warm, single-mark
 comparison. Separate loopback queries on official servers verified the
 fixtures and output. No server code was modified.
 
-**Next experiment.** Count bytes through checksumming, decompression
-and copies into the result, plus allocation requests, in an instrumented
-build. Repeat timings without instrumentation. A stable output buffer
-does not establish zero internal allocations. Before considering a
-server change, measure how often the pipeline can actually return an
-exclusive column when consumers queue blocks. A reader with downstream
-aliases must keep their results intact. The harness cannot predict
-query throughput or how frequently that condition holds.
+The [phase study](mergetree-wide-phases.md) below measures internal
+allocations even while the output address stays stable. Before considering
+a server change, measure how often the pipeline can return an exclusive
+column when consumers queue blocks. A reader with downstream aliases
+must keep their results intact.
 
 See the [case CSV](../benchmarks/mergetree_types/wide-ownership.csv),
 [raw samples](../benchmarks/mergetree_types/wide-ownership.json.gz)
 and [replay instructions](mergetree-wide-ownership.md#reproduce).
-The archive below covers sections 01 and 02.
+
+## 04 · First-use stream setup in readRows
+
+**Start with the mark cache.** The earlier 27.6 µs Linux gap reproduced
+at **27.75 µs** with the same ordinary binaries and part. The
+[harness](../benchmarks/clickhouse_read_rows/read_rows.cpp#L686-L760)
+creates a reader for every scan, supplies no mark cache, loads marks
+synchronously and disallows reading without marks. The OS cache is warm.
+In 27.1, [stream initialization](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeReaderStream.cpp#L72-L148)
+calls the [range estimator](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeReaderStream.cpp#L723-L749),
+which loads marks on this path. CrystalClick already parsed marks when
+it opened the part, outside its read timer.
+
+One LZ4 Wide mark, 65,536 UInt64 values, reusable output, µs per mark.
+Read columns are ordinary p50s. The last three are exclusive p50s in
+the lightly instrumented C++ build. The estimate excludes nested
+`pread` time and includes work beyond loading the marks.
+
+| Host | Source | C++ read | Crystal read | Range estimate | Buffer creation | LZ4 |
+|---|---|---:|---:|---:|---:|---:|
+| Linux x86-64 | 26.12 | 79.44 | 39.31 | 22.89 | 7.18 | 32.67 |
+| Linux x86-64 | 27.1 | 67.28 | 39.53 | 22.18 | 7.27 | 24.96 |
+| macOS arm64 | 26.12 | 62.75 | 39.08 | 23.00 | 14.29 | 21.12 |
+| macOS arm64 | 27.1 | 63.06 | 38.04 | 22.52 | 14.29 | 20.54 |
+
+For an additive comparison, use the [mean differences](mergetree-wide-phases.md#accounting-for-the-mean-difference).
+On Linux 27.1 the **27.76 µs** ordinary mean gap includes **17.38 µs**
+for the range estimate, buffer creation and `pread` after subtracting
+CrystalClick's file operations and mapping. LZ4 accounts for another
+**5.46 µs**. The rest comprises the checksum difference (−0.03 µs),
+compressed staging (+0.14 µs), other reader work (+5.76 µs) and the
+adjustment back to ordinary timings (−0.94 µs). These intervals group
+different operations. No single counter measures a realizable saving.
+
+- **Check integrity throughout.** Eight CityHash calls took under 1 µs
+  at p50. On both hosts 27.1 decoded all 524,288 bytes directly into
+  the column. In 26.12 the last 64 KiB took the buffered path. Its
+  copy cost 1.63 µs on Linux and 0.71 µs on macOS.
+- **Keep allocation measurements separate.** On Linux 27.1, reuse removed
+  a 1 MiB allocation request and reduced ordinary read p50 by 1.67 µs.
+  Per-request timers measured 9.98 µs for the remaining allocator calls
+  and raised read p50 by 9.35 µs over the lighter probes. Adding allocator
+  time to the phase totals would also count that work twice.
+- **Keep preparation visible.** Including each harness's own setup
+  changes the Linux 27.1 medians to 82.83 µs in C++ and 161.35 µs in
+  CrystalClick. C++ starts from an attached, loaded part. CrystalClick
+  reopens and validates a path. Neither timing models a typical SQL query.
+
+**Next experiment.** On the same loaded part, compare a null `MarkCache`,
+an empty cache and a verified hit with a fresh reader each time. Check
+actual cache events and mark-file reads. Keep the no-skip setting, one
+worker, checked bytes, unique output and all three writer oracles. Then
+compare first and continuing reads of a multi-mark part. A gain must
+survive timing preparation plus reading without probes. If the estimate
+stays expensive on a verified hit, separate range arithmetic from stream
+construction. Check cache hit rates and marks per reader on representative
+queries before estimating a production impact.
+
+The [method and replay commands](mergetree-wide-phases.md#reproduce),
+[phase CSV](../benchmarks/mergetree_types/wide-phases.csv) and
+[raw samples](../benchmarks/mergetree_types/wide-phases.json.gz) cover
+direct builds 26.12.4.1 and 27.1.1.1. Official 26.12.3.7 and 27.1.1.2425
+testing servers verified the parts and output separately over HTTP.
 
 ## Evidence and replay
+
+The following archive covers sections 01 and 02.
 
 [Full method and build commands](mergetree-wide-rowbinary.md) ·
 [Per-case CSV](../benchmarks/mergetree_types/wide-rowbinary.csv) ·

@@ -17,6 +17,10 @@ slice and **87.7 µs** with a new independent array. C++ took **66.9 µs**
 with a supplied column and **68.3 µs** with an empty slot. The choice
 of API changes which reader has the lower median.
 
+The [phase measurements](mergetree-wide-phases.md) revisit the 27.6 µs
+difference with the same ordinary binaries. They also show which reader
+loads marks inside the timed interval and how much the probes cost.
+
 ## Keep an independent array and reuse the sink
 
 If each result must remain valid after the next read, keep the array
