@@ -13953,12 +13953,15 @@ module CrystalClick
         data = File.join(@path, "#{name}.bin")
         plain_marks = File.join(@path, "#{name}.mrk2")
         compressed_marks = File.join(@path, "#{name}.cmrk2")
-        if File.symlink?(data) || File.symlink?(plain_marks) || File.symlink?(compressed_marks)
+        data_info = File.info?(data, follow_symlinks: false)
+        plain_marks_info = File.info?(plain_marks, follow_symlinks: false)
+        compressed_marks_info = File.info?(compressed_marks, follow_symlinks: false)
+        if data_info.try(&.symlink?) || plain_marks_info.try(&.symlink?) || compressed_marks_info.try(&.symlink?)
           raise CorruptPartError.new("symbolic links are not supported for target streams")
         end
-        data_exists = File.file?(data)
-        plain_marks_exists = File.file?(plain_marks)
-        compressed_marks_exists = File.file?(compressed_marks)
+        data_exists = data_info.try(&.file?) || false
+        plain_marks_exists = plain_marks_info.try(&.file?) || false
+        compressed_marks_exists = compressed_marks_info.try(&.file?) || false
         if plain_marks_exists && compressed_marks_exists
           raise CorruptPartError.new("ambiguous mark streams")
         end
@@ -13977,12 +13980,11 @@ module CrystalClick
     end
 
     private def reject_target_unsupported_mark_extensions(names : Array(String))
+      prefixes = names.map { |name| "#{name}." }
       Dir.each_child(@path) do |entry|
-        names.each do |name|
-          prefix = "#{name}."
+        prefixes.each do |prefix|
           next unless entry.starts_with?(prefix)
-          entry_bytes = entry.to_slice
-          extension = String.new(entry_bytes[prefix.bytesize, entry_bytes.size - prefix.bytesize])
+          extension = entry.byte_slice(prefix.bytesize)
           next if extension.includes?(".")
           if extension.starts_with?("cmrk") && extension != "cmrk2" || extension.starts_with?("mrk") && extension != "mrk2"
             raise UnsupportedFormatError.new("unsupported mark extension")

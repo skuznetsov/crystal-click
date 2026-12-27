@@ -106,6 +106,32 @@ describe "multi-column WidePart target selection" do
         CrystalClick::WidePart.open(path, "input")
       end
       error.message.not_nil!.should contain("symbolic links")
+      error = expect_raises(CrystalClick::CorruptPartError) do
+        CrystalClick::WidePart.open_primitive_numeric_columns(path, ["input"])
+      end
+      error.message.not_nil!.should contain("symbolic links")
+    end
+  end
+
+  it "rejects each metadata symlink even when its target contains valid bytes" do
+    %w(columns.txt columns_substreams.txt count.txt default_compression_codec.txt).each do |name|
+      with_multicolumn_fixture_copy do |path|
+        file = File.join(path, name)
+        FileUtils.mv(file, file + ".original")
+        File.symlink(file + ".original", file)
+        expect_raises(CrystalClick::CorruptPartError, "#{name} must not be a symbolic link") do
+          CrystalClick::WidePart.open(path, "input")
+        end
+      end
+    end
+  end
+
+  it "rejects a dangling alternative mark link beside a valid hashed pair" do
+    with_multicolumn_fixture_copy do |path|
+      File.symlink("absent", File.join(path, "input.mrk2"))
+      expect_raises(CrystalClick::CorruptPartError, /symbolic links/) do
+        CrystalClick::WidePart.open(path, "input")
+      end
     end
   end
 

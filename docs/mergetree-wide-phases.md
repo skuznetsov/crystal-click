@@ -24,8 +24,9 @@ and **161.35 µs** for CrystalClick. C++ already has an attached, loaded
 part when it constructs the reader. CrystalClick reopens a path and
 validates metadata. These are different initial states. Neither comparison
 predicts SQL latency, steady-state throughput over many marks or a server
-speedup. The [server notes](CLICKHOUSE_SERVER_PERFORMANCE.md) describe
-the next control.
+speedup. The [follow-up study](mergetree-wide-first-use.md) tests verified cache
+hits, LZ4 match copying and a faster SDK open on these same parts.
+See the [server notes](CLICKHOUSE_SERVER_PERFORMANCE.md) for transfer limits.
 
 ## What the counters establish
 

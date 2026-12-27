@@ -302,21 +302,71 @@ different operations. No single counter measures a realizable saving.
   CrystalClick. C++ starts from an attached, loaded part. CrystalClick
   reopens and validates a path. Neither timing models a typical SQL query.
 
-**Next experiment.** On the same loaded part, compare a null `MarkCache`,
-an empty cache and a verified hit with a fresh reader each time. Check
-actual cache events and mark-file reads. Keep the no-skip setting, one
-worker, checked bytes, unique output and all three writer oracles. Then
-compare first and continuing reads of a multi-mark part. A gain must
-survive timing preparation plus reading without probes. If the estimate
-stays expensive on a verified hit, separate range arithmetic from stream
-construction. Check cache hit rates and marks per reader on representative
-queries before estimating a production impact.
+The next [cache comparison](mergetree-wide-first-use.md#mark-cache-and-first-read)
+tests a fresh reader on the same loaded part. First versus continuing
+reads over multiple marks remain open.
 
 The [method and replay commands](mergetree-wide-phases.md#reproduce),
 [phase CSV](../benchmarks/mergetree_types/wide-phases.csv) and
 [raw samples](../benchmarks/mergetree_types/wide-phases.json.gz) cover
 direct builds 26.12.4.1 and 27.1.1.1. Official 26.12.3.7 and 27.1.1.2425
 testing servers verified the parts and output separately over HTTP.
+
+## 05 · Verified MarkCache hits and LZ4 match copying
+
+**Check the cache before changing range estimation.** A verified hit
+reduced 27.1 UInt64 `readRows` p50 by **16.01 µs on Linux** and
+**21.08 µs on macOS** versus a null cache. In the independent 26.12
+control the reductions were 15.38 and 19.04 µs. Each comparison won
+all 12 paired rounds, including preparation. This explains why the
+[phase study](mergetree-wide-phases.md) saw a large first-use interval.
+It does not make that whole interval recoverable on a normal cache hit.
+
+In a pilot a non-null cache still loaded one file per scan.
+[MergeTreeMarksLoader](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeMarksLoader.cpp#L434-L453)
+uses `getWithoutMetrics` when `save_marks_in_cache` is false. Enable
+insertion for this benchmark and require the first miss, then one hit
+and zero `LoadedMarksFiles` per measured scan. Empty-cache scans must
+load one file each. Do not infer a production hit rate from this setup.
+The official server query reads two columns. Its query log recorded
+two hits or two misses and 16 compressed blocks in every case.
+
+**Test short matches and long overlap separately.** On this value
+stream 1,972 matches have one literal, distance eight and length seven.
+Only eight long repeats generate 96.9% of output. The
+[generated experiment](../scripts/benchmark_wide_match_copy.py) changes
+two sites in the [27.1 decoder](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Compression/LZ4_decompress_faster.cpp#L273-L357).
+Short copies eight bytes at a safe distance under the padded contract.
+Grow seeds one period and expands the initialized prefix in disjoint
+copies for long overlaps. All timings below are µs at p50.
+
+| 27.1 and scope | Stock | Short | Grow | Both |
+|---|---:|---:|---:|---:|
+| Linux decoder | 24.483 | 22.252 | 20.852 | 18.139 |
+| Linux cached read | 51.47 | 49.00 | 51.13 | 48.18 |
+| Mac decoder | 20.269 | 16.837 | 18.279 | 14.633 |
+| Mac cached read | 46.69 | 42.12 | 41.88 | 38.79 |
+
+Both won all 12 linked-reader rounds on each platform. Grow alone
+saved just 0.33 µs inside the Linux reader, despite a 3.63 µs isolated
+gain. Short alone hurt isolated Linux p50 on all seven narrower types.
+The isolated executable and linked reader differ in runtime, layout
+and destination buffers. Neither experiment measures a patched SQL
+server. The official library setting also changed direction by platform.
+
+**Next experiment in a ClickHouse checkout.** Match the reader's
+runtime and output alignment in the standalone probe, then vary the
+fraction of short matches independently of repeat length. Include
+incompressible and string data, different block sizes and multiple
+marks per reader. Test truncation, invalid offsets, exact-end matches
+and padding under sanitizers before considering an upstream patch.
+Reject a change that loses on representative non-target data or only
+wins in isolation. Measure server queries with matched priming.
+
+The [method, p95 and replay](mergetree-wide-first-use.md),
+[CSV](../benchmarks/mergetree_types/wide-first-use.csv) and
+[raw samples](../benchmarks/mergetree_types/wide-first-use.json.gz)
+include the SDK open comparison and official 26.12 and 27.1 controls.
 
 ## Evidence and replay
 

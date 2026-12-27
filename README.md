@@ -388,6 +388,9 @@ also compares both readers with preallocated output on the same Wide mark.
 LZ4, CityHash, allocation requests, copies and stream setup for one
 65,536-row UInt64 mark. It shows how the result changes when the timer
 includes reader preparation on Linux x86-64 and macOS arm64.
+The [follow-up measurements](docs/mergetree-wide-first-use.md) compare
+WidePart open times for ten numeric types, verify MarkCache hits and
+misses, and test two LZ4 changes inside the 27.1 C++ reader.
 
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw

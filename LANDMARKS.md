@@ -27,8 +27,17 @@
   ownership binaries and part. C++ can load marks inside the first read.
   CrystalClick opens and parses them beforehand. Keep both boundaries,
   ordinary timings and the build without allocator timers. Replay with
-  `python3 -B scripts/report_wide_phases.py --check --check-source` and
+  `python3 -B scripts/report_wide_phases.py --check` and
   remeasure on reader, cache, geometry, allocator, host or compiler changes.
+
+- [First-use measurements](docs/mergetree-wide-first-use.md) require
+  observed hits and zero mark-file loads on every warm scan. A cache
+  pointer alone did not populate the cache. Check `save_marks_in_cache`.
+  Isolated LZ4 gains differed from the linked reader. Keep short and
+  long controls separate and time both inside `readRows`. SDK opens
+  assume immutable parts and retain both stream-name checks. Recheck
+  on build, data, cache or path changes with
+  `python3 -B scripts/report_wide_first_use.py --check --check-source`.
 
 ## SDK buffer lifetime and platform checks
 
