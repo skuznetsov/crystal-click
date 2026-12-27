@@ -29,6 +29,8 @@ against the 27.1 testing build. They describe the selected paths.
    isolates bulk output for one numeric column. Vary marks per `readRows`
    call at constant total rows, then compare stock and modified formatters
    in matching server builds before predicting a query-level speedup.
+   The [ClickHouse Server notes](CLICKHOUSE_SERVER_PERFORMANCE.md) include
+   the source locations, measurements, byte oracle and patch criteria.
 
 ## Compact event scan work
 
