@@ -151,3 +151,20 @@ order and compare against each implementation's own one-reader result.
 Identify oversubscription and writer progress explicitly. This experiment
 does not measure a parallel scan split across workers, SQL queries, merges
 or an atomic switch of all readers to the latest version.
+
+## Packing Wide numeric parts
+
+The writer may replace literal-only payloads with standard LZ4 matches
+inside a granule. Keep the existing frame and granule limits, checksums,
+adaptive marks, staged readback and immutable publication. Reject a larger
+encoding, out-of-range matches, malformed tails or changes to ordered
+values. Keep the literal path for unsuitable input. Check both repetitive
+and high-entropy data, several marks and a short final mark. The changes
+do not extend the set of admitted types or require a native codec.
+
+Measure full part writes from prebuilt columns, separate from paced
+publication. Compare the previous SDK, current SDK and native ClickHouse
+27.1 on the same keys and values. Account for differences in validation
+and finalization. Read each layout with both retained readers under
+the same publishing load. Keep throughput, tail latency and actual
+stream sizes separate. A smaller file alone cannot qualify a speedup.

@@ -11,6 +11,7 @@ module CrystalClick
         compress_marks : Bool = false,
         frame_bytes : Int = 4096,
         transport_budget : CompressedStreamBudget? = nil,
+        encode_matches : Bool = false,
       ) : Array(ChecksumRecord)
         if current = schedule
           expected_count = if axis == TupleLeafMarkSchedule::Axis::Outer
@@ -40,16 +41,30 @@ module CrystalClick
                 )
             rows = mark.leaf_count
             raw = Bytes.new(rows * 8)
-            rows.times do |row|
-              StreamEncoding.write_uint64_le(raw, row * 8, values[mark.leaf_start + row])
-            end
+            {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+              if encode_matches
+                values[mark.leaf_start, rows].to_unsafe_bytes.copy_to(raw)
+              else
+                rows.times do |row|
+                  StreamEncoding.write_uint64_le(raw, row * 8, values[mark.leaf_start + row])
+                end
+              end
+            {% else %}
+              rows.times do |row|
+                StreamEncoding.write_uint64_le(raw, row * 8, values[mark.leaf_start + row])
+              end
+            {% end %}
 
             StreamEncoding.write_uint64_le(mark_bytes, data_size)
             StreamEncoding.write_uint64_le(mark_bytes, 0_u64)
             StreamEncoding.write_uint64_le(mark_bytes, mark.outer_rows.to_u64)
 
             unless rows == 0
-              frame = StreamEncoding.encode_lz4_frame(raw)
+              frame = if encode_matches
+                        StreamEncoding.encode_lz4_match_frame(raw)
+                      else
+                        StreamEncoding.encode_lz4_frame(raw)
+                      end
               raise ArgumentError.new("data stream exceeds reader limit") if data_size > MAX_DATA_FILE_BYTES.to_u64 - frame.size.to_u64
               data_file.write(frame)
               data_hash.update(frame)

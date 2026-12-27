@@ -1,8 +1,9 @@
 module CrystalClick
   # Bounded writer for two-column UInt64-key Wide-part slices.
   #
-  # Each data granule is one literal-only LZ4 block in a ClickHouse compressed
-  # frame. The implementation intentionally accepts less than the theoretical
+  # For UInt64 pairs each data granule is one LZ4 block in a ClickHouse frame.
+  # Repeated bytes may use matches when that shrinks the literal encoding.
+  # The implementation intentionally accepts less than the theoretical
   # format maximum per granule so its output stays within this repository's
   # table-reader materialization bound as well as the frame decoder's bounds.
   module WidePartWriter
@@ -313,8 +314,8 @@ module CrystalClick
       stage = create_stage(parent)
       begin
         records = [] of ChecksumRecord
-        records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark))
-        records.concat(write_uint64_stream(stage, value_name, values, rows_per_mark))
+        records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark, encode_matches: true))
+        records.concat(write_uint64_stream(stage, value_name, values, rows_per_mark, encode_matches: true))
         records << write_primary_index(stage, keys, rows_per_mark)
         records << write_checksummed_file(stage, "count.txt", keys.size.to_s)
         write_plain_metadata(stage, "columns.txt", PartSchemaMetadata.columns_metadata(key_name, value_name))
@@ -4692,8 +4693,18 @@ module CrystalClick
       stage = create_stage(parent)
       begin
         records = [] of ChecksumRecord
-        records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark))
-        records.concat(write_typed_payload_streams(stage, value_name, values, rows_per_mark, type_name))
+        {% if T == UInt64 %}
+          if type_name == "UInt64"
+            records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark, encode_matches: true))
+            records.concat(write_uint64_stream(stage, value_name, values, rows_per_mark, encode_matches: true))
+          else
+            records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark))
+            records.concat(write_typed_payload_streams(stage, value_name, values, rows_per_mark, type_name))
+          end
+        {% else %}
+          records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark))
+          records.concat(write_typed_payload_streams(stage, value_name, values, rows_per_mark, type_name))
+        {% end %}
         records << write_primary_index(stage, keys, rows_per_mark)
         records << write_checksummed_file(stage, "count.txt", keys.size.to_s)
         if type_name == "UUID" || type_name == "IPv4" || type_name == "IPv6" || type_name == "Int128" || type_name == "UInt128" || type_name == "Int256" || type_name == "UInt256" || type_name.starts_with?("Nullable(") || PartSchemaMetadata.semantic_fixed_width_type?(type_name) || type_name == "Time" || !WidePart.time64_scale(type_name).nil? || !IntervalColumnType.parse(type_name).nil? || !SimpleAggregateColumnType.parse(type_name).nil?
@@ -13031,8 +13042,9 @@ module CrystalClick
       rows_per_mark : Int32,
       schedule : TupleLeafMarkSchedule? = nil,
       axis : TupleLeafMarkSchedule::Axis = TupleLeafMarkSchedule::Axis::Leaf,
+      encode_matches : Bool = false,
     ) : Array(ChecksumRecord)
-      LeafStreamWriter.write_uint64_stream(stage, column, values, rows_per_mark, schedule, axis)
+      LeafStreamWriter.write_uint64_stream(stage, column, values, rows_per_mark, schedule, axis, encode_matches: encode_matches)
     end
 
     private def self.write_json_typed_path_stream(

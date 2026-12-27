@@ -70,8 +70,17 @@
   interval. For identical UInt64 values the writer changes the frame
   layout and the retained C++ reader's descriptor activity. Keep the two
   cases separate. Replay with `python3 -B scripts/report_wide_scale.py
-  --check --check-source`. Remeasure after changes to packing, reader
-  lifetime, writer pacing, checks, CPU allocation or host load.
+  --check`. The source check requires `36c382d`. Remeasure after changes
+  to packing, reader lifetime, writer pacing, checks, CPU allocation or
+  host load.
+
+- [Packing UInt64 Wide pairs](docs/mergetree-wide-pack.md) can speed up
+  both readers and reverse their ranking. Separate reads of identical
+  bytes from reads of each writer's own part. Keep the high-entropy
+  control, eight-byte equality check and five final LZ4 literals. Use
+  `python3 -B scripts/report_wide_pack.py --check --check-source` for
+  the measured checkout. Repeat the paired measurements after changes
+  to codec, granularity, validation, cache policy, build or host load.
 
 ## SDK buffer lifetime and platform checks
 

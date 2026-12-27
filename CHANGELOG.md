@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pack repeated data in both UInt64 Wide pair writers with bounded LZ4 matches.
+  Keep staged readback, checksums and exclusive publication. See the
+  [write and parallel read comparison](docs/mergetree-wide-pack.md)
+  against the previous writer and ClickHouse 27.1.
+
 - Add [`WidePart.open_reusable_numeric`](docs/mergetree-wide-reuse.md)
   for repeated reads of one numeric column from an immutable offline
   part on Unix. A block owns the mapping and read access expires on exit.

@@ -403,7 +403,10 @@ compares both retained readers after adding bounded frame reuse. It
 separates warmed reads from the cost of filling the cache. The
 [parallel reader study](docs/mergetree-wide-scale.md) measures throughput
 with one part writer, compares the two physical layouts for the same
-UInt64 values and includes a writer-free baseline on each host.
+UInt64 values and includes a writer-free baseline on each host. The
+[Wide packing study](docs/mergetree-wide-pack.md) compares full writes
+and parallel reads on parts produced by both SDK versions and ClickHouse
+27.1, including an incompressible control.
 
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw

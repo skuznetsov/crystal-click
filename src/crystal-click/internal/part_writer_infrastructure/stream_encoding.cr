@@ -1,43 +1,213 @@
 module CrystalClick
   module PartWriterInfrastructure
-    # Literal-LZ4 and little-endian helpers shared by complete-part writers.
-    # Keep this byte-for-byte aligned with the legacy Wide writer helper.
+    # LZ4 and little-endian helpers shared by complete-part writers.
+    # The literal path stays byte-for-byte aligned with the legacy Wide helper.
     class StreamEncoding
+      private LZ4_MIN_RAW_BYTES = 4 * 1024
+      private LZ4_MAX_RAW_BYTES = 4 * 1024 * 1024
+      private LZ4_MIN_MATCH     =      8
+      private LZ4_LAST_LITERALS =      5
+      private LZ4_MFLIMIT       =     12
+      private LZ4_MAX_DISTANCE  = 65_535
+      private LZ4_HASH_BITS     =     13
+      private LZ4_SAMPLE_COUNT  = 4 * 1024
+      private LZ4_SAMPLE_STEP   = 16
+
       def self.encode_lz4_frame(raw : Bytes) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
-        extension_size = raw.size < 15 ? 0 : ((raw.size - 15) // 255) + 1
-        payload_size = 1 + extension_size + raw.size
-        compressed_size = CompressedBlock::HEADER_SIZE + payload_size
+        literal_size = literal_payload_size(raw.size)
+        compressed_size = CompressedBlock::HEADER_SIZE + literal_size
         if compressed_size > WidePart::MAX_FRAME_COMPRESSED_BYTES
           raise ArgumentError.new("compressed frame exceeds reader limit")
         end
+        frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + literal_size, 0_u8)
+        write_literal_frame(raw, frame)
+      end
 
-        frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + payload_size, 0_u8)
+      # Bounded bytewise LZ4 for selected Wide numeric granules. A distributed
+      # sample rejects streams without a long match (including sequential keys
+      # and high-entropy values) before the full scan. The destination is
+      # capped at the legacy literal frame size, so a weak match cannot grow it.
+      def self.encode_lz4_match_frame(raw : Bytes) : Bytes
+        raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
+        if raw.size < LZ4_MIN_RAW_BYTES || raw.size > LZ4_MAX_RAW_BYTES
+          return encode_lz4_frame(raw)
+        end
+
+        positions = Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+        return encode_lz4_frame(raw) unless sampled_long_match?(raw, positions)
+        positions.fill(-1)
+
+        literal_size = literal_payload_size(raw.size)
+        frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + literal_size, 0_u8)
+        cursor = CompressedBlock::FRAME_HEADER_SIZE
+        match_limit = raw.size - LZ4_LAST_LITERALS
+        final_match_limit = {LZ4_MFLIMIT, LZ4_MIN_MATCH + LZ4_LAST_LITERALS}.max
+        match_start_limit = raw.size - final_match_limit
+        anchor = 0
+        position = 0
+
+        while position <= match_start_limit
+          hash = hash4(raw, position)
+          reference = positions[hash]
+          positions[hash] = position
+
+          if reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
+             same8?(raw, reference, position)
+            match_length = LZ4_MIN_MATCH
+            # Long equal ranges are common in periodic columns. Compare
+            # complete slices first, then locate the exact end bytewise.
+            while position + match_length + 256 <= match_limit &&
+                  raw[reference + match_length, 256] == raw[position + match_length, 256]
+              match_length += 256
+            end
+            while position + match_length < match_limit &&
+                  raw[reference + match_length] == raw[position + match_length]
+              match_length += 1
+            end
+
+            required = sequence_size(position - anchor, match_length - 4)
+            if required > frame.size - cursor
+              return write_literal_frame(raw, frame)
+            end
+
+            cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
+            anchor = position + match_length
+            position = anchor
+            next
+          end
+
+          position += 1
+        end
+
+        final_literals = raw.size - anchor
+        required = final_literal_size(final_literals)
+        return write_literal_frame(raw, frame) if required > frame.size - cursor
+
+        cursor = write_final_literals(frame, cursor, raw, anchor, final_literals)
+        payload_size = cursor - CompressedBlock::FRAME_HEADER_SIZE
+        return write_literal_frame(raw, frame) if payload_size >= literal_size
+        finish_lz4_frame(frame, payload_size, raw.size)
+      end
+
+      private def self.sampled_long_match?(raw : Bytes, positions : Array(Int32)) : Bool
+        last = raw.size - LZ4_LAST_LITERALS - LZ4_MIN_MATCH
+        step = {LZ4_SAMPLE_STEP, (raw.size // LZ4_SAMPLE_COUNT + 3) // 4 * 4}.max
+        position = 0
+        while position <= last
+          return true if sampled_match?(raw, position, positions)
+          return true if position + 4 <= last && sampled_match?(raw, position + 4, positions)
+          position += step
+        end
+        false
+      end
+
+      private def self.sampled_match?(raw : Bytes, position : Int32, positions : Array(Int32)) : Bool
+        hash = hash4(raw, position)
+        reference = positions[hash]
+        positions[hash] = position
+        reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
+          same8?(raw, reference, position)
+      end
+
+      @[AlwaysInline]
+      private def self.hash4(raw : Bytes, position : Int32) : Int32
+        value = IO::ByteFormat::LittleEndian.decode(UInt32, raw[position, 4])
+        ((value &* 2_654_435_761_u32) >> (32 - LZ4_HASH_BITS)).to_i
+      end
+
+      @[AlwaysInline]
+      private def self.same8?(raw : Bytes, left : Int32, right : Int32) : Bool
+        raw[left, LZ4_MIN_MATCH] == raw[right, LZ4_MIN_MATCH]
+      end
+
+      private def self.sequence_size(literal_length : Int32, match_code : Int32) : Int32
+        1 + literal_length + extension_size(literal_length) + 2 + extension_size(match_code)
+      end
+
+      private def self.final_literal_size(literal_length : Int32) : Int32
+        1 + literal_length + extension_size(literal_length)
+      end
+
+      private def self.extension_size(length : Int32) : Int32
+        return 0 if length < 15
+        ((length - 15) // 255) + 1
+      end
+
+      private def self.write_match_sequence(
+        frame : Bytes,
+        cursor : Int32,
+        raw : Bytes,
+        anchor : Int32,
+        position : Int32,
+        reference : Int32,
+        match_length : Int32,
+      ) : Int32
+        literal_length = position - anchor
+        match_code = match_length - 4
+        frame[cursor] = (({literal_length, 15}.min << 4) | {match_code, 15}.min).to_u8
+        cursor += 1
+        cursor = write_length_extension(frame, cursor, literal_length - 15) if literal_length >= 15
+        if literal_length > 0
+          raw[anchor, literal_length].copy_to(frame[cursor, literal_length])
+          cursor += literal_length
+        end
+        distance = position - reference
+        frame[cursor] = (distance & 0xff).to_u8
+        frame[cursor + 1] = (distance >> 8).to_u8
+        cursor += 2
+        cursor = write_length_extension(frame, cursor, match_code - 15) if match_code >= 15
+        cursor
+      end
+
+      private def self.write_final_literals(
+        frame : Bytes,
+        cursor : Int32,
+        raw : Bytes,
+        anchor : Int32,
+        literal_length : Int32,
+      ) : Int32
+        frame[cursor] = ({literal_length, 15}.min << 4).to_u8
+        cursor += 1
+        cursor = write_length_extension(frame, cursor, literal_length - 15) if literal_length >= 15
+        if literal_length > 0
+          raw[anchor, literal_length].copy_to(frame[cursor, literal_length])
+          cursor += literal_length
+        end
+        cursor
+      end
+
+      private def self.write_length_extension(frame : Bytes, cursor : Int32, extension : Int32) : Int32
+        remaining = extension
+        while remaining >= 255
+          frame[cursor] = 255_u8
+          cursor += 1
+          remaining -= 255
+        end
+        frame[cursor] = remaining.to_u8
+        cursor + 1
+      end
+
+      private def self.literal_payload_size(raw_size : Int32) : Int32
+        1 + extension_size(raw_size) + raw_size
+      end
+
+      private def self.write_literal_frame(raw : Bytes, frame : Bytes) : Bytes
+        cursor = write_final_literals(frame, CompressedBlock::FRAME_HEADER_SIZE, raw, 0, raw.size)
+        finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
+      end
+
+      private def self.finish_lz4_frame(frame : Bytes, payload_size : Int32, raw_size : Int32) : Bytes
+        compressed_size = CompressedBlock::HEADER_SIZE + payload_size
+        raise ArgumentError.new("compressed frame exceeds reader limit") if compressed_size > WidePart::MAX_FRAME_COMPRESSED_BYTES
+
         header = CompressedBlock::CHECKSUM_SIZE
         frame[header] = CompressedBlock::METHOD_LZ4
         write_uint32_le(frame, header + 1, compressed_size.to_u32)
-        write_uint32_le(frame, header + 5, raw.size.to_u32)
-
-        cursor = CompressedBlock::FRAME_HEADER_SIZE
-        if raw.size < 15
-          frame[cursor] = (raw.size << 4).to_u8
-          cursor += 1
-        else
-          frame[cursor] = 0xf0_u8
-          cursor += 1
-          remaining = raw.size - 15
-          while remaining >= 255
-            frame[cursor] = 255_u8
-            cursor += 1
-            remaining -= 255
-          end
-          frame[cursor] = remaining.to_u8
-          cursor += 1
-        end
-        raw.copy_to(frame[cursor, raw.size])
-        checksum = CityHashV1.hash128(frame[CompressedBlock::CHECKSUM_SIZE, compressed_size])
+        write_uint32_le(frame, header + 5, raw_size.to_u32)
+        checksum = CityHashV1.hash128(frame[header, compressed_size])
         write_hash128_le(frame, checksum)
-        frame
+        frame[0, CompressedBlock::FRAME_HEADER_SIZE + payload_size]
       end
 
       def self.write_hash128_le(io : IO, hash : {UInt64, UInt64}) : Nil

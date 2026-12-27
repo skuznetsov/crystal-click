@@ -1,5 +1,10 @@
 # One Wide part writer and parallel readers
 
+This study used the literal-only writer at `36c382d`. For the current
+UInt64 pair writer and a native ClickHouse write comparison, see
+[Wide part packing](mergetree-wide-pack.md). Use the historical checkout
+to regenerate the parts and run the source check below.
+
 **The part layout changes which reader wins.** With a live writer and a
 CrystalClick UInt64 part, CrystalClick led ClickHouse 27.1 in all 132
 paired rounds across the three hosts and all reader counts. At the
