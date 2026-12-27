@@ -75,14 +75,15 @@ private class CheckRows
 end
 
 mode, port, rows, repeats = ARGV[0], ARGV[1].to_i, ARGV[2].to_i, ARGV[3].to_i
-raise "nonpositive workload" unless rows > 0 && repeats > 0
+block_size = (ARGV[5]? || "8192").to_i
+raise "nonpositive workload" unless rows > 0 && repeats > 0 && block_size > 0
 odd = case ARGV[4]? || "fixed"
       when "fixed" then "odd!"
       when "mixed" then "odd-value"
       else              raise "unknown tag profile"
       end
 sql = "SELECT number AS id, number * 3 + 1 AS score, CAST(if(number % 2 = 0, 'even', '#{odd}') AS String) AS tag " \
-      "FROM numbers(#{rows}) SETTINGS max_threads=1, max_block_size=8192"
+      "FROM numbers(#{rows}) SETTINGS max_threads=1, max_block_size=#{block_size}"
 
 CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
   # For decoder-only runs obtain the bytes from the server outside the timed
@@ -152,7 +153,7 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     sample = {elapsed_ms: elapsed.total_milliseconds, first_ms: check.first.not_nil!.total_milliseconds,
               cpu_ms: (after.utime + after.stime - cpu.utime - cpu.stime) * 1000,
               user_ms: (after.utime - cpu.utime) * 1000, system_ms: (after.stime - cpu.stime) * 1000,
-              allocated: allocated, rows: check.count}
+              allocated: allocated, rows: check.count, block_size: block_size}
     {% if flag?(:sdk_receive_meter) %}
       sample = sample.merge(receive: CrystalClick::Native::ReceiveSlabs.snapshot)
     {% end %}

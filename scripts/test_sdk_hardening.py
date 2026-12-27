@@ -1,8 +1,10 @@
 """Fast negative controls for the S8 coverage and offline HTML checks."""
 import copy
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import audit_sdk
 import benchmark_sdk_read
@@ -11,6 +13,25 @@ import build_sdk_docs as docs
 
 
 class ScanBenchmarkTest(unittest.TestCase):
+    def test_old_probe_cannot_silently_use_the_default_block_size(self):
+        result = subprocess.CompletedProcess([], 0, stdout='{"rows":5}\n',
+                                             stderr="100 maximum resident set size")
+        with patch.object(benchmark_sdk_read.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "ignored the requested block size"):
+                benchmark_sdk_read.measure("old", "scan", 9000, 5, 1, block_size=65536)
+
+    def test_receive_reuse_counts_constructions_and_accepts_old_controls(self):
+        self.assertEqual(benchmark_sdk_read.receive_reuse([{"transport_reads": 1}]), "")
+        sample = dict(slab_requests=7, slab_allocations=2, lane_requests=0, lane_allocations=0,
+                      wide_requests=4, wide_allocations=3)
+        second = dict(slab_requests=1, slab_allocations=1, lane_requests=4, lane_allocations=2,
+                      wide_requests=0, wide_allocations=0)
+        self.assertEqual(benchmark_sdk_read.receive_reuse([sample, second]),
+                         ", 16 KiB reused 5/8, 64 KiB reused 2/4, 512 KiB reused 1/4")
+        for invalid in (-1, 8):
+            with self.assertRaises(ValueError):
+                benchmark_sdk_read.receive_reuse([dict(sample, slab_allocations=invalid), second])
+
     def test_each_scan_position_is_balanced_without_a_baseline_scan(self):
         orders = benchmark_sdk_read.variant_orders("views", "new", "old", True, False)
         expected = {("baseline", "old", "views"), ("current", "new", "views"), ("current", "new", "scan")}

@@ -49,17 +49,24 @@ def retained_views(db : CrystalClick::Client) : Array(Bytes)
     successors = batch.column(1, UInt64)
     tags = batch[2]
     blocks += 1
+    # Keep only a nested, interior slice of the first 64 KiB numeric lane.
+    held << batch[0].values_view[96, 24][8, 8] if seen == 0
     i = 0
     tags.each_string_view do |tag|
       check(ids[i] == seen && successors[i] == seen + 1, "large lane value changed")
       check(tag.read_only? && tag == tags.string_view(i), "sequential string view changed")
       held << tag if seen < 5 || seen == 16_400
+      held << tag[1, 1] if seen == 9_000
       i += 1
       seen += 1
     end
     check(i == batch.row_count, "wrong number of string slots")
   end
   check(outcome.reused? && seen == 16_401 && blocks > 1, "missing multi-block delivery on reused connection")
+  db.query_columns("SELECT number FROM numbers(65536) SETTINGS max_threads=1, max_block_size=65536") do |batch|
+    check(batch.row_count == 65_536, "wide lane split")
+    held << batch[0].values_view[524_276, 12][4, 8]
+  end
   one_value(db, true)
   held
 end
@@ -384,9 +391,25 @@ ensure
   db.close
 end
 if views = held
-  GC.collect
-  expected = ["ab", "", "x" * 65_535, "y" * 65_536, "ab", "ab"]
-  check(views.all?(&.read_only?) && views == expected.map(&.to_slice), "retained TCP/TLS views changed")
+  expected = ["ab", "", "x" * 65_535, "y" * 65_536, "ab", "b", "ab"].map(&.to_slice)
+  expected.unshift(Bytes[13, 0, 0, 0, 0, 0, 0, 0])
+  expected << Bytes[255, 255, 0, 0, 0, 0, 0, 0]
+  # Use a different client after shutdown. Exceed every idle cache.
+  CrystalClick::Client.open(host: host, port: secure ? tls : tcp, tls: secure, ca_file: trust) do |other|
+    sql = "SELECT number + 100 AS id, number + 200 AS score, " \
+          "CAST(if(number % 2 = 0, 'xxxx', 'zzzz') AS String) AS tag FROM numbers(196608) " \
+          "SETTINGS max_threads=1, max_block_size="
+    {8192, 65536, 8192, 65536}.each do |block_size|
+      GC.collect
+      count = 0
+      other.query_columns(sql + block_size.to_s) do |batch|
+        check(batch[0][0] == count + 100 && batch[2].string_view(0) == "xxxx".to_slice, "pressure data changed")
+        count += batch.row_count
+      end
+      check(count == 196_608, "incomplete pressure query")
+      check(views.all?(&.read_only?) && views == expected, "retained TCP/TLS views changed")
+    end
+  end
 end
 puts "PASS #{mode}"
 STDOUT.flush

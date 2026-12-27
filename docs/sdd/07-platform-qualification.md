@@ -37,11 +37,12 @@ boundary is the allocation carrying those bytes.
 | Arbitrary IO | Private storage filled by the [reader](../../src/crystal_click/native/reader.cr) | Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage. |
 | Mutable column factory input | An isolated copy | A caller can still modify the original buffer after construction. |
 
-The SDK never overwrites a published interval. A copied, unpublished
+The SDK never overwrites a live published interval. A copied, unpublished
 prefix can be reused for subsequent receives. Crystal's tracing GC keeps the
 allocation reachable through a live slice, including an interior pointer.
 Releasing a pool lease or closing a client does not release a retained
-slice. Dropping the last reference makes storage eligible for collection.
+slice. Dropping the last reference makes storage eligible for collection
+and [bounded receive reuse](08-native-read-cost.md#recycling-receive-storage).
 There is no explicit free operation or guarantee of immediate RSS reduction.
 Retaining one byte can keep the whole response or slab alive. Copy a small
 value with `.dup` if its lifetime greatly exceeds that of the query. Raw

@@ -1,13 +1,120 @@
 module CrystalClick::Native
   # :nodoc:
-  # Single-reader TCP/TLS input. Only bytes that have never been published
-  # may be overwritten. A view keeps its GC allocation alive independently
-  # of the socket, its pool lease and every subsequent receive. No free list.
+  # Single-reader TCP/TLS input. Published intervals stay immutable until
+  # the last interior slice dies, independently of the socket and its lease.
   class ReceiveSlabs < IO
     CAPACITY = 16 * 1024
+    # Direct lanes for 8,192 or 65,536 64-bit values. Never round up a request.
+    private LANE_SIZE = 64 * 1024
+    private WIDE_SIZE = 512 * 1024
+
+    # Only the allocation containing the bytes can be the lifetime token.
+    # A detached Bytes would let its wrapper finalize while a slice is live.
+    # Keep these objects pointer-free so GC never scans network payloads.
+    {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_receive_cache) %}
+      private lib Collector
+        fun interior_pointers = GC_get_all_interior_pointers : Int32
+      end
+
+      private CACHE_ENABLED = Collector.interior_pointers == 1
+
+      # One bounded, process-wide cache per exact size. No blocking or
+      # allocation in the finalizer, even when all slots are occupied.
+      # A collision just costs a miss. The cursors can wrap independently.
+      private class Cache(T, N)
+        private class Slot(U)
+          @value = Atomic(U?).new(nil)
+
+          def take : U?
+            @value.swap(nil)
+          end
+
+          def offer(value : U) : Nil
+            @value.compare_and_set(nil, value)
+          end
+        end
+
+        @slots : Array(Slot(T))
+        @read = Atomic(UInt32).new(0_u32)
+        @write = Atomic(UInt32).new(0_u32)
+
+        def initialize
+          @slots = Array(Slot(T)).new(N) { Slot(T).new }
+        end
+
+        def take : Bytes
+          storage = @slots[@read.add(1_u32) % N].take
+          if storage
+            # Finalization is one-shot. Re-arm only after exclusive checkout.
+            GC.add_finalizer(storage)
+          else
+            storage = T.new
+          end
+          # The decoder sees the entire backing slice, including its tail.
+          storage.bytes.fill(0_u8)
+        end
+
+        def offer(storage : T) : Nil
+          @slots[@write.add(1_u32) % N].offer(storage)
+        end
+      end
+
+      private class SlabStorage
+        @data = uninitialized StaticArray(UInt8, CAPACITY)
+
+        def bytes : Bytes
+          @data.to_slice
+        end
+
+        def finalize : Nil
+          SLABS.offer(self)
+        end
+      end
+
+      private class LaneStorage
+        @data = uninitialized StaticArray(UInt8, LANE_SIZE)
+
+        def bytes : Bytes
+          @data.to_slice
+        end
+
+        def finalize : Nil
+          LANES.offer(self)
+        end
+      end
+
+      private class WideStorage
+        @data = uninitialized StaticArray(UInt8, WIDE_SIZE)
+
+        def bytes : Bytes
+          @data.to_slice
+        end
+
+        def finalize : Nil
+          WIDES.offer(self)
+        end
+      end
+
+      private SLABS = Cache(SlabStorage, 32).new
+      private LANES = Cache(LaneStorage, 32).new
+      private WIDES = Cache(WideStorage, 4).new
+    {% end %}
+
+    protected def self.storage(size : Int32) : Bytes
+      {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_receive_cache) %}
+        if CACHE_ENABLED
+          return SLABS.take if size == CAPACITY
+          return LANES.take if size == LANE_SIZE
+          return WIDES.take if size == WIDE_SIZE
+        end
+      {% end %}
+      Bytes.new(size)
+    end
+
     getter transport : IO
 
-    @slab = Bytes.new(CAPACITY)
+    @slab : Bytes = ReceiveSlabs.storage(CAPACITY)
+    @published = false
     @cursor = 0
     @filled = 0
 
@@ -20,8 +127,9 @@ module CrystalClick::Native
 
     private def refill(limit : Int32 = CAPACITY) : Bool
       if @filled == CAPACITY
-        # Callers consume the entire slab before rotating it.
-        @slab = Bytes.new(CAPACITY)
+        # Reads into caller-owned destinations never borrowed this buffer.
+        @slab = ReceiveSlabs.storage(CAPACITY) if @published
+        @published = false
         @cursor = @filled = 0
       end
       window = @slab + @filled
@@ -41,6 +149,8 @@ module CrystalClick::Native
     # publish complete slots inside this window and must not perform IO
     # until it returns the new cursor.
     def consume_buffered(& : Bytes, Int32, Int32 -> Int32) : Nil
+      # Mark before yielding, even if the consumer raises or exits early.
+      @published = true
       finish = yield @slab, @cursor, @filled
       raise IndexError.new unless @cursor <= finish <= @filled
       @cursor = finish
@@ -81,9 +191,10 @@ module CrystalClick::Native
         end
         start = @cursor
         @cursor = finish
+        @published = true
         return {@slab, start}
       end
-      bytes = Bytes.new(size)
+      bytes = ReceiveSlabs.storage(size)
       prefix = @filled - @cursor
       bytes[0, prefix].copy_from(@slab[@cursor, prefix]) if prefix > 0
       # The prefix was copied, never published from this slab. Reclaim

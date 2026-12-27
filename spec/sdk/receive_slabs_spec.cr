@@ -22,7 +22,95 @@ module CrystalClick
     end
   end
 
+  # Return no reader, column, original slice or explicit owner to the caller.
+  private class ReceiveFixture
+    @[NoInline]
+    def self.interior(size : Int32, byte : UInt8) : Bytes
+      input = Native::ReceiveSlabs.new(IO::Memory.new(Bytes.new(size, byte)))
+      input.take_bytes(size)[size - 101, 100][90, 9]
+    end
+  end
+
   describe "Native socket slab input" do
+    it "keeps isolated interior aliases live through repeated collections and competing readers" do
+      sizes = {Native::ReceiveSlabs::CAPACITY, 65_536, 524_288}
+      retained = sizes.map { |size| ReceiveFixture.interior(size, 0xf0_u8) }
+      4.times do
+        GC.collect
+        completed = Channel(Tuple(Int32, Array(Bytes))).new
+        4.times do |worker|
+          spawn do
+            views = [] of Bytes
+            16.times do |i|
+              sizes.each { |size| views << ReceiveFixture.interior(size, (16 * worker + i).to_u8) }
+              Fiber.yield
+            end
+            completed.send({worker, views})
+          end
+        end
+        groups = Array.new(4) { completed.receive }
+        GC.collect
+        groups.flat_map { |_, views| views.map(&.to_unsafe.address) }.uniq.size.should eq(64 * sizes.size)
+        groups.each do |worker, views|
+          views.each_with_index do |slice, i|
+            slice.should eq(Bytes.new(9, (16 * worker + i // sizes.size).to_u8))
+          end
+        end
+        retained.each { |slice| slice.should eq(Bytes.new(9, 0xf0_u8)) }
+      end
+    end
+
+    it "clears the unread tail before a partial refill on another connection" do
+      size = Native::ReceiveSlabs::CAPACITY
+      2.times do
+        64.times { ReceiveFixture.interior(size, 0xab_u8) }
+        GC.collect
+        64.times do
+          input = Native::ReceiveSlabs.new(IO::Memory.new("z"))
+          input.prefetch_at_most(1)
+          input.consume_buffered do |buffer, start, stop|
+            buffer[start].should eq('z'.ord)
+            buffer[stop..].all?(&.zero?).should be_true
+            stop
+          end
+        end
+      end
+    end
+
+    it "refills unpublished scratch in place until a region escapes" do
+      size = Native::ReceiveSlabs::CAPACITY
+      transport = FragmentedTransport.new(("a" * size + "b" * size + "c" * size + "d").to_slice, size)
+      input = Native::ReceiveSlabs.new(transport)
+      copy = Bytes.new(size)
+      input.read_fully(copy)
+      copy.should eq(("a" * size).to_slice)
+      size.times { input.read_byte.should eq('b'.ord) }
+      input.prefetch_at_most(size)
+      kept = input.take_bytes(size)[1, size - 2]
+      input.read_byte.should eq('d'.ord)
+      starts = transport.destinations.map(&.[0])
+      starts[0, 3].uniq.size.should eq(1)
+      starts[3].should_not eq(starts[2])
+      kept.should eq(("c" * (size - 2)).to_slice)
+    end
+
+    it "protects a buffered region even when its consumer raises before returning a cursor" do
+      size = Native::ReceiveSlabs::CAPACITY
+      input = Native::ReceiveSlabs.new(IO::Memory.new("a" * size + "b" * size))
+      input.prefetch_at_most(size)
+      kept = Bytes.empty
+      expect_raises(IO::Error, "interrupted") do
+        input.consume_buffered do |buffer, start, stop|
+          kept = buffer[start + 37, 10]
+          raise IO::Error.new("interrupted")
+        end
+      end
+      input.read_fully(Bytes.new(size))
+      # Force a refill of the slab, not a dedicated read at the boundary.
+      input.read_byte.should eq('b'.ord)
+      kept.should eq(("a" * 10).to_slice)
+    end
+
     it "shares the receive destination even with one-byte fragments" do
       output = IO::Memory.new
       writer = Native::Writer.new(output)

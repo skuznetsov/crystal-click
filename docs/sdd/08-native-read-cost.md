@@ -56,6 +56,24 @@ transitions and an allocation reused after a dedicated value. Reject
 shared mutable cursors and an added per-slot directory. Keep a change
 only if the measured benefit survives a matched comparison.
 
+### Receive storage lifetime
+
+Compare with `4064f57` on the same validated Native queries. Separate
+fresh receive storage from copied prefixes, string indexes and detached
+values. A pool hit must avoid a real allocation. Check process CPU, GC
+bytes and peak RSS independently. A lower allocation counter alone
+cannot justify unbounded retention or a slower reader.
+
+An owned batch, a row, a column or just an interior read-only sub-slice
+can survive every subsequent receive, lease return, client close and GC.
+Returning from a callback cannot release borrowed bytes. A finalizer
+on a separate owner is insufficient. Reject any strategy that reuses
+an exposed range without a lifetime guarantee. Unpublished scratch
+can be recycled only after the last internal read, preserving pending
+packet bytes and independent Totals and Extremes. Check fragmentation,
+mixed consumers, retained values, failure and cancellation, and exact
+budget limits. Fall back to owned storage when eligibility is uncertain.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -800,6 +818,238 @@ each one-byte-short budget failed before schema publication.
 Repeat these checks when changing the slab size, block layout, IO
 implementation, segment boundaries, compiler, validator or workload.
 Refresh the server matrix for a new ClickHouse build.
+
+## Recycling receive storage
+
+The [TCP and TLS reader](../../src/crystal_click/native/receive_slabs.cr)
+can immediately refill a consumed 16 KiB slab in place if it served only
+scalar reads, copies and unpublished prefixes. Returning a region or
+entering a buffered consumer marks the slab published before control
+can escape, including on an exception. Further reads can append and
+reclaim a copied suffix, but cannot overwrite a borrowed interval.
+The end of a block, a cancellation, callback return and lease release
+are all too early to recycle a published value.
+
+### Why the bytes live inside the object
+
+Crystal’s `Bytes` is a slice. A slice of a slice can be the last live
+reference. A finalizer attached to a wrapper around a separate `Bytes`
+can therefore run while the payload is still in use. Each cacheable
+object instead holds its own inline `StaticArray(UInt8, N)`. The only
+storage exposed is a slice into this same GC allocation. The release
+client on macOS uses `GC_malloc_atomic` for all three classes, so the
+collector does not scan wire data for pointers. No per-view lease,
+copy, reference counter or release call is needed.
+
+On the standard Boehm collector, checkout requires interior-pointer
+recognition. The [finalizer](https://www.hboehm.info/gc/finalization.html)
+offers an unreachable object to a single slot using an atomic
+compare-and-set. The slot holds a strong reference. An atomic exchange
+with nil grants one reader exclusive access. Each hit registers the
+one-shot finalizer again and clears the buffer before handing it out,
+including its unread tail. The receive cache never forces a collection.
+An occupied slot drops the offer, and a miss allocates normally.
+Delayed collection and conservative roots can reduce reuse. Keep
+live Crystal slices in traced memory. Raw addresses hidden in integers
+or foreign storage do not carry this lifetime guarantee.
+
+The process shares 32 slots for 16 KiB slabs, 32 for 64 KiB lanes and
+four for 512 KiB lanes. The latter two hold exactly 8,192 and 65,536
+64-bit values. There is no rounding or change to the logical byte
+budget. Other dedicated sizes use exact-length allocations. The idle
+payload ceiling is 4.5 MiB across all clients. Live views, buffers
+awaiting collection and allocator overhead are additional.
+The cache is omitted with `-Dcrystal_click_no_receive_cache`, GC-free
+or wasm32 builds, and bypassed if interior pointers are disabled.
+These paths still reuse unpublished scratch. They do not change the
+runtime requirements for using ordinary Crystal slices.
+
+### Matched Native TCP measurements
+
+The arrows compare `4064f57` with the new reader and its default cache.
+The [release harness](../../benchmarks/sdk_read.cr) validated both
+numeric lanes and every tag in order on one reused
+uncompressed TCP connection per process. Each query scanned 655,360 rows
+on a single server thread using the indicated maximum block size.
+Successive groups alternated which binary ran first, with two warmups
+and eleven timed queries per process. The table shows medians across
+ten paired groups. CPU is client process time per query. The wins
+column counts pairs with lower candidate median CPU. RSS is the median
+of process high-water marks, including warmups. Bytes per row come
+from GC allocation deltas.
+
+Linux arm64 used Crystal 1.21.0 with guest CPUs 0–3 for the server
+and CPU 5 for the client. macOS arm64 used Crystal 1.22.3. The 27.1
+binaries were development builds. The Linux 27.1.1.1 binary reported
+Git revision `0aafa8b3c37f1b479cacb32539356e4e47f21bb0` and SHA-256
+`ec8bc52d6855b5b133d01193d48017ffdbf64f5fc264116e2250604d7c09d8dc`.
+An exploratory run with simultaneous host and guest benchmarks showed
+higher Linux mixed CPU on 27.1. The table uses separate measurement
+windows for the two hosts. CPU includes work on GC threads and can
+exceed wall time. Compare each pair within one host and workload.
+
+| Host | ClickHouse | Rows/block | Tags | GC B/row | CPU ms | CPU wins | Peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Linux | 26.9.59.12 | 8,192 | mixed | 25.78 → 3.41 | 13.92 → 13.43 | 10/10 | 8.30 → 10.50 |
+| Linux | 26.9.59.12 | 8,192 | fixed | 21.24 → 2.70 | 11.37 → 10.59 | 10/10 | 8.35 → 12.12 |
+| Linux | 26.11.32.9 | 8,192 | mixed | 25.78 → 3.40 | 14.19 → 13.73 | 10/10 | 8.30 → 11.31 |
+| Linux | 26.11.32.9 | 8,192 | fixed | 21.24 → 3.67 | 11.69 → 10.66 | 10/10 | 8.34 → 12.17 |
+| Linux | 27.1.1.1 | 8,192 | mixed | 25.78 → 3.28 | 14.08 → 13.66 | 7/10 | 8.30 → 10.44 |
+| Linux | 27.1.1.1 | 8,192 | fixed | 21.24 → 3.33 | 11.43 → 10.60 | 10/10 | 8.35 → 12.12 |
+| macOS | 26.9.22.1 | 8,192 | mixed | 25.78 → 2.74 | 37.22 → 23.57 | 10/10 | 6.41 → 9.39 |
+| macOS | 26.9.22.1 | 8,192 | fixed | 21.24 → 4.17 | 28.77 → 15.27 | 10/10 | 6.39 → 11.23 |
+| macOS | 26.11.1.2919 | 8,192 | mixed | 25.78 → 2.69 | 38.74 → 23.37 | 10/10 | 6.41 → 8.78 |
+| macOS | 26.11.1.2919 | 8,192 | fixed | 21.24 → 3.39 | 23.53 → 15.10 | 10/10 | 6.40 → 11.22 |
+| macOS | 27.1.1.2331 | 8,192 | mixed | 25.78 → 2.67 | 33.60 → 21.88 | 10/10 | 6.42 → 8.23 |
+| macOS | 27.1.1.2331 | 8,192 | fixed | 21.25 → 4.07 | 25.21 → 15.02 | 10/10 | 6.41 → 11.23 |
+| Linux | 26.9.59.12 | 65,536 | mixed | 25.65 → 8.92 | 16.35 → 13.90 | 5/10 | 13.78 → 16.90 |
+| Linux | 26.9.59.12 | 65,536 | fixed | 21.10 → 7.37 | 10.54 → 10.07 | 6/10 | 12.75 → 19.00 |
+| Linux | 26.11.32.9 | 65,536 | mixed | 25.65 → 8.99 | 12.48 → 13.19 | 1/10 | 13.88 → 16.98 |
+| Linux | 26.11.32.9 | 65,536 | fixed | 21.10 → 7.37 | 10.03 → 10.07 | 4/10 | 12.75 → 19.03 |
+| Linux | 27.1.1.1 | 65,536 | mixed | 25.65 → 9.04 | 13.08 → 13.69 | 1/10 | 13.80 → 16.89 |
+| Linux | 27.1.1.1 | 65,536 | fixed | 21.10 → 7.27 | 10.79 → 10.87 | 5/10 | 12.75 → 19.00 |
+| macOS | 26.9.22.1 | 65,536 | mixed | 25.65 → 10.56 | 22.99 → 18.20 | 9/10 | 13.15 → 16.60 |
+| macOS | 26.9.22.1 | 65,536 | fixed | 21.10 → 7.52 | 21.93 → 16.54 | 10/10 | 11.45 → 17.74 |
+| macOS | 26.11.1.2919 | 65,536 | mixed | 25.65 → 10.57 | 24.09 → 20.84 | 7/10 | 13.13 → 16.61 |
+| macOS | 26.11.1.2919 | 65,536 | fixed | 21.10 → 7.52 | 22.69 → 17.52 | 10/10 | 11.44 → 16.93 |
+| macOS | 27.1.1.2331 | 65,536 | mixed | 25.65 → 11.36 | 22.89 → 17.58 | 8/10 | 13.13 → 16.62 |
+| macOS | 27.1.1.2331 | 65,536 | fixed | 21.10 → 7.52 | 18.43 → 14.36 | 10/10 | 11.44 → 17.89 |
+
+At 8,192 rows all twelve medians improved for both allocations and
+CPU. Peak RSS increased in every case. Lower allocation traffic does
+not imply less resident memory. With wide blocks the Linux mixed
+profile used more CPU in nine of ten pairs on both 26.11 and 27.1.
+The 26.9 mixed median favors reuse, but five slow control processes
+dominate that difference. Treat wide-block Linux CPU as a deployment
+trade-off. On Linux 27.1, a repeat with the new reader first in
+the initial group and 12 groups of 13 measurements took 14.15 → 17.35
+ms for wide mixed tags. The size of the regression varied with load.
+A separate Linux 27.1 comparison toggled only
+`-Dcrystal_click_no_receive_cache` on the new code. Across ten pairs
+of eleven measurements, enabling the cache changed mixed CPU from
+12.62 to 13.30 ms at 65,536 rows and from 13.99 to 13.67 ms at
+8,192 rows. For wide, CPU-bound workloads, compare both builds.
+
+Separate 27.1 checks used six groups of nine measurements. With
+8,192-row blocks, mixed indexed `views` fell from 25.78 to 3.84 GC
+B/row on Linux and 2.58 on macOS. Fixed `records` fell from 53.24
+to 32.26 on both. Materializing each string still costs memory.
+At 4,096 rows per block, 32 KiB numeric lanes bypass the cache.
+Mixed scans fell from 25.92 to 18.44 B/row and fixed ones from
+21.38 to 16.39. CPU effects varied, including 20.57 to 22.13 ms for
+macOS fixed tags and 14.23 to 14.45 ms for Linux mixed tags.
+
+### Choosing the limits
+
+In a macOS 27.1 pilot with 8, 16 and 32 slots per size, mixed tags
+at 8,192 rows per block used 10.47, 5.56 and 3.26 GC B/row respectively.
+Thirty-two slots gave the lowest median CPU of those three on both
+profiles. The first prototype cached only 16 and 64 KiB buffers. On
+65,536-row blocks it cut allocations but raised CPU on both profiles,
+including when we reversed the order. In a four-way comparison on the
+same host, mixed scans took 20.37 ms on the control, 22.68 ms on the
+first prototype, 19.09 ms with four additional 512 KiB slots and
+18.78 ms with eight. Fixed scans took 16.49, 18.02, 14.00 and 13.25 ms.
+We chose four wide slots. Eight would double the idle limit for this
+size and raised fixed-scan peak RSS from 14.34 to 18.23 MiB.
+
+In the Linux 27.1 wide mixed test, neither extra alignment, eight wide
+slots nor omitting the explicit clear on dedicated lanes beat the old
+reader. Disassembly showed that on a miss the compiler can zero the
+inline array before registering the finalizer, followed by our clear.
+Moving the fresh clear into the constructor let LLVM combine the two.
+It still took 16.78 ms in the 12-group repeat and was slightly slower
+than the new reader in a separate eight-group run. Keep the explicit
+clear on every checkout. Growing the small cache to 128 slots in the
+constructor experiment cut wide mixed allocations to 2.97 B/row but
+raised 8,192-row fixed allocations to 6.67 B/row and peak RSS to
+14.50 MiB. None of these tests isolates a single cause of the CPU cost.
+
+### Storage checks and reproduction
+
+In separate [instrumented](../../benchmarks/sdk_receive_meter.cr)
+macOS 27.1.1.2331 runs, the meter counted requests and actual storage
+constructions over three groups of nine measured queries per profile.
+At 8,192 rows per block, mixed tags reused 7,463/8,103 of the 16 KiB
+requests and 4,320/4,320 of the 64 KiB requests. Fixed tags reused
+4,065/5,406 and 3,640/4,320. At 65,536 rows per block, mixed tags
+reused 4,612/8,100 of the 16 KiB requests and 429/540 of the 512 KiB
+requests. Fixed tags reused 2,975/5,400 and 368/540. The disabled
+control recorded zero hits for every size. Copied prefixes still
+depend on transport fragmentation. Do not use metered CPU or infer
+zero copying from a cache hit.
+
+The [lifetime probe](../../benchmarks/sdk_receive_lifetime.cr) keeps
+only nested slices alive through collections. It disables collection
+during each checkout burst so that concurrent replenishment cannot
+hide an oversized cache. In three release processes per host the
+second burst of 64, 64 and 8 requests hit 32, 32 and 4 slots. Over the next
+six bursts per process, 16 KiB hits totaled 572/576 on Linux and
+576/576 on macOS. Each platform recorded 576/576 for 64 KiB and
+72/72 for 512 KiB. The disabled build recorded zero hits. Removing
+finalizer re-registration in a temporary copy failed the repeated-use check.
+Replacing inline data with a detached allocation failed the
+[competing readers test](../../spec/sdk/receive_slabs_spec.cr). Removing
+publication tracking failed four tests and skipping the clear exposed
+stale bytes in a partial refill.
+
+The [live client probe](../../scripts/support/native_client_probe.cr)
+retains read-only strings and nested sub-slices of both numeric
+lane sizes, including the final eight bytes of a 512 KiB allocation. On
+all six server builds, it closed the first client and checked these
+views through four GC cycles and four 196,608-row queries by another
+client, alternating block sizes over both TCP and TLS. The separate
+[pressure check](../../scripts/benchmark_sdk_pressure.py) held one
+or four leases across collection with one or four queued INSERT groups
+and independently verified every committed row on all three macOS servers.
+
+The SDK and integration suites passed 229 examples in release mode
+on both platforms and in three four-worker debug orders on Linux
+(2712331, 642671, 480209). The macOS debug and cache-disabled runs
+passed all 229. The focused GC-free build passed all 13 receiver tests.
+The API gate observed entry to 263/263 explicit concrete methods and
+documentation of 129/129 types and 264/264 explicit methods. This
+does not measure line or branch coverage. All 12 guide examples ran
+on each macOS server.
+
+A [180-second Linux smoke run](../../scripts/soak_sdk.py) completed
+6,888, 6,877 and 6,889 Native queries against 26.9.59.12, 26.11.32.9
+and 27.1.1.1 respectively. Each client also completed 180 HTTP queries,
+six cancellations and 172 INSERT batches. Independent readback found
+44,032 distinct IDs from 0 to 44,031 and no bad tags on each server.
+Sampled client RSS peaked below 9.53 MiB. This short check does not
+extend the earlier 30-minute qualification to this reader.
+
+```sh
+work=$(mktemp -d)
+git archive 4064f57 | tar -x -C "$work"
+cp benchmarks/sdk_read.cr "$work/benchmarks/"
+(cd "$work" && crystal build --release benchmarks/sdk_read.cr -o "$work/base")
+crystal run --release benchmarks/sdk_receive_lifetime.cr
+crystal run --release -Dcrystal_click_no_receive_cache benchmarks/sdk_receive_lifetime.cr
+crystal build --release -Dsdk_receive_meter -Dcrystal_click_no_receive_cache \
+  benchmarks/sdk_read.cr -o "$work/off"
+for profile in mixed fixed; do
+  for size in 8192 65536; do
+    python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+      --baseline-probe "$work/base" --mode scan --profile "$profile" \
+      --block-size "$size" --rows 655360 --repeats 11 --groups 10 \
+      --report "$work/$profile-$size.json"
+    python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
+      --receive-meter --baseline-probe "$work/off" --mode scan --profile "$profile" \
+      --block-size "$size" --rows 655360 --repeats 9 --groups 3 \
+      --report "$work/meter-$profile-$size.json"
+  done
+done
+```
+
+For the CPU control, build `benchmarks/sdk_read.cr` with
+`--release -Dcrystal_click_no_receive_cache` and pass that executable as
+`--baseline-probe` without `--receive-meter`. Repeat on each server
+binary with the same compiler for the pair. Refresh
+after changes to GC, runtime, block size, transport, retention, schema
+or cache capacity. For memory-constrained deployments compare with the
+disabled build under the actual concurrency and view lifetimes.
 
 ## Reproduce
 

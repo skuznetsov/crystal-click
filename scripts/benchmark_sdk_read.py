@@ -3,7 +3,7 @@
 
 Each case starts a fresh process with two warmups. Groups cycle through
 all variant orders. Report samples, latency percentiles and peak RSS in JSON.
-The opt-in meter counts only copies inside ReceiveSlabs. Its extra IO
+The opt-in meter counts ReceiveSlabs reads, copies and storage reuse. Its extra IO
 dispatch changes timing, so compare CPU only in ordinary builds.
 Requires macOS time or GNU time at /usr/bin/time.
 """
@@ -41,10 +41,29 @@ def variant_orders(mode, probe, baseline, compare_scans, reverse):
     return list(permutations(variants))
 
 
-def measure(probe, mode, port, rows, repeats, profile="fixed"):
+def receive_reuse(counters):
+    """Report total hits / requests at each size. Older probes lack these counters."""
+    if all("slab_requests" not in sample for sample in counters):
+        return ""
+    parts = []
+    for kind, kib in (("slab", 16), ("lane", 64), ("wide", 512)):
+        hits = requests = 0
+        for sample in counters:
+            count = sample[kind + "_requests"]
+            fresh = sample[kind + "_allocations"]
+            if not 0 <= fresh <= count:
+                raise ValueError(f"invalid {kind} allocation count")
+            requests += count
+            hits += count - fresh
+        parts.append(f", {kib} KiB reused {hits}/{requests}")
+    return "".join(parts)
+
+
+def measure(probe, mode, port, rows, repeats, profile="fixed", block_size=8192):
     darwin = sys.platform == "darwin"
     options = ["-l"] if darwin else ["-f", "%M maximum resident set size"]
-    proc = subprocess.run(["/usr/bin/time", *options, str(probe), mode, str(port), str(rows), str(repeats), profile],
+    proc = subprocess.run(["/usr/bin/time", *options, str(probe), mode, str(port), str(rows), str(repeats),
+                           profile, str(block_size)],
                           text=True, capture_output=True, timeout=600)
     if proc.returncode:
         raise RuntimeError(f"{mode} failed: {proc.stderr[:1600]}")
@@ -52,6 +71,8 @@ def measure(probe, mode, port, rows, repeats, profile="fixed"):
     samples = [json.loads(line) for line in proc.stdout.splitlines()]
     if not peak or len(samples) != repeats or any(s["rows"] != rows for s in samples):
         raise ValueError(f"incomplete samples for {mode}")
+    if any(s.get("block_size", 8192) != block_size for s in samples):
+        raise ValueError("probe ignored the requested block size, rebuild it with the current harness")
     elapsed = sorted(s["elapsed_ms"] for s in samples)
     median = statistics.median(elapsed)
     return {"mode": mode, "rows": rows, "samples": samples, "median_ms": median,
@@ -69,6 +90,7 @@ def main():
     parser.add_argument("--clickhouse", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--rows", type=int, action="append", help="repeat to measure scaling")
+    parser.add_argument("--block-size", type=int, default=8192, help="server max_block_size in rows")
     parser.add_argument("--repeats", type=int, default=25)
     parser.add_argument("--groups", type=int, default=1,
                         help="fresh processes per path, rotating through variant orders")
@@ -81,7 +103,7 @@ def main():
     parser.add_argument("--compare-scans", action="store_true",
                         help="interleave current views and scan, optionally with baseline views")
     parser.add_argument("--receive-meter", action="store_true",
-                        help="count Native TCP reads and receive-buffer copies in a separate diagnostic build")
+                        help="count Native TCP reads, receive-buffer copies and cache hits in a separate build")
     parser.add_argument("--reverse", action="store_true", help="reverse path and variant order")
     args = parser.parse_args()
     if args.compare_scans and args.mode:
@@ -91,9 +113,10 @@ def main():
         parser.error("the receive meter requires a live TCP read mode")
     baseline = args.baseline_probe.resolve(strict=True) if args.baseline_probe else None
     workloads = args.rows or [65536, 655360]
-    if min(workloads) <= 0 or min(args.repeats, args.groups) < 1:
-        parser.error("rows, repeats and groups must be positive")
-    result = {"receive_meter": args.receive_meter, "profile": args.profile, "reverse": args.reverse, "platform": platform.platform(), "machine": platform.machine(),
+    if min(workloads) <= 0 or min(args.repeats, args.groups, args.block_size) < 1:
+        parser.error("rows, block size, repeats and groups must be positive")
+    result = {"receive_meter": args.receive_meter, "profile": args.profile, "block_size": args.block_size,
+              "reverse": args.reverse, "platform": platform.platform(), "machine": platform.machine(),
               "crystal": subprocess.check_output(["crystal", "version"], text=True).strip(),
               "warmups": 2, "repeats": args.repeats, "groups": args.groups, "cases": []}
     with tempfile.TemporaryDirectory(prefix="sdk-read-") as tmp:
@@ -112,7 +135,7 @@ def main():
                     medians = {(name, mode): [] for name, _, mode in orders[0]}
                     for group in range(args.groups):
                         for variant, binary, mode in orders[group % len(orders)]:
-                            case = measure(binary, mode, server.tcp, rows, args.repeats, args.profile)
+                            case = measure(binary, mode, server.tcp, rows, args.repeats, args.profile, args.block_size)
                             if any(("receive" in sample) != args.receive_meter for sample in case["samples"]):
                                 raise ValueError(f"{variant} probe has a different receive meter configuration")
                             case.update(variant=variant, group=group + 1)
@@ -123,7 +146,8 @@ def main():
                                 copies = statistics.median(c["large_prefix"] + c["short_prefix"] + c["read_copy"]
                                                            for c in counters)
                                 print(f"{server.version} {rows} {mode} {variant} {group + 1}/{args.groups} "
-                                      f"{reads:g} transport reads, {copies / rows:.5f} B/row copied by ReceiveSlabs", flush=True)
+                                      f"{reads:g} transport reads, {copies / rows:.5f} B/row copied by ReceiveSlabs"
+                                      f"{receive_reuse(counters)}", flush=True)
                                 continue
                             medians[variant, mode].append(case["median_cpu_ms"])
                             print(f"{server.version} {rows:>8} {mode:>17} {variant:>8} {group + 1}/{args.groups} "

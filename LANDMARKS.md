@@ -4,8 +4,10 @@
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
   may outlive the connection. A [receive slab](src/crystal_click/native/receive_slabs.cr)
-  may reuse only unpublished bytes, including a prefix already copied
-  into its dedicated lane. Never reset a buffer on lease return. A tiny
+  can immediately reuse unpublished scratch and copied prefixes. Published
+  bytes stay pinned through the last interior slice. Only finalize the
+  [inline allocation](docs/sdd/08-native-read-cost.md#recycling-receive-storage),
+  never a wrapper holding a separate buffer. Never reset on lease return. A tiny
   view may keep an entire immutable response alive. Preserve the
   [pointer checks](spec/sdk/retained_buffers_spec.cr),
   [fragmented reads and INSERT read-ahead](spec/sdk/receive_slabs_spec.cr)

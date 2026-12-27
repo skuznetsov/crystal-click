@@ -128,6 +128,13 @@ module CrystalClick
   # exact little-endian payload. A column can outlive its batch and reader.
   # Read-only views share the backing storage. Retaining one can pin the whole
   # input slab. Use the detached accessors for independent mutable copies.
+  #
+  # With Native TCP and TLS, a live slice (even a sub-slice) keeps its
+  # receive storage alive across later queries and client shutdown. There
+  # is no release call. Keep the Slice itself if native code uses a pointer.
+  # To cache a small part of a large lane, use `column.string_view(i).dup`
+  # or `column.values_view[start, count].dup` and drop the original views.
+  # The SDK may recycle unreachable 16, 64 and 512 KiB buffers after GC.
   class Column
     getter field : Field
     delegate name, type, type_name, to: field
@@ -158,7 +165,7 @@ module CrystalClick
     private alias Ends = Array(UInt64) | WireOffsets
 
     # Retain the allocation base as well as interior pointers, even if only
-    # one column escapes the callback. No slab is ever reset or recycled.
+    # one column escapes the callback. A live slice pins its receive storage.
     private def initialize(@field : Field, @values : Bytes, @offsets : Ends? = nil,
                            @null_map : Bytes? = nil, @strings : Strings? = nil,
                            @keys : Strings? = nil, @backing : String? = nil)
