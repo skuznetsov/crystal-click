@@ -7,6 +7,9 @@ feeds the **same ClickHouse-created Compact parts** to the server's C++
 columnar reader. Both readers verify compressed checksums and must produce
 the exact same RowBinary bytes.
 
+For results across 120 SQL types and compositions in both Wide and Compact
+parts, see the [MergeTree type matrix](mergetree-types.md).
+
 See the [Linux x86-64 measurements](mergetree-benchmark-linux.md) for the
 same experiment on AMD EPYC with ClickHouse 26.12 and 27.1 testing.
 
@@ -220,8 +223,8 @@ existing build directories. It clears inherited compiler and linker flags
 in the child process. A CMake project hook registers our
 [executable target](../benchmarks/clickhouse_read_rows/CMakeLists.txt)
 after ClickHouse declares `dbms`, without editing its source. The target
-links that library and compiles the harness and ClickHouse function
-registration sources. It embeds the source commit. CMake uses Ninja,
+links both the core and aggregate function libraries. It compiles the
+harness and ClickHouse function registration sources. It embeds the source commit. CMake uses Ninja,
 Release, profiling off, and disables tests, benchmarks, optional libraries,
 ThinLTO, Rust, the compiler cache and the embedded compiler. Inspect the
 generated build graph with `--configure-only` followed by

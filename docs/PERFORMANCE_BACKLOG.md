@@ -3,6 +3,32 @@
 The [parallel scan comparison](PARALLEL_TYPED_SCAN_FRONTIER.md) covers a
 separate LZ4 workload on current Wide and Compact readers.
 
+## Priorities from the S9 type matrix
+
+The [matched runs](mergetree-types.md) use 8,192 rows, four positive marks,
+LZ4 and buffered RowBinary. The figures below are Linux x86-64 medians
+against the 27.1 testing build. They describe the selected paths.
+
+1. **Wide primitive numbers.** On `UInt64` the generic path took 1,207 µs
+   versus 107 µs through the checked numeric range API and 62 µs in the
+   corresponding C++ control. Measure the remaining allocations in the
+   typed reader and its p95 before making it the default. Preserve both
+   checksum rejection and retained slice lifetimes.
+2. **Compact tail latency.** The ten primitive numeric columns all won
+   at the combined median. Only two won at both p50 and p95. Separate
+   scans with and without GC and repeat across more fresh processes.
+   A faster median can coexist with a greater tail cost.
+3. **Aggregate states and recursive values.** For Compact
+   `AggregateFunction(min, Int32)`, CrystalClick took 10.63 ms versus
+   0.10 ms for ClickHouse. Crystal allocated about 2,401 bytes per row
+   and spent a median 5.97 ms in the writer. For `Ring`, the Crystal read
+   alone took 17.29 ms. Test direct state serialization separately from
+   recursive columnar decoding. Check the state bytes and empty arrays.
+4. **Server controls.** Vary the number of marks per `readRows` call,
+   then measure bulk RowBinary writes for fixed-width types in isolation.
+   See the [read and write split](mergetree-types.md#where-to-look-in-clickhouse)
+   for a case where the two phases point in different directions.
+
 ## Compact event scan work
 
 The `ea27ceb` Compact MRK4 reader selects `id, events` with

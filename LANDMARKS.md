@@ -1,5 +1,15 @@
 # Crystal Click landmarks
 
+## Matched storage benchmarks
+
+- The [type matrix](docs/mergetree-types.md) pairs the same Wide and Compact
+  files and ordered RowBinary oracle across hosts. Use the [S9
+  contract](docs/sdd/09-mergetree-performance.md) and re-run on input,
+  reader, build or host changes. Report the combined scan first. A
+  columnar callback can interleave reading and writing. The older
+  [nested-column series](docs/mergetree-benchmark.md) uses a different
+  reader lifetime and workload.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

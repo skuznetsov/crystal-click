@@ -1,0 +1,67 @@
+# S9 – MergeTree performance and benchmark suite
+
+**Scope.** Compare offline reads of the same Wide and Compact parts in
+CrystalClick and ClickHouse. The [type matrix](../mergetree-types.md) records
+the observed ratios and links to the raw runs. The [nested column
+study](../mergetree-benchmark.md) remains a separate workload with its own
+reader lifetime, shapes and allocation experiments.
+
+## What the comparison decides
+
+The unit is a selected physical column, one reader, one complete ordered
+scan and one buffered RowBinary result. Use the combined scan time for
+ranking. Read and write splits, Crystal allocations, GC activity and reader
+setup help locate costs. A candidate optimization must preserve types,
+nulls, order, aggregate state bytes, checksums and the lifetime of every
+exposed slice. Timing a cheaper operation cannot qualify a replacement.
+
+The [registry](../../scripts/mergetree_types_cases.py) supplies a deterministic
+witness for each supported storage family and named aggregate identity,
+including recursive compositions. The set is finite. A type declaration
+does not exhaust its parameter space, serializers, nested placements,
+codecs or server releases. A new storage family needs a witness and a test
+or an explicit admission gap before extending the coverage claim.
+
+## Evidence required for a result
+
+1. Generate an isolated part per witness and layout. Check the table, exact
+   row and mark counts, two-column schema and the server's ordered RowBinary.
+   Pin data generation independently of the server implementation under test.
+2. Build the Crystal probe in release mode and the C++ harness against each
+   pinned ClickHouse tree. Validate architecture and the server's embedded
+   source identity. Run the two implementations on the same host and bytes.
+3. Run fresh processes in alternating order. Open a new selected reader
+   per scan. Keep initialization and oracle checks separate. Verify every
+   repetition, including warmups. Reject damaged data and a one-byte change
+   to the oracle. Preserve every measured interval.
+4. Publish a comparison only for matched inputs. The [report
+   validator](../../scripts/report_mergetree_types.py) requires four complete
+   campaigns with the same witnesses, part and oracle digests, measured
+   source fingerprint and loop shape. It checks the table arithmetic.
+   Executing the probes establishes reader behavior.
+
+A separate Wide numeric control repeats ten primitive types per campaign
+using the checked typed range API. It requires the same native binary,
+part bytes, oracle, machine and sampling rules. It cannot replace a slower
+primary observation. The raw archive records its additional source digest,
+and the CSV identifies its rows as `wide_numeric`.
+
+A failure keeps its key and layout in the run log. Unknown reader errors,
+missing cells, an altered declaration, a different source pin, an unexpected
+success on a negative control or an incomplete process pair fail the run.
+Partial runs may diagnose a failure but cannot replace a published matrix.
+
+## Interpretation and follow-up
+
+Treat 27.1 as the tested development snapshot. Compare architectures and
+allocators separately. The matrix uses one LZ4 geometry and warm caches.
+It cannot establish SQL, network, disk-bound, parallel or cold-start latency.
+An efficient Compact columnar path does not predict generic materialization
+costs on Wide. Benchmark-only adapters compose existing SDK primitives and
+do not expand the public high-level API.
+
+Re-run all affected campaigns when changing the benchmark, physical parts,
+SDK, compiler, allocator, host, source pin or interval boundaries. For an
+optimization, keep the old run as a control and alternate old/new builds
+on the same parts. Vary mark scheduling, output type, block size or codec
+one at a time before attributing a difference to the server or client.

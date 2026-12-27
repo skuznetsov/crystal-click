@@ -1,5 +1,12 @@
 # CrystalClick releases
 
+## Unreleased
+
+- Compare [MergeTree reads by type](docs/mergetree-types.md) with the
+  ClickHouse 26.12 and 27.1 testing storage readers on Linux x86-64 and
+  macOS arm64. The suite includes reproducible fixtures, corruption
+  controls, raw observations and separate read and serialization metrics.
+
 ## 0.10.1
 
 ### Upgrading

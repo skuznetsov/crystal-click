@@ -15,7 +15,7 @@ if (NOT TARGET clickhouse-read-rows)
         target_sources(clickhouse-read-rows PRIVATE
             "${CMAKE_SOURCE_DIR}/src/Functions/FunctionBinaryArithmetic.cpp")
     endif()
-    target_link_libraries(clickhouse-read-rows PRIVATE dbms)
+    target_link_libraries(clickhouse-read-rows PRIVATE dbms clickhouse_aggregate_functions)
     execute_process(
         COMMAND git rev-parse HEAD
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

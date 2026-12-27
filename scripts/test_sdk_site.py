@@ -19,9 +19,30 @@ class SiteTests(unittest.TestCase):
         self.assertIn(f"[Release notes](CHANGELOG.md#{release_anchor})", (docs.ROOT / "README.md").read_text())
         self.assertEqual(set(docs.TITLES), set(docs.REFERENCES))
 
+    def test_table_alignment_markers_need_no_spaces(self):
+        table = "<p>| Type | Latency |\n|---|---:|\n| <code>Int8</code> | 12 |</p>"
+        out = docs.render_tables(table)
+        self.assertIn('<th scope="col">Latency</th>', out)
+        self.assertIn("<tr><td><code>Int8</code></td><td>12</td></tr>", out)
+        for changed in (table.replace("|---|---:|", "|---|"), table.replace(" | 12 |", " |")):
+            with self.assertRaisesRegex(ValueError, "inconsistent columns"):
+                docs.render_tables(changed)
+
     def test_benchmark_downloads_stay_local(self):
         source = docs.ROOT / "docs/mergetree-benchmark-linux.md"
-        self.assertEqual(len(docs.BENCHMARK_DOWNLOADS), 9)
+        names = [path.name for path in docs.BENCHMARK_DOWNLOADS]
+        self.assertEqual(len(set(names)), len(names), "benchmark downloads share an asset name")
+        self.assertEqual(set(names), {
+            "scans.csv", "allocator-pairs-linux-x86_64.jsonl", "compare_mergetree_allocators.py",
+            "read_rows.cpp", "compact_nested_read_rows.py", "CMakeLists.txt", "register.cmake",
+            "build_mergetree_reference.py", "summary.csv", "mergetree_types.py", "mergetree_types_cases.py",
+            "report_mergetree_types.py", "mergetree_types.cr", "mergetree_types_aggregate.cr",
+            "mergetree_types_compact.cr", "mergetree_types_qbit.cr", "mergetree_wide_numeric.cr",
+            "wide-numeric.json.gz",
+            *(f"scans-linux-x86_64-{v}-{allocator}.csv"
+              for v in ("26.12", "27.1") for allocator in ("jemalloc", "musl")),
+            *(f"{host}-{v}.json.gz" for host in ("linux-x86_64", "macos-arm64") for v in ("26.12", "27.1")),
+        })
         for path in docs.BENCHMARK_DOWNLOADS:
             link = f'<a href="../{path.relative_to(docs.ROOT).as_posix()}">raw</a>'
             self.assertEqual(docs.rewrite_links(link, source, {}), f'<a href="../assets/{path.name}">raw</a>')

@@ -26,6 +26,8 @@ jobs:
           shards install --skip-postinstall --skip-executables
       - name: Check installed imports and the legacy checkout loader
         run: python3 -B scripts/test_require_layout.py
+      - name: Validate MergeTree benchmark inputs and archived results
+        run: python3 -B -m unittest discover -s scripts -p 'test_mergetree_types*.py'
       # Keep separate compilations to bound peak memory on hosted runners.
       - name: Test the SDK and storage integration
         run: |

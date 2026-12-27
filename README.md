@@ -10,7 +10,7 @@ Crystal-owned embedded table.
 [SDK guide](https://skuznetsov.github.io/crystal-click/guides/getting-started.html) ·
 [Documentation and API reference](https://skuznetsov.github.io/crystal-click/)
 
-[Install](#run-your-first-query) · [SELECT](#native-select) · [Progress](#progress-and-cancellation) · [Inspector](#inspect-a-query) · [INSERT](#native-insert) · [TLS](#remote-connections) · [Native IO](#standalone-native-streams) · [Transfers](#batch-transfers) · [Storage](#offline-storage) · [MergeTree benchmark](docs/mergetree-benchmark.md)
+[Install](#run-your-first-query) · [SELECT](#native-select) · [Progress](#progress-and-cancellation) · [Inspector](#inspect-a-query) · [INSERT](#native-insert) · [TLS](#remote-connections) · [Native IO](#standalone-native-streams) · [Transfers](#batch-transfers) · [Storage](#offline-storage) · [MergeTree benchmark](docs/mergetree-benchmark.md) · [By type](docs/mergetree-types.md)
 
 ## Run your first query
 
@@ -368,7 +368,12 @@ supported type, mark and codec profiles, parallel scans, materialized views,
 projections and publication limits. The [examples guide](examples/README.md)
 lists complete programs and their arguments.
 
-The [MergeTree benchmark](docs/mergetree-benchmark.md) compares CrystalClick
+The [MergeTree type matrix](docs/mergetree-types.md) compares 120 SQL types
+and compositions on Wide and Compact parts with ClickHouse 26.12 and 27.1
+testing. It includes the measured reader paths, p50/p95 timings, throughput,
+Crystal allocations and reproduction commands.
+
+The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary
 serialization on macOS arm64 and [Linux x86-64](docs/mergetree-benchmark-linux.md).

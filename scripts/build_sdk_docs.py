@@ -31,6 +31,16 @@ BENCHMARK_DIR = ROOT / "benchmarks/clickhouse_read_rows"
 # measured harness and driver beside the CSV files in the offline site.
 BENCHMARK_DOWNLOADS = (
     BENCHMARK_DIR / "read_rows.cpp", ROOT / "scripts/compact_nested_read_rows.py",
+    BENCHMARK_DIR / "CMakeLists.txt", BENCHMARK_DIR / "register.cmake",
+    ROOT / "scripts/build_mergetree_reference.py",
+    ROOT / "benchmarks/mergetree_types/summary.csv",
+    ROOT / "benchmarks/mergetree_types/wide-numeric.json.gz",
+    ROOT / "benchmarks/mergetree_wide_numeric.cr",
+    *(ROOT / "benchmarks/mergetree_types" / f"{host}-{source}.json.gz"
+      for host in ("linux-x86_64", "macos-arm64") for source in ("26.12", "27.1")),
+    *(ROOT / "scripts" / name for name in ("mergetree_types.py", "mergetree_types_cases.py",
+                                          "report_mergetree_types.py")),
+    *sorted((ROOT / "benchmarks").glob("mergetree_types*.cr")),
     ROOT / "scripts/compare_mergetree_allocators.py",
     BENCHMARK_DIR / "allocator-pairs-linux-x86_64.jsonl", BENCHMARK_DIR / "scans.csv",
     *(BENCHMARK_DIR / f"scans-linux-x86_64-{version}-{allocator}.csv"
@@ -42,6 +52,8 @@ REFERENCES = {
     "storage-reference": ROOT / "docs/storage-reference.md",
     "mergetree-benchmark": ROOT / "docs/mergetree-benchmark.md",
     "mergetree-benchmark-linux": ROOT / "docs/mergetree-benchmark-linux.md",
+    "mergetree-types": ROOT / "docs/mergetree-types.md",
+    "mergetree-design": ROOT / "docs/sdd/09-mergetree-performance.md",
     "releases": ROOT / "CHANGELOG.md",
     "getting-started": ROOT / "docs/sdk-guide.md",
     "architecture": ROOT / "docs/sdd/00-crystal-click-sdk.md",
@@ -60,6 +72,8 @@ TITLES = {
     "storage-reference": "Storage profiles",
     "mergetree-benchmark": "MergeTree benchmark",
     "mergetree-benchmark-linux": "MergeTree on Linux x86-64",
+    "mergetree-types": "MergeTree reads by type",
+    "mergetree-design": "MergeTree benchmark design",
     "examples": "Runnable storage examples",
     "releases": "Release notes",
     "architecture": "SDK architecture",
@@ -396,7 +410,9 @@ def render_tables(content: str) -> str:
         rows = match.group(1).splitlines()
         if len(rows) < 2 or not re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|)+", rows[1]):
             return match.group(0)
-        cells = [line[1:-1].strip().split(" | ") for line in rows]
+        # The delimiter row accepts optional whitespace around each pipe.
+        cells = [line[1:-1].strip().split("|" if i == 1 else " | ")
+                 for i, line in enumerate(rows)]
         width = len(cells[0])
         if any(not line.endswith("|") or not line.startswith("|") for line in rows) or any(
                 len(row) != width for row in cells):

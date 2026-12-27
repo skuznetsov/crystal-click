@@ -1,5 +1,8 @@
 # Reading Compact MergeTree parts on Linux x86-64
 
+The [type matrix](mergetree-types.md) covers 120 cases per part layout,
+ClickHouse revision and host.
+
 This is the Linux repeat of the [single-reader experiment](mergetree-benchmark.md).
 We built ClickHouse's C++ `dbms` library for two source revisions, each
 with and without jemalloc. We linked the same

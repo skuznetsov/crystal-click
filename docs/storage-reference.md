@@ -9,6 +9,9 @@ start with the [project README](../README.md).
 
 ## Read and write profiles
 
+The [MergeTree type matrix](mergetree-types.md) shows the reader selected
+for each benchmark, including cases composed from lower-level APIs.
+
 Compatibility depends on the part format, column types, serialization, codec,
 and mark layout. Each reader and writer has its own supported combinations.
 The profiles document the ClickHouse builds and layouts used for native

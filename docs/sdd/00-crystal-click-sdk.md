@@ -1,6 +1,9 @@
 # CrystalClick SDK architecture
 
-**Status · S8 production hardening, 2026-12-26.**
+**Status · S9 MergeTree comparisons, 2026-12-27.**
+[S9](09-mergetree-performance.md) defines the storage comparison and its
+[results by type](../mergetree-types.md). This is separate from client qualification.
+
 [S8 qualification](06-production-hardening.md) covers the five findings in
 the [S1–S7 audit](05-production-audit.md), the migration to explicit buffer
 budgets and the measured limits of the tested profiles.
@@ -476,7 +479,7 @@ Packet envelopes, application objects and socket buffers are separate.
 
 Each slice adds evidence for its own surface. A later row cannot certify an
 earlier row by implication. [S1](02-reference-probes.md#sdk-interoperability)
-through [S8](06-production-hardening.md) have executable evidence
+through [S9](09-mergetree-performance.md) have executable evidence
 within the stated profiles.
 
 | Slice | Minimum useful result | Falsifier or required control |
@@ -489,6 +492,7 @@ within the stated profiles.
 | S6 · deployment | Bounded pools, routing, HTTP, Cloud profiles, optional DB adapter, metrics and tracing | Pin sessions, change replicas, inject late HTTP errors, deny telemetry and lose a response through the adapter. Test TLS failure without fallback. |
 | S7 · integration | Storage and embedded batch adapters, qualified RowBinary and file transfers | Compare ordered values against independent readback on admitted schemas. Inject late source corruption and a failing sink. Preserve storage constraints, offsets, partial receipts and ownership. |
 | S8 · hardening | Validate HTTP completion and decode identity, bound expanded Native buffers and DNS, reject contradictory histories | Inject late trailers, oversized retained results, a stalled resolver and conflicting timestamps. Repeat the [public API and server checks](06-production-hardening.md). |
+| S9 · storage performance | Compare the same physical columns with ClickHouse on Linux x86-64 and macOS arm64 | Check [all registered witnesses](09-mergetree-performance.md), ordered bytes, checksums, pinned source and native architecture. Reject incomplete or mismatched comparisons. |
 
 Broader type coverage, schema generation, Arrow interoperability and
 specialized ML consumers remain future extensions. Measure direct columns

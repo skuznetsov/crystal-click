@@ -31,6 +31,7 @@
 #include <ReadRowsProfile.h>
 #endif
 
+#include <AggregateFunctions/registerAggregateFunctions.h>
 #include <Columns/ColumnVector.h>
 #include <Common/ErrorCodes.h>
 #include <Common/Exception.h>
@@ -38,6 +39,7 @@
 #include <Common/config_version.h>
 #include <Core/NamesAndTypes.h>
 #include <DataTypes/DataTypeArray.h>
+#include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeObject.h>
@@ -89,6 +91,7 @@ struct Options
     fs::path part;
     std::string layout;
     std::string schema = "uint64";
+    std::string type;
     std::vector<size_t> marks;
     size_t mark_rows = 0;
     size_t workers = 0;
@@ -139,8 +142,8 @@ std::vector<size_t> parseMarks(std::string_view value)
 
 Options parseOptions(int argc, char ** argv)
 {
-    if (argc != 15 && argc != 17 && argc != 19)
-        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested] [--native-read-allocations 1]");
+    if (argc < 15 || argc % 2 == 0)
+        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested|matrix] [--type TYPE] [--native-read-allocations 1]");
 
     Options options;
     for (int i = 1; i < argc; i += 2)
@@ -153,6 +156,8 @@ Options parseOptions(int argc, char ** argv)
             options.layout = value;
         else if (key == "--schema")
             options.schema = value;
+        else if (key == "--type")
+            options.type = value;
         else if (key == "--marks")
             options.marks = parseMarks(value);
         else if (key == "--mark-rows")
@@ -171,14 +176,16 @@ Options parseOptions(int argc, char ** argv)
 
     if (options.layout != "wide" && options.layout != "compact")
         fail("--layout must be wide or compact");
-    if (options.schema != "uint64" && options.schema != "json" && options.schema != "nested")
-        fail("--schema must be uint64, json or nested");
-    if (options.schema != "uint64" && options.layout != "compact")
+    if (options.schema != "uint64" && options.schema != "json" && options.schema != "nested" && options.schema != "matrix")
+        fail("--schema must be uint64, json, nested or matrix");
+    if ((options.schema == "json" || options.schema == "nested") && options.layout != "compact")
         fail("--schema json or nested requires --layout compact");
-    if (options.native_read_allocations && options.schema == "uint64")
+    if ((options.schema == "matrix") != !options.type.empty())
+        fail("--type is required for --schema matrix and is only valid with that schema");
+    if (options.native_read_allocations && options.schema != "json" && options.schema != "nested")
         fail("--native-read-allocations requires --schema json or nested");
-    if (options.schema == "nested" && options.workers != 1)
-        fail("--schema nested requires --workers 1");
+    if ((options.schema == "nested" || options.schema == "matrix") && options.workers != 1)
+        fail("--schema nested or matrix requires --workers 1");
     if (options.workers != 1 && options.workers != 4)
         fail("--workers must be 1 or 4");
     if (!options.mark_rows)
@@ -350,6 +357,12 @@ NativeTable loadNativePart(const Options & options)
 
     DB::StorageInMemoryMetadata in_memory_metadata;
     DB::ColumnsDescription columns;
+    // AggregateFunction and SimpleAggregateFunction types resolve their
+    // function names through the aggregate factory, including nested types.
+    if (options.schema == "matrix" && options.type.find("AggregateFunction(") != std::string::npos)
+        DB::registerAggregateFunctions();
+    const DB::DataTypePtr matrix_type = options.schema == "matrix"
+        ? DB::DataTypeFactory::instance().get(options.type) : nullptr;
     const std::string key_column = options.schema == "json" ? "id" : "pk";
     columns.add(DB::ColumnDescription(key_column, makeDataType<DB::DataTypeUInt64>()));
     if (options.schema == "nested")
@@ -360,6 +373,8 @@ NativeTable loadNativePart(const Options & options)
         columns.add(DB::ColumnDescription("events", makeFixtureEventsType()));
         columns.add(DB::ColumnDescription("attrs", makeFixtureAttrsType()));
     }
+    else if (options.schema == "matrix")
+        columns.add(DB::ColumnDescription("v", matrix_type));
     else
         columns.add(DB::ColumnDescription("value", makeDataType<DB::DataTypeUInt64>()));
     in_memory_metadata.setColumns(columns);
@@ -403,7 +418,7 @@ NativeTable loadNativePart(const Options & options)
         std::move(storage_settings));
 
     const auto loaded_parts = storage->getDataPartsForInternalUsage();
-    if (options.schema == "uint64" && loaded_parts.size() != 1)
+    if ((options.schema == "uint64" || options.schema == "matrix") && loaded_parts.size() != 1)
         fail("expected exactly one active native part in the requested table directory");
 
     DB::MergeTreeData::DataPartPtr selected_part;
@@ -481,6 +496,17 @@ NativeTable loadNativePart(const Options & options)
         for (size_t index = 0; index < options.marks.size(); ++index)
             if (options.marks[index] != index)
                 fail("nested fixture requires consecutive marks beginning at zero");
+    }
+    else if (options.schema == "matrix")
+    {
+        if (column_it->name != "pk" || column_it->type->getName() != "UInt64")
+            fail("matrix fixture must start with pk UInt64");
+        ++column_it;
+        if (column_it->name != "v" || !column_it->type->equals(*matrix_type)
+            || column_it->type->getName() != matrix_type->getName())
+            fail("matrix fixture v type does not match --type");
+        if (!part->getMarksFileExtension().starts_with(".mrk"))
+            fail("matrix fixture requires uncompressed marks");
     }
     else
     {
@@ -642,7 +668,7 @@ void prepareWorkers(
     DB::NamesAndTypesList columns = stored_columns;
     if (options.schema == "json")
         columns = DB::NamesAndTypesList(stored_columns.begin(), std::next(stored_columns.begin(), 2));
-    else if (options.schema == "nested")
+    else if (options.schema == "nested" || options.schema == "matrix")
         columns = DB::NamesAndTypesList(std::next(stored_columns.begin()), stored_columns.end());
     for (size_t worker_index = 0; worker_index < options.workers; ++worker_index)
     {
@@ -1410,6 +1436,90 @@ int runNested(const Options & options, const std::vector<UInt8> & oracle)
     return 0;
 }
 
+void scanMatrixOnce(const Options & options, const NativeTable & table,
+    const std::vector<UInt8> & oracle, bool & exported)
+{
+    if (options.marks.size() > std::numeric_limits<size_t>::max() / options.mark_rows)
+        fail("requested matrix row count overflows size_t");
+    const size_t row_count = options.marks.size() * options.mark_rows;
+    const auto prepare_started = Clock::now();
+    std::vector<WorkerState> workers(1);
+    prepareWorkers(workers, options, table);
+    const UInt64 prepare_ns = elapsedNanoseconds(prepare_started);
+    const auto stored = table.part->getColumns();
+    const auto serializer = std::next(stored.begin())->type->getDefaultSerialization();
+    const auto format_settings = DB::getFormatSettings(table.context);
+
+    const auto read_started = Clock::now();
+    std::vector<DB::MutableColumns> materialized(options.marks.size());
+    for (auto & columns : materialized)
+        columns.resize(1);
+    DB::Columns shared_scratch(1);
+    for (size_t index = 0; index < options.marks.size(); ++index)
+    {
+        auto & columns = materialized[index];
+        const bool continuing = index > 0 && options.marks[index - 1] + 1 == options.marks[index];
+        const size_t rows = readRowsCompat(*workers[0].reader, options.marks[index],
+            workers[0].range_ends[index], continuing, options.mark_rows, columns, &shared_scratch);
+        if (rows != options.mark_rows || columns.size() != 1 || !columns[0] || columns[0]->size() != rows)
+            fail("matrix readRows returned an unexpected mark shape");
+    }
+    const UInt64 read_ns = elapsedNanoseconds(read_started);
+
+    // Match the RowBinary output format's per-value serialization. Sink allocation
+    // and oracle comparison are outside the measured write interval.
+    std::string rowbinary(oracle.size(), '\0');
+    DB::WriteBufferFromString output(rowbinary);
+    const auto write_started = Clock::now();
+    for (const auto & columns : materialized)
+        for (size_t row = 0; row < options.mark_rows; ++row)
+            serializer->serializeBinary(*columns[0], row, output, format_settings);
+    output.finalize();
+    const UInt64 write_ns = elapsedNanoseconds(write_started);
+    if (rowbinary.size() != oracle.size()
+        || (!rowbinary.empty() && std::memcmp(rowbinary.data(), oracle.data(), rowbinary.size()) != 0))
+        fail("matrix RowBinary differs bytewise from the supplied oracle");
+    if (!exported)
+    {
+        exportRowBinary(options.work_dir / "rowbinary.bin", rowbinary);
+        exported = true;
+    }
+
+    std::cout << "{\"version\":\"" << VERSION_STRING << "\",\"source_revision\":\"" << CLICKHOUSE_SOURCE_REVISION
+              << "\",\"prepare_ns\":" << prepare_ns << ",\"read_ns\":" << read_ns
+              << ",\"write_ns\":" << write_ns << ",\"rows\":" << row_count
+              << ",\"effective_workers\":1,\"checksum_on_read_policy\":\"enabled\",\"worker_marks\":[[";
+    for (size_t index = 0; index < options.marks.size(); ++index)
+    {
+        if (index)
+            std::cout << ',';
+        std::cout << options.marks[index];
+    }
+    std::cout << "]],\"rowbinary_bytes\":" << rowbinary.size() << ",\"rowbinary_file\":\"rowbinary.bin\"}\n" << std::flush;
+}
+
+int runMatrix(const Options & options, const std::vector<UInt8> & oracle)
+{
+    NativeTable table = loadNativePart(options);
+    std::cout << "READY\n" << std::flush;
+    std::string command;
+    bool exported = false;
+    while (std::getline(std::cin, command))
+    {
+        if (command == "quit")
+            break;
+        if (command != "scan")
+            fail("stdin command must be scan or quit");
+        scanMatrixOnce(options, table, oracle, exported);
+    }
+    table.storage->flushAndShutdown();
+    std::error_code error;
+    fs::remove_all(options.work_dir / "tmp", error);
+    if (error)
+        std::cerr << "temporary directory cleanup failed: " << error.message() << '\n';
+    return 0;
+}
+
 int run(const Options & options)
 {
     static_assert(std::endian::native == std::endian::little, "the oracle protocol uses little-endian UInt64 arrays");
@@ -1418,6 +1528,8 @@ int run(const Options & options)
         return runNested(options, oracle);
     if (options.schema == "json")
         return runJson(options, oracle);
+    if (options.schema == "matrix")
+        return runMatrix(options, oracle);
 
     const size_t rows = options.marks.size() * options.mark_rows;
     std::vector<UInt64> ordered_pk(rows);
