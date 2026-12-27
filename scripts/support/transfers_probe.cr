@@ -70,7 +70,7 @@ private def normal(port : Int32, tls : Int32, ca : String, http : Int32, root : 
   Client.open(host: "localhost", port: tls, tls: true, ca_file: ca, pool_size: 2) do |db|
     note = "if(number % 2 = 0, NULL, concat('b', unhex('00FF')))"
     version = db.scalar("SELECT version()", as: String)
-    if {"27.1.1.2331", "27.1.1.2336"}.includes?(version)
+    if {"27.1.1.2331", "27.1.1.2336", "27.1.1.2343"}.includes?(version)
       # Keep the original inference visible even though the positive transfer
       # needs an explicit projection to the admitted destination type.
       inferred = db.scalar("SELECT toTypeName(#{note}) FROM numbers(1)", as: String)

@@ -5,12 +5,14 @@ module CrystalClick
   # Deliberately fragments a caller-owned, mutable source without changing
   # the order of bytes returned by IO#read.
   private class NativeOptimizationFragmentedIO < IO
-    @position = 0
+    getter position = 0
+    getter reads = 0
 
     def initialize(@source : Bytes, @fragment : Int32)
     end
 
     def read(slice : Bytes) : Int32
+      @reads += 1
       n = Math.min(Math.min(slice.size, @fragment), @source.size - @position)
       slice[0, n].copy_from(@source[@position, n])
       @position += n
@@ -130,6 +132,79 @@ module CrystalClick
   end
 
   describe "Native string lane decoding" do
+    it "reads short strings in at most one IO call per slot plus framing and slab boundaries" do
+      count = 8192
+      values = Array(String).new(count) { |i| i.even? ? "even" : "odd-value" }
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([Column.string("s", values)]))
+      source = wire.to_slice.dup
+      input = NativeOptimizationFragmentedIO.new(source, Int32::MAX)
+      reader = Native::Reader.new(input)
+      column = reader.read.not_nil!["s"]
+      input.position.should eq(wire.size)
+      input.reads.should be <= count + 64
+      source.fill(0xff_u8)
+      values.each_with_index { |value, i| column.string_view(i).should eq(value.to_slice) }
+    end
+
+    it "stops at the last payload even on short reads and multi-byte lengths" do
+      values = ["abc", "", "a", "b" * 128, "c" * 127, "d" * 16_384, "e", "\0\xff"]
+      wire = IO::Memory.new
+      Native::Writer.new(wire).write(Batch.new([Column.string("s", values)]))
+      source = wire.to_s + "\xff"
+      exact = Native::Limits.new(max_block_bytes: wire.size.to_i64, max_expanded_bytes: 1_000_000_i64)
+      [Native::Limits.new, exact].each do |limits|
+        [1, 2, 17, Int32::MAX].each do |fragment|
+          input = NativeOptimizationFragmentedIO.new(source.to_slice, fragment)
+          column = Native::Reader.new(input, limits).read.not_nil!["s"]
+          values.each_with_index { |value, i| column.string_view(i).should eq(value.to_slice) }
+          input.position.should eq(wire.size)
+          input.read_byte.should eq(0xff_u8)
+        end
+      end
+    end
+
+    it "validates a carried length and retires the reader on any incomplete slot" do
+      # One String column, two rows. The next byte after abc starts row two.
+      header = "\x01\x02\x01s\x06String\x03abc"
+      ["", "\x80", "\x02z", "\x80\x00", "\xff\xff\xff\xff\x08"].each do |tail|
+        input = NativeOptimizationFragmentedIO.new((header + tail).to_slice, 2)
+        reader = Native::Reader.new(input)
+        case tail
+        when "\x80\x00"
+          expect_raises(Native::FormatError, /noncanonical/) { reader.read }
+        when "\xff\xff\xff\xff\x08"
+          expect_raises(Native::LimitError, /VarUInt/) { reader.read }
+        else
+          expect_raises(Native::FormatError, /truncated/) { reader.read }
+        end
+        reader.schema.should be_nil
+        expect_raises(Native::FormatError, /failed earlier/) { reader.read }
+      end
+    end
+
+    it "checks the wire allowance before looking ahead and the expanded allowance before the next payload" do
+      header = "\x01\x02\x01s\x06String\x03abc"
+      source = header + "\x01z"
+      budget = Native::AllocationBudget.new(1_000_000_i64)
+      Native::Reader.new(source, allocation_budget: budget).read
+      expanded = 1_000_000_i64 - budget.remaining_bytes
+      input = NativeOptimizationFragmentedIO.new(source.to_slice, Int32::MAX)
+      short_wire = Native::Limits.new(max_block_bytes: header.bytesize.to_i64, max_expanded_bytes: expanded)
+      expect_raises(Native::LimitError, /block byte limit/) { Native::Reader.new(input, short_wire).read }
+      input.position.should eq(header.bytesize)
+
+      input = NativeOptimizationFragmentedIO.new(source.to_slice, Int32::MAX)
+      short_expanded = Native::Limits.new(max_expanded_bytes: expanded - 1)
+      expect_raises(Native::LimitError, /expanded byte limit/) { Native::Reader.new(input, short_expanded).read }
+      input.position.should eq(header.bytesize + 1)
+
+      input = NativeOptimizationFragmentedIO.new(source.to_slice, Int32::MAX)
+      exact = Native::Limits.new(max_block_bytes: source.bytesize.to_i64, max_expanded_bytes: expanded)
+      Native::Reader.new(input, exact).read.not_nil!["s"].string_view(1).should eq("z".to_slice)
+      input.position.should eq(source.bytesize)
+    end
+
     it "copies a complete peek before skip and falls back on a short window or long length" do
       [["", "one", "t\0wo", "three"], ["one", "b" * 128, "three"], [] of String].each do |values|
         io = IO::Memory.new

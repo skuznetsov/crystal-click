@@ -24,7 +24,7 @@ records the additional build identities and the sustained workload.
 
 Run the following with Python 3 and `clickhouse` on PATH, or set `CLICKHOUSE`
 to an individual binary. Each local invocation uses its own disposable path.
-The assertions target the three audited default format profiles. Inspect
+The assertions target the audited default format profiles. Inspect
 any new version that changes the bytes before broadening the fixture.
 
 ```sh
@@ -58,7 +58,11 @@ assert local("SELECT a, n FROM table FORMAT RowBinary", "--input-format",
              "Native", "--structure", "a Array(UInt8), n Nullable(UInt8)",
              "--file", "-", data=block) == expected
 empty = local("SELECT toUInt8(number) AS k FROM numbers(0) FORMAT Native")
-if version == "ClickHouse local version 27.1.1.2331 (official build).":
+if version in {
+    "ClickHouse local version 27.1.1.2331 (official build).",
+    "ClickHouse local version 27.1.1.2336 (official build).",
+    "ClickHouse local version 27.1.1.2343 (official build).",
+}:
     assert empty == bytes.fromhex("0100016b0555496e7438")
 else:
     assert empty == b""
@@ -71,12 +75,13 @@ print("Native layout, reciprocal readback, empty result, plan and pipeline passe
 PY
 ```
 
-The three builds produced the same 59-byte block. The NULL slot has a physical
+The tested builds produced the same 59-byte block. The NULL slot has a physical
 value of 7 in this fixture. Another valid encoder may choose a different
 placeholder. Compare decoded values across writers and require one physical
 slot per row. The two rows are `([0,1], NULL)` and `([1,2], 7)`. The empty
-standalone result has zero bytes on the two 26.x builds. The 27.1 testing
-build emits a zero-row schema block of 10 bytes for `k` or 11 bytes for `id`.
+standalone result has zero bytes on the tested 26.x builds. The listed 27.1
+testing builds emit a zero-row schema block of 10 bytes for `k` or 11 bytes
+for `id`.
 The [client fixtures](#native-client) exercise the distinct zero-row Native
 TCP header.
 

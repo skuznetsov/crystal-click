@@ -13,6 +13,9 @@
   framing or ownership changes.
 - The [Native read cost analysis](docs/sdd/08-native-read-cost.md) separates the
   wire payload from slab overlap, string indexes and materialization.
+  On [streaming IO](docs/sdd/08-native-read-cost.md#streaming-io-without-a-complete-peek),
+  combine a payload only with an allowed length byte in the same lane.
+  A successful read must leave the next block untouched.
   Re-run both tag profiles and the [lifetime and budget checks](spec/sdk/native_optimization_spec.cr)
   when changing the stride, IO windows, segment ownership or counts.
 - [Platform qualification](docs/sdd/07-platform-qualification.md) records

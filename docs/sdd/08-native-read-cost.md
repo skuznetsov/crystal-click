@@ -19,6 +19,16 @@ multi-byte lengths, slab rollover, hidden NULL slots, duplicate keys,
 flattened values and exact re-encoding. The old representation is the
 rollback point if ownership, limits or value equivalence fail.
 
+### Streaming follow-up
+
+Compare mixed and fixed no-peek reads against `a716008`. Reduce calls
+into the underlying IO and require a corresponding reduction in measured
+client CPU before adopting a new path. Check the same values in the same
+order, retain the packed layout, preserve exact wire and expanded charges
+and never consume bytes from the next lane or block. Exercise short reads,
+truncated and noncanonical lengths, empty slots and a one-byte-short budget.
+Keep the long Linux TCP/HTTP workload separate from the direct IO check.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -112,13 +122,14 @@ The `native_stream` control wraps the fixture with `IO::Sized`. The
 `native_unbuffered` control disables only its optional peek window,
 forcing the general streaming path.
 
-## Matched results
+## Matched results through `a716008`
 
 These runs used Crystal 1.22.3 in release mode on macOS arm64 and a
 loopback ClickHouse 27.1.1.2331 testing server. Both builds used the
 [same validation loop](../../benchmarks/sdk_read.cr). The baseline is
-`dece283`. TCP modes run the query on a reused connection. Decoder modes
-use Native bytes obtained by transfer from the same server before timing.
+`dece283` and the candidate is `a716008`. TCP modes run the query on
+a reused connection. Decoder modes use Native bytes obtained by transfer
+from the same server before timing.
 The frozen input is also built before timing.
 
 ### GC allocation per row
@@ -165,7 +176,7 @@ system CPU for 655,360 rows, including validation.
 | TCP views | 56.88 | 38.80 | 51.47 | 39.47 |
 
 For mixed unbuffered IO the process medians overlapped at 39.1–40.4
-and 38.7–40.2 ms. There is no reliable speedup in that case. Fixed TCP
+and 38.7–40.2 ms. That comparison showed no reliable speedup. Fixed TCP
 was particularly noisy, with baseline process medians from 34.6 to
 70.2 ms. Transport timing and memory retention depend on the workload.
 Use a representative stream before projecting these results to a service.
@@ -193,8 +204,8 @@ types and 262 of 262 explicit methods including abstract declarations.
 Entry coverage cannot establish line or branch coverage. All 12 guide
 examples ran on each server. A 60-second smoke run on each build checked
 15,104 inserted rows per server with unique IDs and no bad tags. The
-[long Linux run](07-platform-qualification.md#sustained-workload)
-belongs to the earlier implementation.
+[original Linux run](07-platform-qualification.md#sustained-workload)
+used the earlier implementation.
 
 In three fresh processes per mode the [retention probe](../../benchmarks/sdk_retention.cr)
 kept about 32.25 MiB of additional used GC heap alive with 64 small
@@ -203,26 +214,171 @@ the difference was 0–4 KiB. Detached tags showed no measured increase
 after collection. These measurements describe reachable heap at specific
 collection points. RSS can remain higher.
 
+## Streaming IO without a complete peek
+
+In `a716008`, a nonempty string needed a length read followed by a
+payload read, even when the next length was a single byte. A counting
+IO that fills every request observed 16,391 calls to `read` for one
+8,192-row mixed String column, including the block header. The updated
+[reader](../../src/crystal_click/native/reader.cr) made 8,207 calls.
+Short underlying reads can increase both counts.
+
+The streaming path now reads the first byte of the next length together
+with the current payload when another slot exists in the same lane,
+the wire budget permits that byte and the private slab has room. It
+saves the byte by value before reusing that space. Only the payload
+appears in the view. The next length decoder charges the saved byte once
+and applies the same canonical VarUInt and overflow checks, including
+when the byte is zero. Empty slots, full slabs and the last slot require
+no lookahead. No additional buffer is allocated for the length.
+
+The [regression tests](../../spec/sdk/native_optimization_spec.cr)
+check the call count, an untouched trailing byte, invalid and truncated
+lengths, one-byte reads and exact cursor positions when either budget
+runs out. A failed block retires the reader. Retained input and receive
+slabs keep their wire prefixes and bypass this optimization.
+
+### Client CPU on the streaming path
+
+These release measurements compare `a716008` with the same source plus
+the updated reader (SHA-256
+`07facd750980af2ed7c772e168c1999c23a2335fb72c5626f921d486cb9f3511`).
+`native_unbuffered` uses a bounded IO over memory with `peek` disabled.
+Each process first obtains its Native input from a fresh query on the
+indicated loopback server. Each timed scan decodes 655,360 rows,
+materializes the tags and validates every value in order. Times exclude
+the query and transfer. The harness alternated build order over eight
+pairs of processes per cell. Each process ran two warmups and nine timed
+scans. Cells give the median of process medians in milliseconds of user
+plus system CPU. The Linux guest shared the host with the macOS runs.
+The first sustained Linux workload was running during these comparisons.
+
+| arm64 platform | ClickHouse | Mixed before | Mixed after | Fixed before | Fixed after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| macOS, Crystal 1.22.3 | 26.9.22.1 | 39.70 | 33.37 | 36.01 | 31.37 |
+| macOS, Crystal 1.22.3 | 26.11.1.2919 | 39.95 | 33.78 | 36.27 | 31.78 |
+| macOS, Crystal 1.22.3 | 27.1.1.2331 testing | 39.80 | 33.59 | 36.17 | 31.72 |
+| Linux, Crystal 1.21.0 | 26.9.59.12 | 35.55 | 30.33 | 32.65 | 29.03 |
+| Linux, Crystal 1.21.0 | 26.11.32.9 | 35.53 | 30.22 | 32.62 | 29.06 |
+| Linux, Crystal 1.21.0 | 27.1.1.2343 testing | 35.94 | 30.64 | 32.92 | 29.33 |
+
+All 96 paired process medians fell. The mixed profile used about
+58.93 GC bytes per row in both builds. The fixed profile used about
+53.10 on macOS and 53.18 on Linux in both builds. The same physical
+layout and logical charges apply. Use a view to avoid materializing a
+String when the caller needs only bytes.
+
+An additional macOS 27.1.1.2331 comparison kept the new dispatch and
+streaming loop but read each length separately, using `read_count(budget)`
+and `input.read_fully(buffer[offset, size])`. Enabling the combined
+read reduced mixed CPU from 38.70 to 33.49 ms and fixed CPU from 36.70
+to 31.60 ms across eight pairs each. This isolates the contribution
+of the combined read within that implementation.
+
+### Limits of the result
+
+Two additional Linux checks with 27.1.1.2343 used 65,536 mixed rows and
+eight pairs of processes with nine timed scans each. For a file control,
+write the Native fixture to a temporary file, flush it, set
+`file.read_buffering = false` and rewind before timing each scan.
+Client CPU fell from 21.00 to 11.35 ms. This measures repeated reads
+of the same local file with the OS page cache available. A separate IO
+over memory capped every `read` at one byte. In that case the combined
+request still needed a separate call for the next length. Only four of
+eight pairs improved (15.30 to 14.94 ms).
+
+Controls on both 27.1 builds used 655,360 rows. With a complete peek or
+a frozen input, CPU medians changed by less than 2.3% across the fixed
+and mixed profiles. The live TCP view path still allocated about 21.25
+and 27.78 GC bytes per row respectively. Its timing was less stable.
+The first comparison used six pairs of nine scans. A second started
+with the other build and used twelve pairs of fifteen scans.
+
+| TCP views | First comparison, ms | Reversed start, ms |
+| --- | ---: | ---: |
+| macOS mixed | 50.77 → 55.00 | 54.61 → 53.20 |
+| macOS fixed | 41.58 → 42.71 | 43.09 → 41.13 |
+| Linux mixed | 35.52 → 36.16 | 35.00 → 35.51 |
+| Linux fixed | 29.57 → 30.23 | 29.23 → 30.17 |
+
+Linux TCP medians rose by 1.5–3.2% across the two comparisons. In the
+longer comparison six of twelve mixed pairs and five of twelve fixed
+pairs improved. A separate replay through `ReceiveSlabs.new(data)` over
+the in-memory Native fixture with the same view checks (eight pairs of
+eleven scans) gave 19.04 → 18.92 ms mixed and 17.12 → 16.43 ms fixed
+on Linux. This did not reproduce the increase.
+
+A further Linux control on 27.1.1.2343 restricted the server to guest
+CPUs 0–3 and each client to CPU 5. It interleaved pairs of the same
+baseline executable (A/A) with baseline and candidate pairs (A/B).
+Each of twelve shuffled groups (Python random seed 2712343) contained
+both execution orders for each profile and comparison. Each process
+ran two warmups and fifteen timed scans. Here the percentage is the
+median of the 24 within-pair relative changes for each cell.
+
+| TCP views | A/A change | A/B change | Pairs with lower candidate CPU |
+| --- | ---: | ---: | ---: |
+| Mixed | +1.01% | −1.06% | 16/24 |
+| Fixed | +0.30% | −1.74% | 21/24 |
+
+The Linux TCP change did not keep its sign across scheduling conditions.
+Even the identical executables differed measurably on the mixed profile.
+The origin of the earlier increase remains unresolved. Treat the CPU
+gain as specific to streaming IO without a complete peek.
+
+### Regression checks
+
+The SDK and integration suites passed 215 examples in both debug and
+release builds on Linux with Crystal 1.21.0 and macOS with 1.21.0 and
+1.22.3. The [four-worker check](05-production-audit.md#reproduce-the-audit)
+passed the same 215 examples with seeds 2712331, 642671 and 480209 on
+Linux 1.21.0 and macOS 1.22.3. Adding the storage checks to the SDK
+and integration suites gave 337 passing examples on both platforms.
+These counts overlap.
+
+The [instrumented audit](../../scripts/audit_sdk.py) on those last two
+configurations exercised all 261 explicit concrete public SDK methods.
+The inventories matched. The API included comments for 129 of 129 types
+and 262 of 262 explicit methods, including the abstract declaration.
+This measures method entry and comment presence. It cannot establish
+line or branch coverage. All six server builds in the streaming table
+ran the 11 base guide examples and the 12 examples with crystal-db.
+See the [Linux workload](07-platform-qualification.md#linux-rerun-for-the-streaming-reader)
+for separate TCP and HTTP checks.
+
+Four separate changes to the decoder each failed a new test. They
+removed the wire guard, removed the last-slot guard, replaced the saved
+length byte with zero or disabled combined reads. A separate boundary
+check used two String slots, `abc` followed by all 65,536 possible pairs
+of bytes, with two bytes of wire budget left after `abc`. The reader
+accepted 512 inputs (second length zero or one), rejected 128
+noncanonical lengths and hit the wire limit for the other 64,896.
+The logical cursor and schema publication matched the expected outcome
+in every case.
+
 ## Reproduce
 
-Point `CH_C` at the selected ClickHouse executable. From the updated
-checkout, build an identical benchmark against the earlier SDK. Use the
-same compiler and a clean source tree for both variants.
+Point `CH_C` at the selected ClickHouse executable. Use a clean checkout
+of the version being measured and the same compiler for both builds.
+To repeat the streaming comparison, compare this checkout with `a716008`
+and select `native_unbuffered`. To repeat the earlier comparison, run
+from `a716008`, substitute `dece283` below and include the other modes.
 
 ```sh
 work=$(mktemp -d)
-git archive dece283 | tar -x -C "$work"
+git archive a716008 | tar -x -C "$work"
 cp benchmarks/sdk_read.cr "$work/benchmarks/"
 (cd "$work" && crystal build --release benchmarks/sdk_read.cr -o "$work/previous")
 for profile in fixed mixed; do
   python3 -B scripts/benchmark_sdk_read.py --clickhouse "$CH_C" \
     --baseline-probe "$work/previous" --rows 655360 --profile "$profile" \
-    --mode views --mode buffered --mode native_views --mode native \
-    --mode native_stream --mode native_unbuffered --repeats 9 --groups 8 \
+    --mode native_unbuffered --repeats 9 --groups 8 \
     --report "build/sdk-native-cost/cpu-$profile.json"
 done
 ```
 
+For the earlier six-path comparison also pass `--mode views --mode buffered`,
+`--mode native_views --mode native` and `--mode native_stream`.
 For allocation runs replace `--repeats 9 --groups 8` with `--repeats 25`,
 add `--mode columns` for the fixed TCP String control and run each profile
 twice, adding `--reverse` on the second pass. Use distinct report names.

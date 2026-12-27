@@ -104,7 +104,7 @@ The stable executables came from the ClickHouse arm64 common-static Debian
 packages. The 27.1 testing executable came from a moving master build.
 Compare the unpacked executable hash before treating a rerun as a repeat.
 Keep the empty Native header and inferred LowCardinality controls specific
-to the two observed 27.1 builds. Requalify a stable release independently.
+to the observed 27.1 builds. Requalify a stable release independently.
 
 ### Test scope
 
@@ -330,6 +330,63 @@ child directly for compatibility with hosts that limit process-group
 signals. A separate 60-second run with this cleanup passed on all three
 Linux builds. The smoke run is excluded from the sustained counts.
 
+### Linux rerun for the streaming reader
+
+The [streaming reader](08-native-read-cost.md#streaming-io-without-a-complete-peek)
+rerun used the same Linux platform, Crystal 1.21.0, the two stable
+executables above and a newer 27.1 testing binary. Run
+`SELECT version(), revision()` and check the unpacked executable hash
+before comparing a different master build.
+
+| Linux ClickHouse | Server revision | Server Git revision | Executable SHA-256 |
+| --- | --- | --- | --- |
+| 27.1.1.2343 testing | 54518 | `5990dbacadd0f1d4cfbc52e5301140dd274fb90a` | `99c67ef9c58cfdfd43e41218c59a46963b1cdac90ab149c4f355a6eca1ce43c5` |
+
+The original [Native check](../../scripts/check_native_format.py) expected
+zero bytes from an empty SELECT on an unlisted build. Three local runs
+on 27.1.1.2343 returned the exact 11-byte zero-row header for `id UInt8`.
+Both stable builds returned zero bytes each time. The transfer expression
+also inferred `LowCardinality(Nullable(String))` on this testing build
+and `Nullable(String)` on both stable builds. The Native check, the
+[transfer probe](../../scripts/support/transfers_probe.cr) and the
+[part source matrix](../../scripts/check_part_source.py) now include
+this exact build. Other 27.1 versions still need qualification.
+
+The first attempt stopped after about 493 seconds with an HTTP error on
+26.11.32.9. A concurrent SDK test compilation in the same 8 GiB guest
+exhausted memory. Linux killed the compiler shortly after the failure.
+The worker reported only the exception class, so the cause of the HTTP
+error is unknown. The failed attempt contributes no counts to the rerun.
+Use separate guests for large compilations and the timed workload.
+
+With compilation moved to a different guest, all three workers passed
+the full 1,800-second workload concurrently in the 8 GiB guest. Each
+sent 359 progress events, drained its pool and preserved both sentinel
+pairs. Hashes of the SDK source, both test programs and server binaries matched
+before and after the run. The workload and limits were unchanged.
+
+| ClickHouse | Native SELECT | HTTP SELECT | Confirmed batches | Stored rows | Cancellations | Peak RSS, MiB | RSS change, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26.9.59.12 | 68,301 | 1,791 | 1,716 | 439,296 | 60 | 9.48 | +0.93 |
+| 26.11.32.9 | 68,178 | 1,790 | 1,715 | 439,040 | 60 | 9.48 | +0.90 |
+| 27.1.1.2343 | 68,284 | 1,790 | 1,716 | 439,296 | 60 | 9.49 | +0.94 |
+
+The independent CLI readback found 1,317,632 rows across the three
+tables. In each table the IDs were unique and consecutive from zero
+and every tag matched its ID. All 2,565 client RSS samples and the
+three window comparisons passed the original limits.
+
+| ClickHouse | Native p95 / p99, ms | HTTP p95 / p99, ms | INSERT p95 / p99, ms | Cancel and reuse p95 / p99, ms |
+| --- | ---: | ---: | ---: | ---: |
+| 26.9.59.12 | 13 / 34 | 12 / 32 | 64 / 101 | 267 / 306.1 |
+| 26.11.32.9 | 13 / 34 | 12 / 35 | 67 / 97 | 265 / 324.8 |
+| 27.1.1.2343 | 13 / 34 | 13 / 36 | 64 / 88 | 252 / 380.1 |
+
+The soak exercises TCP receive slabs and complete HTTP bodies.
+It does not time the caller-owned streaming IO path. Host load and
+the 27.1 testing binary differed from the earlier run, so differences
+in counts and latency cannot be attributed to the new reader.
+
 ## Reproduce
 
 Use a clean checkout with public fixtures. Install Crystal 1.21.0, the
@@ -337,9 +394,17 @@ development files for its runtime and OpenSSL, libzstd, Python 3, OpenSSL
 CLI, `ps` and `/usr/bin/time`. Put the chosen Crystal first on `PATH`.
 Set `DB_SRC` to the crystal-db source directory containing `db.cr`, and
 `CH_A`, `CH_B`, `CH_C` to the three unpacked executables in table order.
+For the streaming reader rerun, substitute 27.1.1.2343 for `CH_C`.
 Use separate compiler caches for concurrent runs. The servers use fresh
 disposable directories, local ports and a test CA. No external account or
 existing database is required.
+
+Allow extra memory for the combined SDK and storage spec build. Linux
+killed Crystal 1.21.0 during compilation in an 18 GiB guest. In a 32 GiB
+guest with `CRYSTAL_WORKERS=3`, the same 337 examples passed with seed
+54459. GNU `/usr/bin/time -v` reported 18.08 GiB peak RSS for the
+compile-and-test command. This figure describes the build workload.
+The client RSS limits above apply only to the running soak workers.
 
 ```sh
 mkdir -p build/sdk-platform

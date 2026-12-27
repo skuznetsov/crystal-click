@@ -21,8 +21,10 @@ module CrystalClick::Native
     # shared allocation budget also bounds cumulative decoded buffers across
     # blocks and readers. Failed reads can consume that budget.
     # Mutable IO is isolated. Short strings already buffered by IO are packed
-    # into private slabs after checking their lengths. Other IO can return
-    # arbitrarily short reads and needs no seek or stable backing store.
+    # into private slabs after checking their lengths. On a stream the
+    # reader can combine a payload and the first byte of the next length
+    # in that column. A successful read stops at the exact block boundary.
+    # IO may return short reads and needs no seek or stable backing store.
     def initialize(@io : IO, @limits : Limits = Limits.new, *, @allocation_budget : AllocationBudget? = nil)
     end
 
@@ -234,34 +236,50 @@ module CrystalClick::Native
       # reference and payload charges independent of index compression.
       budget.check_bytes(count.to_i64)
       charge_expanded(expanded, 2_i64 * instance_sizeof(Array(String)) + count.to_i64 * Math.max(sizeof(Bytes), 2 * sizeof(String)))
-      before = budget.remaining_bytes
       input = @io
       backing = @backing
-      if !backing && count > 0 && !input.is_a?(ReceiveSlabs)
-        if packed = read_short_strings(input, budget, expanded, count)
+      if !backing && !input.is_a?(ReceiveSlabs)
+        if count > 0 && (packed = read_short_strings(input, budget, expanded, count))
           return packed
         end
+        return read_stream_strings(input, budget, expanded, count)
       end
-      lane = Column::StringLane.new(count, !!backing || input.is_a?(ReceiveSlabs))
-      buffer = Bytes.empty
-      offset = 0
-      allowance = 0_i64
+      before = budget.remaining_bytes
+      lane = Column::StringLane.new(count, true)
       count.times do |i|
         size = read_count(budget)
         budget.charge_bytes(size.to_i64)
-        charge = size == 0 ? 0_i64 : size.to_i64 + String::HEADER_SIZE + 1
-        charge_expanded(expanded, charge) if size > 0
+        charge_expanded(expanded, size.to_i64 + String::HEADER_SIZE + 1) if size > 0
         if backing
           memory = input.as(IO::Memory)
           start = memory.pos
           memory.skip(size)
           lane.append(i, backing.to_slice, start, size)
-        elsif input.is_a?(ReceiveSlabs)
-          region, start = input.take_region(size)
-          lane.append(i, region, start, size)
         else
-          # Mutable caller IO cannot escape. Pack payloads in private slabs,
-          # allocating only from the cumulative allowance already admitted.
+          region, start = input.as(ReceiveSlabs).take_region(size)
+          lane.append(i, region, start, size)
+        end
+      end
+      lane.wire_bytes = before - budget.remaining_bytes
+      lane
+    end
+
+    # Caller-owned IO cannot escape. Pack payloads in private slabs,
+    # allocating only from the cumulative allowance already admitted.
+    private def read_stream_strings(input : IO, budget : BlockBudget, expanded : AllocationBudget, count : Int32) : Column::StringLane
+      before = budget.remaining_bytes
+      lane = Column::StringLane.new(count, false)
+      buffer = Bytes.empty
+      offset = 0
+      allowance = 0_i64
+      first = nil
+      count.times do |i|
+        size = read_count(budget, first)
+        budget.charge_bytes(size.to_i64)
+        first = nil
+        if size > 0
+          charge = size.to_i64 + String::HEADER_SIZE + 1
+          charge_expanded(expanded, charge)
           allowance += charge
           if size > buffer.size - offset
             capacity = Math.max(size, Math.min(allowance, ReceiveSlabs::CAPACITY.to_i64).to_i)
@@ -269,10 +287,19 @@ module CrystalClick::Native
             allowance -= capacity
             offset = 0
           end
-          input.read_fully(buffer[offset, size]) if size > 0
-          lane.append(i, buffer, offset, size)
-          offset += size
+          # Only the next slot's first length byte may share this read.
+          # It occupies spare space outside the published slot. Capture
+          # it by value before reusing the tail. The next read_count
+          # charges it and validates any continuation bytes as usual.
+          if i + 1 < count && size < buffer.size - offset && budget.remaining_bytes > 0
+            input.read_fully(buffer[offset, size + 1])
+            first = buffer[offset + size]
+          else
+            input.read_fully(buffer[offset, size])
+          end
         end
+        lane.append(i, buffer, offset, size)
+        offset += size
       end
       lane.wire_bytes = before - budget.remaining_bytes
       lane

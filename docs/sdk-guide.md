@@ -347,10 +347,13 @@ The call to `.to_a` retains both blocks. Each has its own wire and
 expanded limit. The shared budget includes conservative allowances for
 temporary copies, with no refunds. The separate reader over `frozen_input`
 retains the original input and reads only its first block.
-Use one budget per sequential operation. On a
-decode error discard the reader and its budget. Previously delivered
-batches remain valid. Process memory also includes runtime overhead,
-application retention, IO and other concurrent work.
+On caller-owned IO, a successful `read` leaves the logical cursor just
+after that block. Keep using the same IO wrapper if it buffers input.
+The reader accepts short reads and needs neither `peek` nor seek. Use
+one budget per sequential operation. On a decode error discard the
+stream, the reader and its budget. Previously delivered batches remain
+valid. Process memory also includes runtime overhead, application
+retention, IO and other concurrent work.
 
 For sequential decoding without a report, use
 `RowBinary::Reader.new(io, schema, batch_rows: 8192).each`. The
