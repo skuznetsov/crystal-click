@@ -1908,9 +1908,7 @@ module CrystalClick
     # Physical data path admitted for scan-scoped mapping of an ordinary
     # direct primitive numeric `.mrk2` stream.
     def parallel_numeric_scan_data_path : String
-      unless WidePart.supports_numeric_type?(@column_type) &&
-             @source_column_name == @column && @source_column_type == @column_type &&
-             !@json_typed_path && @flattened_nested_context.nil?
+      unless direct_primitive_numeric_column?
         raise UnsupportedFormatError.new("scan-scoped mapping requires a direct primitive numeric column")
       end
       stream_name = @direct_uint64_stream_name || @column
@@ -1921,6 +1919,14 @@ module CrystalClick
       stream.data_path
     end
 
+    # Read consecutive data marks into an owned array of the exact numeric type.
+    # The first mark is zero-based and the count must be positive. The result
+    # remains valid after later reads and after the scan image is released.
+    # On little-endian hosts each decoded span is copied into the aligned array
+    # before its workspace can be reused. The reader's checksum policy applies.
+    #
+    # Raises `BoundsError` for an empty or invalid range and
+    # `UnsupportedFormatError` for a different column or numeric type.
     def read_numeric_mark_range(
       column : String,
       first_mark : Int,
@@ -1933,15 +1939,32 @@ module CrystalClick
       raise UnsupportedFormatError.new("typed accessor does not match selected column type") unless expected_type == @column_type
 
       start_mark, end_mark, expected_bytes = checked_numeric_mark_range(column, first_mark, mark_count, expected_type, element_width)
-      values = Array(T).new
-      each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image) do |bytes|
-        offset = 0
-        while offset < bytes.size
-          values << decode_numeric_value(bytes, offset, type)
-          offset += element_width
+      {% unless flag?(:big_endian) %}
+        # Primitive numeric types have the same representation as their
+        # little-endian on-disk words. Copy into an owned, aligned Array buffer
+        # while each_mark_range_bytes validates and borrows each decoded frame.
+        # In particular, do not cast the potentially unaligned frame pointer to T*.
+        return Array(T).build(expected_bytes // element_width) do |destination|
+          offset = 0
+          each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image) do |bytes|
+            raise CorruptPartError.new("selected byte count exceeds allocation") if bytes.size > expected_bytes - offset
+            bytes.copy_to(destination.as(UInt8*) + offset, bytes.size)
+            offset += bytes.size
+          end
+          raise CorruptPartError.new("selected byte count mismatch") unless offset == expected_bytes
+          offset // element_width
         end
-      end
-      values
+      {% else %}
+        values = Array(T).new
+        each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image) do |bytes|
+          offset = 0
+          while offset < bytes.size
+            values << decode_numeric_value(bytes, offset, type)
+            offset += element_width
+          end
+        end
+        values
+      {% end %}
     end
 
     # Preserve the exact nominal QBit descriptor and raw element bytes. Range
@@ -14104,6 +14127,12 @@ module CrystalClick
       raise CorruptPartError.new("row count does not match marks") unless total == @row_count
     end
 
+    private def direct_primitive_numeric_column? : Bool
+      WidePart.supports_numeric_type?(@column_type) &&
+        @source_column_name == @column && @source_column_type == @column_type &&
+        !@json_typed_path && @flattened_nested_context.nil?
+    end
+
     private def direct_uint64_column? : Bool
       @column_type == "UInt64" && @source_column_name == @column && !@json_typed_path && @flattened_nested_context.nil?
     end
@@ -16625,9 +16654,10 @@ module CrystalClick
       end_offset = end_mark.compressed_offset
       tuple_profile = false
       direct_uint64 = direct_uint64_column?
-      # Direct UInt64 is a fixed-width value stream, so it cannot have the
+      direct_primitive_numeric = direct_uint64 || direct_primitive_numeric_column?
+      # A direct primitive numeric stream cannot have the
       # empty-payload stream semantics used by the composite type plans.
-      empty_payload_stream = if direct_uint64
+      empty_payload_stream = if direct_primitive_numeric
                                false
                              elsif plan = WidePart.variant_type_plan(@column_type)
                                stream.name != plan.discriminator_stream(@column)
@@ -16760,7 +16790,7 @@ module CrystalClick
         selected_bytes = 0_i64
         frame_offset = start_offset.to_i64
         started = false
-        workspace = decode_workspace || CompressedBlock::DecodeWorkspace.new(padded_lz4: @verify_data_checksums && direct_uint64)
+        workspace = decode_workspace || CompressedBlock::DecodeWorkspace.new(padded_lz4: @verify_data_checksums && direct_primitive_numeric)
         {% if flag?(:read_rows_profile) %}
           dispatch_started = Time.instant
         {% end %}
@@ -16772,7 +16802,7 @@ module CrystalClick
         variant_profile = false
         dynamic_profile = false
         array_map_profile = false
-        unless direct_uint64
+        unless direct_primitive_numeric
           qbit_profile = !QBitColumnType.for_type(@column_type).nil?
           geometry_profile = !GeometryColumnType.for_type(@column_type).nil?
           point_profile = !PointColumnType.for_type(@column_type).nil?

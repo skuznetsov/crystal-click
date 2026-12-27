@@ -73,6 +73,53 @@ module CrystalClick
       new(type, bytes)
     end
 
+    # :nodoc:
+    def self.primitive_numeric_width(type : BinaryDataType) : Int32?
+      return nil unless type.child_count == 0
+      case type.tag
+      when BinaryDataType::TAG_UINT8, BinaryDataType::TAG_UINT16, BinaryDataType::TAG_UINT32, BinaryDataType::TAG_UINT64,
+           BinaryDataType::TAG_INT8, BinaryDataType::TAG_INT16, BinaryDataType::TAG_INT32, BinaryDataType::TAG_INT64,
+           BinaryDataType::TAG_FLOAT32, BinaryDataType::TAG_FLOAT64
+        type.fixed_width
+      else
+        nil
+      end
+    end
+
+    # A single scalar may be the last reference to an interior address.
+    # Use individual owned payloads when the collector cannot trace it.
+    {% if flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_numeric_batches) %}
+      private SHARE_NUMERIC_BATCHES = false
+    {% else %}
+      private lib NumericCollector
+        fun interior_pointers = GC_get_all_interior_pointers : Int32
+      end
+
+      private SHARE_NUMERIC_BATCHES = NumericCollector.interior_pointers == 1
+    {% end %}
+
+    # :nodoc:
+    # Copy each bounded batch into private storage. Retaining one value keeps
+    # at most 32 KiB of payload alive, independent of the input stream.
+    def self.each_fixed_numeric_batch(type : BinaryDataType, bytes : Bytes, & : BinaryValue ->) : Nil
+      width = primitive_numeric_width(type) || raise ArgumentError.new("numeric batch requires an exact primitive numeric type")
+      if bytes.size > 32 * 1024 || bytes.size % width != 0
+        raise ArgumentError.new("numeric batch must contain at most 32 KiB of complete values")
+      end
+      if SHARE_NUMERIC_BATCHES
+        owned = bytes.dup
+        readonly = Bytes.new(owned.to_unsafe, owned.size, read_only: true)
+        (bytes.size // width).times do |index|
+          yield new(type, readonly[index * width, width], share_readonly_payload: true)
+        end
+      else
+        (bytes.size // width).times do |index|
+          yield new(type, bytes[index * width, width])
+        end
+      end
+      nil
+    end
+
     # Retain one immutable QBitValue owner instead of copying its potentially
     # large raw row into the generic scalar payload buffer.
     def self.qbit(value : QBitValue) : BinaryValue

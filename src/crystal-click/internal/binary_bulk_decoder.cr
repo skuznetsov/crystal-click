@@ -561,6 +561,26 @@ module CrystalClick
           result << ([] of T)
           next
         end
+        {% if T == BinaryValue %}
+          # Exact primitive roots have one fixed-width data lane. Keep the
+          # ordinary preflight, cursor checks and per-row budget visits, while
+          # avoiding the recursive value dispatcher for every scalar.
+          if (width = BinaryValue.primitive_numeric_width(type)) && dynamic_plan.nil? && json_object_reader.nil? && json_leaf_key.nil?
+            data = contexts["root.data"]? || corrupt!("primitive numeric data lane is missing")
+            values = Array(BinaryValue).new(root_count)
+            while values.size < root_count
+              # Each private payload owner holds at most 32 KiB. A surviving
+              # value cannot keep an entire mark or input lane alive.
+              count = Math.min(4096, root_count - values.size)
+              count.times { traversal.visit_node(1) }
+              bytes = data.read_slice(count.to_u64 * width.to_u64)
+              BinaryValue.each_fixed_numeric_batch(type, bytes) { |value| values << value }
+            end
+            contexts.each_value(&.ensure_consumed)
+            result << values
+            next
+          end
+        {% end %}
         lc_values_for_mark = Hash(String, Array(BinaryValue)).new
         if mark_values_by_path = low_cardinality_values
           mark_values_by_path.each do |path, mark_values|
