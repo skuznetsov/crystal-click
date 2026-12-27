@@ -37,6 +37,7 @@
 #include <Common/Exception.h>
 #include <Common/ThreadStatus.h>
 #include <Common/config_version.h>
+#include <Core/Block.h>
 #include <Core/NamesAndTypes.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeFactory.h>
@@ -46,6 +47,7 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypesNumber.h>
+#include <DataTypes/Serializations/SerializationNumber.h>
 #include <Databases/LoadingStrictnessLevel.h>
 #include <IO/SharedThreadPools.h>
 #include <Interpreters/Context.h>
@@ -62,6 +64,7 @@
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Poco/Util/MapConfiguration.h>
+#include <Processors/Formats/Impl/BinaryRowOutputFormat.h>
 #include <Storages/KeyDescription.h>
 #include <Storages/MergeTree/AlterConversions.h>
 #include <Storages/MergeTree/IMergeTreeReader.h>
@@ -98,6 +101,7 @@ struct Options
     fs::path oracle;
     fs::path work_dir;
     bool native_read_allocations = false;
+    bool matrix_write_compare = false;
 };
 
 [[noreturn]] void fail(const std::string & message)
@@ -143,7 +147,7 @@ std::vector<size_t> parseMarks(std::string_view value)
 Options parseOptions(int argc, char ** argv)
 {
     if (argc < 15 || argc % 2 == 0)
-        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested|matrix] [--type TYPE] [--native-read-allocations 1]");
+        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested|matrix] [--type TYPE] [--native-read-allocations 1] [--matrix-write-compare 1]");
 
     Options options;
     for (int i = 1; i < argc; i += 2)
@@ -170,6 +174,8 @@ Options parseOptions(int argc, char ** argv)
             options.work_dir = value;
         else if (key == "--native-read-allocations" && value == "1")
             options.native_read_allocations = true;
+        else if (key == "--matrix-write-compare" && value == "1")
+            options.matrix_write_compare = true;
         else
             fail("unknown argument: " + std::string(key));
     }
@@ -184,6 +190,8 @@ Options parseOptions(int argc, char ** argv)
         fail("--type is required for --schema matrix and is only valid with that schema");
     if (options.native_read_allocations && options.schema != "json" && options.schema != "nested")
         fail("--native-read-allocations requires --schema json or nested");
+    if (options.matrix_write_compare && options.schema != "matrix")
+        fail("--matrix-write-compare requires --schema matrix");
     if ((options.schema == "nested" || options.schema == "matrix") && options.workers != 1)
         fail("--schema nested or matrix requires --workers 1");
     if (options.workers != 1 && options.workers != 4)
@@ -309,6 +317,35 @@ DB::DataTypePtr makeFixtureAttrsType()
         makeDataType<DB::DataTypeArray>(nullable_u64));
 }
 
+template <typename T>
+bool isExactMatrixBulkType(const DB::IDataType & type)
+{
+    if (type.getName() != DB::TypeName<T> || typeid(type) != typeid(DB::DataTypeNumber<T>))
+        return false;
+    const auto serialization = type.getDefaultSerialization();
+    const auto * raw = serialization.get();
+    return raw && typeid(*raw) == typeid(DB::SerializationNumber<T>);
+}
+
+bool isMatrixBulkType(const DB::IDataType & type)
+{
+    switch (type.getTypeId())
+    {
+        case DB::TypeIndex::UInt8: return isExactMatrixBulkType<UInt8>(type);
+        case DB::TypeIndex::UInt16: return isExactMatrixBulkType<UInt16>(type);
+        case DB::TypeIndex::UInt32: return isExactMatrixBulkType<UInt32>(type);
+        case DB::TypeIndex::UInt64: return isExactMatrixBulkType<UInt64>(type);
+        case DB::TypeIndex::Int8: return isExactMatrixBulkType<Int8>(type);
+        case DB::TypeIndex::Int16: return isExactMatrixBulkType<Int16>(type);
+        case DB::TypeIndex::Int32: return isExactMatrixBulkType<Int32>(type);
+        case DB::TypeIndex::Int64: return isExactMatrixBulkType<Int64>(type);
+        case DB::TypeIndex::Float32: return isExactMatrixBulkType<Float32>(type);
+        case DB::TypeIndex::Float64: return isExactMatrixBulkType<Float64>(type);
+        default:
+            return false;
+    }
+}
+
 DB::DataTypePtr getStoredDocType(const DB::MergeTreeData::DataPartPtr & part)
 {
     const auto stored_columns = part->getColumns();
@@ -363,6 +400,9 @@ NativeTable loadNativePart(const Options & options)
         DB::registerAggregateFunctions();
     const DB::DataTypePtr matrix_type = options.schema == "matrix"
         ? DB::DataTypeFactory::instance().get(options.type) : nullptr;
+    if (options.matrix_write_compare
+        && (options.type != matrix_type->getName() || !isMatrixBulkType(*matrix_type)))
+        fail("--matrix-write-compare requires a plain UInt8/16/32/64, Int8/16/32/64, or Float32/64");
     const std::string key_column = options.schema == "json" ? "id" : "pk";
     columns.add(DB::ColumnDescription(key_column, makeDataType<DB::DataTypeUInt64>()));
     if (options.schema == "nested")
@@ -1436,8 +1476,108 @@ int runNested(const Options & options, const std::vector<UInt8> & oracle)
     return 0;
 }
 
+enum class MatrixWritePath : size_t
+{
+    Server = 0,
+    PerValue = 1,
+    Bulk = 2,
+};
+
+constexpr std::array<const char *, 3> matrix_write_names{"server", "per_value", "bulk"};
+constexpr std::array<std::array<MatrixWritePath, 3>, 6> matrix_write_orders{{
+    {MatrixWritePath::Server, MatrixWritePath::PerValue, MatrixWritePath::Bulk},
+    {MatrixWritePath::Server, MatrixWritePath::Bulk, MatrixWritePath::PerValue},
+    {MatrixWritePath::PerValue, MatrixWritePath::Server, MatrixWritePath::Bulk},
+    {MatrixWritePath::PerValue, MatrixWritePath::Bulk, MatrixWritePath::Server},
+    {MatrixWritePath::Bulk, MatrixWritePath::Server, MatrixWritePath::PerValue},
+    {MatrixWritePath::Bulk, MatrixWritePath::PerValue, MatrixWritePath::Server},
+}};
+
+struct MatrixWriteComparison
+{
+    std::array<UInt64, 3> times{};
+    std::string bytes;
+};
+
+MatrixWriteComparison compareMatrixWrites(
+    std::vector<DB::MutableColumns> & materialized, const DB::DataTypePtr & type,
+    const DB::SerializationPtr & serializer, const DB::FormatSettings & settings,
+    const std::vector<UInt8> & oracle, const std::array<MatrixWritePath, 3> & order)
+{
+    // Construct the same per-mark blocks and header once, without copying the
+    // materialized data. These objects are outside every timed interval.
+    DB::Block header;
+    header.insert({type, "v"});
+    const auto shared_header = std::make_shared<const DB::Block>(std::move(header));
+    std::vector<DB::Block> blocks;
+    blocks.reserve(materialized.size());
+    for (auto & columns : materialized)
+    {
+        DB::ColumnPtr column = std::move(columns[0]);
+        blocks.emplace_back();
+        blocks.back().insert({column, type, "v"});
+    }
+
+    MatrixWriteComparison result;
+    for (size_t index = 0; index < order.size(); ++index)
+    {
+        const auto path = order[index];
+        // Identical fresh, pre-sized String sink and WriteBuffer for each arm.
+        // Allocation, initialization and oracle checking are outside timing.
+        std::string bytes(oracle.size(), '\0');
+        DB::WriteBufferFromString output(bytes);
+        UInt64 write_ns;
+        if (path == MatrixWritePath::Server)
+        {
+            // Construct the formatter outside timing. write(Block) enters the
+            // real version-specific consume implementation, including its
+            // per-block serialization selection and chunk handling.
+            DB::BinaryRowOutputFormat formatter(output, shared_header, false, false, settings);
+            const auto started = Clock::now();
+            for (const auto & block : blocks)
+                static_cast<DB::IOutputFormat &>(formatter).write(block);
+            formatter.finalize();
+            output.finalize();
+            write_ns = elapsedNanoseconds(started);
+        }
+        else
+        {
+            const auto started = Clock::now();
+            if (path == MatrixWritePath::PerValue)
+            {
+                for (const auto & block : blocks)
+                {
+                    const auto & column = *block.safeGetByPosition(0).column;
+                    const size_t rows = column.size();
+                    for (size_t row = 0; row < rows; ++row)
+                        serializer->serializeBinary(column, row, output, settings);
+                }
+            }
+            else
+            {
+                for (const auto & block : blocks)
+                {
+                    // Only one exact primitive column is eligible. Its existing
+                    // bulk serializer checks the physical ColumnVector<T>.
+                    const auto & column = *block.safeGetByPosition(0).column;
+                    serializer->serializeBinaryBulk(column, output, 0, column.size());
+                }
+            }
+            output.finalize();
+            write_ns = elapsedNanoseconds(started);
+        }
+        if (bytes.size() != oracle.size()
+            || (!bytes.empty() && std::memcmp(bytes.data(), oracle.data(), bytes.size()) != 0))
+            fail(std::string("matrix ") + matrix_write_names[static_cast<size_t>(path)] + " RowBinary differs bytewise from the supplied oracle");
+        result.times[static_cast<size_t>(path)] = write_ns;
+        if (index + 1 == order.size())
+            result.bytes = std::move(bytes);
+    }
+    return result;
+}
+
 void scanMatrixOnce(const Options & options, const NativeTable & table,
-    const std::vector<UInt8> & oracle, bool & exported)
+    const std::vector<UInt8> & oracle, bool & exported, size_t scan_index)
 {
     if (options.marks.size() > std::numeric_limits<size_t>::max() / options.mark_rows)
         fail("requested matrix row count overflows size_t");
@@ -1466,16 +1606,27 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
     }
     const UInt64 read_ns = elapsedNanoseconds(read_started);
 
-    // Match the RowBinary output format's per-value serialization. Sink allocation
-    // and oracle comparison are outside the measured write interval.
-    std::string rowbinary(oracle.size(), '\0');
-    DB::WriteBufferFromString output(rowbinary);
-    const auto write_started = Clock::now();
-    for (const auto & columns : materialized)
-        for (size_t row = 0; row < options.mark_rows; ++row)
-            serializer->serializeBinary(*columns[0], row, output, format_settings);
-    output.finalize();
-    const UInt64 write_ns = elapsedNanoseconds(write_started);
+    std::string rowbinary(options.matrix_write_compare ? 0 : oracle.size(), '\0');
+    UInt64 write_ns;
+    std::optional<MatrixWriteComparison> comparison;
+    const auto & order = matrix_write_orders[scan_index % matrix_write_orders.size()];
+    if (options.matrix_write_compare)
+    {
+        comparison = compareMatrixWrites(materialized, std::next(stored.begin())->type, serializer, format_settings, oracle, order);
+        write_ns = comparison->times[static_cast<size_t>(MatrixWritePath::PerValue)];
+        rowbinary = std::move(comparison->bytes);
+    }
+    else
+    {
+        // Preserve the original per-value matrix measurement.
+        DB::WriteBufferFromString output(rowbinary);
+        const auto write_started = Clock::now();
+        for (const auto & columns : materialized)
+            for (size_t row = 0; row < options.mark_rows; ++row)
+                serializer->serializeBinary(*columns[0], row, output, format_settings);
+        output.finalize();
+        write_ns = elapsedNanoseconds(write_started);
+    }
     if (rowbinary.size() != oracle.size()
         || (!rowbinary.empty() && std::memcmp(rowbinary.data(), oracle.data(), rowbinary.size()) != 0))
         fail("matrix RowBinary differs bytewise from the supplied oracle");
@@ -1495,7 +1646,21 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
             std::cout << ',';
         std::cout << options.marks[index];
     }
-    std::cout << "]],\"rowbinary_bytes\":" << rowbinary.size() << ",\"rowbinary_file\":\"rowbinary.bin\"}\n" << std::flush;
+    std::cout << "]],\"rowbinary_bytes\":" << rowbinary.size() << ",\"rowbinary_file\":\"rowbinary.bin\"";
+    if (comparison)
+    {
+        std::cout << ",\"write_comparison\":{\"order\":[";
+        for (size_t index = 0; index < order.size(); ++index)
+        {
+            if (index)
+                std::cout << ',';
+            std::cout << '\"' << matrix_write_names[static_cast<size_t>(order[index])] << '\"';
+        }
+        std::cout << "],\"server_ns\":" << comparison->times[0]
+                  << ",\"per_value_ns\":" << comparison->times[1]
+                  << ",\"bulk_ns\":" << comparison->times[2] << '}';
+    }
+    std::cout << "}\n" << std::flush;
 }
 
 int runMatrix(const Options & options, const std::vector<UInt8> & oracle)
@@ -1504,13 +1669,14 @@ int runMatrix(const Options & options, const std::vector<UInt8> & oracle)
     std::cout << "READY\n" << std::flush;
     std::string command;
     bool exported = false;
+    size_t scan_index = 0;
     while (std::getline(std::cin, command))
     {
         if (command == "quit")
             break;
         if (command != "scan")
             fail("stdin command must be scan or quit");
-        scanMatrixOnce(options, table, oracle, exported);
+        scanMatrixOnce(options, table, oracle, exported, scan_index++);
     }
     table.storage->flushAndShutdown();
     std::error_code error;

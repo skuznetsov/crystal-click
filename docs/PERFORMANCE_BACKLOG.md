@@ -11,9 +11,10 @@ against the 27.1 testing build. They describe the selected paths.
 
 1. **Wide primitive numbers.** On `UInt64` the generic path took 1,207 µs
    versus 107 µs through the checked numeric range API and 62 µs in the
-   corresponding C++ control. Measure the remaining allocations in the
-   typed reader and its p95 before making it the default. Preserve both
-   checksum rejection and retained slice lifetimes.
+   corresponding C++ control. The [paired follow-up](mergetree-wide-rowbinary.md)
+   measures both optimized paths, allocations and p95. Next, isolate the
+   cost of the remaining generic scalar objects and output conversions.
+   Keep the typed API explicit and preserve detached public bytes.
 2. **Compact tail latency.** The ten primitive numeric columns all won
    at the combined median. Only two won at both p50 and p95. Separate
    scans with and without GC and repeat across more fresh processes.
@@ -24,10 +25,10 @@ against the 27.1 testing build. They describe the selected paths.
    and spent a median 5.97 ms in the writer. For `Ring`, the Crystal read
    alone took 17.29 ms. Test direct state serialization separately from
    recursive columnar decoding. Check the state bytes and empty arrays.
-4. **Server controls.** Vary the number of marks per `readRows` call,
-   then measure bulk RowBinary writes for fixed-width types in isolation.
-   See the [read and write split](mergetree-types.md#where-to-look-in-clickhouse)
-   for a case where the two phases point in different directions.
+4. **Server controls.** The [formatter comparison](mergetree-wide-rowbinary.md)
+   isolates bulk output for one numeric column. Vary marks per `readRows`
+   call at constant total rows, then compare stock and modified formatters
+   in matching server builds before predicting a query-level speedup.
 
 ## Compact event scan work
 

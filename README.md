@@ -373,6 +373,10 @@ and compositions on Wide and Compact parts with ClickHouse 26.12 and 27.1
 testing. It includes the measured reader paths, p50/p95 timings, throughput,
 Crystal allocations and reproduction commands.
 
+The [Wide and RowBinary study](docs/mergetree-wide-rowbinary.md) compares
+two CrystalClick builds on the same numeric columns and measures ClickHouse's
+formatter separately from the storage reader and the complete HTTP query.
+
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary

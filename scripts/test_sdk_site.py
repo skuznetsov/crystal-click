@@ -38,7 +38,9 @@ class SiteTests(unittest.TestCase):
             "build_mergetree_reference.py", "summary.csv", "mergetree_types.py", "mergetree_types_cases.py",
             "report_mergetree_types.py", "mergetree_types.cr", "mergetree_types_aggregate.cr",
             "mergetree_types_compact.cr", "mergetree_types_qbit.cr", "mergetree_wide_numeric.cr",
-            "wide-numeric.json.gz",
+            "wide-numeric.json.gz", "wide-rowbinary.csv", "wide-rowbinary.json.gz", "NativeReadAllocations.h",
+            "build_wide_rowbinary.py", "benchmark_wide_rowbinary.py", "mergetree_rowbinary_server.py",
+            "report_wide_rowbinary.py", "parallel_scan_benchmark.py",
             *(f"scans-linux-x86_64-{v}-{allocator}.csv"
               for v in ("26.12", "27.1") for allocator in ("jemalloc", "musl")),
             *(f"{host}-{v}.json.gz" for host in ("linux-x86_64", "macos-arm64") for v in ("26.12", "27.1")),

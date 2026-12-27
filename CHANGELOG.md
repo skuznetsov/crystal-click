@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up numeric Wide range reads and batch private scalar payloads for
+  primitive numeric bulk decoding. See the [paired measurements](docs/mergetree-wide-rowbinary.md)
+  and the separate ClickHouse RowBinary formatter and HTTP controls.
+
 - Compare [MergeTree reads by type](docs/mergetree-types.md) with the
   ClickHouse 26.12 and 27.1 testing storage readers on Linux x86-64 and
   macOS arm64. The suite includes reproducible fixtures, corruption

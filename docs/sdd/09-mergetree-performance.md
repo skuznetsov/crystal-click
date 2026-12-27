@@ -65,3 +65,24 @@ SDK, compiler, allocator, host, source pin or interval boundaries. For an
 optimization, keep the old run as a control and alternate old/new builds
 on the same parts. Vary mark scheduling, output type, block size or codec
 one at a time before attributing a difference to the server or client.
+
+## Wide numeric reads and RowBinary attribution
+
+Keep the generic BinaryValue result and the typed range result separate.
+Compare each against its own pre-change release binary. A faster typed
+range cannot justify a generic decoder change. A borrowed frame must never
+escape into an owned result. Check altered checksums, a wrong wire byte,
+nonzero ranges, bit patterns, budgets and mutation after return.
+
+Repeat the original four 2,048-row marks and separately try one 65,536-row
+mark. For each shape rotate old and new processes, check the same ordered
+bytes on every scan and retain p50, p95, allocation and GC observations.
+Disclose regressions as well as wins. Changes in both total rows and mark
+geometry make the second workload a transfer check.
+
+The matrix per-value loop is a control. Time each pinned server's actual
+RowBinary formatter on the same materialized columns and compare a
+single-column numeric bulk copy in all six writer orders. A real server
+must also read copies of the same parts and return the ordered bytes.
+Null controls and loopback timings include other query work. They cannot
+establish formatter cost or the benefit of a hypothetical server change.

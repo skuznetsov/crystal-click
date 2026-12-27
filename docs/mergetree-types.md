@@ -6,6 +6,11 @@ C++ storage reader at two source revisions on two native architectures.
 Use the [summary CSV](../benchmarks/mergetree_types/summary.csv) for
 absolute times, throughput, allocations, GC and the exact Crystal reader.
 
+These are the original S9 measurements. Use commit `24a1e20` for the
+historical `--check-source` and reproduction commands. The
+[Wide and RowBinary follow-up](mergetree-wide-rowbinary.md) compares the
+updated SDK with that commit and adds a direct ClickHouse formatter control.
+
 Jump to the [results by host](#results-by-platform-and-reader),
 [selected 27.1 latencies](#selected-latencies),
 [Wide numeric control](#wide-numeric-control), [Wide types](#wide-per-type),
