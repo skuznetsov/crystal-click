@@ -116,7 +116,9 @@ module CrystalClick::Native
     getter transport : IO
 
     @slab : Bytes = ReceiveSlabs.storage(CAPACITY)
-    @published = false
+    # The callback can retain any filled byte, even without advancing
+    # the cursor. A negative end denotes unpublished scratch.
+    @published_end = -1
     @cursor = 0
     @filled = 0
 
@@ -131,17 +133,17 @@ module CrystalClick::Native
     # fills this window normally, including on a short transport read.
     # Use the existing 64 KiB allocation class and leave one byte unused.
     def prepare_string_window : Nil
-      return unless @cursor == @slab.size && @published
+      return unless @cursor == @slab.size && @published_end >= 0
       @slab = ReceiveSlabs.storage(LANE_SIZE)[0, STRING_WINDOW]
-      @published = false
+      @published_end = -1
       @cursor = @filled = 0
     end
 
     private def refill(limit : Int32 = Int32::MAX) : Bool
       if @filled == @slab.size
         # Reads into caller-owned destinations never borrowed this buffer.
-        @slab = ReceiveSlabs.storage(CAPACITY) if @published
-        @published = false
+        @slab = ReceiveSlabs.storage(CAPACITY) if @published_end >= 0
+        @published_end = -1
         @cursor = @filled = 0
       end
       window = @slab + @filled
@@ -162,7 +164,7 @@ module CrystalClick::Native
     # until it returns the new cursor.
     def consume_buffered(& : Bytes, Int32, Int32 -> Int32) : Nil
       # Mark before yielding, even if the consumer raises or exits early.
-      @published = true
+      @published_end = @filled
       finish = yield @slab, @cursor, @filled
       raise IndexError.new unless @cursor <= finish <= @filled
       @cursor = finish
@@ -203,18 +205,18 @@ module CrystalClick::Native
         end
         start = @cursor
         @cursor = finish
-        @published = true
+        @published_end = Math.max(@published_end, finish)
         return {@slab, start}
       end
       bytes = ReceiveSlabs.storage(size)
       prefix = @filled - @cursor
       bytes[0, prefix].copy_from(@slab[@cursor, prefix]) if prefix > 0
-      # The prefix was copied, never published from this slab. Reclaim
-      # just that suffix. All earlier borrowed intervals remain untouched.
+      # Reclaim only the suffix never offered to a consumer. Copying
+      # the prefix does not invalidate a previous callback's view.
       # Rotate on small straddling slots. Reusing a tiny remainder for
       # every next prefix can otherwise force a transport read per slot.
       if size > @slab.size
-        @filled = @cursor
+        @filled = @cursor = Math.max(@cursor, @published_end)
       else
         @cursor = @filled
       end

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Protect the filled range shown to a Native receive callback even if
+  it raises or returns without consuming the prefix. A later dedicated
+  read and refill can no longer overwrite an escaped slice.
 - Reduce work when decoding equal-width short strings from Native TCP
   and TLS. Sequential string and Map key scans now follow validated
   lengths within a receive buffer. Returned slices keep the same

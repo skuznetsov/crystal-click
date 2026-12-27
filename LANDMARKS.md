@@ -4,7 +4,9 @@
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
   may outlive the connection. A [receive slab](src/crystal_click/native/receive_slabs.cr)
-  can immediately reuse unpublished scratch and copied prefixes. Published
+  can immediately reuse unpublished scratch. A copied prefix may already
+  have escaped through a buffered callback, even if the cursor did not
+  advance. Preserve the published end through dedicated reads. Published
   bytes stay pinned through the last interior slice. Only finalize the
   [inline allocation](docs/sdd/08-native-read-cost.md#recycling-receive-storage),
   never a wrapper holding a separate buffer. Never reset on lease return. A tiny

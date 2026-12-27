@@ -95,6 +95,18 @@ wall time, peak RSS and GC allocation including refill-heavy samples.
 Keep the allocation advantage over a cache-disabled build. Changing
 slab ownership or shortening a returned slice's lifetime is out of scope.
 
+### Reuse stability and GC cost
+
+Compare against `7553dd7` with identical row and block checks. Measure
+GC bytes across all queries, the distribution of misses by size and
+client CPU including collection. Separate instrumentation from timings.
+Keep the 4.5 MiB idle payload ceiling and the existing GC fallback.
+Do not force collections, attach finalizers to detached owners or
+expose stale bytes to a reader. A callback can retain a slice before
+raising. Copying pending bytes into a dedicated lane must not allow a
+later refill to overwrite a published range. Check failed callbacks,
+partial reads and interior views under competing readers and GC.
+
 ## Where the allocations went
 
 The benchmark scans 655,360 rows with 8,192 rows per block. It checks
@@ -845,9 +857,13 @@ Refresh the server matrix for a new ClickHouse build.
 The [TCP and TLS reader](../../src/crystal_click/native/receive_slabs.cr)
 can immediately refill a consumed 16 KiB slab in place if it served only
 scalar reads, copies and unpublished prefixes. Returning a region or
-entering a buffered consumer marks the slab published before control
-can escape, including on an exception. Further reads can append and
-reclaim a copied suffix, but cannot overwrite a borrowed interval.
+entering a buffered consumer records the published end before control
+can escape, including on an exception. A callback may retain any of
+the filled bytes even if the cursor stays put. When copying a prefix
+to a dedicated allocation, reclaim only the suffix past both the
+cursor and that end. The [regression test](../../spec/sdk/receive_slabs_spec.cr)
+retains ten bytes, reads a larger lane and refills the same slab.
+Tracking only a publication flag let the refill overwrite all ten.
 The end of a block, a cancellation, callback return and lease release
 are all too early to recycle a published value.
 

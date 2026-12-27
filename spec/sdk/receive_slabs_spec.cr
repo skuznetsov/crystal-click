@@ -111,6 +111,30 @@ module CrystalClick
       kept.should eq(("a" * 10).to_slice)
     end
 
+    it "keeps a buffered view after a dedicated read consumes the exposed prefix" do
+      size = Native::ReceiveSlabs::CAPACITY
+      {true, false}.each do |interrupted|
+        body = "a" * (size + 1)
+        tail = "b" * 128
+        input = Native::ReceiveSlabs.new(IO::Memory.new(body + tail))
+        input.prefetch_at_most(64)
+        kept = Bytes.empty
+        begin
+          input.consume_buffered do |buffer, start, stop|
+            kept = buffer[stop - 10, 10]
+            raise IO::Error.new("interrupted") if interrupted
+            start
+          end
+        rescue ex : IO::Error
+          ex.message.should eq("interrupted")
+        end
+        input.take_bytes(body.bytesize).should eq(body.to_slice)
+        input.take_bytes(tail.bytesize).should eq(tail.to_slice)
+        input.read_byte.should be_nil
+        kept.should eq(("a" * 10).to_slice)
+      end
+    end
+
     it "shares the receive destination even with one-byte fragments" do
       output = IO::Memory.new
       writer = Native::Writer.new(output)
