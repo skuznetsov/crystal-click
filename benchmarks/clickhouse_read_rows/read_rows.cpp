@@ -102,6 +102,7 @@ struct Options
     fs::path work_dir;
     bool native_read_allocations = false;
     bool matrix_write_compare = false;
+    bool matrix_reuse_column = false;
 };
 
 [[noreturn]] void fail(const std::string & message)
@@ -147,7 +148,7 @@ std::vector<size_t> parseMarks(std::string_view value)
 Options parseOptions(int argc, char ** argv)
 {
     if (argc < 15 || argc % 2 == 0)
-        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested|matrix] [--type TYPE] [--native-read-allocations 1] [--matrix-write-compare 1]");
+        fail("usage: clickhouse-read-rows --part PATH --layout wide|compact --marks 0,1,... --mark-rows N --workers 1|4 --oracle PATH --work-dir PATH [--schema uint64|json|nested|matrix] [--type TYPE] [--native-read-allocations 1] [--matrix-write-compare 1] [--matrix-reuse-column 1]");
 
     Options options;
     for (int i = 1; i < argc; i += 2)
@@ -176,6 +177,8 @@ Options parseOptions(int argc, char ** argv)
             options.native_read_allocations = true;
         else if (key == "--matrix-write-compare" && value == "1")
             options.matrix_write_compare = true;
+        else if (key == "--matrix-reuse-column" && value == "1")
+            options.matrix_reuse_column = true;
         else
             fail("unknown argument: " + std::string(key));
     }
@@ -192,6 +195,12 @@ Options parseOptions(int argc, char ** argv)
         fail("--native-read-allocations requires --schema json or nested");
     if (options.matrix_write_compare && options.schema != "matrix")
         fail("--matrix-write-compare requires --schema matrix");
+    if (options.matrix_reuse_column && !options.matrix_write_compare)
+        fail("--matrix-reuse-column requires --matrix-write-compare 1");
+    if (options.matrix_reuse_column && options.layout != "wide")
+        fail("--matrix-reuse-column requires --layout wide");
+    if (options.matrix_reuse_column && options.marks.size() != 1)
+        fail("--matrix-reuse-column requires exactly one selected full mark");
     if ((options.schema == "nested" || options.schema == "matrix") && options.workers != 1)
         fail("--schema nested or matrix requires --workers 1");
     if (options.workers != 1 && options.workers != 4)
@@ -1502,7 +1511,8 @@ struct MatrixWriteComparison
 MatrixWriteComparison compareMatrixWrites(
     std::vector<DB::MutableColumns> & materialized, const DB::DataTypePtr & type,
     const DB::SerializationPtr & serializer, const DB::FormatSettings & settings,
-    const std::vector<UInt8> & oracle, const std::array<MatrixWritePath, 3> & order)
+    const std::vector<UInt8> & oracle, const std::array<MatrixWritePath, 3> & order,
+    bool preserve_materialized_columns = false)
 {
     // Construct the same per-mark blocks and header once, without copying the
     // materialized data. These objects are outside every timed interval.
@@ -1573,11 +1583,81 @@ MatrixWriteComparison compareMatrixWrites(
         if (index + 1 == order.size())
             result.bytes = std::move(bytes);
     }
+    if (preserve_materialized_columns)
+    {
+        // Reclaim the column only after all formatters have gone away.
+        // A live downstream alias must never observe a later reset.
+        auto & column = blocks.front().safeGetByPosition(0).column;
+        if (!column || column->use_count() != 1)
+            fail("matrix serialization retained the reusable column");
+        materialized.front().front() = DB::IColumn::mutate(std::move(column));
+    }
     return result;
 }
 
+template <typename T>
+const void * matrixColumnDataAddress(const DB::IColumn & column)
+{
+    return assert_cast<const DB::ColumnVector<T> &>(column).getData().data();
+}
+
+const void * matrixColumnDataAddress(const DB::IColumn & column, const DB::IDataType & type)
+{
+    switch (type.getTypeId())
+    {
+        case DB::TypeIndex::UInt8: return matrixColumnDataAddress<UInt8>(column);
+        case DB::TypeIndex::UInt16: return matrixColumnDataAddress<UInt16>(column);
+        case DB::TypeIndex::UInt32: return matrixColumnDataAddress<UInt32>(column);
+        case DB::TypeIndex::UInt64: return matrixColumnDataAddress<UInt64>(column);
+        case DB::TypeIndex::Int8: return matrixColumnDataAddress<Int8>(column);
+        case DB::TypeIndex::Int16: return matrixColumnDataAddress<Int16>(column);
+        case DB::TypeIndex::Int32: return matrixColumnDataAddress<Int32>(column);
+        case DB::TypeIndex::Int64: return matrixColumnDataAddress<Int64>(column);
+        case DB::TypeIndex::Float32: return matrixColumnDataAddress<Float32>(column);
+        case DB::TypeIndex::Float64: return matrixColumnDataAddress<Float64>(column);
+        default: fail("matrix column reuse does not support this numeric type");
+    }
+}
+
+struct MatrixReuseSnapshot
+{
+    const DB::IColumn * identity = nullptr;
+    const void * data_address = nullptr;
+    size_t capacity_elements = 0;
+    size_t capacity_bytes = 0;
+    size_t allocated_bytes = 0;
+};
+
+MatrixReuseSnapshot snapshotMatrixReuseColumn(const DB::IColumn & column, const DB::IDataType & type)
+{
+    const size_t value_bytes = type.getSizeOfValueInMemory();
+    if (!value_bytes || column.capacity() > std::numeric_limits<size_t>::max() / value_bytes)
+        fail("matrix reusable column has an invalid capacity byte count");
+    return {
+        &column,
+        matrixColumnDataAddress(column, type),
+        column.capacity(),
+        column.capacity() * value_bytes,
+        column.allocatedBytes(),
+    };
+}
+
+void requireMatrixReuseStoragePreserved(
+    const DB::IColumn & column, const DB::IDataType & type, const MatrixReuseSnapshot & before)
+{
+    const MatrixReuseSnapshot after = snapshotMatrixReuseColumn(column, type);
+    if (after.identity != before.identity)
+        fail("matrix readRows replaced the reusable column object");
+    if (after.data_address != before.data_address)
+        fail("matrix readRows changed the reusable column data address");
+    if (after.capacity_elements != before.capacity_elements || after.capacity_bytes != before.capacity_bytes
+        || after.allocated_bytes != before.allocated_bytes)
+        fail("matrix readRows changed the reusable column capacity or allocated bytes");
+}
+
 void scanMatrixOnce(const Options & options, const NativeTable & table,
-    const std::vector<UInt8> & oracle, bool & exported, size_t scan_index)
+    const std::vector<UInt8> & oracle, bool & exported, size_t scan_index,
+    DB::MutableColumnPtr * reusable_column)
 {
     if (options.marks.size() > std::numeric_limits<size_t>::max() / options.mark_rows)
         fail("requested matrix row count overflows size_t");
@@ -1589,6 +1669,19 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
     const auto stored = table.part->getColumns();
     const auto serializer = std::next(stored.begin())->type->getDefaultSerialization();
     const auto format_settings = DB::getFormatSettings(table.context);
+    const DB::IDataType & matrix_type = *std::next(stored.begin())->type;
+    std::optional<MatrixReuseSnapshot> reuse_before;
+    if (options.matrix_reuse_column)
+    {
+        if (!reusable_column || !*reusable_column || (*reusable_column)->use_count() != 1)
+            fail("matrix reusable column is unavailable or not uniquely owned before scan");
+        const size_t retained_rows = (*reusable_column)->size();
+        if (retained_rows != 0 && retained_rows != options.mark_rows)
+            fail("matrix reusable column has an unexpected prior logical size");
+        reuse_before = snapshotMatrixReuseColumn(**reusable_column, matrix_type);
+        if (reuse_before->capacity_elements < options.mark_rows)
+            fail("matrix reusable column capacity is smaller than the selected mark");
+    }
 
     const auto read_started = Clock::now();
     std::vector<DB::MutableColumns> materialized(options.marks.size());
@@ -1599,6 +1692,17 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
     {
         auto & columns = materialized[index];
         const bool continuing = index > 0 && options.marks[index - 1] + 1 == options.marks[index];
+        if (options.matrix_reuse_column)
+        {
+            if (index != 0 || !reusable_column || !*reusable_column)
+                fail("matrix reusable column is unavailable for this scan");
+            auto & retained = *reusable_column;
+            if (retained->size() != 0)
+                retained->popBack(retained->size());
+            if (retained->size() != 0)
+                fail("matrix reusable column reset did not produce zero logical rows");
+            columns[0] = std::move(retained);
+        }
         const size_t rows = readRowsCompat(*workers[0].reader, options.marks[index],
             workers[0].range_ends[index], continuing, options.mark_rows, columns, &shared_scratch);
         if (rows != options.mark_rows || columns.size() != 1 || !columns[0] || columns[0]->size() != rows)
@@ -1606,13 +1710,24 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
     }
     const UInt64 read_ns = elapsedNanoseconds(read_started);
 
+    if (options.matrix_reuse_column)
+    {
+        if (!reuse_before || materialized.size() != 1)
+            fail("matrix readRows returned an unexpected reusable mark shape");
+        const auto & column = materialized[0][0];
+        requireMatrixReuseStoragePreserved(*column, matrix_type, *reuse_before);
+        if (column->use_count() != 1)
+            fail("matrix readRows did not leave a uniquely owned reusable column");
+    }
+
     std::string rowbinary(options.matrix_write_compare ? 0 : oracle.size(), '\0');
     UInt64 write_ns;
     std::optional<MatrixWriteComparison> comparison;
     const auto & order = matrix_write_orders[scan_index % matrix_write_orders.size()];
     if (options.matrix_write_compare)
     {
-        comparison = compareMatrixWrites(materialized, std::next(stored.begin())->type, serializer, format_settings, oracle, order);
+        comparison = compareMatrixWrites(materialized, std::next(stored.begin())->type, serializer, format_settings,
+            oracle, order, options.matrix_reuse_column);
         write_ns = comparison->times[static_cast<size_t>(MatrixWritePath::PerValue)];
         rowbinary = std::move(comparison->bytes);
     }
@@ -1634,6 +1749,18 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
     {
         exportRowBinary(options.work_dir / "rowbinary.bin", rowbinary);
         exported = true;
+    }
+
+    if (options.matrix_reuse_column)
+    {
+        if (!reusable_column || materialized.size() != 1 || materialized[0].size() != 1
+            || !materialized[0][0] || !reuse_before)
+            fail("matrix reusable column state was lost after serialization");
+        auto & column = materialized[0][0];
+        requireMatrixReuseStoragePreserved(*column, matrix_type, *reuse_before);
+        if (column->use_count() != 1 || column->size() != row_count)
+            fail("matrix serialization changed or shared the reusable column");
+        *reusable_column = std::move(column);
     }
 
     std::cout << "{\"version\":\"" << VERSION_STRING << "\",\"source_revision\":\"" << CLICKHOUSE_SOURCE_REVISION
@@ -1660,12 +1787,46 @@ void scanMatrixOnce(const Options & options, const NativeTable & table,
                   << ",\"per_value_ns\":" << comparison->times[1]
                   << ",\"bulk_ns\":" << comparison->times[2] << '}';
     }
+    if (reuse_before)
+    {
+        const auto after = snapshotMatrixReuseColumn(**reusable_column, matrix_type);
+        std::cout << ",\"matrix_reuse\":{\"version\":1,\"mode\":\"preallocated_unique_column\""
+                  << ",\"validated\":true,\"reused\":true,\"row_count\":" << row_count
+                  << ",\"logical_size_before\":0,\"logical_size_after\":" << (*reusable_column)->size()
+                  << ",\"identity_preserved\":true,\"unique_before\":true,\"unique_after\":true,\"data_preserved\":true"
+                  << ",\"capacity_elements_before\":" << reuse_before->capacity_elements
+                  << ",\"capacity_elements_after\":" << after.capacity_elements
+                  << ",\"capacity_bytes_before\":" << reuse_before->capacity_bytes
+                  << ",\"capacity_bytes_after\":" << after.capacity_bytes
+                  << ",\"allocated_bytes_before\":" << reuse_before->allocated_bytes
+                  << ",\"allocated_bytes_after\":" << after.allocated_bytes << '}';
+    }
     std::cout << "}\n" << std::flush;
 }
 
 int runMatrix(const Options & options, const std::vector<UInt8> & oracle)
 {
     NativeTable table = loadNativePart(options);
+    DB::MutableColumnPtr reusable_column;
+    if (options.matrix_reuse_column)
+    {
+        const size_t mark = options.marks.front();
+        const auto & granularity = *table.part->index_granularity;
+        if (mark >= granularity.getMarksCountWithoutFinal() || granularity.getMarkRows(mark) != options.mark_rows)
+            fail("--matrix-reuse-column requires exactly one selected full mark matching --mark-rows");
+
+        const auto stored = table.part->getColumns();
+        const auto type = std::next(stored.begin())->type;
+        if (!isMatrixBulkType(*type))
+            fail("--matrix-reuse-column requires a plain primitive numeric matrix type");
+        const auto serialization = type->getDefaultSerialization();
+        reusable_column = type->createColumn(*serialization);
+        if (!reusable_column || reusable_column->size() != 0)
+            fail("matrix reusable column was not created empty");
+        reusable_column->reserve(options.mark_rows);
+        if (reusable_column->capacity() < options.mark_rows || reusable_column->use_count() != 1)
+            fail("matrix reusable column was not uniquely preallocated to the selected mark capacity");
+    }
     std::cout << "READY\n" << std::flush;
     std::string command;
     bool exported = false;
@@ -1676,7 +1837,8 @@ int runMatrix(const Options & options, const std::vector<UInt8> & oracle)
             break;
         if (command != "scan")
             fail("stdin command must be scan or quit");
-        scanMatrixOnce(options, table, oracle, exported, scan_index++);
+        scanMatrixOnce(options, table, oracle, exported, scan_index++,
+            options.matrix_reuse_column ? &reusable_column : nullptr);
     }
     table.storage->flushAndShutdown();
     std::error_code error;

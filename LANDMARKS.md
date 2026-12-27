@@ -17,6 +17,12 @@
   both scan and whole-iteration GC on reader, allocator or harness changes.
   [Replay](docs/mergetree-wide-direct.md#reproduce) on the same parts.
 
+- [Matched output ownership](docs/mergetree-wide-ownership.md) checks
+  C++ column identity and unique ownership after all three writers.
+  Reusing the RowBinary sink can move GC into the timed scan even as
+  total collections fall. Recheck process CPU and whole iterations on
+  runtime or lifetime changes. Never reclaim a published result.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

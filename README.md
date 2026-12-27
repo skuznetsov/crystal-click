@@ -380,7 +380,9 @@ formatter separately from the storage reader and the complete HTTP query.
 The [Wide numeric buffer guide](docs/mergetree-wide-direct.md) shows how to
 read into a reusable `Slice(T)` on the development branch. It compares
 independent arrays and caller-owned memory, including allocations, GC and
-the cost of opening a part.
+the cost of opening a part. The [ownership study](docs/mergetree-wide-ownership.md)
+shows how to keep independent arrays while reusing the RowBinary sink. It
+also compares both readers with preallocated output on the same Wide mark.
 
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw

@@ -208,29 +208,56 @@ and **38.2 µs** with a caller-supplied buffer. These are read intervals
 before serialization. Matching the part and number of calls still
 leaves different output ownership contracts.
 
-The [C++ harness](../benchmarks/clickhouse_read_rows/read_rows.cpp)
-starts the `scanMatrixOnce` read timer before constructing the vector
-of `MutableColumns`, resizing each to one empty column slot and creating
-`shared_scratch`. It then calls `readRowsCompat` and checks the result
-shape. Crystal's reuse path allocates its destination before warmup.
-These measurements cannot tell us how much C++ would save by reusing
-capacity, or how often the server pipeline can do so safely.
+### Measured with a reusable column
 
-**Next experiment in the harness.** Keep the same one-mark part and
-reader setup. First verify that the chosen revision supports a supplied
-empty column with retained capacity. Compare untouched empty slots with
-a uniquely owned, correctly typed column reset to zero logical rows.
-Check the destination identity and capacity before and after each call.
-Make sure no downstream reference still observes a prior batch. Require
-identical row counts, checksums and full ordered bytes on every pass.
-Track allocation counts separately from plain timings. Include the
-cost of resetting the destination in the comparison. If the reader
-replaces the column or the gain disappears, record that result before
-considering any change in the server. No server code was modified.
+The [matched experiment](mergetree-wide-ownership.md) now compares
+both modes in the same [harness](../benchmarks/clickhouse_read_rows/read_rows.cpp).
+The control gives `readRows` an empty slot. The reuse path reserves one
+typed column before warmup and resets its logical length inside the
+read interval. In 19,200 calls including warmups, the column object,
+data pointer, capacity and allocated size survived the read and three
+writers. The harness required unique ownership at handoff and recovery.
+All 15,360 measured reuse calls used the same ordered-byte and checksum
+controls as the fresh path.
 
-See the [new CSV](../benchmarks/mergetree_types/wide-direct.csv) and
-[replay instructions](mergetree-wide-direct.md#reproduce) for this
-experiment. The archive below covers sections 01 and 02.
+One 65,536-row UInt64 mark. Each cell is read p50 / p95 in µs,
+excluding reader preparation and serialization.
+
+| Host | Source | Empty slot | Reused column |
+|---|---|---:|---:|
+| Linux x86-64 | 26.12 | 78.8 / 94.4 | 78.5 / 94.4 |
+| Linux x86-64 | 27.1 | 68.3 / 83.2 | 66.9 / 79.1 |
+| macOS arm64 | 26.12 | 70.9 / 114.2 | 70.8 / 232.3 |
+| macOS arm64 | 27.1 | 69.5 / 292.9 | 68.1 / 275.2 |
+
+Across ten types, two hosts and two revisions, the median reused/fresh
+p50 ratio was **0.989**. Reuse won 28/40 pooled medians and 208/320
+round medians. It won at least five of eight rounds in 17/20 Linux
+and 9/20 Mac cases. The direction of the p95 effect varied. On the
+shared Mac, even a small median gain could accompany a much higher p95.
+
+For Linux 27.1 UInt64, the C++ read plus write took **80.0 µs** at p50
+with bulk serialization and **229.7 µs** with the RowBinary formatter
+when reusing the column. The matched CrystalClick scan took **51.3 µs**
+with a supplied slice. For read alone, that slice beat the reusable
+column at p95 in all 20 Linux cases. With fresh results on both sides,
+C++ won all 20 Linux read p95 comparisons. This is a warm, single-mark
+comparison. Separate loopback queries on official servers verified the
+fixtures and output. No server code was modified.
+
+**Next experiment.** Count bytes through checksumming, decompression
+and copies into the result, plus allocation requests, in an instrumented
+build. Repeat timings without instrumentation. A stable output buffer
+does not establish zero internal allocations. Before considering a
+server change, measure how often the pipeline can actually return an
+exclusive column when consumers queue blocks. A reader with downstream
+aliases must keep their results intact. The harness cannot predict
+query throughput or how frequently that condition holds.
+
+See the [case CSV](../benchmarks/mergetree_types/wide-ownership.csv),
+[raw samples](../benchmarks/mergetree_types/wide-ownership.json.gz)
+and [replay instructions](mergetree-wide-ownership.md#reproduce).
+The archive below covers sections 01 and 02.
 
 ## Evidence and replay
 

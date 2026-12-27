@@ -12,6 +12,10 @@ provides the output memory. The C++ control starts with empty column
 slots on every scan. These are direct reads from warm local Wide parts.
 SQL query latency and Native TCP throughput are outside this comparison.
 
+The [ownership follow-up](mergetree-wide-ownership.md) also supplies
+a reusable output column to C++ and measures the effects of sink reuse
+and initial heap size on the Crystal process.
+
 ## Choose the lifetime of the result
 
 Use `reader.read_numeric_mark_range("v", 0, reader.mark_count, UInt64)`
