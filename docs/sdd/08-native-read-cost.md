@@ -1438,6 +1438,24 @@ plus 90 HTTP queries and three cancellations per client. Readback
 verified 22,016 distinct inserted rows with no bad tags on each
 server. This short mixed workload does not qualify sustained load.
 
+### Measuring collector CPU
+
+On Linux with Boehm GC, the single-client
+[receive meter](../../benchmarks/sdk_gc_meter.cr) counts collections
+and samples the process CPU clock at collection start and end. Each
+query checks the event count against the change in `GC.prof_stats.gc_no`.
+The hook refuses to replace an existing handler. It runs only in the
+diagnostic executable. The library never installs a hook or requests
+a collection.
+
+The JSON fields `receive.gc_cycles` and `receive.gc_cpu_ns` belong to
+one query. The summary averages them over all measured queries,
+including those with no collection. This is process CPU during those
+intervals. It includes any other active threads and excludes work
+outside the intervals, such as registering finalizers on cache hits.
+Use an uninstrumented build to compare total client CPU and allocations.
+Other builds omit both fields. Missing fields do not mean zero cost.
+
 ## Reproduce
 
 Point `CH_C` at the selected ClickHouse executable. Use a clean checkout
@@ -1466,9 +1484,11 @@ For the longer paired run use `--groups 6 --repeats 55` at 65,536 rows
 per block for both profiles.
 To compare reuse, build the current probe with
 `-Dcrystal_click_no_receive_cache` and use it as `--baseline-probe`.
-To count transport reads and copies, add
-`-Dsdk_receive_meter` to the baseline build and `--receive-meter` to
-the runner. Keep the instrumented results separate from timings.
+To count transport reads, copies and reuse and to measure Linux GC CPU,
+copy `benchmarks/sdk_receive_meter.cr` and `benchmarks/sdk_gc_meter.cr`
+alongside `sdk_read.cr` in the baseline checkout. Add
+`-Dsdk_receive_meter` to its build and `--receive-meter` to the runner.
+Keep the instrumented results separate from timings.
 
 To repeat the streaming comparison, compare this checkout with `a716008`
 and select `native_unbuffered`. To repeat the earlier comparison, run

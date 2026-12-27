@@ -14,6 +14,17 @@ import build_sdk_docs as docs
 
 
 class ScanBenchmarkTest(unittest.TestCase):
+    def test_collection_meter_reports_cost_per_query_including_zero_collection_samples(self):
+        cost = benchmark_sdk_read.collection_cost
+        self.assertEqual(cost([{"transport_reads": 1}]), "")
+        idle = {"gc_cycles": 0, "gc_cpu_ns": 0}
+        active = {"gc_cycles": 3, "gc_cpu_ns": 500_000}
+        self.assertEqual(cost([idle, active]), ", 1.50 collections/query, 0.250 ms GC CPU/query")
+        for bad in ({}, {"gc_cycles": 1}, dict(idle, gc_cpu_ns=9), dict(idle, gc_cycles=-2),
+                    dict(active, gc_cpu_ns=-1)):
+            with self.assertRaisesRegex(ValueError, "collection"):
+                cost([active, bad])
+
     def test_scan_checks_observed_blocks_including_a_final_partial_block(self):
         def run(rows, full, tail):
             sample = dict(rows=rows, block_size=65536, elapsed_ms=3, first_ms=1,

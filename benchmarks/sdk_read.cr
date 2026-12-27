@@ -4,6 +4,10 @@ require "../src/crystal-click/client"
 
 {% if flag?(:sdk_receive_meter) %}
   require "./sdk_receive_meter"
+  {% if flag?(:linux) && !flag?(:gc_none) %}
+    require "./sdk_gc_meter"
+    SDKCollectionMeter.install
+  {% end %}
 {% end %}
 
 private record ReadRow, id : UInt64, score : UInt64, tag : String
@@ -104,6 +108,9 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     data.rewind
     {% if flag?(:sdk_receive_meter) %}
       CrystalClick::Native::ReceiveSlabs.reset_meter
+      {% if flag?(:linux) && !flag?(:gc_none) %}
+        before_gc = SDKCollectionMeter.start
+      {% end %}
     {% end %}
     before = GC.stats.total_bytes
     cpu = Process.times
@@ -157,6 +164,9 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
     elapsed = start.elapsed
     after = Process.times
     allocated = GC.stats.total_bytes - before
+    {% if flag?(:sdk_receive_meter) && flag?(:linux) && !flag?(:gc_none) %}
+      collections = SDKCollectionMeter.elapsed(before_gc)
+    {% end %}
     raise "short read" unless check.count == rows
     if outcome
       raise "delivery mismatch" unless outcome.succeeded? && outcome.delivered_rows == rows
@@ -169,7 +179,11 @@ CrystalClick::Client.open(host: "127.0.0.1", port: port) do |client|
               allocated: allocated, rows: check.count, block_size: block_size,
               full_blocks: full_blocks, tail_rows: tail_rows}
     {% if flag?(:sdk_receive_meter) %}
-      sample = sample.merge(receive: CrystalClick::Native::ReceiveSlabs.snapshot)
+      receive = CrystalClick::Native::ReceiveSlabs.snapshot
+      {% if flag?(:linux) && !flag?(:gc_none) %}
+        receive = receive.merge(collections)
+      {% end %}
+      sample = sample.merge(receive: receive)
     {% end %}
     puts sample.to_json
   end

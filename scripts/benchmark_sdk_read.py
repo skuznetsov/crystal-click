@@ -59,6 +59,21 @@ def receive_reuse(counters):
     return "".join(parts)
 
 
+def collection_cost(counters):
+    """Average Linux collection CPU over all queries, including quiet ones."""
+    if all("gc_cycles" not in c and "gc_cpu_ns" not in c for c in counters):
+        return ""
+    cycles = ns = 0
+    for sample in counters:
+        count, cpu = sample.get("gc_cycles"), sample.get("gc_cpu_ns")
+        if (type(count) is not int or type(cpu) is not int or count < 0 or cpu < 0
+                or (count == 0 and cpu != 0)):
+            raise ValueError("incomplete or invalid collection counters")
+        cycles += count
+        ns += cpu
+    return f", {cycles / len(counters):.2f} collections/query, {ns / len(counters) / 1e6:.3f} ms GC CPU/query"
+
+
 def measure(probe, mode, port, rows, repeats, profile="fixed", block_size=8192):
     darwin = sys.platform == "darwin"
     options = ["-l"] if darwin else ["-f", "%M maximum resident set size"]
@@ -106,7 +121,7 @@ def main():
     parser.add_argument("--compare-scans", action="store_true",
                         help="interleave current views and scan, optionally with baseline views")
     parser.add_argument("--receive-meter", action="store_true",
-                        help="count Native TCP reads, receive-buffer copies and cache hits in a separate build")
+                        help="count Native reads, copies, cache hits and Linux GC CPU in a separate build")
     parser.add_argument("--reverse", action="store_true", help="reverse path and variant order")
     args = parser.parse_args()
     if args.compare_scans and args.mode:
@@ -150,7 +165,7 @@ def main():
                                                            for c in counters)
                                 print(f"{server.version} {rows} {mode} {variant} {group + 1}/{args.groups} "
                                       f"{reads:g} transport reads, {copies / rows:.5f} B/row copied by ReceiveSlabs"
-                                      f"{receive_reuse(counters)}", flush=True)
+                                      f"{receive_reuse(counters)}{collection_cost(counters)}", flush=True)
                                 continue
                             medians[variant, mode].append(case["median_cpu_ms"])
                             print(f"{server.version} {rows:>8} {mode:>17} {variant:>8} {group + 1}/{args.groups} "
