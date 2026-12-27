@@ -15,6 +15,13 @@
   [fragmented reads and INSERT read-ahead](spec/sdk/receive_slabs_spec.cr)
   and the [detached comparison](benchmarks/sdk_retention.cr) on GC, runtime,
   framing or ownership changes.
+- In the [receive cache](docs/sdd/08-native-read-cost.md#receive-cache-stability),
+  publish the strong reference before the ready bit and claim the bit
+  before checkout. Refund capacity only on failed publication, removal
+  or eviction. Direct 64 KiB reads can reclaim surplus wide slots.
+  String windows use the same size without triggering eviction. Re-run
+  the [handoff tests](spec/sdk/receive_cache_spec.cr), lifetime bursts
+  and paired scans at both block sizes after GC or cache changes.
 - The [Native read cost analysis](docs/sdd/08-native-read-cost.md) separates the
   wire payload from slab overlap, string indexes and materialization.
   On [streaming IO](docs/sdd/08-native-read-cost.md#streaming-io-without-a-complete-peek),

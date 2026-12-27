@@ -880,18 +880,20 @@ copy, reference counter or release call is needed.
 
 On the standard Boehm collector, checkout requires interior-pointer
 recognition. The [finalizer](https://www.hboehm.info/gc/finalization.html)
-offers an unreachable object to a single slot using an atomic
-compare-and-set. The slot holds a strong reference. An atomic exchange
-with nil grants one reader exclusive access. Each hit registers the
-one-shot finalizer again and clears the buffer before handing it out,
-including its unread tail. The receive cache never forces a collection.
-An occupied slot drops the offer, and a miss allocates normally.
+offers an unreachable object to a vacant slot using an atomic
+compare-and-set. The slot holds a strong reference. The finalizer sets
+the slot's ready bit only after storing the reference. A reader must
+claim that bit before exchanging the reference with nil. Each hit
+registers the one-shot finalizer again and clears the entire buffer,
+including its unread tail, before handing it out. The receive cache never forces a collection.
+Two collisions drop the offer. A miss allocates normally.
 Delayed collection and conservative roots can reduce reuse. Keep
 live Crystal slices in traced memory. Raw addresses hidden in integers
 or foreign storage do not carry this lifetime guarantee.
 
-The process shares 32 slots for 16 KiB slabs, 32 for 64 KiB lanes and
-four for 512 KiB lanes. The latter two hold exactly 8,192 and 65,536
+The process shares 32 slots for 16 KiB slabs. A further 4 MiB covers
+up to 64 lanes of 64 KiB and up to seven of 512 KiB, subject to the
+[combined limit](#receive-cache-stability). These hold exactly 8,192 and 65,536
 64-bit values. There is no rounding or change to the logical byte
 budget. Other dedicated sizes use exact-length allocations. The idle
 payload ceiling is 4.5 MiB across all clients. Live views, buffers
@@ -1438,6 +1440,65 @@ plus 90 HTTP queries and three cancellations per client. Readback
 verified 22,016 distinct inserted rows with no bad tags on each
 server. This short mixed workload does not qualify sustained load.
 
+## Receive cache stability
+
+The old reader advanced independent read and write cursors on every
+attempt. A checkout from an empty cache followed by one return and one
+checkout missed the only available object. A rejected return could
+similarly hide a vacancy. In a single-client diagnostic on 27.1.1.2387,
+32 of 331 misses for 512 KiB buffers on mixed tags had another slot
+available. All 943 misses on fixed tags found an empty cache. Each
+profile made 1,840 wide requests. Looking in more slots alone could
+not cover those empty bursts.
+
+### Handoff and capacity
+
+The [cache](../../src/crystal_click/native/receive_slabs.cr) finds a
+ready slot or a vacancy with a bit scan. A clear bit can also mean
+that a reader or finalizer is between its two atomic operations. A
+failed claim leaves the reference alone. A stale observation can claim
+a newer ready object of the same size. Order carries no meaning.
+A finalizer that collides with a paused handoff tries one more vacancy.
+It never waits for a reader, scans all slots or allocates.
+
+The lane pool starts with 64 units of 64 KiB. Each offer reserves one
+or eight units by compare-and-set, refunding a failed publication.
+An exclusive checkout refunds units only after taking the reference.
+At most seven 512 KiB buffers fit alongside eight 64 KiB buffers.
+Three direct 64 KiB requests can return the pool to four wide buffers
+and room for 32 small ones. Each request can discard one surplus idle
+reference, without rearming it. A run of 32 direct 64 KiB requests
+without another wide request allows up to 64 small buffers when
+space permits. String windows use the same small storage class in
+both workloads. They neither advance the count nor trigger eviction.
+
+A direct 512 KiB request restricts subsequent small returns to the
+first 32 slots and resets the count. If a wide miss finds fewer than
+eight free units, it can evict up to eight surplus small buffers.
+Both policies are hints. Concurrent clients can change the preferred size without
+changing the hard byte bound. The mask drains high slots first so
+borrowed slots can be retired. Live views and allocations awaiting
+finalization remain outside the bound.
+
+The [handoff tests](../../spec/sdk/receive_cache_spec.cr) fill through
+bit 63, force misses and rejected offers, change lane sizes and compare
+the exact multiset of accepted and consumed references across four
+threads. A second concurrent test drains both size classes and checks
+that remaining credits plus payload equal 64 units. The separate
+[lifetime probe](../../benchmarks/sdk_receive_lifetime.cr) checks the
+same ceiling from actual checkouts with GC disabled during each burst.
+
+Lending after just one direct small request failed that probe in 6 of
+24 fresh macOS processes. One observed sequence had 48 small and two
+wide hits. After taking 32 small buffers and requesting four wide ones,
+returning small buffers first kept the cache stuck at two wide hits
+per burst. The deterministic test forces this order. Waiting for a full
+small working set leaves room for all four returns. With that policy,
+40 fresh release processes on each of macOS and Linux passed the
+original repeated-reuse test for every class. The test also retains
+interior views through a collection and checks every retained byte.
+It cannot predict when a particular object will finalize.
+
 ### Measuring collector CPU
 
 On Linux with Boehm GC, the single-client
@@ -1456,10 +1517,153 @@ outside the intervals, such as registering finalizers on cache hits.
 Use an uninstrumented build to compare total client CPU and allocations.
 Other builds omit both fields. Missing fields do not mean zero cost.
 
+### Measured reuse and CPU on Linux
+
+Arrows compare `7553dd7` to this reader on Ubuntu 24.04.5 arm64,
+Crystal 1.21.0. The three real loopback servers used guest CPUs 0–3
+and the client used CPU 5. The 27.1.1.2387 server was a development
+build at `6bc6b16080f0`. Each release process ran two warmups on the
+same TCP connection. The [scan](../../benchmarks/sdk_read.cr) checks
+each value, row order and the actual block sizes for 655,360 rows.
+Groups alternate process order. The tables use all measured queries
+for mean allocated bytes and nearest-rank p95, the median of process
+medians for CPU and wall time and the median process peak for RSS.
+Wins count lower candidate CPU medians in matched groups.
+
+**65,536 rows per block.** Twelve groups ran 13 queries per process.
+The third arm disabled the cache. The sequence reversed each group
+with the candidate always in the middle. The disabled reader allocated
+25.56 B/row for mixed and 21.06 for fixed tags. It used 11.42–11.83 ms
+and 9.59–9.74 ms of CPU respectively. Its peak RSS was lower at
+12.61–13.75 MiB.
+
+| Server | Tags | Mean B/row | p95 B/row | CPU ms | Wins | Wall ms | Peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 6.19 → 5.36 | 9.02 → 8.47 | 11.02 → 10.64 | 10/12 | 13.57 → 12.84 | 21.12 → 21.62 |
+| 26.11.32.9 | mixed | 6.39 → 4.62 | 11.07 → 8.47 | 11.20 → 10.98 | 8/12 | 13.63 → 13.49 | 21.25 → 21.62 |
+| 27.1.1.2387 | mixed | 6.25 → 3.95 | 10.78 → 8.27 | 11.19 → 11.08 | 8/12 | 14.12 → 14.65 | 21.25 → 19.37 |
+| 26.9.59.12 | fixed | 7.36 → 5.68 | 10.27 → 7.37 | 9.23 → 9.23 | 4/12 | 12.12 → 12.43 | 21.39 → 17.97 |
+| 26.11.32.9 | fixed | 7.46 → 5.57 | 10.17 → 7.46 | 9.18 → 9.09 | 8/12 | 11.73 → 11.60 | 21.36 → 17.89 |
+| 27.1.1.2387 | fixed | 7.59 → 5.63 | 10.17 → 7.77 | 9.17 → 9.28 | 6/12 | 12.52 → 12.84 | 23.62 → 18.16 |
+
+**Longer two-way check.** Six groups ran 39 queries per process.
+A second run used 12 groups of 39 and reversed the initial order.
+The following columns show the first run and the repeat separately.
+
+| Server | Tags | Mean B/row | CPU ms | Wins | Repeat B/row | Repeat CPU ms | Wins |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 6.00 → 5.28 | 11.50 → 14.00 | 2/6 | 6.22 → 4.63 | 10.87 → 10.73 | 6/12 |
+| 26.11.32.9 | mixed | 5.98 → 3.87 | 10.95 → 11.13 | 4/6 | 6.16 → 4.67 | 10.88 → 10.84 | 6/12 |
+| 27.1.1.2387 | mixed | 6.01 → 3.54 | 10.91 → 10.81 | 2/6 | 6.22 → 3.37 | 11.05 → 10.95 | 7/12 |
+| 26.9.59.12 | fixed | 6.58 → 5.43 | 9.18 → 9.28 | 3/6 | 6.87 → 5.35 | 9.16 → 9.27 | 5/12 |
+| 26.11.32.9 | fixed | 6.74 → 5.63 | 9.12 → 9.03 | 2/6 | 6.89 → 5.56 | 9.04 → 8.95 | 6/12 |
+| 27.1.1.2387 | fixed | 6.85 → 5.50 | 8.91 → 9.12 | 1/6 | 6.77 → 5.48 | 9.28 → 9.21 | 5/12 |
+
+Mixed 26.9 had three candidate process medians above 16 ms and one
+baseline median above 16 ms in the first long run. The difference
+did not recur in the reverse run. Its cause remains unresolved.
+Pooling all three series without dropping any observations gives
+5,148 queries per reader. Mean allocation fell from 6.54 to 4.91 B/row
+(25.0%). Mean CPU was 10.397 → 10.442 ms and median CPU was
+10.387 → 10.339 ms. Mean wall time was 12.61 → 12.78 ms.
+Within 27.1 alone, mean allocation was 6.555 → 4.517 B/row and mean CPU
+10.45 → 10.34 ms. These data support lower allocation at this block
+size. They do not establish a general reduction in total CPU or latency.
+
+**8,192 rows per block.** Eight groups ran 17 queries per process.
+Across 816 queries per reader, mean allocation was 3.62 → 3.11 B/row
+and mean CPU was 11.33 → 11.12 ms. Fixed tags used more peak memory.
+On 27.1 the mixed p95 increased despite fewer bytes on average.
+
+| Server | Tags | Mean B/row | p95 B/row | CPU ms | Wins | Wall ms | Peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 3.51 → 2.57 | 5.18 → 3.62 | 12.40 → 12.08 | 6/8 | 14.66 → 14.42 | 11.31 → 8.38 |
+| 26.11.32.9 | mixed | 3.85 → 3.16 | 7.93 → 5.36 | 12.28 → 11.84 | 7/8 | 14.39 → 14.39 | 12.12 → 9.31 |
+| 27.1.1.2387 | mixed | 3.85 → 3.12 | 7.03 → 7.42 | 12.20 → 12.16 | 5/8 | 14.22 → 14.19 | 12.12 → 8.44 |
+| 26.9.59.12 | fixed | 3.39 → 3.08 | 5.56 → 4.60 | 9.89 → 9.55 | 7/8 | 12.27 → 11.15 | 12.12 → 15.94 |
+| 26.11.32.9 | fixed | 3.66 → 3.45 | 5.70 → 4.87 | 9.92 → 9.69 | 5/8 | 11.85 → 11.85 | 12.12 → 17.50 |
+| 27.1.1.2387 | fixed | 3.45 → 3.28 | 5.48 → 4.71 | 9.94 → 9.66 | 7/8 | 12.53 → 12.41 | 12.12 → 17.50 |
+
+**Separate instrumented check at 65,536.** Each cell covers six
+groups of 23 queries per reader. Each profile made 2,760 wide
+requests per reader and server. The 64 KiB class served 8,280
+string windows for mixed tags and 5,520 for fixed tags. Fewer
+small hits can coexist with fewer allocated bytes when more
+512 KiB requests hit. GC columns are means per query.
+
+| Server | Tags | 64 KiB hits | 512 KiB hits | Collections | GC CPU ms |
+| --- | --- | --- | --- | --- | --- |
+| 26.9.59.12 | mixed | 8,033 → 7,850 | 2,086 → 2,530 | 6.428 → 5.420 | 1.233 → 1.088 |
+| 26.11.32.9 | mixed | 8,039 → 7,525 | 2,180 → 2,312 | 6.000 → 5.022 | 1.065 → 0.888 |
+| 27.1.1.2387 | mixed | 8,015 → 7,946 | 1,996 → 2,426 | 6.239 → 5.094 | 1.188 → 0.940 |
+| 26.9.59.12 | fixed | 5,487 → 4,983 | 1,543 → 1,906 | 3.594 → 3.565 | 0.671 → 0.629 |
+| 26.11.32.9 | fixed | 5,491 → 4,578 | 1,609 → 1,922 | 3.804 → 3.377 | 0.712 → 0.685 |
+| 27.1.1.2387 | fixed | 5,497 → 4,902 | 1,618 → 1,895 | 3.790 → 3.565 | 0.699 → 0.655 |
+
+Over these 828 queries per reader, mean CPU during collection fell
+from 0.928 to 0.814 ms (12.3%). On 27.1 with 8,192 rows per block,
+six groups of 17 measured 2.141 → 1.518 ms for mixed and
+0.990 → 0.693 ms for fixed tags. Here the metered builds allocated
+more on average (3.30 → 3.95 B/row) while the uninstrumented builds
+allocated less. GC scheduling, instrumentation and conservative
+roots can change when buffers return. Use the meter for attribution.
+
+**Partial tail on 27.1.** A block size of 32,749 produced 20 full
+blocks and a final 380 rows. These numeric lanes bypass the two exact
+size classes. In four groups of seven queries, mixed CPU increased
+11.42 → 12.08 ms and fixed CPU was 9.58 → 9.54 ms. With reversed
+initial order and 12 groups of 21 queries, CPU rose 11.40 → 11.62 ms
+and 9.43 → 9.62 ms respectively. Mean allocation was close at
+18.23 → 18.12 and 16.08 → 16.09 B/row in the repeat.
+
+**Changing sizes on one connection.** A temporary copy of the same
+probe on 27.1 prebuilt both SQL strings and alternated 65,536 and 8,192
+rows per block before starting each query timer. Each process ran a
+warmup at each size followed by 15 pairs, with all data and block
+checks enabled. In six groups, mean mixed allocation on the 8,192-row
+queries rose from 6.88 to 9.50 B/row. With reversed initial order and
+12 groups it rose from 8.84 to 9.50 B/row. Corresponding CPU medians
+fell from 11.97 to 11.53 ms and from 11.91 to 11.58 ms. In the repeat
+the other three cases used fewer bytes on average and less median CPU.
+A separate metered run at the affected size saw 116.89 → 123.09 fresh
+16 KiB slabs per query and 9.29 → 7.12 collections. It did not reproduce
+the full allocation increase. The fixed-size results should not be
+extrapolated to a client that changes sizes on every query.
+
+### Slice and operational checks
+
+The [live check](../../scripts/support/native_client_probe.cr) passed
+over TCP and TLS on all three Linux servers and macOS 27.1.1.2331.
+It kept interior views across client shutdown, four collections and
+four competing queries of 196,608 rows. The Linux suite passed 242
+examples, plus 40 focused release examples, 33 with the cache disabled
+and 16 without GC. The seven cache tests passed 40 release runs per
+platform. The macOS audit entered 263/263 tracked public methods and
+found documentation for 129/129 types and 264/264 methods. This measures
+API usage and documentation, leaving line and branch coverage unknown.
+
+The [pressure test](../../scripts/benchmark_sdk_pressure.py) checked
+one and four readers with queued insert batches on each server.
+A separate [90-second smoke run](../../scripts/soak_sdk.py) completed
+3,467, 3,461 and 3,469 Native queries on 26.9, 26.11 and 27.1. Each
+client completed 90 HTTP queries and three cancellations. Each server
+returned 22,272 distinct inserted rows with no bad tags. This short
+run checks correctness under load. It does not establish sustained RSS.
+
 ## Reproduce
 
 Point `CH_C` at the selected ClickHouse executable. Use a clean checkout
 of the version being measured and the same compiler for both builds.
+
+For the receive cache comparison, use `7553dd7` in the archive command
+below, with 12 groups of 13 queries or six groups of 39 at 65,536 rows
+per block. Use eight groups of 17 at 8,192. For the separate metered
+comparison use six groups of 23 at 65,536. For the longer repeat use
+12 groups of 39 queries with `--reverse`. The runner compares two
+binaries at a time. Run the cache-disabled control separately.
+To exercise repeated finalization without a server, run
+`crystal run --release benchmarks/sdk_receive_lifetime.cr` and repeat
+with `-Dcrystal_click_no_receive_cache`.
 
 For a paired check of short string scans, run the following from the
 current checkout. Use `650ee73` instead of `2268a41` to include the

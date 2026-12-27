@@ -20,10 +20,11 @@ module CrystalClick::Native
 
       private CACHE_ENABLED = Collector.interior_pointers == 1
 
-      # One bounded, process-wide cache per exact size. No blocking or
-      # allocation in the finalizer, even when all slots are occupied.
-      # A collision just costs a miss. The cursors can wrap independently.
-      private class Cache(T, N)
+      # The mask indexes fully published references. A clear bit can also
+      # mean a handoff is in progress. Only CAS may install a reference,
+      # and only the reader that cleared a set bit may remove one. A race
+      # costs a miss. Finalizers never wait, scan the slots or allocate.
+      private class Slots(T, N)
         private class Slot(U)
           @value = Atomic(U?).new(nil)
 
@@ -31,34 +32,120 @@ module CrystalClick::Native
             @value.swap(nil)
           end
 
-          def offer(value : U) : Nil
-            @value.compare_and_set(nil, value)
+          def offer(value : U) : Bool
+            @value.compare_and_set(nil, value)[1]
           end
         end
 
         @slots : Array(Slot(T))
-        @read = Atomic(UInt32).new(0_u32)
-        @write = Atomic(UInt32).new(0_u32)
+        @ready = Atomic(UInt64).new(0_u64)
 
         def initialize
           @slots = Array(Slot(T)).new(N) { Slot(T).new }
         end
 
-        def take : Bytes
-          storage = @slots[@read.add(1_u32) % N].take
-          if storage
-            # Finalization is one-shot. Re-arm only after exclusive checkout.
-            GC.add_finalizer(storage)
-          else
-            storage = T.new
-          end
-          # The decoder sees the entire backing slice, including its tail.
-          storage.bytes.fill(0_u8)
+        def take : T?
+          mask = @ready.get
+          return if mask == 0
+          # Drain high slots first, including any borrowed capacity.
+          index = 63 - mask.leading_zeros_count
+          bit = 1_u64 << index
+          @slots[index].take if (@ready.and(~bit) & bit) != 0
         end
 
-        def offer(storage : T) : Nil
-          @slots[@write.add(1_u32) % N].offer(storage)
+        def offer(value : T, limit : Int32 = N) : Bool
+          vacant = ~@ready.get
+          index = vacant.trailing_zeros_count
+          return false if index >= limit
+          unless @slots[index].offer(value)
+            # One paused handoff must not hide all other vacancies.
+            # Try just the next bit, without waiting for the first.
+            index = (vacant & (vacant - 1)).trailing_zeros_count
+            return false if index >= limit || !@slots[index].offer(value)
+          end
+          @ready.or(1_u64 << index)
+          true
         end
+
+        # Count and claim in one compare-and-set. An evicted object
+        # leaves the cache without re-registering its finalizer.
+        def trim(keep : Int32) : Bool
+          mask = @ready.get
+          return false if mask.popcount <= keep
+          return false unless @ready.compare_and_set(mask, mask & (mask - 1))[1]
+          @slots[mask.trailing_zeros_count].take
+          true
+        end
+      end
+
+      # Share 4 MiB between exact-size lanes. Runs of direct requests
+      # hint at the next size. Only the free-unit counter enforces the
+      # byte limit, even if several clients change the hint concurrently.
+      private class LanePool(L, W)
+        @lanes = Slots(L, 64).new
+        @wide = Slots(W, 7).new
+        @free = Atomic(Int32).new(64)
+        @small_run = Atomic(Int32).new(0)
+
+        private def reserve(units : Int32) : Bool
+          free = @free.get
+          free >= units && @free.compare_and_set(free, free - units)[1]
+        end
+
+        def offer_lane(value : L) : Nil
+          return unless reserve(1)
+          limit = @small_run.get == 32 ? 64 : 32
+          @free.add(1) unless @lanes.offer(value, limit)
+        end
+
+        def offer_wide(value : W) : Nil
+          return unless reserve(8)
+          @free.add(8) unless @wide.offer(value)
+        end
+
+        # A full 64 KiB payload signals direct lane demand. A short
+        # string window also uses this size class, even in wide blocks.
+        # Wait for a full small working set before lending it more slots.
+        # Otherwise a single small read can crowd out later wide returns
+        # from the same burst, depending on finalizer order.
+        def reclaim_lane : Nil
+          run = @small_run.get
+          @small_run.compare_and_set(run, run + 1) if run < 32
+          @free.add(8) if @wide.trim(4)
+        end
+
+        def take_lane : L?
+          value = @lanes.take
+          @free.add(1) if value
+          value
+        end
+
+        def take_wide : W?
+          @small_run.set(0) unless @small_run.get == 0
+          value = @wide.take
+          if value
+            @free.add(8)
+          elsif @free.get < 8
+            # On a miss, make room for one later wide return. Keep at
+            # least the original small working set, even on a size switch.
+            8.times do
+              break unless @lanes.trim(32)
+              @free.add(1)
+            end
+          end
+          value
+        end
+      end
+
+      private def self.checkout(storage : T?, type : T.class) : Bytes forall T
+        if storage
+          # Finalization is one-shot. Re-arm only after exclusive checkout.
+          GC.add_finalizer(storage)
+        else
+          storage = type.new
+        end
+        # The decoder sees the entire backing slice, including its tail.
+        storage.bytes.fill(0_u8)
       end
 
       private class SlabStorage
@@ -81,7 +168,7 @@ module CrystalClick::Native
         end
 
         def finalize : Nil
-          LANES.offer(self)
+          LANES.offer_lane(self)
         end
       end
 
@@ -93,21 +180,20 @@ module CrystalClick::Native
         end
 
         def finalize : Nil
-          WIDES.offer(self)
+          LANES.offer_wide(self)
         end
       end
 
-      private SLABS = Cache(SlabStorage, 32).new
-      private LANES = Cache(LaneStorage, 32).new
-      private WIDES = Cache(WideStorage, 4).new
+      private SLABS = Slots(SlabStorage, 32).new
+      private LANES = LanePool(LaneStorage, WideStorage).new
     {% end %}
 
     protected def self.storage(size : Int32) : Bytes
       {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_receive_cache) %}
         if CACHE_ENABLED
-          return SLABS.take if size == CAPACITY
-          return LANES.take if size == LANE_SIZE
-          return WIDES.take if size == WIDE_SIZE
+          return checkout(SLABS.take, SlabStorage) if size == CAPACITY
+          return checkout(LANES.take_lane, LaneStorage) if size == LANE_SIZE
+          return checkout(LANES.take_wide, WideStorage) if size == WIDE_SIZE
         end
       {% end %}
       Bytes.new(size)
@@ -208,6 +294,9 @@ module CrystalClick::Native
         @published_end = Math.max(@published_end, finish)
         return {@slab, start}
       end
+      {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_receive_cache) %}
+        LANES.reclaim_lane if size == LANE_SIZE && CACHE_ENABLED
+      {% end %}
       bytes = ReceiveSlabs.storage(size)
       prefix = @filled - @cursor
       bytes[0, prefix].copy_from(@slab[@cursor, prefix]) if prefix > 0

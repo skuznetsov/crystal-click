@@ -111,12 +111,15 @@ Use `.dup` for a small long-lived field and let the original views go.
 
 With the standard Crystal collector, the client can reuse storage after
 the last view becomes unreachable and GC finalizes that allocation.
-The process shares up to 32 idle buffers of 16 KiB, 32 of 64 KiB and
-four of 512 KiB (4.5 MiB of idle payload in total). Active views, allocations
-awaiting GC and heap overhead can take more memory. Builds with
+The process can keep **4.5 MiB of idle payload** across all connections.
+This includes 32 buffers of 16 KiB and a shared 4 MiB for 64 and 512 KiB
+buffers. For example, the latter can hold 64 small buffers, 32 small
+and four large buffers, or eight small and seven large ones. The mix
+can change as requests switch sizes. Active views, allocations awaiting
+GC and heap overhead can take more memory. Builds with
 `-Dcrystal_click_no_receive_cache` skip this cache. The same query,
 budget checks and slice lifetime apply in either build. Compare
-[CPU, allocation traffic and peak RSS](sdd/08-native-read-cost.md#wide-string-windows-on-linux)
+[CPU, allocation traffic and peak RSS](sdd/08-native-read-cost.md#receive-cache-stability)
 at the block size and view lifetime your application uses.
 
 HTTP retains the bounded response. With

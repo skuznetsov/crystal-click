@@ -39,8 +39,9 @@ private def wave(count : Int32, mark : UInt8)
   raise "unexpected requests" unless requests == {count, count, wide}
   hits = {count - stats[:slab_allocations], count - stats[:lane_allocations], wide - stats[:wide_allocations]}
   hits.each_with_index do |n, i|
-    raise "idle capacity exceeded" unless 0 <= n <= Math.min(requests[i], {32, 32, 4}[i])
+    raise "idle capacity exceeded" unless 0 <= n <= Math.min(requests[i], {32, 64, 7}[i])
   end
+  raise "shared lane budget exceeded" if hits[1] + 8 * hits[2] > 64
   hits
 end
 

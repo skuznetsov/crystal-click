@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Find returned Native receive buffers by availability and share the
+  existing idle capacity between 64 and 512 KiB lanes. The
+  [Linux receive benchmark](docs/sdd/08-native-read-cost.md#receive-cache-stability)
+  can also measure collection count and CPU per query.
 - Protect the filled range shown to a Native receive callback even if
   it raises or returns without consuming the prefix. A later dedicated
   read and refill can no longer overwrite an escaped slice.
