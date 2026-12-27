@@ -18,13 +18,20 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory build/sdk-docs
 
 Open [the preview](http://127.0.0.1:8000/). Use the top search button or
 Cmd/Ctrl K to find a guide, class or method. The generated references
-have their own search for overloads. To include the crystal-db API, use
-an installed copy of the optional dependency. Version 0.13.1 was used
-for the 0.10.0 site.
+have their own search for overloads. To include the crystal-db API, install
+the development dependencies in this checkout and pass the adapter's
+source directory to the builder.
 
 ```sh
-python3 -B scripts/build_sdk_docs.py --db-src /path/to/lib/db/src
+shards install
+python3 -B scripts/build_sdk_docs.py --db-src lib/db/src
 ```
+
+Documentation hosts that run `crystal docs` over all of `src/` also load
+the optional adapter. After `shards install`, run
+`crystal docs --output=build/api` to check that build without writing
+generated files into the tracked `docs/` directory. Applications using
+only the client or storage APIs do not need to install `db`.
 
 The builder reads the version from `shard.yml`. It compiles the SDK guide
 examples without making network calls, generates both references with

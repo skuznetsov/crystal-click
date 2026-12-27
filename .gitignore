@@ -1,2 +1,4 @@
 /build/
 .agents/whiteboard/
+/lib/
+/shard.lock

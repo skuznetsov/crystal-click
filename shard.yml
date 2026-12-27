@@ -7,3 +7,8 @@ repository: https://github.com/skuznetsov/crystal-click
 libraries:
   libzstd: "*"
   libc: "*"
+
+development_dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: 0.13.1
