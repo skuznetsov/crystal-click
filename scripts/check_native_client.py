@@ -42,10 +42,14 @@ def certificates(base: Path) -> Path:
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always\n"
         "subjectAltName=DNS:localhost\n"
     )
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=Native client test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-addext", "subjectKeyIdentifier=hash",
          "-keyout", str(ca_key), "-out", str(ca)])
     run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
          "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(csr)])
