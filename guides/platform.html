@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Platform and sustained-load checks · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,14 +13,14 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html" aria-current="page">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html" aria-current="page">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="sdk-platform-and-sustained-load-qualification" class="anchor" href="#sdk-platform-and-sustained-load-qualification">  
 </a>SDK platform and sustained-load qualification</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#acceptance-boundary">Acceptance boundary</a><a href="#what-a-slice-owns">What a slice owns</a><a href="#platform-and-build-identity">Platform and build identity</a><a href="#operating-system-boundaries">Operating-system boundaries</a><a href="#read-allocation-measurements">Read allocation measurements</a><a href="#sustained-workload">Sustained workload</a><a href="#reproduce">Reproduce</a></div></details>
 <h2><a id="acceptance-boundary" class="anchor" href="#acceptance-boundary">
@@ -53,7 +53,7 @@ seconds 60–90 and the last 30 seconds. These are workload-specific guards.</li
 <p>The <a href="getting-started.html#keep-a-slice-without-copying-its-payload">accessor guide</a>
 shows how to borrow physical bytes and when to detach them. The important
 boundary is the allocation carrying those bytes.</p>
-<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Input</th><th scope="col">Where a view points</th><th scope="col">When data moves</th></tr></thead><tbody><tr><td>Native TCP or TLS</td><td>An immutable interval of a 16 KiB <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/receive_slabs.cr">receive slab</a>, a <a href="read-cost.html#wide-string-windows-on-linux">64 KiB string buffer</a> or a dedicated allocation</td><td>A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage.</td></tr><tr><td>Immutable Native input</td><td>An interval of the original binary Crystal String</td><td>Decode unaligned UInt64 array ends in place. Allocate schema, headers and indexes separately.</td></tr><tr><td>HTTP</td><td>An interval of the bounded, completed response</td><td>Assemble the body, check framing and trailers and validate every block before delivery. The transport and TLS have their own buffers.</td></tr><tr><td>Arbitrary IO</td><td>Private storage filled by the <a href="../api/CrystalClick/Native/Reader.html">reader</a></td><td>Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage.</td></tr><tr><td>Mutable column factory input</td><td>An isolated copy</td><td>A caller can still modify the original buffer after construction.</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Input</th><th scope="col">Where a view points</th><th scope="col">When data moves</th></tr></thead><tbody><tr><td>Native TCP or TLS</td><td>An immutable interval of a 16 KiB <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/receive_slabs.cr">receive slab</a>, a <a href="read-cost.html#wide-string-windows-on-linux">64 KiB string buffer</a> or a dedicated allocation</td><td>A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage.</td></tr><tr><td>Immutable Native input</td><td>An interval of the original binary Crystal String</td><td>Decode unaligned UInt64 array ends in place. Allocate schema, headers and indexes separately.</td></tr><tr><td>HTTP</td><td>An interval of the bounded, completed response</td><td>Assemble the body, check framing and trailers and validate every block before delivery. The transport and TLS have their own buffers.</td></tr><tr><td>Arbitrary IO</td><td>Private storage filled by the <a href="../api/CrystalClick/Native/Reader.html">reader</a></td><td>Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage.</td></tr><tr><td>Mutable column factory input</td><td>An isolated copy</td><td>A caller can still modify the original buffer after construction.</td></tr></tbody></table></div>
 <p>The SDK never overwrites a live published interval. A copied, unpublished
 prefix can be reused for subsequent receives. Crystal's tracing GC keeps the
 allocation reachable through a live slice, including an interior pointer.
@@ -71,18 +71,18 @@ can forward original payload lanes directly to IO. RowBinary still has to
 change layout and stage validated output. The existing per-block and
 aggregate <a href="hardening.html#expanded-native-buffers">logical budgets</a>
 remain conservative, independent of the number of physical copies.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/retained_buffers_spec.cr">buffer tests</a> compare the
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/retained_buffers_spec.cr">buffer tests</a> compare the
 addresses passed to the output IO with the input addresses and check exact
 re-encoding, every truncated nonempty prefix of the fixture, mutation
 isolation, duplicate keys, invalid UTF-8 and empty slots. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">socket tests</a> record transport
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">socket tests</a> record transport
 destinations with 1, 3 and 65,536 byte read limits. They check rollover,
 a 70,000-byte slot, EOF and a pending INSERT reply already in the slab
 while the socket itself is idle. A round trip alone cannot prove sharing.</p>
 <h3><a id="how-much-a-small-view-can-retain" class="anchor" href="#how-much-a-small-view-can-retain">
   
 </a>How much a small view can retain</h3>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_retention.cr">retention probe</a> creates 64 distinct
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_retention.cr">retention probe</a> creates 64 distinct
 immutable Native inputs, each with a 512 KiB filler and one 5–6 byte tag.
 It checks that the tag points at the exact end of its input, then keeps
 only the views or their detached copies. It validates every tag after GC
@@ -129,7 +129,7 @@ soak below uses cooperative fibers on the default runtime.</p>
 INSERT, deployment, HTTP, crystal-db, transfers and all 12 guide examples
 against 27.1.1.2331. Both guide profiles passed on all six binaries with
 11 examples per server in the base profile and 12 with crystal-db.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/audit_sdk.py">instrumented audit</a> passed all twelve
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/audit_sdk.py">instrumented audit</a> passed all twelve
 drivers on Linux with Crystal 1.21.0 and macOS with Crystal 1.22.3, using
 each platform's three binaries. Both compiler inventories contained the
 same 261 explicit concrete SDK methods. The union of per-stage entries
@@ -145,7 +145,7 @@ The optional crystal-db version produced two deprecation warnings.</p>
 <h3><a id="install-and-roll-back" class="anchor" href="#install-and-roll-back">
   
 </a>Install and roll back</h3>
-<p>For version 0.10.0, follow the <a href="getting-started.html#install-the-shard">shard installation guide</a>.
+<p>For the current version, follow the <a href="getting-started.html#install-the-shard">shard installation guide</a>.
 The instructions below reproduce the earlier qualification.</p>
 <p>The client and codec source for this qualification is
 <code>82cf078f6af0d6a42b973e30502bb99dd72fca64</code>. This is a local Git identity.
@@ -175,7 +175,7 @@ does not undo stored rows.</p>
 <h2><a id="operating-system-boundaries" class="anchor" href="#operating-system-boundaries">
   
 </a>Operating-system boundaries</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/part_writer_infrastructure/part_directory_publisher.cr">publisher</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/part_writer_infrastructure/part_directory_publisher.cr">publisher</a>
 uses <code>renamex_np(RENAME_EXCL)</code> on Darwin and
 <a href="https://man7.org/linux/man-pages/man2/rename.2.html"><code>renameat2(RENAME_NOREPLACE)</code></a>
 on GNU/Linux. The latter requires the glibc wrapper (2.28 or newer) and
@@ -193,7 +193,7 @@ published an empty signal file briefly. Publishing the completed signal
 by rename preserved the phase check in the parent. All four SIGKILL
 windows then passed for 25 seeds (54459 through 54483).</p>
 <p>On macOS with Crystal 1.21.0, a refused IPv6 connection could return without
-a connected peer. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/deadline_dialer.cr">dialer</a>
+a connected peer. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/deadline_dialer.cr">dialer</a>
 checks the peer inside the original pre-dispatch budget. A loopback test
 supplies refused IPv6 followed by a listening IPv4 address. This change
 does not retry an already dispatched query.</p>
@@ -204,8 +204,8 @@ does not retry an already dispatched query.</p>
 sent. The stock Linux 27.1 client received zero rows in one of 18 runs,
 two rows in ten and three in seven. With the failure at row 65,536 and
 1,024-row blocks, all 18 runs received 63,488–65,536 rows before the
-exception. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">Native probe</a>
-and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/transfers_probe.cr">transfer probe</a> require a
+exception. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">Native probe</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/transfers_probe.cr">transfer probe</a> require a
 positive prefix of at most 65,536, exact agreement with delivery counters,
 server code 395 and successful recovery. A failed file must stay unpublished.
 The precise number of rows before a real server error is schedule-dependent.</p>
@@ -215,7 +215,7 @@ The precise number of rows before a real server error is schedule-dependent.</p>
 <p>The client can publish an attempt ID before the server registers that ID
 in <code>system.processes</code>. A Linux run caught this interval with the client in
 <code>AwaitingResponse</code> and the first observation returning <code>NotObserved</code>.
-The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_inspector_probe.cr">Inspector check</a>
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_inspector_probe.cr">Inspector check</a>
 allows up to one second for registration or a change in live rows, subject
 to the existing Inspector poll interval. It stops on a terminal local
 state or any diagnostic error. It still requires two running observations
@@ -228,7 +228,7 @@ execution. The public one-sample <code>observe</code> behavior is unchanged.</p>
 <p>These are historical results for the retained reader through <code>dece283</code>.
 See <a href="read-cost.html">Native read costs</a> for the subsequent string
 index, receive-tail reuse and matched client CPU measurements.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/benchmark_sdk_read.py">release benchmark</a> ran against
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_read.py">release benchmark</a> ran against
 27.1.1.2331 testing on macOS arm64 with Crystal 1.22.3. It compared the S8
 export (<code>ad7e948</code>) and the retained reader in forward and reverse mode
 order, with two warmups and 25 measured iterations at both 65,536 and
@@ -245,7 +245,7 @@ IO, mean CPU time rose from 35.31–37.30 ms to 42.89–43.89 ms despite the
 lower allocation count. Other workloads shared the host. The wall times
 cannot support a general speedup or a comparison with the server's storage
 engine.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/benchmark_sdk_pressure.py">pool pressure probe</a> ran
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_pressure.py">pool pressure probe</a> ran
 each combination of one or four busy readers and one or four queued groups
 of 8,192 rows against three versions per platform. All 24 cases drained and
 passed independent row, ID and tag checks. Process high-water RSS ranged
@@ -254,7 +254,7 @@ measurements include fixture setup.</p>
 <h2><a id="sustained-workload" class="anchor" href="#sustained-workload">
   
 </a>Sustained workload</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_soak.cr">worker</a> holds only the first numeric
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_soak.cr">worker</a> holds only the first numeric
 and string slices from separate Native and HTTP sentinel queries. After
 pool reuse, cancellation, draining and a forced collection it checks that
 these distinct bytes are unchanged and still read-only.</p>
@@ -265,7 +265,7 @@ pause for one second. A fourth workload waits for server progress, cancels
 an aggregate, waits for a terminal server boundary, checks a successor
 SELECT, then pauses for 30 seconds. The worker checks that no lease is
 busy and no checkout is waiting at completion.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/soak_sdk.py">runner</a> starts disposable loopback servers,
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">runner</a> starts disposable loopback servers,
 checks binary and server versions, and samples each client process roughly
 every two seconds. A 30-second progress watchdog applies separately to
 reads and writes, with 60 seconds for cancellation. The final CLI query
@@ -307,14 +307,14 @@ executables above and a newer 27.1 testing binary. Run
 <code>SELECT version(), revision()</code> and check the unpacked executable hash
 before comparing a different master build.</p>
 <div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Linux ClickHouse</th><th scope="col">Server revision</th><th scope="col">Server Git revision</th><th scope="col">Executable SHA-256</th></tr></thead><tbody><tr><td>27.1.1.2343 testing</td><td>54518</td><td><code>5990dbacadd0f1d4cfbc52e5301140dd274fb90a</code></td><td><code>99c67ef9c58cfdfd43e41218c59a46963b1cdac90ab149c4f355a6eca1ce43c5</code></td></tr></tbody></table></div>
-<p>The original <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_format.py">Native check</a> expected
+<p>The original <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_format.py">Native check</a> expected
 zero bytes from an empty SELECT on an unlisted build. Three local runs
 on 27.1.1.2343 returned the exact 11-byte zero-row header for <code>id UInt8</code>.
 Both stable builds returned zero bytes each time. The transfer expression
 also inferred <code>LowCardinality(Nullable(String))</code> on this testing build
 and <code>Nullable(String)</code> on both stable builds. The Native check, the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/transfers_probe.cr">transfer probe</a> and the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_part_source.py">part source matrix</a> now include
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/transfers_probe.cr">transfer probe</a> and the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_part_source.py">part source matrix</a> now include
 this exact build. Other 27.1 versions still need qualification.</p>
 <p>The first attempt stopped after about 493 seconds with an HTTP error on
 26.11.32.9. A concurrent SDK test compilation in the same 8 GiB guest
@@ -395,7 +395,7 @@ with a separate report. Only Linux, Crystal 1.21.0, one build from each
 of the three families and at least 1,800 seconds qualify as a full run.
 This classification checks version families. Match the exact hashes
 separately. A nonzero exit or a report without <code>status: passed</code> fails the
-run. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/test_sdk_soak.py">runner controls</a> exercise missing
+run. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/test_sdk_soak.py">runner controls</a> exercise missing
 or regressing counters, early completion, a dead sibling process, stalled
 operations, insufficient samples, threshold violations and bad readback.</p>
 <p>To repeat the allocation comparison, run both commands below in each of
@@ -410,10 +410,10 @@ query scheduling, server binary, compiler, transport, filesystem, locking,
 schema, row sizes or concurrency. Use deployment-specific limits and a
 representative workload before selecting production pool and memory sizes.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

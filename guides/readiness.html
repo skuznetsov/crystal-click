@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>S1–S7 audit baseline · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,14 +13,14 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html" aria-current="page">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html" aria-current="page">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="crystal-click-sdk-production-audit" class="anchor" href="#crystal-click-sdk-production-audit">  
 </a>CrystalClick SDK production audit</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#what-to-fix-before-release">What to fix before release</a><a href="#compatibility-and-remaining-scope">Compatibility and remaining scope</a><a href="#test-coverage">Test coverage</a><a href="#documentation-quality">Documentation quality</a><a href="#read-performance">Read performance</a><a href="#reproduce-the-audit">Reproduce the audit</a><a href="#release-sequence">Release sequence</a></div></details>
 <p><strong>Historical baseline.</strong> This page preserves the findings and reproduction
@@ -176,7 +176,7 @@ context resized to four. This samples two test orders and cannot establish
 race freedom. The deprecated <code>-Dpreview_mt</code> configuration failed to compile
 on Crystal 1.22.3 because it lacks <code>Fiber::ExecutionContext::Isolated</code>
 used by telemetry. Use the current execution context API for this check.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/audit_sdk.py">audit driver</a> builds the compiler API index
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/audit_sdk.py">audit driver</a> builds the compiler API index
 with the optional DB adapter. It maps constructors and overloads back to
 explicit public <code>def</code> source locations and instruments a disposable copy.
 It records entries by suite and driver. The SDK and integration specs
@@ -234,13 +234,13 @@ Check the publishing toolchain and adapter dependency before release.</p>
 <h2><a id="read-performance" class="anchor" href="#read-performance">
   
 </a>Read performance</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/benchmark_sdk_read.py">release benchmark</a> ran twice against
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_read.py">release benchmark</a> ran twice against
 27.1.1.2331 on loopback, reversing path order on the second run. Each case
 had a separate client process, two warmups and 25 measured iterations. Fresh
 Crystal cache builds took 10.52 and 11.14 seconds. Compilation, server startup
 and fixture creation are outside read timings. Other workloads shared this
 machine. These observations establish a local baseline only.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">Crystal probe</a> uses one server thread,
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">Crystal probe</a> uses one server thread,
 a maximum block size of 8,192, two UInt64 fields and one four-byte String.
 It verifies every ID in order, the score and tag, final count, and live
 delivery outcome and connection reuse. A deliberately wrong score failed
@@ -326,7 +326,7 @@ build/sdk-audit/workers --order 642671</code></pre>
 The audit command runs all twelve drivers under method instrumentation
 and writes the full hit and omission lists. A zero exit means the commands
 completed and produced consistent method IDs. Inspect <code>uncovered</code> and <code>docs</code>
-in the report. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/sdk_readiness_probe.cr">diagnostic probe</a>
+in the report. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/sdk_readiness_probe.cr">diagnostic probe</a>
 prints three observations independently of that metric. On the audited code
 the trailer is <code>Confirmed</code>, both conflicting histories are <code>Present</code> and the
 1,012-byte block is admitted. Treat these as reproduction signals to change.
@@ -356,10 +356,10 @@ branch. Record an exact release revision and a tested optional DB version.</li>
 build, runtime, test instrumentation, platform or workload. Keep the old
 measurements tied to the source that produced them.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

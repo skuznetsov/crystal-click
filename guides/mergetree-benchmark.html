@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MergeTree benchmark · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html" aria-current="page">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="reading-the-same-merge-tree-parts-with-click-house-and-crystal-click" class="anchor" href="#reading-the-same-merge-tree-parts-with-click-house-and-crystal-click">  
+</a>Reading the same MergeTree parts with ClickHouse and CrystalClick</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#check-the-results-without-a-build">Check the results without a build</a><a href="#results-on-mac-os-arm64">Results on macOS arm64</a><a href="#what-each-reader-does">What each reader does</a><a href="#inputs-and-correctness">Inputs and correctness</a><a href="#what-to-investigate-in-click-house">What to investigate in ClickHouse</a><a href="#reproduce-from-source">Reproduce from source</a><a href="#run-identity">Run identity</a></div></details>
+<p>How long does a single reader take to materialize one nested column, and
+how much extra time does it take to serialize the result? This benchmark
+feeds the <strong>same ClickHouse-created Compact parts</strong> to the server's C++
+<code>IMergeTreeReader::readRows</code> implementation and CrystalClick's immutable
+columnar reader. Both readers verify compressed checksums and must produce
+the exact same RowBinary bytes.</p>
+<p>See the <a href="mergetree-benchmark-linux.html">Linux x86-64 measurements</a> for the
+same experiment on AMD EPYC with ClickHouse 26.12 and 27.1 testing.</p>
+<p>On the Apple M2 Max used here, ClickHouse's median read time was
+<strong>1.15–1.58×</strong> CrystalClick's across the three layouts and two runs.
+Including RowBinary serialization gives <strong>1.50–2.24×</strong>. The largest
+read gap was on the short arrays with 64 marks. The largest combined
+gap came from writing the longer arrays.</p>
+<p>This is a warm-cache storage microbenchmark. It excludes SQL execution,
+network transport, Native TCP, connection setup and client decoding. The
+parts are small and the reader gets one request per mark. The measurements
+do not establish a general speedup for ClickHouse queries.</p>
+<h2><a id="check-the-results-without-a-build" class="anchor" href="#check-the-results-without-a-build">
+  
+</a>Check the results without a build</h2>
+<p>Download the <a href="../assets/scans.csv">per-process scan timings</a>
+or use the file in this checkout. From the repository root, run</p>
+<pre><code class="language-sh">python3 -B scripts/benchmark_mergetree.py report benchmarks/clickhouse_read_rows/scans.csv</code></pre>
+<p>Each CSV row represents one process, in launch order. Its two vectors hold
+20 paired read and write times in nanoseconds. The report checks the layout
+order, alternating readers, sample counts and positive durations. Recomputing
+the table audits the arithmetic. Repeating the experiment below also tests
+the readers, data and oracle.</p>
+<h2><a id="results-on-mac-os-arm64" class="anchor" href="#results-on-mac-os-arm64">
+  
+</a>Results on macOS arm64</h2>
+<p>Each latency cell shows <strong>p50 / p95 in microseconds per 8,192 rows</strong>, pooled
+over 20 pairs × 20 scans per reader for that layout and run. The median
+averages the two middle observations. The p95 is the 380th value in sorted
+order. <strong>CH / CC</strong> divides the unrounded ClickHouse median by the
+CrystalClick median. <strong>CC lower</strong> counts process pairs in which CrystalClick
+had the lower median. Scans in one process share state, so the 400 values
+are not 400 independent replications.</p>
+<p><strong>Read</strong> materializes all marks. <strong>Write</strong> serializes the retained results
+to RowBinary in memory. <strong>Sum</strong> adds the two intervals for each individual
+scan before computing percentiles. It excludes the gap between timers.</p>
+<h3><a id="forward-order" class="anchor" href="#forward-order">
+  
+</a>Forward order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>marks4</td><td>Read</td><td>121.5 / 129.1</td><td>104.7 / 122.4</td><td>1.16×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>220.0 / 229.0</td><td>123.8 / 132.3</td><td>1.78×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>342.2 / 354.1</td><td>227.1 / 250.2</td><td>1.51×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>242.2 / 251.0</td><td>153.0 / 188.3</td><td>1.58×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>233.6 / 241.7</td><td>122.2 / 131.1</td><td>1.91×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>476.7 / 489.5</td><td>276.9 / 315.4</td><td>1.72×</td><td>20/20</td></tr><tr><td>dense64</td><td>Read</td><td>372.3 / 400.8</td><td>267.3 / 329.6</td><td>1.39×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>780.1 / 811.5</td><td>246.3 / 270.7</td><td>3.17×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1155.1 / 1200.5</td><td>515.4 / 589.0</td><td>2.24×</td><td>20/20</td></tr></tbody></table></div>
+<h3><a id="reverse-order" class="anchor" href="#reverse-order">
+  
+</a>Reverse order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>dense64</td><td>Read</td><td>364.6 / 387.1</td><td>267.3 / 327.6</td><td>1.36×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>773.6 / 804.1</td><td>245.0 / 264.4</td><td>3.16×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1139.2 / 1185.0</td><td>514.2 / 586.4</td><td>2.22×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>244.2 / 259.2</td><td>156.1 / 195.3</td><td>1.56×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>236.1 / 245.4</td><td>123.1 / 133.1</td><td>1.92×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>481.2 / 496.9</td><td>280.2 / 324.5</td><td>1.72×</td><td>20/20</td></tr><tr><td>marks4</td><td>Read</td><td>121.2 / 127.9</td><td>105.2 / 127.2</td><td>1.15×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>219.2 / 226.1</td><td>122.4 / 131.1</td><td>1.79×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>341.0 / 352.2</td><td>226.9 / 255.3</td><td>1.50×</td><td>20/20</td></tr></tbody></table></div>
+<h2><a id="what-each-reader-does" class="anchor" href="#what-each-reader-does">
+  
+</a>What each reader does</h2>
+<ul>
+<li><strong>ClickHouse.</strong> The <a href="../assets/read_rows.cpp">C++ harness</a>
+loads a local MergeTree part using ClickHouse's <code>dbms</code> library. It calls
+<code>DB::createMergeTreeReader</code> for <code>items</code> only. At the pinned revision the
+<a href="https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Storages/MergeTree/MergeTreeDataPartCompact.cpp#L82-L101">factory</a>
+selects <code>MergeTreeReaderCompactSingleBuffer</code>. A fresh reader follows one
+contiguous range with continuation enabled after the first mark. It uses
+<code>pread</code>, checksums on, no prefetch and no deserialization-prefix cache.
+<code>scanNestedOnce</code> holds a column per mark. The write loop calls the type's
+default <code>serializeBinary</code> for each row and finalizes <code>WriteBufferFromString</code>.</li>
+<li><strong>CrystalClick.</strong> The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/compact_columnar_mark_probe.cr">Crystal probe</a>
+opens a fresh reader per scan. <code>each_columnar_mark(immutable: true)</code> maps
+the part once <strong>inside</strong> the read interval. The caller guarantees an
+unchanged part. The marks retain their decoded storage until
+<code>mark.write_row_binary</code> finishes writing to <code>IO::Memory</code>. This run uses
+neither a mapping retained across scans nor the reusable-slab variant.</li>
+<li><strong>Boundary.</strong> Both read intervals include result-container creation. Both
+write intervals start after allocating a sink sized to the oracle. Part
+admission, reader preparation, the explicit Crystal <code>GC.collect</code> before
+reading, oracle comparison and startup are outside the two timers.
+ClickHouse keeps the loaded part open and reports reader preparation
+separately in the JSON. Crystal checks mark counts after the read timer.
+ClickHouse checks the returned shape inside the mark loop. The different
+I/O and lifetime choices matter when interpreting a small timing gap.</li>
+</ul>
+<h2><a id="inputs-and-correctness" class="anchor" href="#inputs-and-correctness">
+  
+</a>Inputs and correctness</h2>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/generate_compact_nested_readrows_fixtures.sh">generator</a>
+runs the official <code>clickhouse local</code> executable in a fresh store per layout.
+It creates a MergeTree table ordered by <code>pk UInt64</code> with
+<code>items Array(Tuple(x UInt32, y Nullable(Int32)))</code>. Keys run from 0 to 8,191.
+Each key contributes an array of the length below. For element index
+<code>i</code>, <code>x = pk + i</code> and <code>y = i - pk</code>, with NULL whenever <code>(pk + i) % 5 = 0</code>.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Positive marks × rows</th><th scope="col">Array length</th><th scope="col">LZ4 block settings, min / max bytes</th><th scope="col">RowBinary bytes</th></tr></thead><tbody><tr><td>marks4</td><td>4 × 2,048</td><td>pk % 6</td><td>0 / 4,096</td><td>176,096</td></tr><tr><td>marks64</td><td>64 × 128</td><td>pk % 6</td><td>0 / 4,096</td><td>176,096</td></tr><tr><td>dense64</td><td>64 × 128</td><td>pk % 5 + 8</td><td>1,048,576 / 1,048,576</td><td>679,913</td></tr></tbody></table></div>
+<p>The first two layouts have identical logical data and RowBinary. More
+marks also change frame boundaries and the number of reader calls.
+<code>dense64</code> changes both array lengths and compression settings. It cannot
+isolate either change.</p>
+<ol>
+<li>The generator requires <code>CHECK TABLE</code> to pass, selects the active part
+and obtains a separate oracle with
+<code>SELECT items FROM native_items ORDER BY pk FORMAT RowBinary</code>. It
+checks nine pinned SHA-256 values across <code>data.bin</code>, <code>data.mrk4</code> and
+the three oracles. Both readers receive the same paths within a run.</li>
+<li>Before timing, the <a href="../assets/compact_nested_read_rows.py">driver</a>
+damages a checksum in the last frame of a <strong>copy</strong>, then separately
+changes the final oracle byte. Both readers must reject both cases
+for the expected reasons. Each warmup and measured scan checks the
+complete ordered output. The driver also checks the C++ binary's
+source revision, mark assignment, row count, checksum setting and
+exported bytes. It rechecks the input hashes after the series.</li>
+<li>Each pair runs two separate processes sequentially. The first reader
+alternates each pair. Each process performs six warmups, then 20 timed
+scans. A second run regenerates all three parts and reverses layout
+order. Both runs include every measured scan, including outliers.
+Together they contain 4,800 measured scans plus 1,440 warmups.</li>
+</ol>
+<h2><a id="what-to-investigate-in-click-house" class="anchor" href="#what-to-investigate-in-click-house">
+  
+</a>What to investigate in ClickHouse</h2>
+<p>The most useful comparison is <code>marks4</code> versus <code>marks64</code>. The output and
+number of decoded bytes stay fixed. In the forward run ClickHouse's median
+read grew from 121.5 to 242.2 µs, while CrystalClick's grew from 104.7 to
+153.0 µs. The reverse run shows the same pattern. A first experiment would
+let one <code>readRows</code> call span several marks and vary the batch size while
+keeping both checksums and the full output comparison. This would test
+how much of the gap depends on this benchmark's call granularity.</p>
+<p>A separate instrumented pass checked 80 measured scans per reader and
+layout. Both readers checked and decoded one <code>items</code> frame per positive
+mark. All byte counts below are per scan. The final column is the median
+time inside the instrumented ClickHouse transfers.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Decoded bytes, both</th><th scope="col">CrystalClick direct decode</th><th scope="col">CrystalClick frame-slice copies</th><th scope="col">ClickHouse buffered payload copies</th><th scope="col">Copy µs</th></tr></thead><tbody><tr><td>marks4</td><td>249,820</td><td>249,820</td><td>0</td><td>184,284</td><td>2.6</td></tr><tr><td>marks64</td><td>249,820</td><td>249,820</td><td>0</td><td>184,284</td><td>5.5</td></tr><tr><td>dense64</td><td>802,789</td><td>802,789</td><td>0</td><td>737,253</td><td>17.4</td></tr></tbody></table></div>
+<p>CrystalClick decodes whole aligned frames into storage retained by the
+marks and binds the physical lanes there. The zero counts apply only to
+copies of decoded frame slices. ClickHouse's counter covers buffered
+<code>readBig</code> transfers of numeric fields and NULL maps, excluding the
+65,536 bytes of array sizes. Neither counter measures all memory traffic.</p>
+<p>The 5.5 µs copy scope on <code>marks64</code> is small beside the roughly 89 µs
+plain read gap. Instrumentation changes timings, so subtracting these
+numbers would give a misleading attribution. Test direct decoding with a
+fallback for partial frames, then separately profile array-size conversion
+and per-mark allocation. On <code>dense64</code>, the much larger gap is in the
+<strong>writer</strong>. Benchmark the two serializers on already materialized data
+before attributing that result to the storage engine.</p>
+<h2><a id="reproduce-from-source" class="anchor" href="#reproduce-from-source">
+  
+</a>Reproduce from source</h2>
+<p>Use a clean CrystalClick checkout containing this guide. The benchmark
+needs Python 3.9+, Crystal with Boehm, Bash, <code>shasum</code>, Git, Ninja, CMake
+3.25+ and a Clang toolchain supported by the pinned ClickHouse source.
+Use a case-sensitive volume with ample space for the ClickHouse tree,
+dependencies and Release build. Avoid spaces and quotes in its physical
+path. Some Linux headers differ only in case, and this revision's license
+generator passes paths through <code>xargs</code>. Use a disposable checkout and
+fresh output directories. No running server or production data is needed.</p>
+<h3><a id="build-the-server-reader" class="anchor" href="#build-the-server-reader">
+  
+</a>Build the server reader</h3>
+<p>Run these commands from the CrystalClick root. Set <code>CC</code> and <code>CXX</code> to your
+Clang binaries if the defaults are unsuitable. Fetching submodules and
+building <code>dbms</code> is the expensive step. Reuse the resulting executable for
+subsequent runs with this source revision.</p>
+<pre><code class="language-sh">set -eu
+work=$(mktemp -d)
+src=&quot;$work/ClickHouse&quot;
+pin=4eee6cbf676da4861116da8b739389ae5e73c9a6
+git init -q &quot;$src&quot;
+git -C &quot;$src&quot; remote add origin https://github.com/ClickHouse/ClickHouse.git
+git -C &quot;$src&quot; fetch --depth 1 origin &quot;$pin&quot;
+git -C &quot;$src&quot; checkout --detach FETCH_HEAD
+git -C &quot;$src&quot; submodule update --init --recursive --depth 1 --jobs 4
+python3 -B scripts/build_mergetree_reference.py &quot;$src&quot; &quot;$work/build&quot; --jobs 4
+cpp=&quot;$work/build/read_rows/clickhouse-read-rows&quot;</code></pre>
+<p>The commands above default to the 26.12 reference. The
+<a href="mergetree-benchmark-linux.html#reproduce-on-linux">Linux instructions</a> select
+the pinned 27.1 testing revision for both the build and the timed runs.
+They also show how to enable jemalloc with <code>--jemalloc</code>. The macOS
+measurement used <code>ENABLE_JEMALLOC=OFF</code>.</p>
+<p>The build helper checks the Git revision and rejects local changes and
+existing build directories. It clears inherited compiler and linker flags
+in the child process. A CMake project hook registers our
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/clickhouse_read_rows/CMakeLists.txt">executable target</a>
+after ClickHouse declares <code>dbms</code>, without editing its source. The target
+links that library and compiles the harness and ClickHouse function
+registration sources. It embeds the source commit. CMake uses Ninja,
+Release, profiling off, and disables tests, benchmarks, optional libraries,
+ThinLTO, Rust, the compiler cache and the embedded compiler. Inspect the
+generated build graph with <code>--configure-only</code> followed by
+<code>ninja -C &quot;$work/build&quot; -t commands clickhouse-read-rows</code>. After that check use
+<code>cmake --build &quot;$work/build&quot; --target clickhouse-read-rows --parallel 4</code>
+to complete the same build directory.</p>
+<h3><a id="generate-fresh-parts-and-run" class="anchor" href="#generate-fresh-parts-and-run">
+  
+</a>Generate fresh parts and run</h3>
+<p>Set <code>clickhouse</code> to the path of an official executable accepted by the
+generator. This measurement used 26.12.3.7. A different version must
+be explicitly supported by the generator and reproduce every pinned hash.</p>
+<pre><code class="language-sh">clickhouse=/absolute/path/to/clickhouse
+python3 -B scripts/benchmark_mergetree.py run \
+  --clickhouse &quot;$clickhouse&quot; --cpp &quot;$cpp&quot; --work &quot;$work/results&quot;</code></pre>
+<p>The runner builds the Crystal probe with <code>--release</code>. It writes the
+environment and binary hashes to <code>environment.json</code>, the two sets of
+fixtures to <code>parts-forward/</code> and <code>parts-reverse/</code>, raw reports to
+<code>forward.json</code> and <code>reverse.json</code>, and the portable results to <code>scans.csv</code>
+and <code>tables.md</code>. Keep the fixture directories in place because they
+record absolute part paths. Use <code>--pairs 2</code> with a different output
+directory for a smoke test. The runner skips the separate macOS-only
+allocation replay. The original driver still includes it by default.</p>
+<h3><a id="reproduce-the-diagnostic-counters" class="anchor" href="#reproduce-the-diagnostic-counters">
+  
+</a>Reproduce the diagnostic counters</h3>
+<p>Only use a disposable ClickHouse checkout for profiling. Preserve the
+plain executable before applying the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/clickhouse_read_rows/NESTED.md#stage-profiling">instrumentation</a>.
+The following commands modify that checkout and rebuild the target.
+The optional counter pass runs after the two plain timing runs.</p>
+<pre><code class="language-sh">cp &quot;$cpp&quot; &quot;$work/plain-cpp&quot;
+python3 -B benchmarks/clickhouse_read_rows/apply_profile_patch.py --nested &quot;$src&quot;
+(
+  unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+  cmake -S &quot;$src&quot; -B &quot;$work/build&quot; -DCLICKHOUSE_READ_ROWS_PROFILE=ON
+  cmake --build &quot;$work/build&quot; --target clickhouse-read-rows --parallel 4
+)
+python3 -B scripts/benchmark_mergetree.py run \
+  --clickhouse &quot;$clickhouse&quot; --cpp &quot;$work/plain-cpp&quot; \
+  --profile-cpp &quot;$cpp&quot; --work &quot;$work/diagnostic&quot;</code></pre>
+<p>Read <code>diagnostic/profile.json</code> for the four balanced rounds of plain and
+instrumented builds. The driver validates frame counts, physical bytes and
+stage counters. The published timings come only from the two plain runs.</p>
+<h2><a id="run-identity" class="anchor" href="#run-identity">
+  
+</a>Run identity</h2>
+<p>Measured on 2026-12-27 on an Apple M2 Max with 64 GiB of RAM, macOS
+26.7.3, native arm64, local SSD, Crystal 1.22.3 (LLVM 23.1.8), Clang
+23.1.8 and Python 3.15.3. The host was shared, without CPU pinning.
+The two reported runs followed a rehearsal during build preparation.
+The tables on this page refer to the subsequent campaign after compilation
+finished. Both platforms use warm caches and synthetic parts.</p>
+<ul>
+<li>CrystalClick reader and probe came from <code>d85154a300ef488a9aa79b60868d6d42b36b04ae</code>.</li>
+<li>The fixture generator was official ClickHouse 26.12.3.7 for macOS arm64.</li>
+<li>The timed C++ reference used <code>4eee6cbf676da4861116da8b739389ae5e73c9a6</code>,
+the source revision recorded for release 26.12.4.8. The binary reports
+source-tree version 26.12.4.1. The driver checks the full Git revision.</li>
+<li>The timing runs used an existing Release executable linked before the
+profiling patch. Its archived harness and CMake target match commit
+<code>2f2ff3d</code>. The Linux repeat adds a conditional include for the moved
+<code>StorageID.h</code> header. The macOS build added the target in the top-level
+CMake file and adjusted Git status and license generation for the local
+build path. The new hook was checked separately by configuring a clean
+pinned tree and compiling the six target translation units. The full
+<code>dbms</code> dependency tree was not relinked for this measurement.</li>
+</ul>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Artifact</th><th scope="col">SHA-256</th></tr></thead><tbody><tr><td>Fixture executable</td><td><code>b54e1ab569e51a23d23543197237bfee074f477cbfc4147d9d24f51352f111b8</code></td></tr><tr><td>ClickHouse reader</td><td><code>cd13354e62cbcdecaab178d570ea65e7234483cbe926e2ce7fbc16e3ea59c684</code></td></tr><tr><td>CrystalClick reader</td><td><code>4d2a4023659b1cd414a4d40a5e5a7ee4374ac22240f9ceeeb45ad80e600ab877</code></td></tr><tr><td>Timing CSV</td><td><code>25a5c0c42aa4c80ee05ecd9f2000d24f2f8a612c19e820fff7bc9e71c69535fa</code></td></tr></tbody></table></div>
+<p>The hashes identify these artifacts. New builds can have different
+binary hashes. Changing the ClickHouse revision, schema, codec, mark
+layout, compiler, hardware or timing boundaries calls for a new
+measurement. For other workloads see the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/docs/PARALLEL_TYPED_SCAN_FRONTIER.md">UInt64 scan experiments</a>
+and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/docs/COMPACT_JSON_SCAN_BENCHMARK.md">Compact JSON benchmark</a>.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

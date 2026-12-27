@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SDK architecture · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,14 +13,14 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html" aria-current="page">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html" aria-current="page">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="crystal-click-sdk-architecture" class="anchor" href="#crystal-click-sdk-architecture">  
 </a>CrystalClick SDK architecture</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#what-a-user-should-be-able-to-do">What a user should be able to do</a><a href="#dependency-direction">Dependency direction</a><a href="#existing-owners-and-boundaries">Existing owners and boundaries</a><a href="#shared-data-contract">Shared data contract</a><a href="#standalone-native-io">Standalone Native IO</a><a href="#native-select-over-tcp-and-tls">Native SELECT over TCP and TLS</a><a href="#s3-type-profile">S3 type profile</a><a href="#typed-requests-and-delivery">Typed requests and delivery</a><a href="#further-type-coverage">Further type coverage</a><a href="#client-contract">Client contract</a><a href="#delivery-order-and-falsifiers">Delivery order and falsifiers</a><a href="#verification-and-maintenance">Verification and maintenance</a></div></details>
 <p><strong>Status · S8 production hardening, 2026-12-26.</strong>
@@ -85,15 +85,15 @@ core                    -&gt; schema, columns, ownership, transfers, errors</cod
 the inspector to decide success. Diagnostic requests bypass automatic
 inspection, recursion and application retries. Storage has no transport
 dependency. Formats need neither sockets nor a catalog. Add narrow requires
-before moving owners. Preserve the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click.cr">public loader</a>
-and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click.cr">umbrella require order</a> for existing users.
+before moving owners. Preserve the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click.cr">umbrella require order</a>
+and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal_click.cr">legacy checkout forwarder</a> for existing users.
 Keep <code>crystal-db</code> optional and leave native library requirements explicit for
 each build profile. Prove isolation in small consumer programs, including a
 combined import in either order.</p>
 <h2><a id="existing-owners-and-boundaries" class="anchor" href="#existing-owners-and-boundaries">
   
 </a>Existing owners and boundaries</h2>
-<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Baseline owner</th><th scope="col">Reuse and limit</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_data_type.cr">BinaryDataType</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_recursive_data_type_name_reader.cr">canonical parser</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_data_type_codec.cr">binary descriptors</a></td><td>Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_value.cr">BinaryValue</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_value_codec.cr">value codec</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_bulk_encoder.cr">bulk encoder</a></td><td>Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_codec_budget.cr">Codec budget</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/compressed_block.cr">compressed frames</a></td><td>Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/wide_part_table/wide_part_table_batch.cr">WidePartTableBatch</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/compact_columnar_view.cr">CompactColumnarView</a></td><td>The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/typed_part_table.cr">TypedPartTable</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/offline_table.cr">OfflineTable</a></td><td>Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/embedded_merge_tree_table.cr">EmbeddedMergeTreeTable</a></td><td>Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim.</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Baseline owner</th><th scope="col">Reuse and limit</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_data_type.cr">BinaryDataType</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_recursive_data_type_name_reader.cr">canonical parser</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_data_type_codec.cr">binary descriptors</a></td><td>Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_value.cr">BinaryValue</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_value_codec.cr">value codec</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_bulk_encoder.cr">bulk encoder</a></td><td>Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/binary_codec_budget.cr">Codec budget</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/compressed_block.cr">compressed frames</a></td><td>Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/wide_part_table/wide_part_table_batch.cr">WidePartTableBatch</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/compact_columnar_view.cr">CompactColumnarView</a></td><td>The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/typed_part_table.cr">TypedPartTable</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/offline_table.cr">OfflineTable</a></td><td>Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/embedded_merge_tree_table.cr">EmbeddedMergeTreeTable</a></td><td>Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim.</td></tr></tbody></table></div>
 <h2><a id="shared-data-contract" class="anchor" href="#shared-data-contract">
   
 </a>Shared data contract</h2>
@@ -140,12 +140,12 @@ encoding from the values seen so far.</p>
 <h2><a id="standalone-native-io" class="anchor" href="#standalone-native-io">
   
 </a>Standalone Native IO</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/core.cr">core loader</a> exposes <a href="../api/CrystalClick/Batch.html">owned batches</a>.
-The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/formats.cr">formats loader</a> adds
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/core.cr">core loader</a> exposes <a href="../api/CrystalClick/Batch.html">owned batches</a>.
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/formats.cr">formats loader</a> adds
 <a href="../api/CrystalClick/Native/Reader.html"><code>Native::Reader</code></a> and
 <a href="../api/CrystalClick/Native/Writer.html"><code>Native::Writer</code></a> under <code>CrystalClick</code>.
 Both accept <code>(io : IO, limits : Native::Limits = Native::Limits.new)</code>.
-See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#standalone-native-streams">runnable example</a>.</p>
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md#standalone-native-streams">runnable example</a>.</p>
 <p><strong>Wire profile.</strong> Concatenate uncompressed standalone blocks. Each starts
 with column and row counts, then repeats a byte-length-prefixed name,
 byte-length-prefixed canonical text type and its data for each column.
@@ -198,8 +198,8 @@ selects the input profile. Arbitrary bytes cannot reliably identify it.</p>
 <h2><a id="native-select-over-tcp-and-tls" class="anchor" href="#native-select-over-tcp-and-tls">
   
 </a>Native SELECT over TCP and TLS</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/client.cr">client loader</a> adds Crystal sockets,
-OpenSSL and UUIDs to <code>formats</code>. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#native-select">example</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/client.cr">client loader</a> adds Crystal sockets,
+OpenSSL and UUIDs to <code>formats</code>. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md#native-select">example</a>
 uses the public <a href="../api/CrystalClick/Client.html">Client</a> and
 <a href="../api/CrystalClick/QueryHandle.html">QueryHandle</a>. No storage or DB
 adapter import is required.</p>
@@ -211,7 +211,7 @@ DNS name or IP address. A failed handshake ends the attempt without sending
 SQL or falling back to TCP. The <a href="https://crystal-lang.org/api/1.22.0/OpenSSL/SSL/Socket/Client.html">socket API</a>
 uses the supplied host for verification. A custom CA can be supplied for
 a private endpoint.</p>
-<p><strong>Exchange.</strong> The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/protocol.cr">protocol</a>
+<p><strong>Exchange.</strong> The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/protocol.cr">protocol</a>
 uses 54429 for fresh ordinary connections and <a href="#typed-requests-and-delivery">54459 for parameters</a>.
 Require a server advertising at least the selected revision. Keep both
 revisions in the attempt. Encode with the client revision throughout. See the pinned <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h">revision gates</a>
@@ -255,7 +255,7 @@ and the <a href="qualification.html#native-client">server matrix</a>.</p>
 <h2><a id="s3-type-profile" class="anchor" href="#s3-type-profile">
   
 </a>S3 type profile</h2>
-<p>The <a href="#standalone-native-io">Native reader and writer</a> and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/mapping.cr">client mappings</a>
+<p>The <a href="#standalone-native-io">Native reader and writer</a> and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/mapping.cr">client mappings</a>
 admit exactly 22 nominal shapes. The <a href="qualification.html#s3-type-matrix">two-way checks</a>
 use canonical textual headers, uncompressed bytes and ordinary serialization.</p>
 <div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse type</th><th scope="col">Crystal representation</th><th scope="col">Physical constraints</th></tr></thead><tbody><tr><td><code>Int</code> and <code>UInt</code> at 8, 16, 32, 64 and 128 bits</td><td>Same signedness and width</td><td>Fixed little-endian slots</td></tr><tr><td><code>Float32</code>, <code>Float64</code>, <code>Bool</code></td><td>Same nominal type</td><td>Preserve float bits in blocks. Bool bytes must be 0 or 1.</td></tr><tr><td><code>String</code></td><td><code>String</code>, possibly invalid UTF-8</td><td>VarUInt byte length and exact bytes</td></tr><tr><td><code>Nullable(UInt8)</code>, <code>Nullable(UInt64)</code>, <code>Nullable(String)</code></td><td>Corresponding <code>T?</code></td><td>One flag and one physical slot per row, including NULL</td></tr><tr><td><code>Array(UInt8)</code>, <code>Array(UInt64)</code>, <code>Array(String)</code></td><td><code>Bytes</code> for UInt8, otherwise <code>Array(T)</code>. Typed access also accepts <code>Array(UInt8)</code>.</td><td>UInt64 cumulative ends then flattened values</td></tr><tr><td><code>Map(String, UInt64)</code>, <code>Map(String, String)</code></td><td><code>Array(Tuple(String, T))</code></td><td>UInt64 cumulative ends, all keys, then all values. Preserve order and duplicate keys.</td></tr></tbody></table></div>
@@ -268,8 +268,8 @@ bytes include empty strings' length prefixes and slots under NULL.</p>
 <h2><a id="typed-requests-and-delivery" class="anchor" href="#typed-requests-and-delivery">
   
 </a>Typed requests and delivery</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#typed-requests-and-results">runnable example</a> uses a
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/query_request.cr">QueryRequest</a> with an unchanged
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md#typed-requests-and-results">runnable example</a> uses a
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/query_request.cr">QueryRequest</a> with an unchanged
 SQL string and detached values. A request has no live connection or query
 ID. Use trusted SELECT text and <code>params:</code> with a Crystal named tuple.
 Parameter names are ASCII identifiers. Declare each as <code>{name:Type}</code>.
@@ -374,7 +374,7 @@ caller. Sanitize logging and tracing. A consumer exception survives cleanup.</li
 The <a href="../api/CrystalClick/InsertReceipt.html">write API</a> accepts <code>insert</code> for a
 <code>Batch</code>, <code>insert_columns</code> for an array of columns, <code>insert_batches</code> for
 ordered blocks and <code>insert_rows</code> for a finite array of records or named
-tuples. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert_rows.cr">Batch.from_rows</a> builds
+tuples. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/insert_rows.cr">Batch.from_rows</a> builds
 owned columns from field order and exact <a href="#s3-type-profile">S3 types</a>.
 Declare nullable fields explicitly and retain duplicate map entries as pairs.
 The input array and conversion allocations belong to the caller's memory
@@ -387,7 +387,7 @@ batch, schema drift or a limit violation before checkout. Validate every
 block against the larger 54459 layout, including a default serialization
 flag per column. The standalone format and 54429 omit that byte.</p>
 <p><strong>Exchange.</strong> Share the SELECT lease, identity, TLS checks and watchdog.
-The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/insert.cr">INSERT exchange</a> sets
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/insert.cr">INSERT exchange</a> sets
 <code>async_insert=0</code> as an important setting, including on a server with
 non-waiting async inserts enabled. The SELECT entry point keeps <code>readonly=2</code>.
 After the external Data terminator accept at most one bounded <code>TableColumns</code>
@@ -455,7 +455,7 @@ is inferred from existing part-reader benchmarks.</p>
 </a>Verification and maintenance</h2>
 <p>Run the <a href="qualification.html#sdk-interoperability">SDK interoperability and loader checks</a>
 and the <a href="qualification.html#storage-guard">storage guard</a>. On Crystal
-1.22.3, S1 passed the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_format_spec.cr">focused suite</a>
+1.22.3, S1 passed the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_format_spec.cr">focused suite</a>
 and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
 S2 passed <a href="qualification.html#native-client">TCP and TLS checks</a> on
 disposable servers from both builds. S3 repeated those checks, added the
@@ -477,7 +477,7 @@ one scoped change.</p>
 <p>Refresh the affected matrix cells when the server, revision, format settings,
 type parser, ownership or compiler changes. Record the exact build, command,
 scope, controls and residual exclusions here before promoting a slice.
-Keep <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECT_STATUS.md">project status</a> and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md">README</a>
+Keep <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/docs/PROJECT_STATUS.md">project status</a> and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md">README</a>
 aligned.</p>
 <h3><a id="primary-references" class="anchor" href="#primary-references">
   
@@ -496,10 +496,10 @@ The <a href="https://clickhouse.com/docs/concepts/features/connect-to-clickhouse
 and <a href="https://crystal-lang.org/reference/master/database/connection_pool.html">Crystal DB pool</a>
 constrain the transport and adapter contracts.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

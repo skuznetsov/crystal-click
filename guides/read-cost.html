@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Native read costs and buffer ownership · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,16 +13,16 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html" aria-current="page">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html" aria-current="page">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="native-read-costs" class="anchor" href="#native-read-costs">  
-</a>Native read costs</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#acceptance-conditions">Acceptance conditions</a><a href="#where-the-allocations-went">Where the allocations went</a><a href="#reader-changes-and-failure-boundaries">Reader changes and failure boundaries</a><a href="#why-mutable-io-used-more-cpu">Why mutable IO used more CPU</a><a href="#matched-results-through-a716008">Matched results through a716008</a><a href="#streaming-io-without-a-complete-peek">Streaming IO without a complete peek</a><a href="#native-tcp-with-a-reused-connection">Native TCP with a reused connection</a><a href="#reading-through-the-end-of-a-tcp-block">Reading through the end of a TCP block</a><a href="#recycling-receive-storage">Recycling receive storage</a><a href="#wide-string-windows-on-linux">Wide string windows on Linux</a><a href="#reproduce">Reproduce</a></div></details>
+</a>Native read costs</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#acceptance-conditions">Acceptance conditions</a><a href="#where-the-allocations-went">Where the allocations went</a><a href="#reader-changes-and-failure-boundaries">Reader changes and failure boundaries</a><a href="#why-mutable-io-used-more-cpu">Why mutable IO used more CPU</a><a href="#matched-results-through-a716008">Matched results through a716008</a><a href="#streaming-io-without-a-complete-peek">Streaming IO without a complete peek</a><a href="#native-tcp-with-a-reused-connection">Native TCP with a reused connection</a><a href="#reading-through-the-end-of-a-tcp-block">Reading through the end of a TCP block</a><a href="#recycling-receive-storage">Recycling receive storage</a><a href="#wide-string-windows-on-linux">Wide string windows on Linux</a><a href="#reading-short-strings-in-a-wide-block">Reading short strings in a wide block</a><a href="#receive-cache-stability">Receive cache stability</a><a href="#reproduce">Reproduce</a></div></details>
 <h2><a id="acceptance-conditions" class="anchor" href="#acceptance-conditions">
   
 </a>Acceptance conditions</h2>
@@ -107,6 +107,25 @@ Keep the idle cache bound, GC reachability of interior slices, the
 unchanged wire and allocation budgets, and the scalar error path for
 split and invalid slots. Reject a gain from skipping row validation,
 omitting collection time, or limiting the lifetime of returned views.</p>
+<p>For the follow-up against <code>2268a41</code>, verify the actual block counts on
+every scan. Require ten full blocks at 65,536 rows, plus separate
+small-block and partial-tail controls. Compare both tag profiles with
+the same harness, alternate process order, and report client CPU,
+wall time, peak RSS and GC allocation including refill-heavy samples.
+Keep the allocation advantage over a cache-disabled build. Changing
+slab ownership or shortening a returned slice's lifetime is out of scope.</p>
+<h3><a id="reuse-stability-and-gc-cost" class="anchor" href="#reuse-stability-and-gc-cost">
+  
+</a>Reuse stability and GC cost</h3>
+<p>Compare against <code>7553dd7</code> with identical row and block checks. Measure
+GC bytes across all queries, the distribution of misses by size and
+client CPU including collection. Separate instrumentation from timings.
+Keep the 4.5 MiB idle payload ceiling and the existing GC fallback.
+Do not force collections, attach finalizers to detached owners or
+expose stale bytes to a reader. A callback can retain a slice before
+raising. Copying pending bytes into a dedicated lane must not allow a
+later refill to overwrite a published range. Check failed callbacks,
+partial reads and interior views under competing readers and GC.</p>
 <h2><a id="where-the-allocations-went" class="anchor" href="#where-the-allocations-went">
   
 </a>Where the allocations went</h2>
@@ -133,7 +152,7 @@ The live TCP results below measure GC bytes directly.</p>
   
 </a>Reader changes and failure boundaries</h2>
 <ul>
-<li><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/string_lane.cr">StringLane</a> retains one
+<li><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/string_lane.cr">StringLane</a> retains one
 segment per consecutive interval in a backing allocation. Equal byte
 lengths use a stride. At the first different length the lane allocates
 an end per slot, originally Int32 and now also UInt16 on TCP.
@@ -143,7 +162,7 @@ A segment starts at a payload even if its length prefix was in a
 different slab. Later payloads skip the already validated wire prefix.
 Private packed segments contain no prefixes. Lookup never mutates a
 shared cursor. Interior segments use binary search.</li>
-<li>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/receive_slabs.cr">receiver</a> reads
+<li>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/receive_slabs.cr">receiver</a> reads
 a lane larger than the slab into its own allocation. It copies the
 pending prefix once and can fill that unpublished suffix again. Earlier
 borrowed bytes remain immutable. Short straddling slots consume their
@@ -195,7 +214,7 @@ forcing the general streaming path.</p>
 </a>Matched results through <code>a716008</code></h2>
 <p>These runs used Crystal 1.22.3 in release mode on macOS arm64 and a
 loopback ClickHouse 27.1.1.2331 testing server. Both builds used the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">same validation loop</a>. The baseline is
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">same validation loop</a>. The baseline is
 <code>dece283</code> and the candidate is <code>a716008</code>. TCP modes run the query on
 a reused connection. Decoder modes use Native bytes obtained by transfer
 from the same server before timing.
@@ -239,11 +258,11 @@ for this revision. Only the latter two share identical benchmark source.</p>
 <h3><a id="correctness-and-retention" class="anchor" href="#correctness-and-retention">
   
 </a>Correctness and retention</h3>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_optimization_spec.cr">string tests</a> cover
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">string tests</a> cover
 fragmented blocks, a peek invalidated on skip, a late width change, long
 and empty slots, arbitrary bytes, nested keys and values, partial counts,
 exact limits, source mutation and views kept across collection. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">receiver test</a> also checks the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">receiver test</a> also checks the
 address of the refilled suffix and the contents of both prior views.</p>
 <p>On macOS arm64 the SDK and integration suites passed 211 examples on
 Crystal 1.21.0 and 1.22.3, including a release run on 1.22.3. The 1.22.3
@@ -255,7 +274,7 @@ examples ran on each server. A 60-second smoke run on each build checked
 15,104 inserted rows per server with unique IDs and no bad tags. The
 <a href="platform.html#sustained-workload">original Linux run</a>
 used the earlier implementation.</p>
-<p>In three fresh processes per mode the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_retention.cr">retention probe</a>
+<p>In three fresh processes per mode the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_retention.cr">retention probe</a>
 kept about 32.25 MiB of additional used GC heap alive with 64 small
 views into separate 512 KiB inputs. After the views went out of scope,
 the difference was 0–4 KiB. Detached tags showed no measured increase
@@ -278,7 +297,7 @@ appears in the view. The next length decoder charges the saved byte once
 and applies the same canonical VarUInt and overflow checks, including
 when the byte is zero. Empty slots, full slabs and the last slot require
 no lookahead. No additional buffer is allocated for the length.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_optimization_spec.cr">regression tests</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">regression tests</a>
 check the call count, an untouched trailing byte, invalid and truncated
 lengths, one-byte reads and exact cursor positions when either budget
 runs out. A failed block retires the reader. Retained input and receive
@@ -357,7 +376,7 @@ passed the same 215 examples with seeds 2712331, 642671 and 480209 on
 Linux 1.21.0 and macOS 1.22.3. Adding the storage checks to the SDK
 and integration suites gave 337 passing examples on both platforms.
 These counts overlap.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/audit_sdk.py">instrumented audit</a> on those last two
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/audit_sdk.py">instrumented audit</a> on those last two
 configurations exercised all 261 explicit concrete public SDK methods.
 The inventories matched. The API included comments for 129 of 129 types
 and 262 of 262 explicit methods, including the abstract declaration.
@@ -400,7 +419,7 @@ short straddling values into a fresh slab saved less than 0.07 B/row
 and slowed both profiles in that run. The receiver keeps the dedicated
 straddling allocation.</p>
 <ul>
-<li><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/mapping.cr">Typed access</a> checks nominal
+<li><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/mapping.cr">Typed access</a> checks nominal
 types at binding, retains the row bounds check and decodes non-nullable
 numbers from their little-endian byte lane. It accepts unaligned starts.
 Dynamic access, nullable flags, Bool and nested mappings retain their
@@ -411,7 +430,7 @@ slot against the wire, block and shared allocation allowances and commits
 a run together. A split value, multi-byte prefix or limit boundary goes
 through the scalar decoder. It retains canonical VarUInt validation and
 the order of charges on failure. The next packet remains available.</li>
-<li>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/string_lane.cr">index</a> uses a stride for
+<li>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/string_lane.cr">index</a> uses a stride for
 equal widths. A varying TCP or TLS lane starts with UInt16 ends when
 possible. Each end is relative to its own backing allocation. The first
 end above 65,535 selects or promotes to Int32. Promotion copies only
@@ -426,13 +445,13 @@ byte at revision 54459. The name and type must have one-byte lengths.
 The decoder still reads and validates the actual header. Totals,
 Extremes and INSERT keep their own packet handling. A blanket 64-byte
 cap after every large lane cost an extra read per block when the next
-column was a String. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">destination test</a>
+column was a String. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">destination test</a>
 checks the large-to-large and large-to-small transitions in one block.</li>
 </ul>
 <h3><a id="matched-cpu-and-allocation" class="anchor" href="#matched-cpu-and-allocation">
   
 </a>Matched CPU and allocation</h3>
-<p>The same <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">release harness</a> ran against
+<p>The same <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">release harness</a> ran against
 both source trees. Each query checked all 655,360 rows in order on one
 reused, uncompressed TCP connection. The server used one query thread
 and 8,192-row blocks. The table shows process CPU in milliseconds per
@@ -474,7 +493,7 @@ Process scheduling, GC and other host activity can affect CPU medians.</p>
 <h3><a id="receive-buffer-copies" class="anchor" href="#receive-buffer-copies">
   
 </a>Receive-buffer copies</h3>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_receive_meter.cr">optional meter</a> counts bytes
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_meter.cr">optional meter</a> counts bytes
 copied by <code>ReceiveSlabs#read</code> and pending prefixes copied into dedicated
 allocations by <code>take_region</code>. It counts transport reads including those
 inside <code>read_fully</code>. Dedicated bytes are allocation sizes, not extra
@@ -502,7 +521,7 @@ recorded entry to 261 of 261 explicit concrete methods and comments for 129 of 1
 and 262 of 262 explicit methods. It does not measure line or branch
 coverage. The 12 guide examples with crystal-db ran on all three macOS
 server builds.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">live probe</a> used both
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">live probe</a> used both
 TCP and TLS on all six builds. It held only read-only slices from a
 16,401-row query, including empty, 65,535-byte and 65,536-byte values,
 through later blocks, a follow-up query, client close and GC. Both 27.1
@@ -514,7 +533,7 @@ slots <code>abc</code>, empty and <code>z</code>, with two wire bytes left for t
 Both builds accepted 512 inputs, rejected 128 noncanonical lengths and
 hit the wire limit on 64,896 inputs. The next byte and schema publication
 matched the expected result for each input.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/soak_sdk.py">Linux smoke workload</a> ran the three
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">Linux smoke workload</a> ran the three
 servers concurrently for 120 seconds on Crystal 1.21.0. Each client
 completed 120 HTTP queries, four cancellations and 115 INSERT batches.
 Readback on each server confirmed 29,440 distinct IDs in the expected
@@ -546,8 +565,8 @@ Run <code>python3 -B scripts/check_native_client.py --clickhouse &quot;$CH_C&quo
 for the live lifetime, cancellation and TLS checks.</p>
 <p>Refresh both measurements after changes to framing, slab size, mapping,
 index representation, workload, runtime or deployment. Validate the
-reported bounds with the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_optimization_spec.cr">fragmentation and limit tests</a>
-and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/mapping_spec.cr">typed mapping checks</a>.</p>
+reported bounds with the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">fragmentation and limit tests</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/mapping_spec.cr">typed mapping checks</a>.</p>
 <h2><a id="reading-through-the-end-of-a-tcp-block" class="anchor" href="#reading-through-the-end-of-a-tcp-block">
   
 </a>Reading through the end of a TCP block</h2>
@@ -567,7 +586,7 @@ a longer value or a different next packet needs no rollback. The normal
 decoder still checks every length, allowance and boundary. An inaccurate
 estimate can leave a larger prefix or require another read. It cannot
 make a borrowed allocation reusable.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">transport tests</a> check the
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">transport tests</a> check the
 actual destination address, both packet header layouts, a jump to a
 65,536-byte payload, a tail that shrinks to empty, a different successor,
 EOF and a one-byte-short limit. Full reads used to leave an 8,156-byte
@@ -576,7 +595,7 @@ prefix on the first fixed-tag fixture. The new bound in this fixture is
 <h3><a id="sequential-string-views" class="anchor" href="#sequential-string-views">
   
 </a>Sequential string views</h3>
-<p>Three replacements for the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/string_lane.cr">indexed lookup</a>
+<p>Three replacements for the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/string_lane.cr">indexed lookup</a>
 failed to improve both profiles on Linux 27.1.1.2357. In eight groups of
 nine queries, the mixed and fixed CPU medians were 17.96 and 14.30 ms
 for the control, 18.50 and 14.79 for a binary loop, 18.00 and 14.55
@@ -600,7 +619,7 @@ Use the samples to locate work and the unprofiled runs to compare CPU.</p>
 <h3><a id="comparing-indexed-and-sequential-reads" class="anchor" href="#comparing-indexed-and-sequential-reads">
   
 </a>Comparing indexed and sequential reads</h3>
-<p>Build both versions with the same <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">harness</a>.
+<p>Build both versions with the same <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">harness</a>.
 An initial comparison was confounded by LLVM inlining the byte validator
 only in the old indexed build. The harness now inlines that validator
 explicitly. On Linux arm64 the two indexed validation loops then had the
@@ -683,7 +702,7 @@ on both platforms and in each of three four-worker orders (2712331,
 concrete methods and comments for 129 of 129 types and 264 of 264
 explicit methods. The audit does not measure line or branch coverage.
 All 12 guide examples ran on each of the three macOS servers.</p>
-<p>On all six builds, the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">live probe</a>
+<p>On all six builds, the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">live probe</a>
 compared each sequential slice with its indexed counterpart over TCP and
 TLS. It kept selected slices through another query, client close and GC.
 On macOS 27.1.1.2331 a separate mixed run with a partial final block
@@ -691,7 +710,7 @@ On macOS 27.1.1.2331 a separate mixed run with a partial final block
 7.50 and 6.04 ms of client CPU for the control, current indexed and
 sequential paths. Both current paths had a median of 186 transport reads
 in separate metered runs.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/soak_sdk.py">120-second Linux smoke run</a> completed
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">120-second Linux smoke run</a> completed
 4,620, 4,614 and 4,623 Native queries on 26.9.59.12, 26.11.32.9 and
 27.1.1.2357 respectively. Each client completed 120 HTTP queries, four
 cancellations and 115 INSERT batches. Independent readback found 29,440
@@ -699,7 +718,7 @@ distinct IDs from 0 through 29,439 and zero bad tags on each server.
 Peak client RSS stayed below 9.5 MiB. The earlier 30-minute
 <a href="platform.html#linux-rerun-for-the-streaming-reader">platform qualification</a>
 used an earlier reader. This check covers two minutes on the updated code.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_optimization_spec.cr">slot tests</a> cover
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">slot tests</a> cover
 reentrant iteration, early exit, missing lanes, retained addresses,
 negative indexing, exact re-encoding and values under NULL. An additional
 seeded check (54459) used 24 randomly fragmented blocks with four readers
@@ -713,12 +732,16 @@ Refresh the server matrix for a new ClickHouse build.</p>
 <h2><a id="recycling-receive-storage" class="anchor" href="#recycling-receive-storage">
   
 </a>Recycling receive storage</h2>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/receive_slabs.cr">TCP and TLS reader</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/receive_slabs.cr">TCP and TLS reader</a>
 can immediately refill a consumed 16 KiB slab in place if it served only
 scalar reads, copies and unpublished prefixes. Returning a region or
-entering a buffered consumer marks the slab published before control
-can escape, including on an exception. Further reads can append and
-reclaim a copied suffix, but cannot overwrite a borrowed interval.
+entering a buffered consumer records the published end before control
+can escape, including on an exception. A callback may retain any of
+the filled bytes even if the cursor stays put. When copying a prefix
+to a dedicated allocation, reclaim only the suffix past both the
+cursor and that end. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">regression test</a>
+retains ten bytes, reads a larger lane and refills the same slab.
+Tracking only a publication flag let the refill overwrite all ten.
 The end of a block, a cancellation, callback return and lease release
 are all too early to recycle a published value.</p>
 <h3><a id="why-the-bytes-live-inside-the-object" class="anchor" href="#why-the-bytes-live-inside-the-object">
@@ -734,17 +757,19 @@ collector does not scan wire data for pointers. No per-view lease,
 copy, reference counter or release call is needed.</p>
 <p>On the standard Boehm collector, checkout requires interior-pointer
 recognition. The <a href="https://www.hboehm.info/gc/finalization.html">finalizer</a>
-offers an unreachable object to a single slot using an atomic
-compare-and-set. The slot holds a strong reference. An atomic exchange
-with nil grants one reader exclusive access. Each hit registers the
-one-shot finalizer again and clears the buffer before handing it out,
-including its unread tail. The receive cache never forces a collection.
-An occupied slot drops the offer, and a miss allocates normally.
+offers an unreachable object to a vacant slot using an atomic
+compare-and-set. The slot holds a strong reference. The finalizer sets
+the slot's ready bit only after storing the reference. A reader must
+claim that bit before exchanging the reference with nil. Each hit
+registers the one-shot finalizer again and clears the entire buffer,
+including its unread tail, before handing it out. The receive cache never forces a collection.
+Two collisions drop the offer. A miss allocates normally.
 Delayed collection and conservative roots can reduce reuse. Keep
 live Crystal slices in traced memory. Raw addresses hidden in integers
 or foreign storage do not carry this lifetime guarantee.</p>
-<p>The process shares 32 slots for 16 KiB slabs, 32 for 64 KiB lanes and
-four for 512 KiB lanes. The latter two hold exactly 8,192 and 65,536
+<p>The process shares 32 slots for 16 KiB slabs. A further 4 MiB covers
+up to 64 lanes of 64 KiB and up to seven of 512 KiB, subject to the
+<a href="#receive-cache-stability">combined limit</a>. These hold exactly 8,192 and 65,536
 64-bit values. There is no rounding or change to the logical byte
 budget. Other dedicated sizes use exact-length allocations. The idle
 payload ceiling is 4.5 MiB across all clients. Live views, buffers
@@ -757,7 +782,7 @@ runtime requirements for using ordinary Crystal slices.</p>
   
 </a>Matched Native TCP measurements</h3>
 <p>The arrows compare <code>4064f57</code> with the new reader and its default cache.
-The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">release harness</a> validated both
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">release harness</a> validated both
 numeric lanes and every tag in order on one reused
 uncompressed TCP connection per process. Each query scanned 655,360 rows
 on a single server thread using the indicated maximum block size.
@@ -828,7 +853,7 @@ raised 8,192-row fixed allocations to 6.67 B/row and peak RSS to
 <h3><a id="storage-checks-and-reproduction" class="anchor" href="#storage-checks-and-reproduction">
   
 </a>Storage checks and reproduction</h3>
-<p>In separate <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_receive_meter.cr">instrumented</a>
+<p>In separate <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_meter.cr">instrumented</a>
 macOS 27.1.1.2331 runs, the meter counted requests and actual storage
 constructions over three groups of nine measured queries per profile.
 At 8,192 rows per block, mixed tags reused 7,463/8,103 of the 16 KiB
@@ -839,7 +864,7 @@ requests. Fixed tags reused 2,975/5,400 and 368/540. The disabled
 control recorded zero hits for every size. Copied prefixes still
 depend on transport fragmentation. Do not use metered CPU or infer
 zero copying from a cache hit.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_receive_lifetime.cr">lifetime probe</a> keeps
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_lifetime.cr">lifetime probe</a> keeps
 only nested slices alive through collections. It disables collection
 during each checkout burst so that concurrent replenishment cannot
 hide an oversized cache. In three release processes per host the
@@ -849,16 +874,16 @@ six bursts per process, 16 KiB hits totaled 572/576 on Linux and
 72/72 for 512 KiB. The disabled build recorded zero hits. Removing
 finalizer re-registration in a temporary copy failed the repeated-use check.
 Replacing inline data with a detached allocation failed the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">competing readers test</a>. Removing
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">competing readers test</a>. Removing
 publication tracking failed four tests and skipping the clear exposed
 stale bytes in a partial refill.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">live client probe</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">live client probe</a>
 retains read-only strings and nested sub-slices of both numeric
 lane sizes, including the final eight bytes of a 512 KiB allocation. On
 all six server builds, it closed the first client and checked these
 views through four GC cycles and four 196,608-row queries by another
 client, alternating block sizes over both TCP and TLS. The separate
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/benchmark_sdk_pressure.py">pressure check</a> held one
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_pressure.py">pressure check</a> held one
 or four leases across collection with one or four queued INSERT groups
 and independently verified every committed row on all three macOS servers.</p>
 <p>The SDK and integration suites passed 229 examples in release mode
@@ -869,7 +894,7 @@ The API gate observed entry to 263/263 explicit concrete methods and
 documentation of 129/129 types and 264/264 explicit methods. This
 does not measure line or branch coverage. All 12 guide examples ran
 on each macOS server.</p>
-<p>A <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/soak_sdk.py">180-second Linux smoke run</a> completed
+<p>A <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">180-second Linux smoke run</a> completed
 6,888, 6,877 and 6,889 Native queries against 26.9.59.12, 26.11.32.9
 and 27.1.1.1 respectively. Each client also completed 180 HTTP queries,
 six cancellations and 172 INSERT batches. Independent readback found
@@ -948,7 +973,7 @@ updates its stride or end. A split or long slot goes through the
 scalar decoder, then the next run checks storage again.</li>
 <li>When at least 16,384 slots remain, even empty strings require a full
 ordinary slab of length bytes. If the remaining wire budget also
-admits 65,535 bytes, the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/receive_slabs.cr">receiver</a>
+admits 65,535 bytes, the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/receive_slabs.cr">receiver</a>
 can replace an exhausted published slab with an existing 64 KiB
 buffer class. The window omits the last byte so that even an end
 exactly at the window boundary fits in <code>UInt16</code>. Actual reads may
@@ -964,7 +989,7 @@ matters. Disabling the cache leaves the window sizes unchanged.</p>
   
 </a>Matched scans after both changes</h3>
 <p>The Linux arm64 matrix used Ubuntu 24.04.5, Crystal 1.21.0 and the same
-three server binaries, affinity, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_read.cr">query and validation</a>
+three server binaries, affinity, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">query and validation</a>
 as the preceding comparison. Each group ran five fresh release processes
 in rotating and reversed order. The builds were <code>650ee73</code> and the
 candidate with reuse enabled and disabled, plus the earlier <code>4064f57</code>
@@ -996,7 +1021,7 @@ with reuse switched off in the same executable spent 0.33 ms in storage
 and 1.82 ms in collection. Finalizer registrations fell from 320 to
 140 with reuse on. These intervals explain part of the CPU difference.
 Use the uninstrumented results above for end-to-end comparisons.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/benchmarks/sdk_receive_meter.cr">receive meter</a> counted
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_meter.cr">receive meter</a> counted
 60 small windows, 60 large windows and 20 direct numeric lanes per
 wide mixed query, down from 300 small windows and 20 direct lanes.
 In six groups of 13 queries, mean transport reads fell from 644 to
@@ -1030,17 +1055,17 @@ the size and direction of that allocation difference as uncertain.</p>
 <h3><a id="lifetime-and-framing-checks" class="anchor" href="#lifetime-and-framing-checks">
   
 </a>Lifetime and framing checks</h3>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/receive_slabs_spec.cr">receiver tests</a> record the
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_slabs_spec.cr">receiver tests</a> record the
 transport's actual destination at the last compact end. They check
 the pointer, the original bytes after GC, exact wire and expanded
 limits, each limit one byte short, and a tail of empty values sharing
-a window with the next packet. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_optimization_spec.cr">mixed lane test</a>
+a window with the next packet. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">mixed lane test</a>
 compares every indexed and sequential view through split prefixes,
 the first change of width and a dedicated 65,536-byte payload.
 Three deliberate changes failed these tests independently. They
 discarded pending bytes, used a 65,536-byte window, or rotated at
 the old constant capacity instead of the actual window size.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">TCP and TLS probe</a>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">TCP and TLS probe</a>
 kept interior slices of two mixed tags and the last UInt64 from a
 65,536-row block after closing the client. Four collections and
 four queries through a second client left their bytes and read-only
@@ -1054,32 +1079,343 @@ examples. The API gate observed entry to all 263 explicit concrete
 methods and found documentation for 129 types and 264 methods. It
 does not measure branch coverage. All 12 guide examples passed on
 each macOS server.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/soak_sdk.py">180-second Linux smoke run</a> completed
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">180-second Linux smoke run</a> completed
 6,948, 6,926 and 6,951 Native queries on 26.9, 26.11 and 27.1
 respectively, plus 180 HTTP queries and six cancellations per client.
 Readback verified 44,288, 44,032 and 44,288 distinct inserted rows
 with no bad tags. This mixed workload checks integration. Use the
 wide scan above to estimate memory for large string blocks.</p>
+<h2><a id="reading-short-strings-in-a-wide-block" class="anchor" href="#reading-short-strings-in-a-wide-block">
+  
+</a>Reading short strings in a wide block</h2>
+<p>The follow-up baseline is <code>2268a41</code>, which already includes wide
+receive windows. On Linux arm64 against ClickHouse 27.1.1.2387,
+<code>perf record -e cpu-clock -F 3200</code> attributed 16.4% of mixed and
+14.7% of fixed client samples to <code>Reader#read_slab_strings</code>. The
+kernel copy to user space accounted for 15.4% and 18.4%. Inlined
+traversal and row validation shared a symbol, so its cost cannot
+be attributed to the SDK alone. Reusing the previous end while
+still consulting the index for every slot gave no clear improvement
+in an initial four-pair trial.</p>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/string_lane.cr">decoder</a> now bounds an
+equal-width run by the rows left, the available wire bytes and the
+remaining expanded allocation allowance. It checks each length byte
+before advancing by a stride. An empty slot consumes one byte on the
+wire and no expanded payload allowance. The first width change creates
+the index. Later short slots in the same receive window can write
+compact ends directly. A split payload, long length or limit still
+goes through the scalar reader, including its original error order.</p>
+<p>For sequential access, each segment starts at its recorded payload.
+Its prefix may be in another allocation. Subsequent short lengths are
+available directly in the validated wire bytes. Multi-byte lengths
+use the stored width or end after skipping the prefix. Stop at the
+next segment even if an earlier allocation recurs. Packed mutable IO
+and indexed access still use the original slot lookup. This changes
+neither the slab sizes nor when an allocation can be recycled.</p>
+<h3><a id="matched-linux-measurements" class="anchor" href="#matched-linux-measurements">
+  
+</a>Matched Linux measurements</h3>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">scan harness</a> counts actual full
+blocks and the final partial block, ignoring empty schema packets.
+It rejects data after a partial block. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_read.py">runner</a>
+requires the observed counts to match the quotient and remainder of
+the row count divided by the requested block size. This is a control
+for this single-threaded <code>numbers</code> query. Applications must still
+allow ClickHouse to return smaller blocks.</p>
+<p>Ubuntu 24.04.5 arm64 ran in a six-vCPU VM with Crystal 1.21.0 in
+release mode. The client ran on CPU 5 and the loopback server on
+CPUs 0–3. The host was shared and busy. Compare builds <strong>within</strong>
+each row only. The 27.1 server was a development build at ClickHouse
+commit <code>6bc6b16080f0</code>. The other two were <code>e7f915036750</code> (26.9) and
+<code>c8f5e28b9f2d</code> (26.11).</p>
+<p>Across 12 groups we rotated and reversed the launch order of three
+fresh processes using the same harness. They ran two warmups and
+eleven measured queries each. All 2,376 samples returned ten full
+blocks of 65,536 rows.
+The client checked both UInt64s, the tag and the order of every row.
+Arrows compare the cached baseline to the cached candidate. CPU and
+elapsed milliseconds are medians of process medians. Wins count paired
+reductions in CPU. GC bytes per row are <strong>means across all measured
+queries</strong>, including cache misses. Off uses the candidate built with
+<code>-Dcrystal_click_no_receive_cache</code>. RSS is the median process peak
+including warmups.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse</th><th scope="col">Tags</th><th scope="col">CPU ms</th><th scope="col">Wins</th><th scope="col">Elapsed ms</th><th scope="col">GC B/row</th><th scope="col">Off B/row</th><th scope="col">Peak MiB</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>13.09 → 11.98</td><td>12/12</td><td>16.00 → 15.11</td><td>6.38 → 6.62</td><td>25.56</td><td>21.25 → 21.25</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>18.59 → 17.48</td><td>8/12</td><td>22.82 → 20.93</td><td>6.71 → 7.16</td><td>25.56</td><td>21.19 → 21.20</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>20.91 → 18.99</td><td>11/12</td><td>26.19 → 25.73</td><td>5.27 → 6.20</td><td>25.56</td><td>21.25 → 21.25</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>11.67 → 11.18</td><td>6/12</td><td>15.71 → 14.33</td><td>6.97 → 7.14</td><td>21.06</td><td>19.00 → 19.00</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>17.82 → 18.09</td><td>5/12</td><td>24.49 → 23.38</td><td>7.45 → 7.37</td><td>21.06</td><td>19.05 → 19.00</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>10.35 → 10.13</td><td>9/12</td><td>17.17 → 19.01</td><td>7.27 → 7.06</td><td>21.06</td><td>19.00 → 19.00</td></tr></tbody></table></div>
+<p>Mixed CPU fell 6.0–9.2% in this matrix. Fixed CPU varied from
+−4.2% to +1.5%. A separate 12-group run on 26.11 with 13 measured
+queries per process gave 15.52 → 15.42 ms for fixed tags, with six
+wins. A third variant with a dedicated stride loop took 15.70 ms and
+was discarded. There is no reliable fixed-width speedup here. On
+27.1 fixed tags, lower median CPU also came with higher elapsed time.</p>
+<p>We repeated the comparison with only the two cached builds, running
+six pairs of processes per case. Each process ran two warmups and 55
+measured queries. All 3,960 measured queries returned the same ten
+full blocks.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse</th><th scope="col">Tags</th><th scope="col">CPU ms</th><th scope="col">Wins</th><th scope="col">Elapsed ms</th><th scope="col">GC B/row</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>12.76 → 11.63</td><td>6/6</td><td>16.02 → 15.44</td><td>5.56 → 6.13</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>12.85 → 12.09</td><td>5/6</td><td>16.69 → 16.00</td><td>6.23 → 6.39</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>19.92 → 18.24</td><td>5/6</td><td>23.78 → 23.46</td><td>5.95 → 6.68</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>10.81 → 10.23</td><td>5/6</td><td>15.43 → 15.01</td><td>6.30 → 6.59</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>10.21 → 9.80</td><td>5/6</td><td>13.83 → 13.13</td><td>6.57 → 6.28</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>12.82 → 13.99</td><td>2/6</td><td>15.44 → 17.21</td><td>6.46 → 6.56</td></tr></tbody></table></div>
+<p>For mixed tags, median CPU fell 5.9–8.9% in this repeat, with 47
+wins in 54 pairs across both runs. The 27.1 fixed case reversed
+direction. Its median CPU rose 9.1% while mean CPU across all queries
+fell from 14.47 to 13.13 ms. Elapsed time increased in both runs
+for that case. A third run confined to 27.1 fixed tags (24 pairs,
+31 measured queries per process) gave 16.54 → 15.86 ms CPU, 15 wins,
+24.02 → 21.15 ms elapsed and 6.56 → 6.70 B/row. The change in sign
+leaves a possible regression under load unresolved.</p>
+<p>In the three-way comparison the candidate allocated 65–76% fewer
+bytes than the uncached control. The mixed profile allocated more
+than the <strong>cached</strong> baseline in both runs. Cache reuse is sensitive
+to GC timing. The uncached control also had a lower peak RSS
+(12.38–13.75 MiB). Keep these trade-offs in mind when holding views
+or running several clients.</p>
+<p>To separate cache misses from index allocations, a second pair of
+release builds used <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_meter.cr">receive counters</a>
+on 27.1. Each variant ran 33 measured queries per profile across three
+processes. The table subtracts the payload capacity of fresh 16, 64
+and 512 KiB allocations from the GC delta. The remainder includes
+headers, segment metadata, index storage and any other allocations.
+All figures are bytes per row. The last column counts copies inside
+<code>ReceiveSlabs</code>, including prefixes of split values. It excludes the
+kernel's socket copy. Do not compare metered CPU with the main run.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Tags</th><th scope="col">GC total</th><th scope="col">Fresh buffer capacity</th><th scope="col">Remainder</th><th scope="col">Receive copies</th></tr></thead><tbody><tr><td>mixed</td><td>6.1564 → 6.2275</td><td>4.0848 → 4.1561</td><td>2.0715 → 2.0714</td><td>0.04434 → 0.04044</td></tr><tr><td>fixed</td><td>7.4220 → 7.2766</td><td>7.3553 → 7.2098</td><td>0.0667 → 0.0668</td><td>0.02884 → 0.02746</td></tr></tbody></table></div>
+<p>Both mixed builds requested 1,980 ordinary slabs, 1,980 string windows
+and 660 wide numeric buffers. Fresh payload capacity accounts for the
+observed GC difference to within 0.001 B/row in this run. The mixed
+index still needs two bytes per slot. No timing run collected these
+counters, so the fraction attributable to misses there is unknown.</p>
+<p>The 8,192-row control checked 80 blocks in all 792 samples. Across
+six groups per case, mixed CPU changed by +5.2%, −1.7% and −13.3%
+on 26.9, 26.11 and 27.1 respectively. Do not generalize the wide
+result to smaller blocks. On 27.1 all 40 partial-tail samples had
+20 blocks of 32,749 rows and a final 380 rows. Indexed TCP reads on
+the same server took 26.72 → 25.41 ms (mixed) and 21.84 → 20.00 ms
+(fixed) across six groups.</p>
+<h3><a id="limits-and-escaped-slices" class="anchor" href="#limits-and-escaped-slices">
+  
+</a>Limits and escaped slices</h3>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_optimization_spec.cr">reader tests</a> split
+a two-byte length at a slab boundary, compare sequential and indexed
+addresses and vary the shared allowance by a single byte at the end
+of a 65,536-slot run. Removing the run's allowance bound in an isolated
+copy caused the latter test to report 344,133 remaining bytes instead
+of 13. The real <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">TCP and TLS probe</a>
+compared every tag, kept only interior slices from rows 10,001 and
+40,000 (zero-based) and forced collection halfway through traversal.
+The slices matched indexed addresses, remained read-only and survived
+client close, four more collections and four queries through another
+client on each Linux server.</p>
+<p>On Linux, 234 SDK and integration examples passed in debug mode.
+The release suite passed 233 before the split-prefix example was
+added. All 32 decoder and receiver examples including that case then
+passed in release mode and in a separate cache-disabled debug build.
+All 15 receiver examples passed without GC. The macOS API audit
+observed entry to 263/263 explicit concrete methods and documentation
+for 129/129 types and 264/264 methods. These counts do not establish
+line or branch coverage.</p>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">90-second smoke run</a> completed 3,389,
+3,385 and 3,395 Native queries on 26.9, 26.11 and 27.1 respectively,
+plus 90 HTTP queries and three cancellations per client. Readback
+verified 22,016 distinct inserted rows with no bad tags on each
+server. This short mixed workload does not qualify sustained load.</p>
+<h2><a id="receive-cache-stability" class="anchor" href="#receive-cache-stability">
+  
+</a>Receive cache stability</h2>
+<p>The old reader advanced independent read and write cursors on every
+attempt. A checkout from an empty cache followed by one return and one
+checkout missed the only available object. A rejected return could
+similarly hide a vacancy. In a single-client diagnostic on 27.1.1.2387,
+32 of 331 misses for 512 KiB buffers on mixed tags had another slot
+available. All 943 misses on fixed tags found an empty cache. Each
+profile made 1,840 wide requests. Looking in more slots alone could
+not cover those empty bursts.</p>
+<h3><a id="handoff-and-capacity" class="anchor" href="#handoff-and-capacity">
+  
+</a>Handoff and capacity</h3>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/src/crystal-click/internal/native/receive_slabs.cr">cache</a> finds a
+ready slot or a vacancy with a bit scan. A clear bit can also mean
+that a reader or finalizer is between its two atomic operations. A
+failed claim leaves the reference alone. A stale observation can claim
+a newer ready object of the same size. Order carries no meaning.
+A finalizer that collides with a paused handoff tries one more vacancy.
+It never waits for a reader, scans all slots or allocates.</p>
+<p>The lane pool starts with 64 units of 64 KiB. Each offer reserves one
+or eight units by compare-and-set, refunding a failed publication.
+An exclusive checkout refunds units only after taking the reference.
+At most seven 512 KiB buffers fit alongside eight 64 KiB buffers.
+Three direct 64 KiB requests can return the pool to four wide buffers
+and room for 32 small ones. Each request can discard one surplus idle
+reference, without rearming it. A run of 32 direct 64 KiB requests
+without another wide request allows up to 64 small buffers when
+space permits. String windows use the same small storage class in
+both workloads. They neither advance the count nor trigger eviction.</p>
+<p>A direct 512 KiB request restricts subsequent small returns to the
+first 32 slots and resets the count. If a wide miss finds fewer than
+eight free units, it can evict up to eight surplus small buffers.
+Both policies are hints. Concurrent clients can change the preferred size without
+changing the hard byte bound. The mask drains high slots first so
+borrowed slots can be retired. Live views and allocations awaiting
+finalization remain outside the bound.</p>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/receive_cache_spec.cr">handoff tests</a> fill through
+bit 63, force misses and rejected offers, change lane sizes and compare
+the exact multiset of accepted and consumed references across four
+threads. A second concurrent test drains both size classes and checks
+that remaining credits plus payload equal 64 units. The separate
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_receive_lifetime.cr">lifetime probe</a> checks the
+same ceiling from actual checkouts with GC disabled during each burst.</p>
+<p>Lending after just one direct small request failed that probe in 6 of
+24 fresh macOS processes. One observed sequence had 48 small and two
+wide hits. After taking 32 small buffers and requesting four wide ones,
+returning small buffers first kept the cache stuck at two wide hits
+per burst. The deterministic test forces this order. Waiting for a full
+small working set leaves room for all four returns. With that policy,
+40 fresh release processes on each of macOS and Linux passed the
+original repeated-reuse test for every class. The test also retains
+interior views through a collection and checks every retained byte.
+It cannot predict when a particular object will finalize.</p>
+<h3><a id="measuring-collector-cpu" class="anchor" href="#measuring-collector-cpu">
+  
+</a>Measuring collector CPU</h3>
+<p>On Linux with Boehm GC, the single-client
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_gc_meter.cr">receive meter</a> counts collections
+and samples the process CPU clock at collection start and end. Each
+query checks the event count against the change in <code>GC.prof_stats.gc_no</code>.
+The hook refuses to replace an existing handler. It runs only in the
+diagnostic executable. The library never installs a hook or requests
+a collection.</p>
+<p>The JSON fields <code>receive.gc_cycles</code> and <code>receive.gc_cpu_ns</code> belong to
+one query. The summary averages them over all measured queries,
+including those with no collection. This is process CPU during those
+intervals. It includes any other active threads and excludes work
+outside the intervals, such as registering finalizers on cache hits.
+Use an uninstrumented build to compare total client CPU and allocations.
+Other builds omit both fields. Missing fields do not mean zero cost.</p>
+<h3><a id="measured-reuse-and-cpu-on-linux" class="anchor" href="#measured-reuse-and-cpu-on-linux">
+  
+</a>Measured reuse and CPU on Linux</h3>
+<p>Arrows compare <code>7553dd7</code> to this reader on Ubuntu 24.04.5 arm64,
+Crystal 1.21.0. The three real loopback servers used guest CPUs 0–3
+and the client used CPU 5. The 27.1.1.2387 server was a development
+build at <code>6bc6b16080f0</code>. Each release process ran two warmups on the
+same TCP connection. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/benchmarks/sdk_read.cr">scan</a> checks
+each value, row order and the actual block sizes for 655,360 rows.
+Groups alternate process order. The tables use all measured queries
+for mean allocated bytes and nearest-rank p95, the median of process
+medians for CPU and wall time and the median process peak for RSS.
+Wins count lower candidate CPU medians in matched groups.</p>
+<p><strong>65,536 rows per block.</strong> Twelve groups ran 13 queries per process.
+The third arm disabled the cache. The sequence reversed each group
+with the candidate always in the middle. The disabled reader allocated
+25.56 B/row for mixed and 21.06 for fixed tags. It used 11.42–11.83 ms
+and 9.59–9.74 ms of CPU respectively. Its peak RSS was lower at
+12.61–13.75 MiB.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Server</th><th scope="col">Tags</th><th scope="col">Mean B/row</th><th scope="col">p95 B/row</th><th scope="col">CPU ms</th><th scope="col">Wins</th><th scope="col">Wall ms</th><th scope="col">Peak MiB</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>6.19 → 5.36</td><td>9.02 → 8.47</td><td>11.02 → 10.64</td><td>10/12</td><td>13.57 → 12.84</td><td>21.12 → 21.62</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>6.39 → 4.62</td><td>11.07 → 8.47</td><td>11.20 → 10.98</td><td>8/12</td><td>13.63 → 13.49</td><td>21.25 → 21.62</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>6.25 → 3.95</td><td>10.78 → 8.27</td><td>11.19 → 11.08</td><td>8/12</td><td>14.12 → 14.65</td><td>21.25 → 19.37</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>7.36 → 5.68</td><td>10.27 → 7.37</td><td>9.23 → 9.23</td><td>4/12</td><td>12.12 → 12.43</td><td>21.39 → 17.97</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>7.46 → 5.57</td><td>10.17 → 7.46</td><td>9.18 → 9.09</td><td>8/12</td><td>11.73 → 11.60</td><td>21.36 → 17.89</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>7.59 → 5.63</td><td>10.17 → 7.77</td><td>9.17 → 9.28</td><td>6/12</td><td>12.52 → 12.84</td><td>23.62 → 18.16</td></tr></tbody></table></div>
+<p><strong>Longer two-way check.</strong> Six groups ran 39 queries per process.
+A second run used 12 groups of 39 and reversed the initial order.
+The following columns show the first run and the repeat separately.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Server</th><th scope="col">Tags</th><th scope="col">Mean B/row</th><th scope="col">CPU ms</th><th scope="col">Wins</th><th scope="col">Repeat B/row</th><th scope="col">Repeat CPU ms</th><th scope="col">Wins</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>6.00 → 5.28</td><td>11.50 → 14.00</td><td>2/6</td><td>6.22 → 4.63</td><td>10.87 → 10.73</td><td>6/12</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>5.98 → 3.87</td><td>10.95 → 11.13</td><td>4/6</td><td>6.16 → 4.67</td><td>10.88 → 10.84</td><td>6/12</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>6.01 → 3.54</td><td>10.91 → 10.81</td><td>2/6</td><td>6.22 → 3.37</td><td>11.05 → 10.95</td><td>7/12</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>6.58 → 5.43</td><td>9.18 → 9.28</td><td>3/6</td><td>6.87 → 5.35</td><td>9.16 → 9.27</td><td>5/12</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>6.74 → 5.63</td><td>9.12 → 9.03</td><td>2/6</td><td>6.89 → 5.56</td><td>9.04 → 8.95</td><td>6/12</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>6.85 → 5.50</td><td>8.91 → 9.12</td><td>1/6</td><td>6.77 → 5.48</td><td>9.28 → 9.21</td><td>5/12</td></tr></tbody></table></div>
+<p>Mixed 26.9 had three candidate process medians above 16 ms and one
+baseline median above 16 ms in the first long run. The difference
+did not recur in the reverse run. Its cause remains unresolved.
+Pooling all three series without dropping any observations gives
+5,148 queries per reader. Mean allocation fell from 6.54 to 4.91 B/row
+(25.0%). Mean CPU was 10.397 → 10.442 ms and median CPU was
+10.387 → 10.339 ms. Mean wall time was 12.61 → 12.78 ms.
+Within 27.1 alone, mean allocation was 6.555 → 4.517 B/row and mean CPU
+10.45 → 10.34 ms. These data support lower allocation at this block
+size. They do not establish a general reduction in total CPU or latency.</p>
+<p><strong>8,192 rows per block.</strong> Eight groups ran 17 queries per process.
+Across 816 queries per reader, mean allocation was 3.62 → 3.11 B/row
+and mean CPU was 11.33 → 11.12 ms. Fixed tags used more peak memory.
+On 27.1 the mixed p95 increased despite fewer bytes on average.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Server</th><th scope="col">Tags</th><th scope="col">Mean B/row</th><th scope="col">p95 B/row</th><th scope="col">CPU ms</th><th scope="col">Wins</th><th scope="col">Wall ms</th><th scope="col">Peak MiB</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>3.51 → 2.57</td><td>5.18 → 3.62</td><td>12.40 → 12.08</td><td>6/8</td><td>14.66 → 14.42</td><td>11.31 → 8.38</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>3.85 → 3.16</td><td>7.93 → 5.36</td><td>12.28 → 11.84</td><td>7/8</td><td>14.39 → 14.39</td><td>12.12 → 9.31</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>3.85 → 3.12</td><td>7.03 → 7.42</td><td>12.20 → 12.16</td><td>5/8</td><td>14.22 → 14.19</td><td>12.12 → 8.44</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>3.39 → 3.08</td><td>5.56 → 4.60</td><td>9.89 → 9.55</td><td>7/8</td><td>12.27 → 11.15</td><td>12.12 → 15.94</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>3.66 → 3.45</td><td>5.70 → 4.87</td><td>9.92 → 9.69</td><td>5/8</td><td>11.85 → 11.85</td><td>12.12 → 17.50</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>3.45 → 3.28</td><td>5.48 → 4.71</td><td>9.94 → 9.66</td><td>7/8</td><td>12.53 → 12.41</td><td>12.12 → 17.50</td></tr></tbody></table></div>
+<p><strong>Separate instrumented check at 65,536.</strong> Each cell covers six
+groups of 23 queries per reader. Each profile made 2,760 wide
+requests per reader and server. The 64 KiB class served 8,280
+string windows for mixed tags and 5,520 for fixed tags. Fewer
+small hits can coexist with fewer allocated bytes when more
+512 KiB requests hit. GC columns are means per query.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Server</th><th scope="col">Tags</th><th scope="col">64 KiB hits</th><th scope="col">512 KiB hits</th><th scope="col">Collections</th><th scope="col">GC CPU ms</th></tr></thead><tbody><tr><td>26.9.59.12</td><td>mixed</td><td>8,033 → 7,850</td><td>2,086 → 2,530</td><td>6.428 → 5.420</td><td>1.233 → 1.088</td></tr><tr><td>26.11.32.9</td><td>mixed</td><td>8,039 → 7,525</td><td>2,180 → 2,312</td><td>6.000 → 5.022</td><td>1.065 → 0.888</td></tr><tr><td>27.1.1.2387</td><td>mixed</td><td>8,015 → 7,946</td><td>1,996 → 2,426</td><td>6.239 → 5.094</td><td>1.188 → 0.940</td></tr><tr><td>26.9.59.12</td><td>fixed</td><td>5,487 → 4,983</td><td>1,543 → 1,906</td><td>3.594 → 3.565</td><td>0.671 → 0.629</td></tr><tr><td>26.11.32.9</td><td>fixed</td><td>5,491 → 4,578</td><td>1,609 → 1,922</td><td>3.804 → 3.377</td><td>0.712 → 0.685</td></tr><tr><td>27.1.1.2387</td><td>fixed</td><td>5,497 → 4,902</td><td>1,618 → 1,895</td><td>3.790 → 3.565</td><td>0.699 → 0.655</td></tr></tbody></table></div>
+<p>Over these 828 queries per reader, mean CPU during collection fell
+from 0.928 to 0.814 ms (12.3%). On 27.1 with 8,192 rows per block,
+six groups of 17 measured 2.141 → 1.518 ms for mixed and
+0.990 → 0.693 ms for fixed tags. Here the metered builds allocated
+more on average (3.30 → 3.95 B/row) while the uninstrumented builds
+allocated less. GC scheduling, instrumentation and conservative
+roots can change when buffers return. Use the meter for attribution.</p>
+<p><strong>Partial tail on 27.1.</strong> A block size of 32,749 produced 20 full
+blocks and a final 380 rows. These numeric lanes bypass the two exact
+size classes. In four groups of seven queries, mixed CPU increased
+11.42 → 12.08 ms and fixed CPU was 9.58 → 9.54 ms. With reversed
+initial order and 12 groups of 21 queries, CPU rose 11.40 → 11.62 ms
+and 9.43 → 9.62 ms respectively. Mean allocation was close at
+18.23 → 18.12 and 16.08 → 16.09 B/row in the repeat.</p>
+<p><strong>Changing sizes on one connection.</strong> A temporary copy of the same
+probe on 27.1 prebuilt both SQL strings and alternated 65,536 and 8,192
+rows per block before starting each query timer. Each process ran a
+warmup at each size followed by 15 pairs, with all data and block
+checks enabled. In six groups, mean mixed allocation on the 8,192-row
+queries rose from 6.88 to 9.50 B/row. With reversed initial order and
+12 groups it rose from 8.84 to 9.50 B/row. Corresponding CPU medians
+fell from 11.97 to 11.53 ms and from 11.91 to 11.58 ms. In the repeat
+the other three cases used fewer bytes on average and less median CPU.
+A separate metered run at the affected size saw 116.89 → 123.09 fresh
+16 KiB slabs per query and 9.29 → 7.12 collections. It did not reproduce
+the full allocation increase. The fixed-size results should not be
+extrapolated to a client that changes sizes on every query.</p>
+<h3><a id="slice-and-operational-checks" class="anchor" href="#slice-and-operational-checks">
+  
+</a>Slice and operational checks</h3>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">live check</a> passed
+over TCP and TLS on all three Linux servers and macOS 27.1.1.2331.
+It kept interior views across client shutdown, four collections and
+four competing queries of 196,608 rows. The Linux suite passed 242
+examples, plus 40 focused release examples, 33 with the cache disabled
+and 16 without GC. The seven cache tests passed 40 release runs per
+platform. The macOS audit entered 263/263 tracked public methods and
+found documentation for 129/129 types and 264/264 methods. This measures
+API usage and documentation, leaving line and branch coverage unknown.</p>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/benchmark_sdk_pressure.py">pressure test</a> checked
+one and four readers with queued insert batches on each server.
+A separate <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/soak_sdk.py">90-second smoke run</a> completed
+3,467, 3,461 and 3,469 Native queries on 26.9, 26.11 and 27.1. Each
+client completed 90 HTTP queries and three cancellations. Each server
+returned 22,272 distinct inserted rows with no bad tags. This short
+run checks correctness under load. It does not establish sustained RSS.</p>
 <h2><a id="reproduce" class="anchor" href="#reproduce">
   
 </a>Reproduce</h2>
 <p>Point <code>CH_C</code> at the selected ClickHouse executable. Use a clean checkout
 of the version being measured and the same compiler for both builds.</p>
-<p>For a paired check of the wide mixed regression, run the following
-from the current checkout. This compares the two cached readers using
-the host's default scheduling. The five-build matrix above also pinned
-the server and client separately and interleaved three controls.</p>
+<p>For the receive cache comparison, use <code>7553dd7</code> in the archive command
+below, with 12 groups of 13 queries or six groups of 39 at 65,536 rows
+per block. Use eight groups of 17 at 8,192. For the separate metered
+comparison use six groups of 23 at 65,536. For the longer repeat use
+12 groups of 39 queries with <code>--reverse</code>. The runner compares two
+binaries at a time. Run the cache-disabled control separately.
+To exercise repeated finalization without a server, run
+<code>crystal run --release benchmarks/sdk_receive_lifetime.cr</code> and repeat
+with <code>-Dcrystal_click_no_receive_cache</code>.</p>
+<p>For a paired check of short string scans, run the following from the
+current checkout. Use <code>650ee73</code> instead of <code>2268a41</code> to include the
+earlier receive-window change. Copy the current harness into each
+checkout so that both executables report actual block counts. These
+commands use the host's default scheduling.</p>
 <pre><code class="language-sh">work=$(mktemp -d)
-git archive 650ee73 | tar -x -C &quot;$work&quot;
+git archive 2268a41 | tar -x -C &quot;$work&quot;
+cp benchmarks/sdk_read.cr &quot;$work/benchmarks/&quot;
 (cd &quot;$work&quot; &amp;&amp; crystal build --release benchmarks/sdk_read.cr -o &quot;$work/before&quot;)
 python3 -B scripts/benchmark_sdk_read.py --clickhouse &quot;$CH_C&quot; \
   --baseline-probe &quot;$work/before&quot; --mode scan --rows 655360 \
-  --block-size 65536 --profile mixed --groups 10 --repeats 11 \
+  --block-size 65536 --profile mixed --groups 12 --repeats 11 \
   --report &quot;$work/wide.json&quot;</code></pre>
 <p>Repeat with <code>--profile fixed</code> and with <code>--block-size 8192</code>, using
-distinct report names. To count transport reads and copies, add
-<code>-Dsdk_receive_meter</code> to the baseline build and <code>--receive-meter</code> to
-the runner. Keep the instrumented results separate from timings.</p>
+distinct report names. Use <code>--block-size 32749</code> for a partial tail.
+For the longer paired run use <code>--groups 6 --repeats 55</code> at 65,536 rows
+per block for both profiles.
+To compare reuse, build the current probe with
+<code>-Dcrystal_click_no_receive_cache</code> and use it as <code>--baseline-probe</code>.
+To count transport reads, copies and reuse and to measure Linux GC CPU,
+copy <code>benchmarks/sdk_receive_meter.cr</code> and <code>benchmarks/sdk_gc_meter.cr</code>
+alongside <code>sdk_read.cr</code> in the baseline checkout. Add
+<code>-Dsdk_receive_meter</code> to its build and <code>--receive-meter</code> to the runner.
+Keep the instrumented results separate from timings.</p>
 <p>To repeat the streaming comparison, compare this checkout with <code>a716008</code>
 and select <code>native_unbuffered</code>. To repeat the earlier comparison, run
 from <code>a716008</code>, substitute <code>dece283</code> below and include the other modes.</p>
@@ -1106,10 +1442,10 @@ for the audit, guide examples, retention and soak checks. Repeat these
 checks after changes to IO buffering, GC, layout, ownership or limits.
 Refresh performance results for each new host, compiler, server or schema.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

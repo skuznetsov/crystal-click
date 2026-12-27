@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Batch transfers and recovery · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,14 +13,14 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html" aria-current="page">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html" aria-current="page">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="batch-transfers-and-recovery" class="anchor" href="#batch-transfers-and-recovery">  
 </a>Batch transfers and recovery</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#choose-a-path">Choose a path</a><a href="#one-pass-and-ownership">One pass and ownership</a><a href="#formats-and-publication">Formats and publication</a><a href="#network-transfers">Network transfers</a><a href="#storage-sources">Storage sources</a><a href="#recovery">Recovery</a></div></details>
 <p>S7 joins the <a href="architecture.html#shared-data-contract">SDK batch model</a>
@@ -182,10 +182,10 @@ shared telemetry.</p>
 compiler, filesystem or publication protocol. A broader type in one reader
 does not automatically widen the other adapters.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

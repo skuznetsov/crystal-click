@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Client quickstart · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,16 +13,16 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html" aria-current="page">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html" aria-current="page">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="crystal-click-sdk-guide" class="anchor" href="#crystal-click-sdk-guide">  
-</a>CrystalClick SDK guide</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#install-the-shard">Install the shard</a><a href="#getting-started">Getting started</a><a href="#keep-a-slice-without-copying-its-payload">Keep a slice without copying its payload</a><a href="#remote-services-and-routing">Remote services and routing</a><a href="#sessions-and-writes">Sessions and writes</a><a href="#query-progress-and-diagnostics">Query progress and diagnostics</a><a href="#operational-telemetry">Operational telemetry</a><a href="#http-and-standalone-formats">HTTP and standalone formats</a><a href="#batch-transfers">Batch transfers</a><a href="#optional-crystal-db-adapter">Optional crystal-db adapter</a></div></details>
+</a>CrystalClick SDK guide</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#install-the-shard">Install the shard</a><a href="#choose-an-entry-point">Choose an entry point</a><a href="#getting-started">Getting started</a><a href="#keep-a-slice-without-copying-its-payload">Keep a slice without copying its payload</a><a href="#remote-services-and-routing">Remote services and routing</a><a href="#sessions-and-writes">Sessions and writes</a><a href="#query-progress-and-diagnostics">Query progress and diagnostics</a><a href="#operational-telemetry">Operational telemetry</a><a href="#http-and-standalone-formats">HTTP and standalone formats</a><a href="#batch-transfers">Batch transfers</a><a href="#optional-crystal-db-adapter">Optional crystal-db adapter</a></div></details>
 <p>CrystalClick provides a Native client, a bounded HTTP client and standalone
 format readers and writers for ClickHouse. Start with the <a href="architecture.html">SDK architecture</a>
 for the data contract and <a href="deployment.html">deployment profiles</a> for
@@ -42,7 +42,7 @@ of <code>shard.yml</code>, merging with any existing dependencies.</p>
 <pre><code class="language-yaml">dependencies:
   crystal-click:
     github: skuznetsov/crystal-click
-    version: 0.10.0</code></pre>
+    version: 0.10.1</code></pre>
 <p>Run <code>shards install</code> in the project directory. Save the program below
 as <code>src/ch_demo.cr</code> and run <code>crystal run src/ch_demo.cr</code>. With the
 local passwordless <code>default</code> user, the first three lines are <code>10</code>,
@@ -52,6 +52,16 @@ lockfile and use <code>shards install --frozen</code> in CI.</p>
 <p>For local files and embedded tables, see the
 <a href="library.html">storage and data movement guide</a>. The storage
 loader also requires a system installation of libzstd.</p>
+<h2><a id="choose-an-entry-point" class="anchor" href="#choose-an-entry-point">
+  
+</a>Choose an entry point</h2>
+<p>Use the shard name <code>crystal-click</code> in application imports. Choose the smallest
+entry point that exposes what you need.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Import</th><th scope="col">Exposes</th></tr></thead><tbody><tr><td><code>require &quot;crystal-click/client&quot;</code></td><td>Native and HTTP clients, the inspector, inserts and transfers</td></tr><tr><td><code>require &quot;crystal-click/formats&quot;</code></td><td>Native and RowBinary readers and writers</td></tr><tr><td><code>require &quot;crystal-click/core&quot;</code></td><td>Batches and columns</td></tr><tr><td><code>require &quot;crystal-click/storage&quot;</code></td><td>Storage with batch sources and sinks</td></tr><tr><td><code>require &quot;crystal-click&quot;</code></td><td>The original MergeTree and offline catalog API</td></tr><tr><td><code>require &quot;crystal-click/db&quot;</code></td><td>The optional crystal-db adapter, with an explicit <code>db</code> dependency</td></tr></tbody></table></div>
+<p>These imports and the <code>CrystalClick</code> namespace are unchanged in 0.10.1.
+The legacy checkout file <code>src/crystal_click.cr</code> forwards to the original
+storage API. Use the imports above in applications. Individual files under
+<code>src/crystal-click/internal/</code> rely on their loader's require order.</p>
 <h2><a id="getting-started" class="anchor" href="#getting-started">
   
 </a>Getting started</h2>
@@ -113,12 +123,15 @@ For example, <code>batch[0].values_view[8, 8]</code> can retain a full numeric l
 Use <code>.dup</code> for a small long-lived field and let the original views go.</p>
 <p>With the standard Crystal collector, the client can reuse storage after
 the last view becomes unreachable and GC finalizes that allocation.
-The process shares up to 32 idle buffers of 16 KiB, 32 of 64 KiB and
-four of 512 KiB (4.5 MiB of idle payload in total). Active views, allocations
-awaiting GC and heap overhead can take more memory. Builds with
+The process can keep <strong>4.5 MiB of idle payload</strong> across all connections.
+This includes 32 buffers of 16 KiB and a shared 4 MiB for 64 and 512 KiB
+buffers. For example, the latter can hold 64 small buffers, 32 small
+and four large buffers, or eight small and seven large ones. The mix
+can change as requests switch sizes. Active views, allocations awaiting
+GC and heap overhead can take more memory. Builds with
 <code>-Dcrystal_click_no_receive_cache</code> skip this cache. The same query,
 budget checks and slice lifetime apply in either build. Compare
-<a href="read-cost.html#wide-string-windows-on-linux">CPU, allocation traffic and peak RSS</a>
+<a href="read-cost.html#receive-cache-stability">CPU, allocation traffic and peak RSS</a>
 at the block size and view lifetime your application uses.</p>
 <p>HTTP retains the bounded response. With
 <code>Native::Reader.new(binary_string)</code>, the backing allocation is the entire
@@ -129,11 +142,14 @@ mutable IO, the decoder fills private storage and isolates later writes.</p>
 <code>ids[i]</code> decodes the retained little-endian bytes at that row. Use
 <code>column.string_view(i)</code> for selected slots. For a full scan, use
 <code>column.each_string_view { |bytes| ... }</code> as in the first example.
-Each traversal visits the segments in order, so it can skip the search
-for the segment of every slot. You can stop early with <code>break</code>, start
-again or perform indexed lookups inside the block. For a Map, the key
-and value scans use the same flattened order. Both scans yield nothing
-for an empty lane and raise <code>ArgumentError</code> for a missing lane.
+Each traversal visits the segments in order. When the reader retains
+the Native wire bytes, the scan starts at the first payload of each
+segment and reads subsequent short lengths directly from those bytes.
+It yields the same read-only slices as indexed access. You can stop
+early with <code>break</code>, start again or perform indexed lookups inside the
+block. For a Map, the key and value scans use the same flattened
+order. Both scans yield nothing for an empty lane and raise
+<code>ArgumentError</code> for a missing lane.
 Repeated logical access to a decoded string can allocate a new Crystal
 String each time.
 Equal byte lengths allow the reader to locate each slot by stride. A
@@ -514,10 +530,10 @@ inside <code>db.using_connection</code> and inspect the returned receipt. Use th
 Native client for streaming, typed parameters, pinned sessions and diagnostics.
 See the <a href="qualification.html">reference probes</a> for the qualified environments.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

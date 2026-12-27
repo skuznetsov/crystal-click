@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Release notes · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,16 +13,58 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html" aria-current="page">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html" aria-current="page">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="crystal-click-releases" class="anchor" href="#crystal-click-releases">  
-</a>CrystalClick releases</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#0.10.0">0.10.0</a></div></details>
+</a>CrystalClick releases</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#0.10.1">0.10.1</a><a href="#0.10.0">0.10.0</a></div></details>
+<h2><a id="0.10.1" class="anchor" href="#0.10.1">
+  
+</a>0.10.1</h2>
+<h3><a id="upgrading" class="anchor" href="#upgrading">
+  
+</a>Upgrading</h3>
+<p>Keep the shard name <code>crystal-click</code>, the <code>CrystalClick</code> namespace and your
+<a href="getting-started.html#choose-an-entry-point">public imports</a>. The old checkout file
+<code>src/crystal_click.cr</code> forwards to <code>src/crystal-click.cr</code>. The implementation
+now lives in <code>src/crystal-click/internal/</code>. Code that reached into the old
+<code>src/crystal_click/</code> directory should use a public entry point instead.</p>
+<h3><a id="native-reads" class="anchor" href="#native-reads">
+  
+</a>Native reads</h3>
+<ul>
+<li>Find returned Native receive buffers by availability and share the
+existing idle capacity between 64 and 512 KiB lanes. The
+<a href="read-cost.html#receive-cache-stability">Linux receive benchmark</a>
+can also measure collection count and CPU per query.</li>
+<li>Protect the filled range shown to a Native receive callback even if
+it raises or returns without consuming the prefix. A later dedicated
+read and refill can no longer overwrite an escaped slice.</li>
+<li>Reduce work when decoding equal-width short strings from Native TCP
+and TLS. Sequential string and Map key scans now follow validated
+lengths within a receive buffer. Returned slices keep the same
+read-only lifetime. See the <a href="read-cost.html#reading-short-strings-in-a-wide-block">Linux measurements and limitations</a>.</li>
+</ul>
+<h3><a id="documentation-and-benchmarks" class="anchor" href="#documentation-and-benchmarks">
+  
+</a>Documentation and benchmarks</h3>
+<ul>
+<li>Build the combined API with <code>shards install</code> and <code>crystal docs</code>. The optional
+<code>db</code> adapter dependency is installed for development. Applications using the
+base client still need no database adapter.</li>
+<li>Resolve generated source links against the revision being documented.
+Unpacked source archives use local source pages with line anchors.</li>
+<li>Exercise all public imports from an independent application in weekly CI.
+The loopback TLS test certificates now support strict Python validation.</li>
+<li>Reproduce the <a href="mergetree-benchmark.html">Compact MergeTree comparison</a>
+with the <a href="mergetree-benchmark-linux.html">Linux x86-64 scripts and timing data</a>
+for ClickHouse 26.12 and 27.1.</li>
+</ul>
 <h2><a id="0.10.0" class="anchor" href="#0.10.0">
   
 </a>0.10.0</h2>
@@ -68,10 +110,10 @@ specific macOS and Linux arm64 environments and local ClickHouse builds
 26.9.22.1, 26.11.1.2919 and 27.1.1.2331-testing. The last is a development
 build. Hosted ClickHouse Cloud and production clusters need separate validation.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

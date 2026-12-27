@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reference probes · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="../assets/style.css">
 <script src="../assets/site.js" defer></script>
@@ -13,14 +13,14 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
 <a class="wide" href="../guides/getting-started.html">Guides</a>
 <a class="wide" href="../index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
 <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
 <a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
 </nav></header>
-<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html" aria-current="page">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html" aria-current="page">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
 <h1><a id="click-house-reference-probes-for-the-sdk" class="anchor" href="#click-house-reference-probes-for-the-sdk">  
 </a>ClickHouse reference probes for the SDK</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#native-block">Native block</a><a href="#sdk-interoperability">SDK interoperability</a><a href="#s3-type-matrix">S3 type matrix</a><a href="#native-client">Native client</a><a href="#s4-native-inspector">S4 Native Inspector</a><a href="#s5-native-insert">S5 Native INSERT</a><a href="#s6-deployment">S6 deployment</a><a href="#s7-batch-transfers">S7 batch transfers</a><a href="#live-observation">Live observation</a><a href="#recorded-plan">Recorded plan</a><a href="#storage-guard">Storage guard</a></div></details>
 <p>These checks anchor the <a href="architecture.html">architecture</a> and
@@ -105,8 +105,8 @@ TCP header.</p>
 <h2><a id="sdk-interoperability" class="anchor" href="#sdk-interoperability">
   
 </a>SDK interoperability</h2>
-<p>Run from the repository root. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_format.py">driver</a>
-compiles a <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_format_probe.cr">Crystal consumer</a>
+<p>Run from the repository root. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_format.py">driver</a>
+compiles a <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_format_probe.cr">Crystal consumer</a>
 and uses fresh temporary paths for ClickHouse local. Run it once per binary with a single <code>--clickhouse</code> option. The default
 is <code>clickhouse</code> on PATH.</p>
 <pre><code class="language-sh">crystal spec spec/sdk/native_format_spec.cr
@@ -125,7 +125,7 @@ build this happened once on 26.9.22.1 and twice on 26.11.1.2919. The JSON
 readback uses <code>max_threads=1, input_format_parallel_parsing=0</code>. All 32 repeats
 per build preserved order under these settings. Compare rows without sorting.
 This is a test configuration, with no general SQL ordering guarantee.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_format_spec.cr">focused suite</a> passed 19 examples
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_format_spec.cr">focused suite</a> passed 19 examples
 in normal and release builds. It cuts the reference at every nonempty
 incomplete prefix, corrupts an offset at a buffer boundary, exercises exact
 and exceeded limits, and checks schema drift, detached buffers, early exit,
@@ -160,9 +160,9 @@ All 15 top-level legacy examples passed semantic compilation.</p>
 <h2><a id="s3-type-matrix" class="anchor" href="#s3-type-matrix">
   
 </a>S3 type matrix</h2>
-<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_types.py">type driver</a> from the repository
+<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_types.py">type driver</a> from the repository
 root. It defaults to the two versioned paths below and accepts repeated
-<code>--clickhouse</code> options. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_types_probe.cr">Crystal fixture</a>
+<code>--clickhouse</code> options. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_types_probe.cr">Crystal fixture</a>
 constructs the writer input independently of the SQL generator.</p>
 <pre><code class="language-sh">python3 -B scripts/check_native_types.py \
   --clickhouse &quot;$HOME/.clickhouse/versions/26.9.22.1/clickhouse&quot; \
@@ -177,13 +177,13 @@ limits, signed zero, NaN payloads, infinities, subnormals, non-UTF-8 strings,
 NULLs, empty arrays and repeated map keys.</p>
 <p>Eight malformed blocks failed before publication. They cover truncation,
 invalid Bool and nullable flags, decreasing or excessive offsets, oversized
-string length, short map values and a short UInt128. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_types_spec.cr">Budget tests</a>
+string length, short map values and a short UInt128. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_types_spec.cr">Budget tests</a>
 also cover the 127/128 string-length boundary, physical NULL slots and a
 preflight failure that leaves the sink empty.</p>
 <h2><a id="native-client" class="anchor" href="#native-client">
   
 </a>Native client</h2>
-<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_client.py">loopback harness</a> with Python
+<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_client.py">loopback harness</a> with Python
 3.10+, Crystal, the OpenSSL CLI (including <code>req -addext</code>) and a ClickHouse
 binary with <code>server</code> and <code>client</code> subcommands. Pass <code>--clickhouse</code> once per
 build. Without that option the harness uses <code>clickhouse</code> on PATH.</p>
@@ -192,7 +192,7 @@ crystal spec --release spec/sdk/ --order 86019
 python3 -B scripts/check_native_client.py \
   --clickhouse &quot;$HOME/.clickhouse/versions/26.9.22.1/clickhouse&quot; \
   --clickhouse &quot;$HOME/.clickhouse/versions/26.11.1.2919/clickhouse&quot;</code></pre>
-<p>The harness compiles the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_client_probe.cr">Crystal probe</a>,
+<p>The harness compiles the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_client_probe.cr">Crystal probe</a>,
 starts each official server with fresh directories, loopback listeners,
 a temporary CA and a certificate for <code>localhost</code>. It uses no application
 tables. It shuts the server down and removes the temporary root on exit.</p>
@@ -204,17 +204,17 @@ The probe must return within ten seconds of the signal. Disappearance alone
 would be ambiguous. The harness also accepts a handled Exception as a known
 boundary after cancellation. All eight observed cancellations reached
 EndOfStream. The data client sends no implicit monitoring SQL.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_protocol_spec.cr">wire tests</a> use independent
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_protocol_spec.cr">wire tests</a> use independent
 bytes, one-byte reads, truncated prefixes of Hello, Data, Progress,
 ProfileInfo, Totals and Extremes, oversized fields,
 invalid metadata and bounded exception nesting. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_client_spec.cr">client tests</a> control scheduling
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_client_spec.cr">client tests</a> control scheduling
 and partial responses over loopback. They check delta sums of 25 read rows
 and 100 estimated rows, unknown estimates, overflow, missed updates, a
 blocked consumer, schema drift, stalled IO, cancellation before dispatch,
 a stale handle on the same socket and one immutable terminal outcome.
-The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/query_request_spec.cr">binding tests</a> check local rejection,
-escaped fields, detached input and byte limits. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/mapping_spec.cr">Mapping tests</a>
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/query_request_spec.cr">binding tests</a> check local rejection,
+escaped fields, detached input and byte limits. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/mapping_spec.cr">Mapping tests</a>
 cover field order, ambiguity, type mismatch, empty results and retention.
 The loopback peer also rejects a parameter request on a 54429-only server
 before dispatch and interrupts typed delivery inside one block. The full
@@ -248,9 +248,9 @@ new result types, compression and authentication profiles.</p>
 <h2><a id="s4-native-inspector" class="anchor" href="#s4-native-inspector">
   
 </a>S4 Native Inspector</h2>
-<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_inspector.py">diagnostic harness</a>
+<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_inspector.py">diagnostic harness</a>
 with the same prerequisites as the <a href="#native-client">Native client matrix</a>.
-It compiles the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_inspector_probe.cr">Crystal inspector probe</a>
+It compiles the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_inspector_probe.cr">Crystal inspector probe</a>
 and uses disposable single-node servers with one-second flush intervals
 for <code>query_log</code>, <code>processors_profile_log</code> and <code>query_metric_log</code>. A separate
 user can select <code>system.processes</code> and lacks access to <code>system.query_log</code>.</p>
@@ -261,7 +261,7 @@ python3 -B scripts/check_native_inspector.py \
   --clickhouse &quot;$HOME/.clickhouse/versions/26.11.1.2919/clickhouse&quot;</code></pre>
 <div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Control</th><th scope="col">Observed on 26.9.22.1 and 26.11.1.2919</th></tr></thead><tbody><tr><td>Inspect a bound aggregate while its only data lease is busy</td><td>TCP and TLS each saw increasing reads before delivery. The CLI independently observed the same ID, alias and initial user in <code>system.processes</code>. A one-hour stale dispatch time missed. The single result was 1770.</td></tr><tr><td>Fresh planning on the original request</td><td>Distinct IDs for PLAN JSON with index overrides, PIPELINE DOT and the data query. Both text modes also passed. A 16-byte JSON limit returned <code>Truncated</code> without a graph.</td></tr><tr><td>History after asynchronous publication</td><td>The watch observed disappearance and waited for a logged terminal. One start and one finish with 60 rows read, one result and ProfileEvents. An unlogged successful SELECT had no history after a subsequent logged failure appeared.</td></tr><tr><td>Execution evidence</td><td>Nine processor rows and three metric samples per aggregate in these runs. Parent edges, positive work and timestamped samples were present. Counts and timings are workload-dependent.</td></tr><tr><td>Capture capability</td><td>After log creation, 26.9 rejected required capture and reported a best-effort plan gap. On 26.11 a required capture returned a version 1 recorded plan with an aggregation step reporting 60 input rows and one output row. The earlier start carried no usable plan.</td></tr><tr><td>Denial, failures and cancellation</td><td>The restricted account got code 497 for history and still queried data. A missing table yielded <code>ExceptionBeforeStart</code>. A runtime error yielded <code>ExceptionWhileProcessing</code>. Cancellation during observation left one stopped outcome and a usable data client.</td></tr><tr><td>Reuse of one ID</td><td>Two executions under the same user returned <code>Ambiguous</code> with four visible events. A subsequent use under a different user left only two authorized history events and blocked processor and metric attribution.</td></tr><tr><td>No replay</td><td>After a later logged sentinel, the harness counted exactly one marked target start and finish across all IDs per transport, and one separate PLAN and PIPELINE finish each. No logged ANALYZE, administrative cancellation or log flush was observed.</td></tr></tbody></table></div>
 <p>The SDK suite passed 92 examples in both debug and release. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#inspect-a-query">README example</a> ran against both fresh
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md#inspect-a-query">README example</a> ran against both fresh
 servers with only the port adapted. On 26.11 the first best-effort request
 reported a plan gap before lazy log creation. Required capture succeeded
 in the matrix after the table appeared.</p>
@@ -273,8 +273,8 @@ after the respective finish times in two measurements. An upper bound at
 second for processor teardown and checks for visible ID collisions across
 that same interval. The auxiliary logs have no user column. Delayed or
 hidden conflicts remain possible. See <a href="observability.html#s4-native-inspector">identity and limits</a>.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/inspector_spec.cr">inspector</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/plan_graph_spec.cr">plan</a>
-and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/processor_profile_spec.cr">processor</a> specs cover timeout,
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/inspector_spec.cr">inspector</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/plan_graph_spec.cr">plan</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/processor_profile_spec.cr">processor</a> specs cover timeout,
 interrupted watches, invalid scope, no estimate, changed server Hello, unknown
 and malformed graphs, overflows, redaction, missing parents and duplicate
 IDs. Run the matrix again after server, log schema, permissions, timing,
@@ -282,9 +282,9 @@ protocol, compiler or routing changes. No multi-node qualification follows.</p>
 <h2><a id="s5-native-insert" class="anchor" href="#s5-native-insert">
   
 </a>S5 Native INSERT</h2>
-<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_native_insert.py">insert harness</a> with the
+<p>Run the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_native_insert.py">insert harness</a> with the
 <a href="#native-client">Native client prerequisites</a>. It compiles the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/support/native_insert_probe.cr">Crystal probe</a> and starts
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/support/native_insert_probe.cr">Crystal probe</a> and starts
 a fresh single-node server per executable. Only disposable MergeTree tables
 in those temporary roots receive writes. The CLI reads the rows and logs
 through its own connection.</p>
@@ -295,13 +295,13 @@ python3 -B scripts/check_native_insert.py \
   --clickhouse &quot;$HOME/.clickhouse/versions/26.11.1.2919/clickhouse&quot;</code></pre>
 <div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Control</th><th scope="col">Observed on 26.9.22.1 and 26.11.1.2919</th></tr></thead><tbody><tr><td>Explicit sync mode</td><td>The CLI verified server defaults <code>async_insert=1</code> and <code>wait_for_async_insert=0</code>. Every confirmed attempt logged <code>async_insert=0</code> at QueryFinish.</td></tr><tr><td>Columns, rows and multiple blocks</td><td>TCP and TLS returned <code>Confirmed</code> for columns, a two-block single query, records and a further INSERT after a parameterized SELECT upgraded the lease to 54459. The ordered main table held exactly IDs 1 through 7 with matching labels. An omitted column received its DEFAULT value.</td></tr><tr><td>Typed nested records</td><td>Independent readback preserved NULL, empty and nonempty arrays, UInt64 maximum, Bool and ordered duplicate Map keys. The CLI checked length and SHA-256 for a 176,000-byte string and a short string.</td></tr><tr><td>Preflight and sample</td><td>A later incompatible block and a target containing RETURNING yielded <code>NotSent</code> with no attempt. A mismatched UInt8 input for UInt64 and a missing table yielded <code>Rejected</code> with a mapping error and code 60 respectively.</td></tr><tr><td>Later flush failure</td><td>Two batches shared one <code>Confirmed</code> receipt. A subsequent group violated a constraint after upload. Its receipt retained code 469 and reported <code>Unknown</code>. Only IDs 11 and 12 were present.</td></tr><tr><td>Concurrent admission</td><td>Per transport, eight fibers submitted 256 one-row batches through two pending slots. The client returned 16 distinct confirmed groups at a cap of 17 rows. The CLI found each ID from 0 through 255 exactly once.</td></tr><tr><td>Loss before upload, TCP</td><td>A loopback proxy recognized the specific zero-row Data sample and closed before forwarding it. The attempt returned <code>Unknown</code>. No row was present.</td></tr><tr><td>Loss after application, TCP</td><td>The proxy forwarded the sample and withheld every subsequent response. A separate connection observed row 22 before the proxy cut the connection. The ticket resolved to <code>Unknown</code>. Exactly one row 22 was present. Both fault cases allowed a fresh SELECT.</td></tr><tr><td>Backpressure and shutdown</td><td>With one pending group allowed in the second fault case, immediate admission of row 23 timed out. A zero-timeout close reported one group, one batch and one row pending. A second close completed with zero remaining work. Row 23 was absent.</td></tr><tr><td>Replay detection</td><td>After a later sentinel appeared in <code>system.query_log</code>, the CLI checked initial QueryStart or ExceptionBeforeStart events both by ID and by table. Exactly 54 expected attempts per build appeared once each, including both disconnects.</td></tr></tbody></table></div>
 <p>The SDK passed 115 examples in debug and release. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_insert_spec.cr">wire specs</a> also exercise premature
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/native_insert_spec.cr">wire specs</a> also exercise premature
 EndOfStream, duplicate metadata, a withheld terminal response, and Progress
 followed by Exception while the peer stops reading a 4 MiB block. The
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/buffered_inserter_spec.cr">buffer specs</a> cover admission
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/buffered_inserter_spec.cr">buffer specs</a> cover admission
 during shutdown, byte and age limits, a throwing writer and later arrivals
-during flush. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/insert_rows_spec.cr">row specs</a> cover
-the S3 mappings and owned values. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#native-insert">README example</a>
+during flush. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/insert_rows_spec.cr">row specs</a> cover
+the S3 mappings and owned values. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/README.md#native-insert">README example</a>
 ran with only the port adapted on both builds. The CLI found the three
 expected rows.</p>
 <p>These checks cover synchronous uncompressed writes to a direct server.
@@ -330,7 +330,7 @@ python3 -B scripts/check_s6_coverage.py --gate --report build/s6-coverage.json \
 python3 -B scripts/build_sdk_docs.py --db-src &quot;$DB_SRC&quot;</code></pre>
 <p>The <a href="deployment.html">deployment contract</a> defines which results may be
 promoted. Both server builds passed these controls.</p>
-<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Control</th><th scope="col">Observed result</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_deployment.py">Two servers</a> with independent route markers</td><td>Repeated reads alternated 1 and 2, including column and record delivery. The second pair reused the matching sockets. Four separate plans reached the intended coordinator. Two stopped consumers occupied two slots. A third request waited with no query ID, then completed.</td></tr><tr><td>Ordered failover and terminal failures</td><td>A refused dial fell through to the second server only when enabled. Authentication and hostname failures did not advance. A malformed Hello was terminal in the local spec.</td></tr><tr><td>Session ownership</td><td>A setting, a temporary table, two writes and a parameterized read shared one connection. After a server exception the next call failed before dispatch. The parent saw its original setting and no temporary table.</td></tr><tr><td>Lost routed Native acknowledgement</td><td>A relay cut the response after the row was visible. The receipt was <code>Unknown</code>. Independent row and INSERT start counts were 1 on the selected server and 0 on its alternate.</td></tr><tr><td>Service profile</td><td>Both verified TLS and HTTPS returned expected values through the Cloud constructors and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_cloud.cr">read-only check</a>. Untrusted issuers failed. Proxy inspection was refused. Only local listeners were used.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_http_client.py">HTTP</a> and HTTPS</td><td>Real reads returned 0 through 4. Zero rows, quoted and nullable parameters, arrays, literal exception text and binary String bytes survived. A query throwing at row 65,536 returned code 395 with zero callbacks. Both certificate failures were rejected.</td></tr><tr><td>HTTP writes</td><td>A confirmed write stored 7 and 8. A relay consumed a second successful server response and dropped it. The SDK returned <code>Unknown</code>. The final sorted values were 7, 7, 8, 8. The two reads, failed read and two writes each had exactly one logged start by ID.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_db_adapter.py">DB adapter</a></td><td>A late exception exposed zero result sets. The next query succeeded. A confirmed write and a lost response after apply each produced one logged start. The uncertain row was present exactly once.</td></tr><tr><td>Operational telemetry</td><td>A blocked exporter filled the bounded queue. Queries completed while spans dropped. A throwing exporter incremented its error counter. Tests checked omitted literals and IDs, per-attempt timing, queue pressure, coalescing, and receipt counters independently of local operation status.</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Control</th><th scope="col">Observed result</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_deployment.py">Two servers</a> with independent route markers</td><td>Repeated reads alternated 1 and 2, including column and record delivery. The second pair reused the matching sockets. Four separate plans reached the intended coordinator. Two stopped consumers occupied two slots. A third request waited with no query ID, then completed.</td></tr><tr><td>Ordered failover and terminal failures</td><td>A refused dial fell through to the second server only when enabled. Authentication and hostname failures did not advance. A malformed Hello was terminal in the local spec.</td></tr><tr><td>Session ownership</td><td>A setting, a temporary table, two writes and a parameterized read shared one connection. After a server exception the next call failed before dispatch. The parent saw its original setting and no temporary table.</td></tr><tr><td>Lost routed Native acknowledgement</td><td>A relay cut the response after the row was visible. The receipt was <code>Unknown</code>. Independent row and INSERT start counts were 1 on the selected server and 0 on its alternate.</td></tr><tr><td>Service profile</td><td>Both verified TLS and HTTPS returned expected values through the Cloud constructors and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_cloud.cr">read-only check</a>. Untrusted issuers failed. Proxy inspection was refused. Only local listeners were used.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_http_client.py">HTTP</a> and HTTPS</td><td>Real reads returned 0 through 4. Zero rows, quoted and nullable parameters, arrays, literal exception text and binary String bytes survived. A query throwing at row 65,536 returned code 395 with zero callbacks. Both certificate failures were rejected.</td></tr><tr><td>HTTP writes</td><td>A confirmed write stored 7 and 8. A relay consumed a second successful server response and dropped it. The SDK returned <code>Unknown</code>. The final sorted values were 7, 7, 8, 8. The two reads, failed read and two writes each had exactly one logged start by ID.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_db_adapter.py">DB adapter</a></td><td>A late exception exposed zero result sets. The next query succeeded. A confirmed write and a lost response after apply each produced one logged start. The uncertain row was present exactly once.</td></tr><tr><td>Operational telemetry</td><td>A blocked exporter filled the bounded queue. Queries completed while spans dropped. A throwing exporter incremented its error counter. Tests checked omitted literals and IDs, per-attempt timing, queue pressure, coalescing, and receipt counters independently of local operation status.</td></tr></tbody></table></div>
 <p>Scripted HTTP peers also exercised chunked framing, missing identity, a
 different ID, an invalid empty result, truncated and unframed responses,
 conflicting schemas, late tagged and legacy errors, redirects, encoding,
@@ -339,7 +339,7 @@ A valid String containing exception text remained data on both real builds.</p>
 <h3><a id="coverage-and-documentation-checks" class="anchor" href="#coverage-and-documentation-checks">
   
 </a>Coverage and documentation checks</h3>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_s6_coverage.py">coverage driver</a> instruments a temporary
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_s6_coverage.py">coverage driver</a> instruments a temporary
 copy of the declared SDK surface and runs the SDK and DB suites plus all
 three deployment checks. The final run observed 83 of 83 explicit public
 method and constructor entries, including overloads, with 143 SDK and four
@@ -352,7 +352,7 @@ misses. The scope excludes generated accessors, private, protected and
 <code>:nodoc:</code> declarations. Entry counts say nothing about line or branch
 coverage. Require the behavioral assertions above as well. Repeat the
 instrumented run when the SDK, compiler, driver or server changes.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/build_sdk_docs.py">documentation builder</a> generates the
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/build_sdk_docs.py">documentation builder</a> generates the
 API from the Crystal loaders and comments, type-checks the
 <a href="getting-started.html">guide examples</a> without network calls, and checks local
 links and anchors across the guide and generated API. In a separate runtime
@@ -382,20 +382,20 @@ python3 -B scripts/check_s7_coverage.py --gate --report build/s7-coverage.json \
 python3 -B scripts/build_sdk_docs.py --db-src &quot;$DB_SRC&quot;
 python3 -B scripts/check_sdk_examples.py --db-src &quot;$DB_SRC&quot; \
   --clickhouse &quot;$CH_A&quot; --clickhouse &quot;$CH_B&quot;</code></pre>
-<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Independent check</th><th scope="col">Observation on each build</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_row_binary.py">RowBinary</a></td><td>All 22 fields and five ordered rows matched in both directions against ClickHouse local and independent fixture bytes. Batch limits of 1, 3 and 17 rows with matching short-read caps in bytes, empty input and 11 malformed records exercised the decoder.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_part_source.py">Part reader</a></td><td>ClickHouse attached and checked copies of two Wide fixtures. Eight nullable strings and seven arrays matched. Each build then created Wide and Compact parts. Five ordered rows per layout and five rows through the quiescent Atomic catalog matched SQL. Compact admitted UInt64, String and Nullable(UInt64). Selecting Array(String) failed before the first row.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_embedded_batches.py">Embedded writer</a></td><td>ClickHouse attached copies of a three-row String part and a two-row JSON part. It read all eleven declared scalar path types, including boundary integers and binary text, and returned success for each part from CHECK TABLE.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_transfers.py">Server transfers</a></td><td>TLS SELECT, Native and RowBinary files, TLS and HTTP INSERT, two-lease direct movement and embedded reopen preserved seven ordered rows. The independent client and Python bytes agreed on NULLs, embedded zero and invalid UTF-8, empty arrays and repeated map keys.</td></tr><tr><td>Late input or output failure</td><td>Truncating the last RowBinary row preserved six confirmed rows in groups of three. A constraint on the second INSERT left IDs 0 and 1, a stopped source and no busy leases. A late SELECT exception left no published file. A Native sample mismatch was rejected before upload.</td></tr><tr><td>Lost response after apply</td><td>A separate connection observed the first row before the relay disconnected. The sink reported Unknown, left the next record unread and returned one attempt. The independent readback found exactly the value 22 and one matching query start. No automatic replay.</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Independent check</th><th scope="col">Observation on each build</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_row_binary.py">RowBinary</a></td><td>All 22 fields and five ordered rows matched in both directions against ClickHouse local and independent fixture bytes. Batch limits of 1, 3 and 17 rows with matching short-read caps in bytes, empty input and 11 malformed records exercised the decoder.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_part_source.py">Part reader</a></td><td>ClickHouse attached and checked copies of two Wide fixtures. Eight nullable strings and seven arrays matched. Each build then created Wide and Compact parts. Five ordered rows per layout and five rows through the quiescent Atomic catalog matched SQL. Compact admitted UInt64, String and Nullable(UInt64). Selecting Array(String) failed before the first row.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_embedded_batches.py">Embedded writer</a></td><td>ClickHouse attached copies of a three-row String part and a two-row JSON part. It read all eleven declared scalar path types, including boundary integers and binary text, and returned success for each part from CHECK TABLE.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_transfers.py">Server transfers</a></td><td>TLS SELECT, Native and RowBinary files, TLS and HTTP INSERT, two-lease direct movement and embedded reopen preserved seven ordered rows. The independent client and Python bytes agreed on NULLs, embedded zero and invalid UTF-8, empty arrays and repeated map keys.</td></tr><tr><td>Late input or output failure</td><td>Truncating the last RowBinary row preserved six confirmed rows in groups of three. A constraint on the second INSERT left IDs 0 and 1, a stopped source and no busy leases. A late SELECT exception left no published file. A Native sample mismatch was rejected before upload.</td></tr><tr><td>Lost response after apply</td><td>A separate connection observed the first row before the relay disconnected. The sink reported Unknown, left the next record unread and returned one attempt. The independent readback found exactly the value 22 and one matching query start. No automatic replay.</td></tr></tbody></table></div>
 <p>The part reader check alone also passed against ClickHouse local 26.7.1.1315.
 The other S7 checks cover the two builds listed above.</p>
-<p><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/batch_file_spec.cr">File tests</a> cover nonzero IO positions,
+<p><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/batch_file_spec.cr">File tests</a> cover nonzero IO positions,
 headerless empty input, schema-only Native output, cuts between records,
 limits, partial writes, dangling symlinks and a competing creator.
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/transfer_spec.cr">Transfer tests</a> exercise concurrent claims,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/sdk/transfer_spec.cr">Transfer tests</a> exercise concurrent claims,
 early break, schema drift including terminal metadata, and receipt exhaustion.
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/integration/part_source_spec.cr">Storage tests</a> retain detached
-values across mixed parts and split marks. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/integration/embedded_batches_spec.cr">embedded controls</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/integration/part_source_spec.cr">Storage tests</a> retain detached
+values across mixed parts and split marks. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/spec/integration/embedded_batches_spec.cr">embedded controls</a>
 flip a checksum byte in a later part without changing its size. Only the
 first part reaches the sink. They also test a refusing sink and two handles
 on the same locked table.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_s7_coverage.py">coverage gate</a> instruments a private
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_s7_coverage.py">coverage gate</a> instruments a private
 copy, runs the SDK and integration suites and repeats all four external
 checks. Its initial run found one missed entry, the checksum evidence
 accessor. The added assertion compares the level with the physical reader.
@@ -404,7 +404,7 @@ constructors in the S7 scope, counting overloads separately. Each had an
 adjacent API comment. The gate tracks entries and comment presence. It
 excludes abstract, private, protected, generated and <code>:nodoc:</code> declarations.
 It does not measure line coverage, branch coverage or comment quality.</p>
-<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/check_sdk_examples.py">example driver</a> runs the guide
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/check_sdk_examples.py">example driver</a> runs the guide
 against both loopback instances, substitutes the ephemeral listener ports
 and test CA and independently reads the three inserted IDs. The documentation
 builder itself stays offline. Its searchable index includes the SDK storage
@@ -416,7 +416,7 @@ storage in both orders. Repeat after compiler or loader changes.</p>
 </a>Live observation</h2>
 <p>Use a disposable, single-node test server with two connections under the same
 user. The local runs used separate temporary roots, loopback listeners, the
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/scripts/parallel_scan_benchmark.py">benchmark server configuration</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.1/scripts/parallel_scan_benchmark.py">benchmark server configuration</a>
 with <code>query_log</code> and <code>processors_profile_log</code> flush intervals of 3000 ms, and
 a dedicated <code>processors_profile_log</code> table in <code>system</code>. No user tables are
 needed. Start with an empty test root to observe lazy table creation.
@@ -510,10 +510,10 @@ command, including 183 SDK and integration examples.</p>
 Refresh server observations when the build, configuration, format options
 or projection of system tables changes.</p>
 </article></div></main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="../guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

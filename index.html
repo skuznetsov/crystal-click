@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ClickHouse for Crystal · CrystalClick</title>
-<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
 <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
 <script src="assets/site.js" defer></script>
@@ -13,7 +13,7 @@
 <a class="skip" href="#main">Skip to content</a>
 <header><nav class="wrap" aria-label="Main">
 <a class="brand" href="index.html"><img width="34" height="34" src="assets/mark.svg" alt="">CrystalClick</a>
-<a class="version" href="guides/releases.html">v0.10.0</a>
+<a class="version" href="guides/releases.html">v0.10.1</a>
 <a class="wide" href="guides/getting-started.html">Guides</a>
 <a class="wide" href="index.html#reference">API</a>
 <button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
@@ -22,7 +22,7 @@
 </nav></header>
 <main class="wrap" id="main"><section class="hero">
 <div class="intro">
-<p class="label"><i></i> Crystal shard &nbsp; / &nbsp; v0.10.0</p>
+<p class="label"><i></i> Crystal shard &nbsp; / &nbsp; v0.10.1</p>
 <h1>ClickHouse<br>for Crystal<span>.</span></h1>
 <p class="lead">Stream queries over Native TCP or TLS, write columnar batches, and read MergeTree parts directly from disk.</p>
 <div class="actions"><a class="primary" href="guides/getting-started.html#install-the-shard">Get started <span>→</span></a><a href="#reference">Explore the API</a></div>
@@ -45,7 +45,7 @@
 <pre><code><strong>dependencies:</strong>
   <strong>crystal-click:</strong>
     github: <em>skuznetsov/crystal-click</em>
-    version: <em>0.10.0</em></code></pre>
+    version: <em>0.10.1</em></code></pre>
 <div class="output"><span>Run</span><samp>shards install</samp></div>
 </div>
 <div id="local" class="sample" hidden>
@@ -84,12 +84,12 @@ catalog.databases.each <b>do</b> |db|
 <p>Catalogs, local readers, writers and embedded tables.</p>
 <div class="chips"><a href="storage/CrystalClick/OfflineCatalog.html">OfflineCatalog</a><a href="storage/CrystalClick/OfflineTable.html">OfflineTable</a><a href="storage/CrystalClick/TypedPartTable.html">TypedPartTable</a><a href="storage/CrystalClick/WidePart.html">WidePart</a><a href="storage/CrystalClick/CompactPartTable.html">CompactPartTable</a><a href="storage/CrystalClick/WidePartWriter.html">WidePartWriter</a><a href="storage/CrystalClick/CompactPartWriter.html">CompactPartWriter</a><a href="storage/CrystalClick/EmbeddedMergeTreeTable.html">EmbeddedMergeTreeTable</a></div></div>
 </div></section>
-<section class="reading"><h2>Deployment and internals</h2><div class="reading-list"><a href="guides/storage-reference.html">Storage profiles<span>→</span></a><a href="guides/examples.html">Runnable storage examples<span>→</span></a><a href="guides/architecture.html">SDK architecture<span>→</span></a><a href="guides/observability.html">Query observability<span>→</span></a><a href="guides/qualification.html">Reference probes<span>→</span></a><a href="guides/deployment.html">Deployment profiles<span>→</span></a><a href="guides/transfers.html">Batch transfers and recovery<span>→</span></a><a href="guides/read-cost.html">Native read costs and buffer ownership<span>→</span></a><a href="guides/platform.html">Platform and sustained-load checks<span>→</span></a><a href="guides/hardening.html">S8 production hardening<span>→</span></a><a href="guides/readiness.html">S1–S7 audit baseline<span>→</span></a></div></section>
+<section class="reading"><h2>Deployment and internals</h2><div class="reading-list"><a href="guides/storage-reference.html">Storage profiles<span>→</span></a><a href="guides/mergetree-benchmark.html">MergeTree benchmark<span>→</span></a><a href="guides/mergetree-benchmark-linux.html">MergeTree on Linux x86-64<span>→</span></a><a href="guides/examples.html">Runnable storage examples<span>→</span></a><a href="guides/architecture.html">SDK architecture<span>→</span></a><a href="guides/observability.html">Query observability<span>→</span></a><a href="guides/qualification.html">Reference probes<span>→</span></a><a href="guides/deployment.html">Deployment profiles<span>→</span></a><a href="guides/transfers.html">Batch transfers and recovery<span>→</span></a><a href="guides/read-cost.html">Native read costs and buffer ownership<span>→</span></a><a href="guides/platform.html">Platform and sustained-load checks<span>→</span></a><a href="guides/hardening.html">S8 production hardening<span>→</span></a><a href="guides/readiness.html">S1–S7 audit baseline<span>→</span></a></div></section>
 </main>
-<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
 <a href="guides/releases.html">Release notes</a>
 <a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
-<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<a href="assets/LICENSE">Apache 2.0</a></div></footer>
 <dialog aria-label="Search documentation">
 <form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
 <div role="status"></div><div class="results"></div>

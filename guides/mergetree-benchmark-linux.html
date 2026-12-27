@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MergeTree on Linux x86-64 · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.1 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.1</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="mergetree-benchmark.html">MergeTree benchmark</a><a href="mergetree-benchmark-linux.html" aria-current="page">MergeTree on Linux x86-64</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="reading-compact-merge-tree-parts-on-linux-x86-64" class="anchor" href="#reading-compact-merge-tree-parts-on-linux-x86-64">  
+</a>Reading Compact MergeTree parts on Linux x86-64</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#how-to-read-the-results">How to read the results</a><a href="#click-house-26.12-with-jemalloc">ClickHouse 26.12 with jemalloc</a><a href="#click-house-27.1-with-jemalloc">ClickHouse 27.1 with jemalloc</a><a href="#click-house-26.12-with-musl">ClickHouse 26.12 with musl</a><a href="#click-house-27.1-with-musl">ClickHouse 27.1 with musl</a><a href="#interleaved-allocator-check">Interleaved allocator check</a><a href="#separate-copy-diagnostics">Separate copy diagnostics</a><a href="#reproduce-on-linux">Reproduce on Linux</a><a href="#run-identity">Run identity</a></div></details>
+<p>This is the Linux repeat of the <a href="mergetree-benchmark.html">single-reader experiment</a>.
+We built ClickHouse's C++ <code>dbms</code> library for two source revisions, each
+with and without jemalloc. We linked the same
+<a href="../assets/read_rows.cpp">small harness</a> to each
+build. The <a href="https://github.com/ClickHouse/ClickHouse/blob/4eee6cbf676da4861116da8b739389ae5e73c9a6/src/Storages/MergeTree/MergeTreeDataPartCompact.cpp#L82-L101">26.12 factory</a>
+and the <a href="https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeDataPartCompact.cpp#L84-L103">27.1 factory</a>
+both select <code>MergeTreeReaderCompactSingleBuffer</code>. The reference measures
+<code>IMergeTreeReader::readRows</code> with one worker and checksums enabled.
+<strong>27.1 is a pinned testing snapshot.</strong> A stable 27.1 release needs its own run.</p>
+<p><strong>With jemalloc enabled</strong>, ClickHouse's median read time was <strong>1.36–2.42×</strong>
+CrystalClick's on 26.12 and <strong>1.41–2.47×</strong> on 27.1 testing. Read plus
+RowBinary serialization ranged from <strong>1.43–2.26×</strong> and <strong>1.48–2.31×</strong>,
+respectively. CrystalClick had a lower read p95 in all 12 comparisons.
+The largest read gap by ratio was on <code>marks64</code>. On 27.1 the forward
+medians were 463.0 µs for ClickHouse and 188.4 µs for CrystalClick.
+These observations describe one nested column on warm Compact parts.</p>
+<p><strong>The allocator matters.</strong> Both C++ configurations use ClickHouse's
+statically linked musl on Linux. The <strong>jemalloc</strong> tables use
+<code>ENABLE_JEMALLOC=ON</code>. The <strong>musl</strong> tables keep the original macOS
+experiment's <code>ENABLE_JEMALLOC=OFF</code> setting, which selects a different
+allocator on Linux. The host Python interpreter's glibc version in
+<code>environment.json</code> does not describe these C++ binaries.</p>
+<p>With jemalloc disabled, the ClickHouse / CrystalClick median read ratios
+were <strong>2.80–3.97×</strong> for 26.12 and <strong>3.01–4.77×</strong> for 27.1. These larger
+numbers apply only to the musl allocator build. The interleaved check
+below compares the C++ builds directly.</p>
+<h2><a id="how-to-read-the-results" class="anchor" href="#how-to-read-the-results">
+  
+</a>How to read the results</h2>
+<p>Each cell gives <strong>p50 / p95 in µs per 8,192 rows</strong>. <strong>Read</strong> materializes
+<code>items Array(Tuple(x UInt32, y Nullable(Int32)))</code>. <strong>Write</strong> serializes the
+retained results into an in-memory RowBinary sink. <strong>Sum</strong> pairs the two
+times within each scan before calculating percentiles. <strong>CH / CC</strong> is the
+ratio of unrounded medians. Above 1 means CrystalClick took less time.
+<strong>CC lower</strong> counts process pairs with a lower CrystalClick median.</p>
+<p>Each reader ran in 20 processes per layout and order, with six warmups and
+20 timed scans per process. The first reader alternated with each pair. Each
+cell pools 400 observations, with shared state within each process. We
+regenerated the three parts in each order and verified all nine input
+hashes against the <a href="mergetree-benchmark.html#inputs-and-correctness">original fixtures</a>.
+Both readers had to reject a damaged checksum and a wrong oracle, and
+match the complete ordered RowBinary on valid data. Each configuration
+contributed 4,800 timed scans and 1,440 warmups. The four campaigns
+together contain 19,200 timed scans. No outliers were removed.</p>
+<p>The <a href="mergetree-benchmark.html#what-each-reader-does">timing boundaries</a>
+matter here. ClickHouse uses <code>pread</code> and CrystalClick maps the immutable
+part once per scan. Reader setup and explicit pre-scan GC are outside the
+timers. This tests warm local parts, one call per mark. It does not measure
+SQL latency, network throughput, parallel queries or cold reads. We ran
+26.12 then 27.1 with jemalloc off, then 27.1 and 26.12 with it on.
+The comparisons use one VM and serial runs. Differences between versions
+alone do not establish a regression.</p>
+<p>The Crystal sources, compiler version and release flags stayed the same.
+The Crystal binaries matched across revisions within each allocator
+series. They differed between series. The jemalloc series exported
+<code>CC=clang-22 CXX=clang++-22</code> during the Crystal build and its probe listed
+an additional <code>libm.so.6</code> dependency. For this reason, use the interleaved
+<strong>C++ versus C++</strong> check to assess the allocator configuration. It uses
+no Crystal executable.</p>
+<h2><a id="click-house-26.12-with-jemalloc" class="anchor" href="#click-house-26.12-with-jemalloc">
+  
+</a>ClickHouse 26.12 with jemalloc</h2>
+<p><a href="../assets/scans-linux-x86_64-26.12-jemalloc.csv">Download the timing CSV</a></p>
+<pre><code class="language-sh">python3 -B scripts/benchmark_mergetree.py report benchmarks/clickhouse_read_rows/scans-linux-x86_64-26.12-jemalloc.csv</code></pre>
+<h3><a id="26.12-jemalloc-forward-order" class="anchor" href="#26.12-jemalloc-forward-order">
+  
+</a>26.12 jemalloc Forward order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>marks4</td><td>Read</td><td>176.0 / 195.3</td><td>129.3 / 146.3</td><td>1.36×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>219.5 / 237.8</td><td>146.1 / 172.7</td><td>1.50×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>397.3 / 415.9</td><td>277.9 / 311.7</td><td>1.43×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>454.5 / 471.4</td><td>187.8 / 217.8</td><td>2.42×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>222.9 / 242.6</td><td>146.4 / 166.7</td><td>1.52×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>683.7 / 696.7</td><td>340.9 / 387.7</td><td>2.01×</td><td>20/20</td></tr><tr><td>dense64</td><td>Read</td><td>574.7 / 589.9</td><td>343.3 / 363.4</td><td>1.67×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>809.1 / 827.1</td><td>262.9 / 284.8</td><td>3.08×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1385.6 / 1406.4</td><td>613.9 / 648.0</td><td>2.26×</td><td>20/20</td></tr></tbody></table></div>
+<h3><a id="26.12-jemalloc-reverse-order" class="anchor" href="#26.12-jemalloc-reverse-order">
+  
+</a>26.12 jemalloc Reverse order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>dense64</td><td>Read</td><td>575.4 / 590.8</td><td>343.9 / 362.1</td><td>1.67×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>807.5 / 837.7</td><td>263.7 / 293.5</td><td>3.06×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1385.2 / 1414.4</td><td>614.0 / 652.1</td><td>2.26×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>455.8 / 471.6</td><td>188.0 / 220.1</td><td>2.42×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>223.5 / 262.1</td><td>146.9 / 171.3</td><td>1.52×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>685.3 / 713.0</td><td>343.1 / 388.3</td><td>2.00×</td><td>20/20</td></tr><tr><td>marks4</td><td>Read</td><td>175.9 / 192.7</td><td>129.5 / 147.8</td><td>1.36×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>220.2 / 239.3</td><td>145.9 / 168.2</td><td>1.51×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>400.8 / 418.4</td><td>279.9 / 313.7</td><td>1.43×</td><td>20/20</td></tr></tbody></table></div>
+<h2><a id="click-house-27.1-with-jemalloc" class="anchor" href="#click-house-27.1-with-jemalloc">
+  
+</a>ClickHouse 27.1 with jemalloc</h2>
+<p><a href="../assets/scans-linux-x86_64-27.1-jemalloc.csv">Download the timing CSV</a></p>
+<pre><code class="language-sh">python3 -B scripts/benchmark_mergetree.py report benchmarks/clickhouse_read_rows/scans-linux-x86_64-27.1-jemalloc.csv</code></pre>
+<h3><a id="27.1-jemalloc-forward-order" class="anchor" href="#27.1-jemalloc-forward-order">
+  
+</a>27.1 jemalloc Forward order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>marks4</td><td>Read</td><td>182.5 / 199.6</td><td>129.3 / 149.5</td><td>1.41×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>227.3 / 248.8</td><td>146.6 / 168.1</td><td>1.55×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>417.1 / 432.1</td><td>279.6 / 312.3</td><td>1.49×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>463.0 / 480.9</td><td>188.4 / 214.9</td><td>2.46×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>228.2 / 246.7</td><td>146.8 / 174.1</td><td>1.55×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>696.3 / 711.4</td><td>343.9 / 380.1</td><td>2.02×</td><td>20/20</td></tr><tr><td>dense64</td><td>Read</td><td>609.5 / 624.4</td><td>343.7 / 361.8</td><td>1.77×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>812.4 / 852.5</td><td>264.7 / 294.4</td><td>3.07×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1423.5 / 1461.7</td><td>615.6 / 651.3</td><td>2.31×</td><td>20/20</td></tr></tbody></table></div>
+<h3><a id="27.1-jemalloc-reverse-order" class="anchor" href="#27.1-jemalloc-reverse-order">
+  
+</a>27.1 jemalloc Reverse order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>dense64</td><td>Read</td><td>609.5 / 623.7</td><td>344.2 / 370.6</td><td>1.77×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>813.5 / 841.5</td><td>266.1 / 295.6</td><td>3.06×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>1423.3 / 1500.0</td><td>616.6 / 660.0</td><td>2.31×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>463.9 / 480.5</td><td>188.0 / 222.7</td><td>2.47×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>228.9 / 260.0</td><td>146.9 / 186.7</td><td>1.56×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>697.2 / 725.0</td><td>344.4 / 400.2</td><td>2.02×</td><td>20/20</td></tr><tr><td>marks4</td><td>Read</td><td>182.4 / 200.3</td><td>129.0 / 146.1</td><td>1.41×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>225.2 / 245.0</td><td>145.8 / 172.3</td><td>1.54×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>413.1 / 429.1</td><td>278.2 / 308.2</td><td>1.48×</td><td>20/20</td></tr></tbody></table></div>
+<h2><a id="click-house-26.12-with-musl" class="anchor" href="#click-house-26.12-with-musl">
+  
+</a>ClickHouse 26.12 with musl</h2>
+<p><a href="../assets/scans-linux-x86_64-26.12-musl.csv">Download the timing CSV</a></p>
+<pre><code class="language-sh">python3 -B scripts/benchmark_mergetree.py report benchmarks/clickhouse_read_rows/scans-linux-x86_64-26.12-musl.csv</code></pre>
+<h3><a id="26.12-musl-forward-order" class="anchor" href="#26.12-musl-forward-order">
+  
+</a>26.12 musl Forward order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>marks4</td><td>Read</td><td>362.8 / 382.0</td><td>129.7 / 152.2</td><td>2.80×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>221.0 / 240.9</td><td>146.1 / 171.3</td><td>1.51×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>589.7 / 607.1</td><td>279.2 / 316.1</td><td>2.11×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>737.8 / 751.7</td><td>187.2 / 217.2</td><td>3.94×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>224.5 / 246.0</td><td>146.9 / 177.4</td><td>1.53×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>966.7 / 987.7</td><td>338.8 / 385.8</td><td>2.85×</td><td>20/20</td></tr><tr><td>dense64</td><td>Read</td><td>1362.4 / 1381.6</td><td>343.7 / 371.2</td><td>3.96×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>813.8 / 901.1</td><td>264.0 / 281.1</td><td>3.08×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>2179.8 / 2264.8</td><td>614.3 / 644.9</td><td>3.55×</td><td>20/20</td></tr></tbody></table></div>
+<h3><a id="26.12-musl-reverse-order" class="anchor" href="#26.12-musl-reverse-order">
+  
+</a>26.12 musl Reverse order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>dense64</td><td>Read</td><td>1362.8 / 1378.5</td><td>343.5 / 361.0</td><td>3.97×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>813.7 / 911.6</td><td>264.6 / 281.2</td><td>3.08×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>2177.7 / 2275.0</td><td>613.1 / 636.1</td><td>3.55×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>741.7 / 752.2</td><td>187.9 / 223.4</td><td>3.95×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>223.5 / 251.7</td><td>146.4 / 182.2</td><td>1.53×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>967.4 / 992.5</td><td>338.4 / 392.8</td><td>2.86×</td><td>20/20</td></tr><tr><td>marks4</td><td>Read</td><td>364.6 / 384.4</td><td>130.1 / 152.3</td><td>2.80×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>222.4 / 250.6</td><td>146.3 / 171.9</td><td>1.52×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>591.5 / 618.3</td><td>283.2 / 313.0</td><td>2.09×</td><td>20/20</td></tr></tbody></table></div>
+<h2><a id="click-house-27.1-with-musl" class="anchor" href="#click-house-27.1-with-musl">
+  
+</a>ClickHouse 27.1 with musl</h2>
+<p><a href="../assets/scans-linux-x86_64-27.1-musl.csv">Download the timing CSV</a></p>
+<pre><code class="language-sh">python3 -B scripts/benchmark_mergetree.py report benchmarks/clickhouse_read_rows/scans-linux-x86_64-27.1-musl.csv</code></pre>
+<h3><a id="27.1-musl-forward-order" class="anchor" href="#27.1-musl-forward-order">
+  
+</a>27.1 musl Forward order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>marks4</td><td>Read</td><td>389.8 / 408.6</td><td>129.6 / 145.5</td><td>3.01×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>226.4 / 244.5</td><td>146.0 / 165.4</td><td>1.55×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>622.1 / 638.7</td><td>278.0 / 301.8</td><td>2.24×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>892.6 / 914.2</td><td>187.0 / 216.5</td><td>4.77×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>228.7 / 245.8</td><td>146.8 / 175.2</td><td>1.56×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>1123.8 / 1150.1</td><td>342.9 / 392.3</td><td>3.28×</td><td>20/20</td></tr><tr><td>dense64</td><td>Read</td><td>1413.5 / 1436.2</td><td>343.5 / 360.9</td><td>4.11×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>812.1 / 843.7</td><td>264.2 / 282.9</td><td>3.07×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>2226.9 / 2271.9</td><td>613.9 / 644.1</td><td>3.63×</td><td>20/20</td></tr></tbody></table></div>
+<h3><a id="27.1-musl-reverse-order" class="anchor" href="#27.1-musl-reverse-order">
+  
+</a>27.1 musl Reverse order</h3>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Layout</th><th scope="col">Phase</th><th scope="col">ClickHouse µs</th><th scope="col">CrystalClick µs</th><th scope="col">CH / CC</th><th scope="col">CC lower</th></tr></thead><tbody><tr><td>dense64</td><td>Read</td><td>1411.2 / 1430.9</td><td>342.0 / 357.6</td><td>4.13×</td><td>20/20</td></tr><tr><td>dense64</td><td>Write</td><td>811.0 / 825.0</td><td>264.2 / 290.1</td><td>3.07×</td><td>20/20</td></tr><tr><td>dense64</td><td>Sum</td><td>2223.3 / 2245.6</td><td>612.4 / 637.5</td><td>3.63×</td><td>20/20</td></tr><tr><td>marks64</td><td>Read</td><td>878.0 / 893.7</td><td>185.5 / 219.9</td><td>4.73×</td><td>20/20</td></tr><tr><td>marks64</td><td>Write</td><td>227.5 / 244.5</td><td>146.2 / 164.9</td><td>1.56×</td><td>20/20</td></tr><tr><td>marks64</td><td>Sum</td><td>1107.6 / 1125.4</td><td>337.5 / 383.3</td><td>3.28×</td><td>20/20</td></tr><tr><td>marks4</td><td>Read</td><td>390.6 / 407.5</td><td>129.3 / 148.5</td><td>3.02×</td><td>20/20</td></tr><tr><td>marks4</td><td>Write</td><td>225.8 / 243.5</td><td>146.1 / 167.3</td><td>1.55×</td><td>20/20</td></tr><tr><td>marks4</td><td>Sum</td><td>621.7 / 635.9</td><td>281.5 / 309.1</td><td>2.21×</td><td>20/20</td></tr></tbody></table></div>
+<h2><a id="interleaved-allocator-check" class="anchor" href="#interleaved-allocator-check">
+  
+</a>Interleaved allocator check</h2>
+<p>To check whether run order explains the allocator gap, we ran the two
+plain C++ binaries back to back on the same files. For each source and
+layout we alternated the starting binary across four process pairs.
+The table gives the median read time over 80 timed scans per build and
+the median number of minor page faults per process. Fault counts come
+from Linux <code>getrusage(RUSAGE_CHILDREN)</code> and include startup, six warmups,
+20 measured scans, serialization and shutdown. They cover a broader
+interval than the read timer. These 960 scans are separate from the
+main tables.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse</th><th scope="col">Layout</th><th scope="col">musl µs</th><th scope="col">jemalloc µs</th><th scope="col">musl minor faults</th><th scope="col">jemalloc minor faults</th></tr></thead><tbody><tr><td>26.12</td><td>marks4</td><td>357.7</td><td>175.3</td><td>7155.5</td><td>5226.0</td></tr><tr><td>26.12</td><td>marks64</td><td>738.0</td><td>455.7</td><td>7838.5</td><td>5445.0</td></tr><tr><td>26.12</td><td>dense64</td><td>1365.3</td><td>577.1</td><td>17643.5</td><td>9001.0</td></tr><tr><td>27.1</td><td>marks4</td><td>387.4</td><td>182.6</td><td>7455.5</td><td>5218.0</td></tr><tr><td>27.1</td><td>marks64</td><td>894.4</td><td>460.9</td><td>8455.0</td><td>5471.5</td></tr><tr><td>27.1</td><td>dense64</td><td>1433.6</td><td>609.5</td><td>17971.0</td><td>9022.0</td></tr></tbody></table></div>
+<p>Major faults across all 48 processes totaled 0.</p>
+<p>The jemalloc builds had lower median read times and fewer minor faults
+in all six comparisons. For example, on 27.1 <code>marks64</code> the median read
+fell from 894.4 to 460.9 µs. The change persisted when we alternated
+the two executables. Process-wide fault counts do not identify which
+allocations were on the read path or how much of the gap they explain.</p>
+<p>Recompute this table from the <a href="../assets/allocator-pairs-linux-x86_64.jsonl">48 process records</a>
+with the <a href="../assets/compare_mergetree_allocators.py">comparison script</a>.</p>
+<pre><code class="language-sh">python3 -B scripts/compare_mergetree_allocators.py report benchmarks/clickhouse_read_rows/allocator-pairs-linux-x86_64.jsonl</code></pre>
+<p>To repeat this check after both campaigns, keep each build root with
+its original binaries and generated parts. Set <code>musl_work</code> and
+<code>jemalloc_work</code> to the corresponding values of <code>work</code> from the
+instructions below. Supply a fresh output path.</p>
+<pre><code class="language-sh">taskset -c &quot;$cpu&quot; python3 -B scripts/compare_mergetree_allocators.py run \
+  --musl &quot;$musl_work&quot; --jemalloc &quot;$jemalloc_work&quot; --output &quot;$work/pairs.jsonl&quot;</code></pre>
+<h2><a id="separate-copy-diagnostics" class="anchor" href="#separate-copy-diagnostics">
+  
+</a>Separate copy diagnostics</h2>
+<p>In the instrumented runs both readers decoded 249,820 bytes per scan
+on <code>marks4</code> and <code>marks64</code>, and 802,789 on <code>dense64</code>. Both verified and
+decompressed one frame per mark. CrystalClick decoded directly into
+retained storage. Its decoded-slice copy counter stayed at zero.
+ClickHouse copied 184,284 bytes of numeric values and null flags from
+its read buffer on each short-array scan and 737,253 on each dense scan.
+This counter excludes 65,536 bytes of array offsets.</p>
+<p>The table shows the median time in the ClickHouse payload copy scopes,
+in µs per scan, over 80 instrumented scans per layout and build.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse</th><th scope="col">Allocator</th><th scope="col">marks4</th><th scope="col">marks64</th><th scope="col">dense64</th></tr></thead><tbody><tr><td>26.12</td><td>jemalloc</td><td>5.2</td><td>6.6</td><td>19.2</td></tr><tr><td>27.1</td><td>jemalloc</td><td>5.1</td><td>6.8</td><td>19.7</td></tr><tr><td>26.12</td><td>musl</td><td>59.6</td><td>8.0</td><td>260.0</td></tr><tr><td>27.1</td><td>musl</td><td>65.3</td><td>8.0</td><td>262.2</td></tr></tbody></table></div>
+<p>With jemalloc, the 27.1 <code>marks64</code> payload copy scope took 6.8 µs,
+while the plain forward read medians differed by about 275 µs. The
+counters give little support to explaining that gap by copying alone.
+A useful next test would keep the short arrays fixed and vary how many
+marks one <code>readRows</code> call spans, retaining the same checksum and output
+checks. The current counters cannot predict the saving from that change.</p>
+<p>Instrumentation changes the cost of each operation, especially with many
+small copies. Subtracting these times from the plain measurements would
+mix two experiments.</p>
+<h2><a id="reproduce-on-linux" class="anchor" href="#reproduce-on-linux">
+  
+</a>Reproduce on Linux</h2>
+<p>Use a case-sensitive filesystem and a clean checkout. The measured host
+was one EC2 <code>c7a.16xlarge</code> in us-east-1 with AMD EPYC 9R14, 64 vCPUs,
+one thread per core, 128 GiB, ext4 on gp3 and Ubuntu 24.04.5 LTS
+(kernel <code>7.0.0-1021-aws</code>). All four campaigns ran on CPU 8 after the
+builds finished. The host provided no guarantee of a fixed frequency
+or an isolated physical CPU. The machine size was for compilation.</p>
+<p>The toolchain was Crystal 1.22.3 (bundled Linux x86-64, LLVM 22.1.3,
+Boehm), Clang and LLD 22.1.8, CMake 3.28.3, Ninja 1.11.1 and Python
+3.12.3. Use the <a href="https://github.com/crystal-lang/crystal/releases/tag/1.22.3">Crystal release</a>
+and <a href="https://apt.llvm.org/">LLVM packages</a> for your distribution. Install
+Git, Bash, build-essential, Perl with <code>shasum</code>, NASM, Yasm, gawk, pkg-config,
+<code>libzstd-dev</code> and <code>libssl-dev</code>. Put <code>crystal</code>, <code>clang-22</code>, <code>clang++-22</code>,
+<code>ld.lld-22</code> and the LLVM tools on PATH.</p>
+<h3><a id="build-the-uninstrumented-readers" class="anchor" href="#build-the-uninstrumented-readers">
+  
+</a>Build the uninstrumented readers</h3>
+<p>Run the following in Bash from the CrystalClick root. Use a fresh
+directory with no spaces. Adjust the job count for the available RAM.
+Both source identifiers are Git commits. The tree version printed by the
+harness differs from the package build number. The build helper checks
+the clean checkout and embeds its Git HEAD. The driver checks that
+identifier and the tree version on every successful scan. Select
+<code>allocator=jemalloc</code> or <code>allocator=musl</code> and use a new <code>work</code> directory
+for each. The helper checks <code>USE_JEMALLOC</code> in the generated header.</p>
+<pre><code class="language-sh">set -euo pipefail
+export CC=clang-22 CXX=clang++-22
+work=$(mktemp -d)
+jobs=54
+allocator=jemalloc
+case &quot;$allocator&quot; in
+  jemalloc) flags=(--jemalloc); versions=(27.1 26.12) ;;
+  musl) flags=(); versions=(26.12 27.1) ;;
+  *) exit 2 ;;
+esac
+for v in &quot;${versions[@]}&quot;; do
+  case &quot;$v&quot; in
+    26.12) pin=4eee6cbf676da4861116da8b739389ae5e73c9a6 ;;
+    27.1)  pin=5990dbacadd0f1d4cfbc52e5301140dd274fb90a ;;
+  esac
+  src=&quot;$work/ch-$v&quot;
+  git init -q &quot;$src&quot;
+  git -C &quot;$src&quot; remote add origin https://github.com/ClickHouse/ClickHouse.git
+  git -C &quot;$src&quot; fetch --depth 1 --no-tags origin &quot;$pin&quot;
+  git -C &quot;$src&quot; checkout --detach FETCH_HEAD
+  (
+    cd &quot;$src&quot;
+    git submodule init
+    git config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
+      awk '{print $2}' |
+      grep -Ev '^contrib/(aws|azure|google-cloud-cpp|rust_vendor|icu|arrow-testing|wasmtime)' |
+      xargs -n 1 -P 10 git submodule update --depth 1 --
+  )
+  python3 -B scripts/build_mergetree_reference.py &quot;$src&quot; &quot;$work/build-$v&quot; \
+    --clickhouse-source &quot;$v&quot; --jobs &quot;$jobs&quot; &quot;${flags[@]}&quot;
+  cp &quot;$work/build-$v/read_rows/clickhouse-read-rows&quot; &quot;$work/plain-$v&quot;
+done</code></pre>
+<p>This selects the dependencies for these specific builds with optional
+libraries disabled. Keep <code>contrib/llvm-project</code> even with the embedded
+compiler disabled. Linux needs the pinned C++ runtime sources. To save
+space on the measured host we checked out only <code>libc</code>, <code>libcxx</code>,
+<code>libcxxabi</code>, <code>libunwind</code>, <code>compiler-rt</code>, <code>third-party</code>, <code>llvm/include</code>,
+<code>llvm/cmake</code> and <code>cmake</code> at the same LLVM submodule commit. The commands
+above fetch the full LLVM submodule for simplicity. See the
+<a href="mergetree-benchmark.html#build-the-server-reader">build options</a> for the
+Release configuration. ThinLTO stayed disabled. The generated compile
+rules for the Compact reader included <code>-march=x86-64-v3 -O3 -DNDEBUG</code>
+and ClickHouse's <code>-fsanitize=return -fsanitize-trap=return</code> flags.</p>
+<p>For the recorded jemalloc runs we restored the clean source trees by
+reversing the diagnostic patches. We reconfigured the existing build
+directories with <code>-DCLICKHOUSE_READ_ROWS_PROFILE=OFF -DENABLE_JEMALLOC=ON</code>
+and rebuilt the target. The commands above use fresh build directories.
+We separately checked the generated configuration for all four cases.
+The recorded musl CMake cache was saved after applying the profiling
+patch. The plain readers were copied before that change. The driver
+rejects profile counters in any plain scan.</p>
+<h3><a id="generate-parts-and-measure" class="anchor" href="#generate-parts-and-measure">
+  
+</a>Generate parts and measure</h3>
+<p>Set <code>clickhouse</code> to the unpacked official
+<a href="https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-26.12.3.7-amd64.tgz">26.12.3.7 Linux amd64 executable</a>.
+This executable creates the fixtures and oracles in all four campaigns.
+The C++ builds above supply the timed readers. Choose an available CPU
+and keep it fixed. Run this setup for either measurement variant.</p>
+<pre><code class="language-sh">clickhouse=/absolute/path/to/clickhouse
+cpu=8
+# Set the environment for the Crystal builds in both measurement variants.
+if [[ &quot;$allocator&quot; == musl ]]; then unset CC CXX; fi</code></pre>
+<p>Run only one measurement variant in each work directory. For timings
+alone use the loop below. To collect timings and diagnostic counters,
+skip this loop and follow the next section.</p>
+<pre><code class="language-sh">for v in &quot;${versions[@]}&quot;; do
+  taskset -c &quot;$cpu&quot; python3 -B scripts/benchmark_mergetree.py run \
+    --clickhouse-source &quot;$v&quot; --clickhouse &quot;$clickhouse&quot; \
+    --cpp &quot;$work/plain-$v&quot; --work &quot;$work/linux-$v&quot;
+done</code></pre>
+<h3><a id="measure-with-a-separate-diagnostic-pass" class="anchor" href="#measure-with-a-separate-diagnostic-pass">
+  
+</a>Measure with a separate diagnostic pass</h3>
+<p>The published runs also used <code>--profile-cpp</code>. To include that pass, first
+preserve the plain readers as above. Apply the matching patches <strong>only
+to the disposable ClickHouse checkouts</strong> and finish both builds before
+running the measurements. The script checks the revision, the affected
+files and patch applicability. The 27.1 patch accounts for changes to
+the LZ4 call and Nullable deserialization.</p>
+<pre><code class="language-sh">for v in &quot;${versions[@]}&quot;; do
+  python3 -B benchmarks/clickhouse_read_rows/apply_profile_patch.py \
+    --nested --clickhouse-source &quot;$v&quot; &quot;$work/ch-$v&quot;
+  (
+    unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+    export CC=clang-22 CXX=clang++-22
+    cmake -S &quot;$work/ch-$v&quot; -B &quot;$work/build-$v&quot; -DCLICKHOUSE_READ_ROWS_PROFILE=ON
+    cmake --build &quot;$work/build-$v&quot; --target clickhouse-read-rows --parallel 32
+  )
+done
+for v in &quot;${versions[@]}&quot;; do
+  taskset -c &quot;$cpu&quot; python3 -B scripts/benchmark_mergetree.py run \
+    --clickhouse-source &quot;$v&quot; --clickhouse &quot;$clickhouse&quot; \
+    --cpp &quot;$work/plain-$v&quot; --work &quot;$work/linux-$v&quot; \
+    --profile-cpp &quot;$work/build-$v/read_rows/clickhouse-read-rows&quot;
+done</code></pre>
+<p>The driver runs both layout orders with the plain binaries. It then
+builds a separate Crystal probe with <code>-Dnested_columnar_profile</code> and
+writes four balanced rounds with all four binaries to <code>profile.json</code>.
+Only the two plain timing runs contribute to <code>scans.csv</code>. The driver skips the
+macOS-only allocation replay.</p>
+<h3><a id="make-a-standalone-source-archive" class="anchor" href="#make-a-standalone-source-archive">
+  
+</a>Make a standalone source archive</h3>
+<p>From a Git checkout, use a committed revision that contains these files.
+The probe loads <code>src/crystal-click.cr</code> and <code>src/crystal-click/internal/</code>.
+The archive omits the optional client loaders and the legacy forwarding file.
+This command packages the source and timing CSVs from the commit. Keep
+the raw JSON reports from your own runs separately.</p>
+<pre><code class="language-sh">git archive --format=zip --prefix=CrystalClick-MergeTree/ HEAD -- \
+  LICENSE shard.yml src/crystal-click.cr src/crystal-click/internal \
+  benchmarks/compact_columnar_mark_probe.cr benchmarks/clickhouse_read_rows \
+  docs/mergetree-benchmark.md docs/mergetree-benchmark-linux.md \
+  scripts/{benchmark_mergetree,build_mergetree_reference,compact_nested_read_rows,compare_mergetree_allocators}.py \
+  scripts/test_{benchmark_mergetree,compact_nested_read_rows,mergetree_profile_patch}.py \
+  scripts/generate_compact_nested_readrows_fixtures.sh &gt; &quot;$work/benchmark.zip&quot;</code></pre>
+<h2><a id="run-identity" class="anchor" href="#run-identity">
+  
+</a>Run identity</h2>
+<p>All four campaigns ran on 2026-12-27 UTC. The Crystal reader and probe match
+CrystalClick commit <code>2f2ff3d</code>. The C++ harness adds a conditional include
+for <code>StorageID.h</code>. The following identifiers are common to all four runs.</p>
+<ul>
+<li>C++ harness source SHA-256 <code>b464df2e2f7095828f5def4c278d0aea3d3760d8e997dbffecfed7f0021bcfca</code></li>
+<li>Allocator comparison JSONL SHA-256 <code>d8114b68ebcb72236af145d22816f7a1871fbd57eaace6892819baff672a5fb5</code></li>
+<li>Generator SHA-256 <code>a9ca100231a4d96dd7112db60a02a3b90668d34def9bc5720a27b937845aae5c</code></li>
+</ul>
+<h3><a id="26.12-jemalloc-identifiers" class="anchor" href="#26.12-jemalloc-identifiers">
+  
+</a>26.12 jemalloc identifiers</h3>
+<ul>
+<li>ClickHouse source <code>4eee6cbf676da4861116da8b739389ae5e73c9a6</code></li>
+<li>Tree version <code>26.12.4.1</code></li>
+<li>Crystal reader SHA-256 <code>8b7eb59c12a4258909cb57a93016e52b2abe70cc97dd3f6dc85a64585ace2f7f</code></li>
+<li>Profiled Crystal SHA-256 <code>037e58b2aec8968e134fa589127ad8ac487e51d813807e6e7aac0117cd0cc4dd</code></li>
+<li>ClickHouse reader SHA-256 <code>c27e6962fe661ae49fd0f268e6e6058fabdf4fbf3ac0a2c8043f9e8b056d2a0f</code></li>
+<li>Profiled ClickHouse SHA-256 <code>ad2ca3d753e57ebc071ce892f1bdca61ab2d0c413bb6c1d1189c82a45b5dd7e4</code></li>
+<li>Timings CSV SHA-256 <code>9bc0b5db32086aedce8c93233bee4b9a3747ba779ba543606b0e10bcd6ca3504</code></li>
+</ul>
+<h3><a id="27.1-jemalloc-identifiers" class="anchor" href="#27.1-jemalloc-identifiers">
+  
+</a>27.1 jemalloc identifiers</h3>
+<ul>
+<li>ClickHouse source <code>5990dbacadd0f1d4cfbc52e5301140dd274fb90a</code></li>
+<li>Tree version <code>27.1.1.1</code></li>
+<li>Crystal reader SHA-256 <code>8b7eb59c12a4258909cb57a93016e52b2abe70cc97dd3f6dc85a64585ace2f7f</code></li>
+<li>Profiled Crystal SHA-256 <code>037e58b2aec8968e134fa589127ad8ac487e51d813807e6e7aac0117cd0cc4dd</code></li>
+<li>ClickHouse reader SHA-256 <code>7b05199e9367ec3cdaf29b08a619b49f9fcaf24d7d90ec6b3a6ea1f9ce59cbb9</code></li>
+<li>Profiled ClickHouse SHA-256 <code>38aad4f4046acd7dbdbb1bf1788745bf4d2ebec23ed3f7b2dd69f43ee7214e4a</code></li>
+<li>Timings CSV SHA-256 <code>f6c90d1ed1dd6ad1d8e2d4748a2390b1942d94022bbf5d68f2a3ca6a4a139b39</code></li>
+</ul>
+<h3><a id="26.12-musl-identifiers" class="anchor" href="#26.12-musl-identifiers">
+  
+</a>26.12 musl identifiers</h3>
+<ul>
+<li>ClickHouse source <code>4eee6cbf676da4861116da8b739389ae5e73c9a6</code></li>
+<li>Tree version <code>26.12.4.1</code></li>
+<li>Crystal reader SHA-256 <code>a83ce674223124d54360a7672eac6b01699a67aaefca75af88911edb50a503b3</code></li>
+<li>Profiled Crystal SHA-256 <code>bbee74460582163ff32c3b63439a0a69bb7576ecaff6b4fb74fcd65fbc29f944</code></li>
+<li>ClickHouse reader SHA-256 <code>d23bca7251b942c18164023c5038ce6b21e150ab3c44341bc4e7f75b506e09f8</code></li>
+<li>Profiled ClickHouse SHA-256 <code>cf9023cd67a968f60c2a831951c62a0b0322f1f20e5dc90430ef497a5b3d10fb</code></li>
+<li>Timings CSV SHA-256 <code>da0c2283f9b84d0263c860ff8130fcb6395b9294141ef88d2350a1801b2ac4fa</code></li>
+</ul>
+<h3><a id="27.1-musl-identifiers" class="anchor" href="#27.1-musl-identifiers">
+  
+</a>27.1 musl identifiers</h3>
+<ul>
+<li>ClickHouse source <code>5990dbacadd0f1d4cfbc52e5301140dd274fb90a</code></li>
+<li>Tree version <code>27.1.1.1</code></li>
+<li>Crystal reader SHA-256 <code>a83ce674223124d54360a7672eac6b01699a67aaefca75af88911edb50a503b3</code></li>
+<li>Profiled Crystal SHA-256 <code>bbee74460582163ff32c3b63439a0a69bb7576ecaff6b4fb74fcd65fbc29f944</code></li>
+<li>ClickHouse reader SHA-256 <code>fc1fd88bce15ea4bf0f00ec929f655a48e9dcc3dac50c20dcf1d4c1789e2aeed</code></li>
+<li>Profiled ClickHouse SHA-256 <code>35169fbdb89c72572ff73a0848ee259d49a2148c8cdf53976978440ad2d2a8e2</code></li>
+<li>Timings CSV SHA-256 <code>2e5617d83ede9405876c17af9ff96f14beb6dca86b1941334d99d32ade3ba382</code></li>
+</ul>
+<p>Changing the source commit, toolchain, host, inputs or timer boundaries
+calls for a new measurement. The hashes identify the measured executables.
+Fresh builds can produce different binary hashes.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.1</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="../assets/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>
