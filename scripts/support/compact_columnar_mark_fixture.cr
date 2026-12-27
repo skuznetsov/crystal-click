@@ -1,4 +1,4 @@
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 require "./compact_physical_context_w259_fixture"
 
 module CompactColumnarMarkFixture

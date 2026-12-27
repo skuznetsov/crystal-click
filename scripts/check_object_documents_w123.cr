@@ -2,7 +2,7 @@
 # metadata and child lane vectors come from independent W115/W116/W120/W121/
 # W122 literals; production output is only the candidate under comparison.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"

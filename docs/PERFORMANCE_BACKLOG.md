@@ -251,9 +251,9 @@ before attributing a performance effect to the new table reader.
   decompresses ZSTD into it, reconstructs Delta in place, yields validated
   decoded byte spans, bulk-copies those spans into caller-owned UInt64 scratch
   on little-endian hosts, and reduces typed values. See
-  [compressed_block.cr](../src/crystal_click/compressed_block.cr#L203),
-  [wide_part.cr](../src/crystal_click/wide_part.cr#L83), and
-  [uint64_execution_pipeline.cr](../src/crystal_click/uint64_execution_pipeline.cr#L21).
+  [compressed_block.cr](../src/crystal-click/internal/compressed_block.cr#L203),
+  [wide_part.cr](../src/crystal-click/internal/wide_part.cr#L83), and
+  [uint64_execution_pipeline.cr](../src/crystal-click/internal/uint64_execution_pipeline.cr#L21).
 - The default scalar Delta decoder already reads and writes UInt64 words with
   little-endian helpers. Replacing byte assembly alone is therefore not an
   established opportunity. The full path still writes reconstructed Delta
@@ -261,10 +261,10 @@ before attributing a performance effect to the new table reader.
   them; whether fusing these steps helps is unmeasured.
 - `ZSTD.decode_into` checks that the payload is exactly one ZSTD frame with
   `ZSTD_findFrameCompressedSize` before decompression
-  ([zstd.cr](../src/crystal_click/zstd.cr#L23)). The historical 10M Crystal
+  ([zstd.cr](../src/crystal-click/internal/zstd.cr#L23)). The historical 10M Crystal
   run skipped the 16-byte ClickHouse compressed-block checksum and used a
-  size-only part metadata check ([compressed_block.cr](../src/crystal_click/compressed_block.cr#L80),
-  [part_checksums.cr](../src/crystal_click/part_checksums.cr#L50)). The pinned
+  size-only part metadata check ([compressed_block.cr](../src/crystal-click/internal/compressed_block.cr#L80),
+  [part_checksums.cr](../src/crystal-click/internal/part_checksums.cr#L50)). The pinned
   ClickHouse source enables compressed-block checksum verification by default
   ([CompressedReadBufferBase.h](https://github.com/ClickHouse/ClickHouse/blob/066ea77cf4221959f9f8dc615f6ce776521b52ff/src/Compression/CompressedReadBufferBase.h#L25-L33),
   [CompressedReadBufferBase.cpp](https://github.com/ClickHouse/ClickHouse/blob/066ea77cf4221959f9f8dc615f6ce776521b52ff/src/Compression/CompressedReadBufferBase.cpp#L255-L256)).
@@ -505,8 +505,8 @@ until compatible types and MV/projection work closes.
   and String payload. The legacy UInt64/String accessors copy the selected
   buffers again. Writer snapshots, the decoded result and these copies can be
   live together. See
-  [tuple_part_writer.cr](../src/crystal_click/wide_part_writer/tuple_part_writer.cr#L508)
-  and [wide_tuple_column_data.cr](../src/crystal_click/wide_tuple_column_data.cr).
+  [tuple_part_writer.cr](../src/crystal-click/internal/wide_part_writer/tuple_part_writer.cr#L508)
+  and [wide_tuple_column_data.cr](../src/crystal-click/internal/wide_tuple_column_data.cr).
   A later probe should measure allocations/RSS by stage and compare a
   read-only retained-column or scalar comparison path while preserving owned
   public accessors, exact nominal types, raw numeric bits and corruption
@@ -516,7 +516,7 @@ until compatible types and MV/projection work closes.
   materialization before taking snapshots, but metadata/checksum-file budget
   validation occurs after those snapshots and before staging. An invalid
   metadata profile can therefore perform bounded copies before rejection.
-  See [tuple_part_writer.cr](../src/crystal_click/wide_part_writer/tuple_part_writer.cr#L145).
+  See [tuple_part_writer.cr](../src/crystal-click/internal/wide_part_writer/tuple_part_writer.cr#L145).
   A later ordering experiment must retain canonical metadata/default counts
   and prove zero stage creation on rejection; reducing copies is not grounds
   for weakening the existing limits.

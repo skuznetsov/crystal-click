@@ -1,7 +1,7 @@
 # W147 generic paired Variant descriptor/value kernel exchange checker.
 # This exercises logical RowBinary values only. It does not encode LowCardinality
 # dictionary/index lanes, native Object parts, or a complete part writer.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module VariantValueW147
   extend self

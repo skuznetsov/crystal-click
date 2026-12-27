@@ -1,7 +1,7 @@
 # W115 JSON stock capture. Physical bytes are observations, not a production
 # qualification oracle; normalized documents have separate literal expectations.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 
 W115_VERSION           = "26.10.1.1201"

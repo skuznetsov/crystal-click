@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 unless ARGV.size == 1
   STDERR.puts "usage: crystal run examples/read_offline_part_candidate_rows.cr -- DATA_ROOT"

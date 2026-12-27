@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"
 

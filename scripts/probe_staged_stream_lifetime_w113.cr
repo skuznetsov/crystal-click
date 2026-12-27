@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # This probe exercises the existing public writer routes while injecting one
 # failure at a stage-local .mrk2 open. It records the real earlier File handles

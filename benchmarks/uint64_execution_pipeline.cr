@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # A deliberately small, fail-closed harness for the bounded UInt64 execution
 # surface.  The runner supplies an independently derived aggregate for the

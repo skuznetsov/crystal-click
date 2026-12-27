@@ -1,4 +1,4 @@
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 require "./compact_part_writer_w264_fixture"
 
 module CompactPartWriterW276Fixture

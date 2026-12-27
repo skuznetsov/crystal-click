@@ -1,7 +1,7 @@
 # W118 qualifies only the reusable, decompressed three-lane Object MAP codec.
 # Expected bytes come from the source-derived W116 literal model; retained stock
 # parts and the pinned runtime are separate evidence inputs.
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w116_json_physical_vectors"
 
 W118_VERSION           = "26.10.1.1201"

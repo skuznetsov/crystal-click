@@ -6,7 +6,7 @@
 # bytes, marks, serializer metadata, ATTACH/CHECK, and RowBinary are certified.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W106_STOCK_VERSION         = "26.7.1.1315"
 W106_TYPE                  = "Tuple(id UInt64, details Tuple(state Nullable(Enum8('neg' = -7, 'pos' = 7)), metadata Tuple(note Nullable(String), event DateTime64(3, 'America/New_York')), fixed FixedString(3), count UInt32))"

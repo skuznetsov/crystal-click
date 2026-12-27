@@ -6,7 +6,7 @@
 # W128 intentionally has no multi-Object-column writer.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w122_bulk_vectors"
 

@@ -1,7 +1,7 @@
 # W116 requalifies a retained W115 ClickHouse stock capture, then records the
 # precise currently unsupported whole-JSON typed-reader boundary.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 

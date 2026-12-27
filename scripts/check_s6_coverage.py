@@ -151,7 +151,7 @@ def instrument(path: Path, relative: str, scope) -> dict[str, str]:
     if not methods:
         raise ValueError(f"no public methods discovered in {relative}")
     if insertions:
-        helper = os.path.relpath("src/s6_method_coverage", Path("src/crystal_click") / Path(relative).parent)
+        helper = os.path.relpath("src/s6_method_coverage", Path("src/crystal-click/internal") / Path(relative).parent)
         output = [f'require "{helper}"\n']
         for i, line in enumerate(lines):
             output.append(line)
@@ -177,7 +177,7 @@ def export(base: Path) -> tuple[dict[str, str], list[str]]:
     methods: dict[str, str] = {}
     missing = []
     for relative, scope in SCOPE.items():
-        path = base / "src/crystal_click" / relative
+        path = base / "src/crystal-click/internal" / relative
         if not path.exists():
             missing.append(relative)
             continue

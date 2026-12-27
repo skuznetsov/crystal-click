@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../scripts/support/static_binary_bulk_table_w247_fixture"
 require "digest/sha256"
 require "file_utils"

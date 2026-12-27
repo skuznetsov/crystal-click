@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 unless ARGV.size == 4
   STDERR.puts "usage: crystal run examples/read_offline_column_values.cr -- DATA_ROOT DATABASE TABLE COLUMN"

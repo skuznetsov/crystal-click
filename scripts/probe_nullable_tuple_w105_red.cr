@@ -5,7 +5,7 @@
 # reader attempt is delayed until stock schema, metadata, bytes, marks, CHECK,
 # and full/selected RowBinary have independently matched.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W105_STOCK_VERSION                    = "26.7.1.1315"
 W105_KEYS                             = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

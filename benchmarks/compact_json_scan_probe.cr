@@ -342,7 +342,7 @@ module CrystalClick
   end
 end
 
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "digest/sha256"
 require "json"
 

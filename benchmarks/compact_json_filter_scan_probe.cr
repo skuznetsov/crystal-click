@@ -3,7 +3,7 @@
 # source copy created by instrument_compact_json_probe.py --lz4-only.
 require "json"
 require "digest/sha256"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../scripts/support/compact_physical_context_w259_fixture"
 
 module CrystalClick

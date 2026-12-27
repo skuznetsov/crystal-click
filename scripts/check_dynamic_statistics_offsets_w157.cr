@@ -1,7 +1,7 @@
 # Bounded read-only W157 check over the already-qualified W156 stock part.
 # It verifies five literal Dynamic metadata streams only; it does not qualify
 # other profiles/rosters, current-master runtime, or a general part reader.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W157Mismatch < Exception
 end

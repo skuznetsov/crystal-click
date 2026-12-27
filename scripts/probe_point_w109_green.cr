@@ -4,7 +4,7 @@
 # only as an independent storage producer/consumer.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W109G_STOCK_VERSION = "26.7.1.1315"
 W109G_TYPE          = "Point"

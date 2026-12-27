@@ -4,7 +4,7 @@
 require "file_utils"
 require "digest/sha256"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W146ObjectLowCardinalityOracle
   class Mismatch < Exception

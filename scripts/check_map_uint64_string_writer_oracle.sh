@@ -28,7 +28,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_map_uint64_string_writer_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 def run_map_clickhouse(binary : String, store : String, query : String) : String
   output = IO::Memory.new

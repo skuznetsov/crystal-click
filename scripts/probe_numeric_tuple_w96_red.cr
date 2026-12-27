@@ -2,7 +2,7 @@
 # after the positive controls. After W96 it becomes a small positive path.
 # Use check_numeric_tuple_oracle.sh for the final all-type regression gate.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W96_STOCK_VERSION = "26.7.1.1315"
 W96_KEYS          = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

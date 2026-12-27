@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 private def w63_clickhouse(binary : String, store : String, query : String, input : IO = IO::Memory.new) : String
   output = IO::Memory.new

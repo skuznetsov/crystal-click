@@ -17,7 +17,7 @@
 # Build with -Dcompact_rowbinary_slice to measure a caller-owned Bytes
 # destination in reused-slab mode. Both sinks are sized before timing.
 # The wider logical codec limits admit both the four- and 64-mark layouts.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module CompactColumnarMarkProbe
   extend self

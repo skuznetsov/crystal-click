@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module W152DescriptorEmitter
   def self.emit(label : String, type : CrystalClick::BinaryDataType) : Nil

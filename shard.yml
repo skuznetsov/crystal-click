@@ -1,5 +1,5 @@
 name: crystal-click
-version: 0.10.0
+version: 0.10.1
 description: Native and HTTP ClickHouse clients, binary formats, MergeTree data parts and offline catalogs for Crystal.
 crystal: ">= 1.21.0"
 license: Apache-2.0

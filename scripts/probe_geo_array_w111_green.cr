@@ -3,7 +3,7 @@
 # neither the Crystal reader nor writer supplies its own expected output.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W111G_VERSION    = "26.7.1.1315"
 W111G_SETTINGS   = "index_granularity = 2, index_granularity_bytes = 10485760, enable_mixed_granularity_parts = 1, min_rows_for_wide_part = 0, min_bytes_for_wide_part = 0, compress_marks = 0, compress_primary_key = 0, min_compress_block_size = 0, max_compress_block_size = 4096, default_compression_codec = 'LZ4'"

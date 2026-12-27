@@ -4,7 +4,7 @@
 # later tree checks the now-admitted read; the historical RED is documented in
 # docs/BOOL_TUPLE_FRONTIER.md and must not be reinterpreted as a current failure.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W97_STOCK_VERSION = "26.7.1.1315"
 W97_KEYS          = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

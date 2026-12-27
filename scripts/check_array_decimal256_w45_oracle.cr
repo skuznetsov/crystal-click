@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 alias W45_Rows = Array(Array(CrystalClick::Decimal256Value))
 alias W45_NullableRows = Array(Array(CrystalClick::Decimal256Value?))

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 require "set"
 require "file_utils"

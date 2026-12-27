@@ -2019,7 +2019,7 @@ slice for each word. Its ARM64 reader had four calls to the 32-byte
 helper per full 128-byte block and another call site in the tail.
 Each helper repeated index normalization, overflow and range checks.
 
-[CityHashV1](../src/crystal_click/city_hash_v1.cr) now checks the entire
+[CityHashV1](../src/crystal-click/internal/city_hash_v1.cr) now checks the entire
 long input span once, then loads eight bytes at a time through byte
 pointers. The first 16 bytes supply the seed for the unseeded entry
 point, so its long path begins at 144 bytes. The seeded path starts at
@@ -2137,7 +2137,7 @@ index and margin checks after every short match. In the ARM64
 `decode_indexed_frame` binary this included rebuilding the input
 address and reading two bounds-related values from the stack.
 
-The [disjoint padded decoder](../src/crystal_click/lz4.cr) now keeps
+The [disjoint padded decoder](../src/crystal-click/internal/lz4.cr) now keeps
 cursors across short matches. Its back edge compares them to two
 precomputed limits, one of them still loaded from the stack in the
 plain ARM64 reader. Zero-literal tokens below 15 go straight to the

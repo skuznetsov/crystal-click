@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../spec/support/interval_w160_types"
 
 def w160_interval_assert(condition : Bool, message : String) : Nil

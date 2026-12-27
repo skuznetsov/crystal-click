@@ -1,5 +1,5 @@
 require "spec"
-require "../../src/crystal_click/native/receive_slabs"
+require "../../src/crystal-click/internal/native/receive_slabs"
 
 {% unless flag?(:gc_none) || flag?(:wasm32) || flag?(:crystal_click_no_receive_cache) %}
   # Exercise handoff and capacity independently of conservative GC roots.

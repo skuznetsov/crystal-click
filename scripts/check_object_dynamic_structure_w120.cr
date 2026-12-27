@@ -2,7 +2,7 @@
 # retained W115 stock parts and three isolated stock ATTACH copies. It does not
 # admit or write any value lanes.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors" # W116 literal baseline/schema qualification only.
 require "./w120_structure_vectors"

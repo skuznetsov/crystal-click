@@ -13,16 +13,16 @@ module W181JSONRecursiveScalarFixtures
     scripts/support/json_recursive_scalar_w181_cases.cr
     scripts/check_json_recursive_scalar_w181.cr
     scripts/check_json_recursive_scalar_w181.rb
-    src/crystal_click/binary_data_type.cr
-    src/crystal_click/binary_data_type_codec.cr
-    src/crystal_click/binary_json_type.cr
-    src/crystal_click/binary_json_type_codec.cr
-    src/crystal_click/binary_json_value_codec.cr
-    src/crystal_click/binary_json_row.cr
-    src/crystal_click/binary_value.cr
-    src/crystal_click/binary_value_codec.cr
-    src/crystal_click/binary_codec_budget.cr
-    src/crystal_click/binary_codec_context.cr
+    src/crystal-click/internal/binary_data_type.cr
+    src/crystal-click/internal/binary_data_type_codec.cr
+    src/crystal-click/internal/binary_json_type.cr
+    src/crystal-click/internal/binary_json_type_codec.cr
+    src/crystal-click/internal/binary_json_value_codec.cr
+    src/crystal-click/internal/binary_json_row.cr
+    src/crystal-click/internal/binary_value.cr
+    src/crystal-click/internal/binary_value_codec.cr
+    src/crystal-click/internal/binary_codec_budget.cr
+    src/crystal-click/internal/binary_codec_context.cr
   ]
 
   def require!(condition : Bool, message : String) : Nil

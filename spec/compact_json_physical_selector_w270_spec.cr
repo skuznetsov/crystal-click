@@ -1,6 +1,6 @@
 require "./spec_helper"
 require "../scripts/support/compact_physical_context_w259_fixture"
-require "../src/crystal_click/compact_json_object_site_framer"
+require "../src/crystal-click/internal/compact_json_object_site_framer"
 
 private def w270_physical_selector_pair_at(offset : UInt64) : Tuple(UInt64, UInt64)
   mode = CrystalClick::CompactMarkFormat::Mrk4

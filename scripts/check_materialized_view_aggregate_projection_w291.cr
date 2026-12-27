@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 
 # W291 helper fixture. The caller chooses both the transform and the aggregate

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W153_HEX_DIGITS = "0123456789abcdef".to_slice
 alias W153Type = CrystalClick::BinaryDataType

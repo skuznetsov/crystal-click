@@ -1,5 +1,5 @@
 require "spec"
-require "../src/crystal_click/wide_part_writer/json_typed_path_column"
+require "../src/crystal-click/internal/wide_part_writer/json_typed_path_column"
 
 describe CrystalClick::WidePartWriter::JSONTypedPathColumn do
   it "copies homogeneous and heterogeneous allowed values into owned storage" do

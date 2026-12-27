@@ -3,7 +3,7 @@
 # documents, never output rosters or retained bytes.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w123_object_vectors"
 

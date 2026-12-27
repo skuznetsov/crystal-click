@@ -1,4 +1,4 @@
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 require "./compact_part_writer_w264_fixture"
 require "./compact_part_writer_w268_fixture"
 require "./compact_part_writer_w273_fixture"

@@ -29,39 +29,39 @@ module ProbeCompactMarksW274
     scripts/reconcile_object_shared_json_interop_w241.rb
     scripts/check_json_binary_kernel_w180.rb
     scripts/probe_json_array_storage_w183.rb
-    src/crystal_click.cr
-    src/crystal_click/compact_mark_file_adapter.cr
-    src/crystal_click/compressed_mark_reader.cr
-    src/crystal_click/compressed_block.cr
-    src/crystal_click/compact_part_physical_context.cr
-    src/crystal_click/compact_part_physical_window.cr
-    src/crystal_click/compact_part_physical_granule.cr
-    src/crystal_click/compact_part_physical_shard.cr
-    src/crystal_click/compact_physical_slot.cr
-    src/crystal_click/compact_binary_bulk_column_reader.cr
-    src/crystal_click/compact_dynamic_bulk_column_reader.cr
-    src/crystal_click/compact_static_json_bulk_column_reader.cr
-    src/crystal_click/compact_recursive_json_column_reader.cr
-    src/crystal_click/typed_binary_bulk_column_reader.cr
-    src/crystal_click/typed_part_table.cr
-    src/crystal_click/compact_part_table.cr
-    src/crystal_click/typed_part_reader_entry.cr
-    src/crystal_click/wide_part_table/wide_part_table_batch.cr
-    src/crystal_click/binary_value_typed_batch_adapter.cr
-    src/crystal_click/wide_part_table.cr
-    src/crystal_click/binary_bulk_column_reader.cr
-    src/crystal_click/offline_table/dynamic_bulk_values_materializer.cr
-    src/crystal_click/offline_table/compact_json_values_materializer.cr
-    src/crystal_click/compact_mark_index.cr
-    src/crystal_click/part_checksums.cr
-    src/crystal_click/part_stream_source.cr
-    src/crystal_click/part_metadata_file_reader.cr
-    src/crystal_click/compressed_stream_budget.cr
-    src/crystal_click/compressed_stream_limits.cr
-    src/crystal_click/compact_columns_substreams.cr
-    src/crystal_click/compact_mark_format.cr
-    src/crystal_click/binary_data_type.cr
-    src/crystal_click/binary_value.cr
+    src/crystal-click.cr
+    src/crystal-click/internal/compact_mark_file_adapter.cr
+    src/crystal-click/internal/compressed_mark_reader.cr
+    src/crystal-click/internal/compressed_block.cr
+    src/crystal-click/internal/compact_part_physical_context.cr
+    src/crystal-click/internal/compact_part_physical_window.cr
+    src/crystal-click/internal/compact_part_physical_granule.cr
+    src/crystal-click/internal/compact_part_physical_shard.cr
+    src/crystal-click/internal/compact_physical_slot.cr
+    src/crystal-click/internal/compact_binary_bulk_column_reader.cr
+    src/crystal-click/internal/compact_dynamic_bulk_column_reader.cr
+    src/crystal-click/internal/compact_static_json_bulk_column_reader.cr
+    src/crystal-click/internal/compact_recursive_json_column_reader.cr
+    src/crystal-click/internal/typed_binary_bulk_column_reader.cr
+    src/crystal-click/internal/typed_part_table.cr
+    src/crystal-click/internal/compact_part_table.cr
+    src/crystal-click/internal/typed_part_reader_entry.cr
+    src/crystal-click/internal/wide_part_table/wide_part_table_batch.cr
+    src/crystal-click/internal/binary_value_typed_batch_adapter.cr
+    src/crystal-click/internal/wide_part_table.cr
+    src/crystal-click/internal/binary_bulk_column_reader.cr
+    src/crystal-click/internal/offline_table/dynamic_bulk_values_materializer.cr
+    src/crystal-click/internal/offline_table/compact_json_values_materializer.cr
+    src/crystal-click/internal/compact_mark_index.cr
+    src/crystal-click/internal/part_checksums.cr
+    src/crystal-click/internal/part_stream_source.cr
+    src/crystal-click/internal/part_metadata_file_reader.cr
+    src/crystal-click/internal/compressed_stream_budget.cr
+    src/crystal-click/internal/compressed_stream_limits.cr
+    src/crystal-click/internal/compact_columns_substreams.cr
+    src/crystal-click/internal/compact_mark_format.cr
+    src/crystal-click/internal/binary_data_type.cr
+    src/crystal-click/internal/binary_value.cr
   ].freeze
   MARK_ROWS = [2, 2, 2].freeze
   ROWS = [
@@ -452,7 +452,7 @@ module ProbeCompactMarksW274
       root = File.expand_path('..', __dir__)
       paths = LOCAL_SOURCES.reject do |relative|
         @stock_only && (relative == 'scripts/compact_marks_w274_helper.cr' ||
-                        relative == 'src/crystal_click/compact_mark_file_adapter.cr')
+                        relative == 'src/crystal-click/internal/compact_mark_file_adapter.cr')
       end
       paths.map do |relative|
         path = File.join(root, relative)

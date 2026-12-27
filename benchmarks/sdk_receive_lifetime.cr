@@ -1,7 +1,7 @@
 # Single-process diagnostic for the standard Crystal GC. Run in release
 # mode, then repeat with -Dcrystal_click_no_receive_cache as a control.
 # Deliberate collections make this unsuitable for timing comparisons.
-require "../src/crystal_click/native/receive_slabs"
+require "../src/crystal-click/internal/native/receive_slabs"
 require "./sdk_receive_meter"
 
 private alias Input = CrystalClick::Native::ReceiveSlabs

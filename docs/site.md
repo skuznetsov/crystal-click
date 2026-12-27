@@ -36,10 +36,23 @@ only the client or storage APIs do not need to install `db`.
 The builder reads the version from `shard.yml`. It compiles the SDK guide
 examples without making network calls, generates both references with
 `crystal docs` and checks internal links, fragments, search destinations
-and tagged source paths. It stages the entire site before replacing an
+and source paths. It stages the entire site before replacing an
 unchanged generated directory. Choose another output path if you have
 edited a previous build. Only build from trusted sources, since some
 Crystal distributions omit HTML sanitization.
+
+## Source links
+
+For a clean release build, the builder uses `v<version>` when that tag points
+to the current commit. Other checkouts use the full commit ID. The builder
+checks linked files against the corresponding Git tree. Push the commit or
+tag before publishing a site that links to it on GitHub.
+
+A file that differs from the commit gets a local source page with line anchors
+under `sources/`. Building from an unpacked source archive generates these
+pages for every linked source file. Keep that directory with the site when
+sharing the preview. For a release, use a clean tagged checkout and check
+that no local source pages were needed.
 
 ## Editing and publishing
 

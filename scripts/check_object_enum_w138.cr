@@ -5,7 +5,7 @@
 # attaches four library-owned cells across the normalized W137 Object corridor.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w122_bulk_vectors"
 
 class W138Oracle

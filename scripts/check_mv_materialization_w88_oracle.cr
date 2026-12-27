@@ -1,6 +1,6 @@
 require "file_utils"
 require "set"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W88_TRIGGER_DATABASE   = "w88_mv_trigger"
 W88_RECOMPUTE_DATABASE = "w88_mv_recompute"

@@ -1,6 +1,6 @@
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W73_ORACLE_KEYS    = [0_u64, 1_u64, 2_u64, 3_u64, UInt64::MAX]
 W73_EDGE_KEYS      = [1_u64, 2_u64, 3_u64]

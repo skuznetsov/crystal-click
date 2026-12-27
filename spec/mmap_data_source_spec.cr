@@ -219,8 +219,8 @@ describe CrystalClick::MMapDataSource do
   end
 
   it "guards the WidePart data route and native mapping flags" do
-    wide_part = File.read(File.expand_path("../src/crystal_click/wide_part.cr", __DIR__))
-    mmap_source = File.read(File.expand_path("../src/crystal_click/mmap_data_source.cr", __DIR__))
+    wide_part = File.read(File.expand_path("../src/crystal-click/internal/wide_part.cr", __DIR__))
+    mmap_source = File.read(File.expand_path("../src/crystal-click/internal/mmap_data_source.cr", __DIR__))
 
     wide_part.should_not contain("File.read(@data_path)")
     wide_part.should contain("MMapDataSource.with_file")

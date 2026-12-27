@@ -9,7 +9,7 @@ def install(root: Path) -> None:
     sources: dict[Path, str] = {}
 
     def replace_once(filename: str, old: str, new: str) -> None:
-        path = root / "src" / "crystal_click" / filename
+        path = root / "src" / "crystal-click" / "internal" / filename
         source = sources[path] if path in sources else path.read_text()
         if new.strip() in source:
             return
@@ -100,20 +100,20 @@ def install(root: Path) -> None:
     )
     replace_once(
         "compressed_mark_reader.cr",
-        "        results = output\n      end\n      results.not_nil!\n    end\n\n"
-        "    # Reads one logical interval directly into its exact writable destination.",
-        "        results = output\n      end\n      result = results.not_nil!\n"
+        "      results.not_nil!\n    end\n\n"
+        "    # :nodoc:\n    # Detached singleton read with the same live descriptor",
+        "      result = results.not_nil!\n"
         "      CrystalClick::CompactJSONScanProbeCounters.record_source_read!(ranges)\n"
         "      result\n    end\n\n"
-        "    # Reads one logical interval directly into its exact writable destination.",
+        "    # :nodoc:\n    # Detached singleton read with the same live descriptor",
     )
     replace_once(
         "compressed_block.cr",
         "      payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]\n"
-        "      output = case method\n               when METHOD_LZ4\n                 if exact_destination = destination\n",
+        "      output = case method\n               when METHOD_LZ4\n                 if target = destination\n",
         "      payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]\n"
         "      diagnostic_decode_started = Time.instant\n"
-        "      output = case method\n               when METHOD_LZ4\n                 if exact_destination = destination\n",
+        "      output = case method\n               when METHOD_LZ4\n                 if target = destination\n",
     )
     replace_once(
         "compressed_block.cr",
@@ -440,7 +440,7 @@ def install(root: Path) -> None:
 
 def install_lz4_only(root: Path) -> None:
     """Count completed frame decodes without installing the broader hooks."""
-    path = root / "src" / "crystal_click" / "compressed_block.cr"
+    path = root / "src" / "crystal-click" / "internal" / "compressed_block.cr"
     source = path.read_text()
     if "diagnostic_decode_started" in source and "record_decompression!" in source:
         return
@@ -449,14 +449,14 @@ def install_lz4_only(root: Path) -> None:
         "      payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]\n"
         "      output = case method\n"
         "               when METHOD_LZ4\n"
-        "                 if exact_destination = destination\n"
+        "                 if target = destination\n"
     )
     new_start = (
         "      payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]\n"
         "      diagnostic_decode_started = Time.instant\n"
         "      output = case method\n"
         "               when METHOD_LZ4\n"
-        "                 if exact_destination = destination\n"
+        "                 if target = destination\n"
     )
     old_end = (
         '      raise CorruptPartError.new("compressed frame output size mismatch") unless output.size.to_i64 == decompressed_size\n'

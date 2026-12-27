@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./real_reader_slab_manifest"
 
 # This benchmark compares the existing Array-owning WidePart read with the

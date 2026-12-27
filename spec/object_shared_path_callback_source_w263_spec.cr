@@ -1,4 +1,4 @@
-require "../src/crystal_click/object_shared_path_callback_source"
+require "../src/crystal-click/internal/object_shared_path_callback_source"
 require "./spec_helper"
 
 private def w263_preframed_source(

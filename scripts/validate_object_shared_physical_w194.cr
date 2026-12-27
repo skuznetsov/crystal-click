@@ -1,6 +1,6 @@
 require "digest/sha256"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module ValidateObjectSharedPhysicalW194
   extend self

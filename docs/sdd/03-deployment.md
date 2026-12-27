@@ -9,11 +9,11 @@ service-specific permissions and production proxies need separate qualification.
 
 | Application need | Entry point | Delivery and ownership |
 | --- | --- | --- |
-| Long SELECT, progress, cancellation, exact types or high-volume writes | [Client](../../src/crystal_click/client.cr) | Stream owned Native batches. Keep the outcome even after a delivered prefix. Close the pool. |
-| Temporary state across requests | [Client#session](../../src/crystal_click/session.cr) | One reserved pool slot and one fresh socket for the block. Run calls on the owning fiber. |
-| Node-local query analysis | [Client#inspector](../../src/crystal_click/diagnostics.cr) | A separate bounded connection to one direct endpoint. Pass the dispatched attempt on a routed client. |
-| HTTPS-only network or bounded SELECT | [HTTPClient](../../src/crystal_click/http_client.cr) | One socket per exchange. Validate the complete response before delivery. The caller bounds concurrency. |
-| Service DNS behind a load balancer | [Cloud](../../src/crystal_click/cloud.cr) | Verified TLS on both transports. Native attempts identify the service endpoint. Physical coordinator identity remains unknown. |
+| Long SELECT, progress, cancellation, exact types or high-volume writes | [Client](../../src/crystal-click/internal/client.cr) | Stream owned Native batches. Keep the outcome even after a delivered prefix. Close the pool. |
+| Temporary state across requests | [Client#session](../../src/crystal-click/internal/session.cr) | One reserved pool slot and one fresh socket for the block. Run calls on the owning fiber. |
+| Node-local query analysis | [Client#inspector](../../src/crystal-click/internal/diagnostics.cr) | A separate bounded connection to one direct endpoint. Pass the dispatched attempt on a routed client. |
+| HTTPS-only network or bounded SELECT | [HTTPClient](../../src/crystal-click/internal/http_client.cr) | One socket per exchange. Validate the complete response before delivery. The caller bounds concurrency. |
+| Service DNS behind a load balancer | [Cloud](../../src/crystal-click/internal/cloud.cr) | Verified TLS on both transports. Native attempts identify the service endpoint. Physical coordinator identity remains unknown. |
 | Existing crystal-db application | `require "crystal-click/db"` | Optional Native driver. The DB pool controls concurrency. SELECT results are buffered. Writes require explicit receipts. |
 
 See the [SDK guide](../sdk-guide.md) for runnable examples and the
@@ -22,7 +22,7 @@ See the [SDK guide](../sdk-guide.md) for runnable examples and the
 ## Native admission and routing
 
 Configure one host and port or one nonempty list of distinct, equivalent
-[Endpoints](../../src/crystal_click/native/pool.cr). The SDK copies the list.
+[Endpoints](../../src/crystal-click/internal/native/pool.cr). The SDK copies the list.
 All endpoints share credentials, database, TLS policy and CA roots. Supplying
 a second address grants it access to the same requests and credentials.
 Use only trusted destinations with compatible schemas and access rules.

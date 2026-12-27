@@ -1,7 +1,7 @@
 # W155 finite stock Wide-part qualifier for paired Dynamic bulk values.
 # This binds selected physical lanes to normalized roles; it does not qualify
 # complete-part writing, arbitrary physical layouts, or general storage reads.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W155Mismatch < Exception
 end

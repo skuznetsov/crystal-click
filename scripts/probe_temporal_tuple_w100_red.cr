@@ -3,7 +3,7 @@
 # very end is the expected 24-leaf typed-reader RED; earlier errors are fixture
 # or oracle failures, never evidence of a current-reader gap.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W100_STOCK_VERSION = "26.7.1.1315"
 W100_KEYS          = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

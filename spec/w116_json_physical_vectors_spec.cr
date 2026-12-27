@@ -1,5 +1,5 @@
 require "spec"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../scripts/w116_json_physical_vectors"
 
 private W116_SPEC_PROFILES = {

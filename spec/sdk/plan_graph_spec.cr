@@ -1,5 +1,5 @@
 require "spec"
-require "../../src/crystal_click/plan_graph"
+require "../../src/crystal-click/internal/plan_graph"
 
 module CrystalClick
   describe PlanGraph do

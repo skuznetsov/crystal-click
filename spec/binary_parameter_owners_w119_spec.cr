@@ -1,7 +1,7 @@
 require "spec"
-require "../src/crystal_click/binary_temporal_type"
-require "../src/crystal_click/binary_decimal_type"
-require "../src/crystal_click/binary_enum_definition"
+require "../src/crystal-click/internal/binary_temporal_type"
+require "../src/crystal-click/internal/binary_decimal_type"
+require "../src/crystal-click/internal/binary_enum_definition"
 
 describe "W119 scalar parameter owners as standalone imports" do
   it "owns temporal timezone names and accepts wide integer scale arguments" do

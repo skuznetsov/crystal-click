@@ -2,14 +2,14 @@
 # Expected bytes come only from the literal nine-key/empty-array fixture.
 require "json"
 require "file_utils"
-require "../src/crystal_click/errors"
-require "../src/crystal_click/metadata"
-require "../src/crystal_click/city_hash_v1"
-require "../src/crystal_click/stream_name"
-require "../src/crystal_click/lz4"
-require "../src/crystal_click/zstd"
-require "../src/crystal_click/compressed_block"
-require "../src/crystal_click/part_checksums"
+require "../src/crystal-click/internal/errors"
+require "../src/crystal-click/internal/metadata"
+require "../src/crystal-click/internal/city_hash_v1"
+require "../src/crystal-click/internal/stream_name"
+require "../src/crystal-click/internal/lz4"
+require "../src/crystal-click/internal/zstd"
+require "../src/crystal-click/internal/compressed_block"
+require "../src/crystal-click/internal/part_checksums"
 
 W111_VERSION    = "26.7.1.1315"
 W111_KEYS       = [0_u64, 0_u64, 2_u64, 3_u64, 4_u64, 4_u64, 5_u64, 7_u64, 9_u64]

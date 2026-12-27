@@ -5,7 +5,7 @@
 # Run each mode in a fresh store with probe_map_tuple_w108_green.sh.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W108G_STOCK_VERSION    = "26.7.1.1315"
 W108G_VALUE_TYPE       = "Tuple(left Tuple(code UInt64, note Nullable(String)), right Tuple(code DateTime64(9, 'America/New_York'), state Nullable(Enum8('negative' = -7, 'positive' = 4))))"

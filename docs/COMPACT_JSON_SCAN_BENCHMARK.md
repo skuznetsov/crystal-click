@@ -491,9 +491,9 @@ metadata and rehashes its authenticated frame set before delivering a batch. The
 checks cover valid-checksum Copy/Data disagreements and in-place source
 changes as well as failed compression checksums. Moving decode and comparison
 to bound column buffers can reduce object churn while preserving these checks.
-[Crystal Copy decoder](../src/crystal_click/object_shared_copy_codec.cr#L190-L246),
-[Copy/Data check](../src/crystal_click/object_shared_advanced_chunk_codec.cr#L630-L697),
-[source validation](../src/crystal_click/compact_static_json_advanced_part_plan.cr#L259-L283).
+[Crystal Copy decoder](../src/crystal-click/internal/object_shared_copy_codec.cr#L190-L246),
+[Copy/Data check](../src/crystal-click/internal/object_shared_advanced_chunk_codec.cr#L630-L697),
+[source validation](../src/crystal-click/internal/compact_static_json_advanced_part_plan.cr#L259-L283).
 
 ### Native compressed-frame coverage
 
@@ -857,8 +857,8 @@ recursive decoder for other layouts. If a path needs reusable scratch,
 store row or type indexes, byte offsets, and lengths in a bounded
 worker-local array of structs. Keep the prepared lane alive while borrowing
 bytes from it.
-[Data verification](../src/crystal_click/object_shared_advanced_chunk_codec.cr#L630-L735),
-[Data path decoder](../src/crystal_click/object_shared_path_codec.cr#L241-L343).
+[Data verification](../src/crystal-click/internal/object_shared_advanced_chunk_codec.cr#L630-L735),
+[Data path decoder](../src/crystal-click/internal/object_shared_path_codec.cr#L241-L343).
 
 Ordinary fields have the largest remaining phase on this fixture. Start
 with the `Nullable(UInt32)` `rank` path and scalar arms of `dynamic_flag`.
@@ -868,8 +868,8 @@ the field column already reuses its backing arrays. Removing the
 per-occurrence `BinaryValue` and its owned payloads targets the remaining
 allocation hot path. Measure allocated bytes and four-worker read p95
 against the same marks and verification again after each change.
-[Ordinary decode and column append](../src/crystal_click/object_document_codec.cr#L1049-L1120),
-[columnar cells](../src/crystal_click/compact_json_columnar_cell.cr#L5-L16).
+[Ordinary decode and column append](../src/crystal-click/internal/object_document_codec.cr#L1049-L1120),
+[columnar cells](../src/crystal-click/internal/compact_json_columnar_cell.cr#L5-L16).
 
 | Evidence | SHA-256 |
 | --- | --- |
@@ -888,8 +888,8 @@ the existing tape reader, length checks, and codec accounting. All other
 actuals keep the recursive value decoder. The comparison result holds its
 lane owner until verification completes. It charges the actual size of
 the temporary row slots to the columnar workspace budget.
-[Data verifier](../src/crystal_click/object_shared_advanced_chunk_codec.cr),
-[Dynamic decoder](../src/crystal_click/binary_bulk_decoder.cr).
+[Data verifier](../src/crystal-click/internal/object_shared_advanced_chunk_codec.cr),
+[Dynamic decoder](../src/crystal-click/internal/binary_bulk_decoder.cr).
 
 The measured Compact part carries 8,192 rows across four positive marks.
 The three overflow paths on each mark all use ordinary sized String
@@ -968,7 +968,7 @@ same role and mark grid validation and charges the same nodes, elements, and
 wire bytes as recursive Bulk decoding. Both slices expose the active callback
 window. A snapshot copies that window into its own buffers, and callers can
 still materialize individual cells through `value_at`.
-[Direct decoder](../src/crystal_click/binary_bulk_decoder.cr),
+[Direct decoder](../src/crystal-click/internal/binary_bulk_decoder.cr),
 [callback API](COMPACT_TYPED_READER_FRONTIER.md#borrowed-columnar-json-batches).
 
 The stock `04b421f` and slice runners use the same retained worker schedule on
@@ -1039,7 +1039,7 @@ the validated type descriptor and the canonical read-only byte for
 their value. Each cell keeps its own `BinaryValue` identity, and
 `bytes` returns a detached copy. Stream extent checks and codec budget
 receipts are preserved.
-[Bulk decoder](../src/crystal_click/binary_bulk_decoder.cr),
+[Bulk decoder](../src/crystal-click/internal/binary_bulk_decoder.cr),
 [scalar regression checks](../spec/binary_bulk_w122_spec.cr).
 
 The matched Release comparison against `76e0f24` uses the same four
@@ -2030,14 +2030,14 @@ read, with nested spans shown separately.
 | SharedData Copy/Data comparison and append | 1.37 |
 
 Preparation accounted for a median 75.2% of allocated bytes. The
-[object site framer](../src/crystal_click/compact_json_object_site_framer.cr)
+[object site framer](../src/crystal-click/internal/compact_json_object_site_framer.cr)
 requests an owned snapshot from `shard.bytes` to retain the event and a
 second snapshot just to compute its length. The expanded `doc` intervals
 in marks 0–3 sum to 1,491,606 bytes (1.42 MiB) for that second copy. The
 first candidate is to take the length from the retained snapshot and keep
 the existing ownership and validation. See the
 [single-snapshot results](#single-snapshot-mrk4-object-framing). The
-[sparse capture](../src/crystal_click/compact_part_physical_window_capture.cr)
+[sparse capture](../src/crystal-click/internal/compact_part_physical_window_capture.cr)
 also deep-copied the freshly returned granules into its private mark map.
 See the [granule map results](#reuse-the-sparse-compact-json-granule-map)
 for the effect of retaining the map directly.
@@ -2248,7 +2248,7 @@ The interleaved report SHA-256 is
 
 ### Reusable columnar RowBinary writer
 
-[`CompactJsonColumnarRowBinaryWriter`](../src/crystal_click/compact_json_columnar_rowbinary_writer.cr)
+[`CompactJsonColumnarRowBinaryWriter`](../src/crystal-click/internal/compact_json_columnar_rowbinary_writer.cr)
 reuses one JSON builder and row buffer for an ordered columnar scan. It
 writes borrowed SharedData String slices through the existing JSON byte
 escaper while the batch owns them. Keys and numeric values also use the

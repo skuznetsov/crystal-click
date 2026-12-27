@@ -24,6 +24,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends libzstd-dev
           shards install --skip-postinstall --skip-executables
+      - name: Check installed imports and the legacy checkout loader
+        run: python3 -B scripts/test_require_layout.py
       # Keep separate compilations to bound peak memory on hosted runners.
       - name: Test the SDK and storage integration
         run: |

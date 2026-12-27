@@ -1,5 +1,5 @@
 require "spec"
-require "../../src/crystal_click/mapping"
+require "../../src/crystal-click/internal/mapping"
 
 private record ByteHit, id : UInt8, payload : Bytes, optional : UInt8?
 private record NumericHit, u16 : UInt16, u32 : UInt32, u64 : UInt64, u128 : UInt128,

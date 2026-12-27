@@ -3,7 +3,7 @@
 # The Ruby runner owns all native ClickHouse calls and evidence capture.
 
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W229_DATABASE     = "w217_specialized_projection"
 W229_PARENT_PARTS = ["all_1_1_0", "all_2_2_0"]

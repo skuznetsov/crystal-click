@@ -22,7 +22,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_wide_map_nullable_string_w54_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W54_ORACLE_FIXTURE = File.expand_path("../test/fixtures/public/wide_map_nullable_string_w54/part", __DIR__)
 W54_ORACLE_KEYS = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64, 11_u64, 13_u64]

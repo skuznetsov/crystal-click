@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W84_KEYS          = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]
 W84_RANGE_INDICES = [1_i32, 2_i32, 3_i32]

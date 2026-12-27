@@ -6,7 +6,7 @@ values, write with explicit delivery receipts, or read an immutable local
 catalog. The storage APIs also build standalone parts and maintain a small
 Crystal-owned embedded table.
 
-**First release · 0.10.0** · [Release notes](https://github.com/skuznetsov/crystal-click/releases/tag/v0.10.0) ·
+**0.10.1** · [Release notes](CHANGELOG.md#0101) ·
 [SDK guide](https://skuznetsov.github.io/crystal-click/guides/getting-started.html) ·
 [Documentation and API reference](https://skuznetsov.github.io/crystal-click/)
 
@@ -26,7 +26,7 @@ Add the following dependency to your application's `shard.yml`.
 dependencies:
   crystal-click:
     github: skuznetsov/crystal-click
-    version: 0.10.0
+    version: 0.10.1
 ```
 
 Then install it from the application directory.
@@ -56,24 +56,24 @@ exit, including when the query raises. Commit your application's
 
 ## Choose an entry point
 
-Use the shard name with a hyphen in application imports. For example,
-`require "crystal-click/client"` loads the client and its dependencies.
-With the dependency installed as `crystal-click`, Crystal cannot resolve
-`require "crystal_click"`. Some repository benchmarks use a relative path
-to `src/crystal_click.cr` that only works inside the checkout.
-
-In the source tree, `src/crystal-click/` contains the public entry points.
-The files under `src/crystal_click/` implement them. Importing an individual
-implementation file can skip required dependencies.
+Use `crystal-click` with a hyphen for both the dependency and the import.
+For example, `require "crystal-click/client"` loads the client and its
+dependencies. The Crystal namespace is `CrystalClick`.
 
 | Require | Use it for |
 | --- | --- |
 | `crystal-click/client` | Native TCP/TLS queries, inserts, sessions, HTTP/HTTPS, diagnostics and transfers |
 | `crystal-click/formats` | Standalone Native and RowBinary streams without a server |
 | `crystal-click/core` | Owned batches and columns |
-| `crystal-click/storage` | Offline catalogs, MergeTree parts and embedded tables |
-| `crystal-click` | Full storage entry point |
+| `crystal-click/storage` | Storage plus batch sources and sinks for transfers |
+| `crystal-click` | Original storage API for offline catalogs, MergeTree parts and embedded tables |
 | `crystal-click/db` | Optional crystal-db adapter when the application's `db` shard is installed |
+
+Upgrading from 0.10.0? All six imports above stay the same. The legacy
+file `src/crystal_click.cr` still forwards relative imports from a checkout
+to `src/crystal-click.cr`. If you loaded individual files from the old
+`src/crystal_click/` directory, switch to the public import for that feature.
+Files under `src/crystal-click/internal/` may change between releases.
 
 The SDK supports [22 type shapes](docs/sdd/00-crystal-click-sdk.md#s3-type-profile)
 and uncompressed Native payloads. Check that list before mapping an existing

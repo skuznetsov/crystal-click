@@ -1,7 +1,7 @@
 # W144 measures raw floating-point identity at Native ingestion, LC construction,
 # and stock Wide-part persistence. It does not prescribe a canonicalization rule.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W144_SOURCE_REVISION    = "9007d227b64a3f8b667fc5258ceb2923f3cf477d"
 W144_CLICKHOUSE_VERSION = "ClickHouse local version 26.10.1.1201 (official build)."

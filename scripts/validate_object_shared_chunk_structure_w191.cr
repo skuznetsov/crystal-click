@@ -1,5 +1,5 @@
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module ValidateObjectSharedChunkStructureW191
   extend self

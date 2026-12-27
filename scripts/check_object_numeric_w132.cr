@@ -5,7 +5,7 @@
 # float NaN payloads and noncanonical Bool bytes never cross JSON text.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w122_bulk_vectors"
 
 class W132Oracle

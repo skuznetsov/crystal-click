@@ -1,6 +1,6 @@
 # CrystalClick project status
 
-For 0.10.0 see the [release notes](../CHANGELOG.md), [client quickstart](sdk-guide.md)
+For 0.10.1 see the [release notes](../CHANGELOG.md), [client quickstart](sdk-guide.md)
 and [storage guide](library-guide.md). The dated reports below describe their
 individual checkpoints. See [platform qualification](sdd/07-platform-qualification.md)
 for the subsequent Linux publication checks.

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # Read-only witness for the pinned W288 native projection pair store.
 # The fixture contains one all_1_1_0 part per table, each with the same six

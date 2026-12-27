@@ -5,7 +5,7 @@
 # ClickHouse grammar reference is source snapshot 935de744, while the stock
 # oracle is a distinct runtime build d9bcb5ab; runtime behavior is qualified
 # against that binary rather than inferred from source equivalence.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W117_VERSION    = "26.10.1.1201"
 W117_BUILD_HASH = "d9bcb5ab007f0f6299f7f973f2642245bab3d028"

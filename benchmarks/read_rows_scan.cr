@@ -1,6 +1,6 @@
 require "json"
-require "../src/crystal_click"
-require "../src/crystal_click/read_rows_profile"
+require "../src/crystal-click"
+require "../src/crystal-click/internal/read_rows_profile"
 require "./read_rows_scan_worker_state"
 require "./read_rows_scan_worker_pool"
 

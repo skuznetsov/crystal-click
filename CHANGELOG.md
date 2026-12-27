@@ -1,6 +1,16 @@
 # CrystalClick releases
 
-## Unreleased
+## 0.10.1
+
+### Upgrading
+
+Keep the shard name `crystal-click`, the `CrystalClick` namespace and your
+[public imports](docs/sdk-guide.md#choose-an-entry-point). The old checkout file
+`src/crystal_click.cr` forwards to `src/crystal-click.cr`. The implementation
+now lives in `src/crystal-click/internal/`. Code that reached into the old
+`src/crystal_click/` directory should use a public entry point instead.
+
+### Native reads
 
 - Find returned Native receive buffers by availability and share the
   existing idle capacity between 64 and 512 KiB lanes. The
@@ -13,6 +23,19 @@
   and TLS. Sequential string and Map key scans now follow validated
   lengths within a receive buffer. Returned slices keep the same
   read-only lifetime. See the [Linux measurements and limitations](docs/sdd/08-native-read-cost.md#reading-short-strings-in-a-wide-block).
+
+### Documentation and benchmarks
+
+- Build the combined API with `shards install` and `crystal docs`. The optional
+  `db` adapter dependency is installed for development. Applications using the
+  base client still need no database adapter.
+- Resolve generated source links against the revision being documented.
+  Unpacked source archives use local source pages with line anchors.
+- Exercise all public imports from an independent application in weekly CI.
+  The loopback TLS test certificates now support strict Python validation.
+- Reproduce the [Compact MergeTree comparison](docs/mergetree-benchmark.md)
+  with the [Linux x86-64 scripts and timing data](docs/mergetree-benchmark-linux.md)
+  for ClickHouse 26.12 and 27.1.
 
 ## 0.10.0
 

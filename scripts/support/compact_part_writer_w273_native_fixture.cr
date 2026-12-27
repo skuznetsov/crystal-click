@@ -1,4 +1,4 @@
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 
 module CompactPartWriterW273NativeFixture
   extend self

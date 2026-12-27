@@ -1026,11 +1026,11 @@ module VerifyMaterializedViewProjectionTransformW290
     end
 
     def input_hashes
-      source_root = File.join(REPO_ROOT, 'src', 'crystal_click')
+      source_root = File.join(REPO_ROOT, 'src', 'crystal-click')
       source_files = Dir.glob(File.join(source_root, '**', '*.cr')).map do |path|
         path.delete_prefix(REPO_ROOT + File::SEPARATOR)
       end
-      source_files << 'src/crystal_click.cr'
+      source_files << 'src/crystal-click.cr'
       (SCRIPT_INPUTS + source_files).uniq.sort.to_h do |relative|
         path = File.join(REPO_ROOT, relative)
         fail!("missing or symlinked W290 input: #{relative}") unless File.file?(path) && !File.symlink?(path)

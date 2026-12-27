@@ -2,7 +2,7 @@ require "digest/sha256"
 require "file_utils"
 require "json"
 require "option_parser"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W171_ORACLE_VERSION              = "ClickHouse local version 26.10.1.1201 (official build)."
 W171_ORACLE_BINARY_SHA256        = "bb321871f53f215d1e9d1b72cc4c92473816a10d3d49b715b1e0db1c832a79e2"

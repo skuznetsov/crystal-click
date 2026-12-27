@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W86_DATABASE = "w86_offline"
 W86_SOURCE   = "w86_source"

@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "../src/crystal_click/read_rows_profile"
+require "../src/crystal-click/internal/read_rows_profile"
 require "../benchmarks/read_rows_scan_worker_state"
 require "../benchmarks/read_rows_scan_worker_pool"
 

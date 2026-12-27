@@ -2,7 +2,7 @@
 # Expected bytes, marks and RowBinary come only from this literal fixture.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W108_STOCK_VERSION = "26.7.1.1315"
 W108_VALUE_TYPE    = "Tuple(left Tuple(code UInt64, note Nullable(String)), right Tuple(code DateTime64(9, 'America/New_York'), state Nullable(Enum8('negative' = -7, 'positive' = 4))))"

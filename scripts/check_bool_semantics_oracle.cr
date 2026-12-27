@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # W98 bidirectional oracle. The input is persisted by the pinned stock server
 # from independently encoded RowBinary bytes. The library reads those bytes as

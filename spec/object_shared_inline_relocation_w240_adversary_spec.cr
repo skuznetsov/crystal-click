@@ -1,9 +1,9 @@
 require "spec"
-require "../src/crystal_click/errors"
-require "../src/crystal_click/binary_codec_limits"
-require "../src/crystal_click/binary_codec_budget"
-require "../src/crystal_click/object_shared_inline_callback_relocation"
-require "../src/crystal_click/object_shared_advanced_inline_raw_layout"
+require "../src/crystal-click/internal/errors"
+require "../src/crystal-click/internal/binary_codec_limits"
+require "../src/crystal-click/internal/binary_codec_budget"
+require "../src/crystal-click/internal/object_shared_inline_callback_relocation"
+require "../src/crystal-click/internal/object_shared_advanced_inline_raw_layout"
 
 private def w240ir_budget : CrystalClick::BinaryCodecBudget
   CrystalClick::BinaryCodecBudget.new(CrystalClick::BinaryCodecLimits.default, true)

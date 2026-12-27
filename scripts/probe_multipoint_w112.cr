@@ -4,7 +4,7 @@
 # substitute Array(Point) for the nominal MultiPoint declaration.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W112_VERSION    = "26.10.1.1201"
 W112_BUILD_HASH = "d9bcb5ab007f0f6299f7f973f2642245bab3d028"

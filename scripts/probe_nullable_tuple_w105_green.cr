@@ -4,7 +4,7 @@
 #   --green-writer  library part + stock ATTACH/CHECK/RowBinary, then typed read
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W105G_STOCK_VERSION   = "26.7.1.1315"
 W105G_KEYS            = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

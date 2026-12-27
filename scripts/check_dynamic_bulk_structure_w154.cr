@@ -1,7 +1,7 @@
 # W154 stock Wide-part Dynamic V3 structure/site qualification.
 # The fixture values are stock-produced; this driver only qualifies complete
 # per-occurrence metadata streams and does not read or write Dynamic values.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W154Mismatch < Exception
 end

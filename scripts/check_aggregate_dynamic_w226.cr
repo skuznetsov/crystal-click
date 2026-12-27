@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 require "file_utils"
 require "./support/dynamic_owned_values_w220"

@@ -3,7 +3,7 @@
 # file never calls the production QBit planner or codec to build expectations.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W103O_VERSION    = "26.7.1.1315"
 W103O_KEYS       = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

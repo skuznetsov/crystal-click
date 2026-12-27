@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w120_structure_vectors"
 
 # Independently authored W115 Dynamic discriminator tags and their derived

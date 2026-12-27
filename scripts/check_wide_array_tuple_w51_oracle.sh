@@ -22,7 +22,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_wide_array_tuple_w51_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W51_KEYS = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64, 11_u64, 13_u64]
 W51_LONG_STRING = "a longer string crosses the row and mark boundary"

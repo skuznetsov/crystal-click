@@ -8,7 +8,7 @@
 # cumulative offsets kept below for slicing element-axis streams.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W107_STOCK_VERSION       = "26.7.1.1315"
 W107_TYPE                = "Array(Tuple(id UInt64, left Tuple(details Tuple(state Nullable(Enum8('neg' = -7, 'pos' = 7)), flag Nullable(Bool), note Nullable(String), event DateTime64(3, 'America/New_York'), amount Nullable(Decimal(9, 2))), fixed FixedString(3), count UInt32), right Tuple(details Tuple(state Nullable(Enum8('neg' = -7, 'pos' = 7)), note Nullable(String), event DateTime64(9, 'UTC')), fixed FixedString(3), count UInt64)))"

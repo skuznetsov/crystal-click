@@ -16,19 +16,19 @@ module ProbeJSONSkipPathsW253
   VERSION_PROFILES = {'v1' => 'single_stream', 'v2' => 'with_size_stream'}.freeze
   CASE_IDS = %w[root_dynamic array_dynamic root_object].freeze
   IMPLEMENTATION_FILES = %w[
-    src/crystal_click.cr
-    src/crystal_click/binary_codec_context.cr
-    src/crystal_click/binary_data_type.cr
-    src/crystal_click/binary_json_type.cr
-    src/crystal_click/binary_json_type_codec.cr
-    src/crystal_click/binary_json_value_codec.cr
-    src/crystal_click/binary_recursive_data_type_name_reader.cr
-    src/crystal_click/binary_type_name_budget.cr
-    src/crystal_click/dynamic_json_object_binding.cr
-    src/crystal_click/json_path_sql_name.cr
-    src/crystal_click/json_skip_paths.cr
-    src/crystal_click/object_document_schema.cr
-    src/crystal_click/object_document_schema_parser.cr
+    src/crystal-click.cr
+    src/crystal-click/internal/binary_codec_context.cr
+    src/crystal-click/internal/binary_data_type.cr
+    src/crystal-click/internal/binary_json_type.cr
+    src/crystal-click/internal/binary_json_type_codec.cr
+    src/crystal-click/internal/binary_json_value_codec.cr
+    src/crystal-click/internal/binary_recursive_data_type_name_reader.cr
+    src/crystal-click/internal/binary_type_name_budget.cr
+    src/crystal-click/internal/dynamic_json_object_binding.cr
+    src/crystal-click/internal/json_path_sql_name.cr
+    src/crystal-click/internal/json_skip_paths.cr
+    src/crystal-click/internal/object_document_schema.cr
+    src/crystal-click/internal/object_document_schema_parser.cr
   ].map { |name| File.expand_path(name, File.expand_path('..', __dir__)) }.freeze
   SOURCE_FILES = ([
     File.expand_path(__FILE__),

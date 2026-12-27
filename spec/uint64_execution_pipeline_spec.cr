@@ -191,7 +191,7 @@ describe "UInt64 execution pipeline" do
   end
 
   it "does not materialize selected rows or retain borrowed scan state" do
-    implementation = File.read(File.expand_path("../src/crystal_click/uint64_execution_pipeline.cr", __DIR__))
+    implementation = File.read(File.expand_path("../src/crystal-click/internal/uint64_execution_pipeline.cr", __DIR__))
     implementation.should_not contain("Array(UInt64)")
     implementation.should_not contain(".to_a")
     implementation.should_not contain("@batch")

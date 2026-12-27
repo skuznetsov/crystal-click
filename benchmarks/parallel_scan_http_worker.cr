@@ -2,7 +2,7 @@ require "http/server"
 require "json"
 require "option_parser"
 require "set"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module ParallelScanHTTPWorker
   ROW_BATCH_SIZE   = CrystalClick::WidePartTable::DEFAULT_BATCH_ROWS

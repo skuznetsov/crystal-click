@@ -29,7 +29,7 @@ export CRYSTAL_CACHE_DIR="$TMP_ROOT/crystal-cache"
 mkdir -p "$CRYSTAL_CACHE_DIR" "$INVALID_PARENT" "$SPARSE_TUPLE_COPY"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_tuple_oracle.cr" <<'CRYSTAL'
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 def run_clickhouse(binary : String, store : String, query : String) : String
   output = IO::Memory.new

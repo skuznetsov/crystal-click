@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../spec/support/simple_aggregate_w161_types"
 
 private def w161_assert(condition : Bool, message : String) : Nil

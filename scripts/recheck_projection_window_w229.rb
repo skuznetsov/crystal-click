@@ -346,13 +346,19 @@ module RecheckProjectionWindowW229
     oracle_path = File.join(REPO_ROOT, 'scripts/check_projection_window_w229.cr')
     [runner_path, auditor_path, oracle_path].each { |path| plain_file!(path, 'W229 implementation source') }
     PINNED_CODE_FILES.each do |relative, expected|
-      path = File.join(REPO_ROOT, relative)
+      # The recorded pin names use the historical source layout.
+      current = relative.sub(%r{\Asrc/crystal_click/}, 'src/crystal-click/internal/')
+      path = File.join(REPO_ROOT, current)
       plain_file!(path, "pinned production source #{relative}")
       require_true(sha256_file(path) == expected, "pinned production source changed: #{relative}")
     end
-    pinned_paths = PINNED_CODE_FILES.keys.map { |relative| File.join(REPO_ROOT, relative) }
-    code_paths = [runner_path, auditor_path, oracle_path] + pinned_paths
-    code_pins = code_paths.to_h { |path| [path.delete_prefix(REPO_ROOT + '/'), sha256_file(path)] }
+    code_pins = [runner_path, auditor_path, oracle_path].to_h do |path|
+      [path.delete_prefix(REPO_ROOT + '/'), sha256_file(path)]
+    end
+    PINNED_CODE_FILES.each_key do |relative|
+      current = relative.sub(%r{\Asrc/crystal_click/}, 'src/crystal-click/internal/')
+      code_pins[relative] = sha256_file(File.join(REPO_ROOT, current))
+    end
     helper_sha_start = sha256_file(helper)
     require_true(helper_sha_start == helper_sha, 'prebuilt helper changed after validation')
     source_pre = source_manifest

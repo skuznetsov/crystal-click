@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 abort "Usage: crystal run examples/write_object_document_part.cr -- NEW_PART_DIRECTORY" unless ARGV.size == 1
 

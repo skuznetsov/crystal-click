@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 private alias EventRows = Slice(Array(Tuple(UInt64, String)))
 

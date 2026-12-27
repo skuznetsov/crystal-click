@@ -77,8 +77,8 @@ The executor takes transport implementations as dependencies. It never calls
 the inspector to decide success. Diagnostic requests bypass automatic
 inspection, recursion and application retries. Storage has no transport
 dependency. Formats need neither sockets nor a catalog. Add narrow requires
-before moving owners. Preserve the [public loader](../../src/crystal-click.cr)
-and the [umbrella require order](../../src/crystal_click.cr) for existing users.
+before moving owners. Preserve the [umbrella require order](../../src/crystal-click.cr)
+and the [legacy checkout forwarder](../../src/crystal_click.cr) for existing users.
 Keep `crystal-db` optional and leave native library requirements explicit for
 each build profile. Prove isolation in small consumer programs, including a
 combined import in either order.
@@ -87,12 +87,12 @@ combined import in either order.
 
 | Baseline owner | Reuse and limit |
 | --- | --- |
-| [BinaryDataType](../../src/crystal_click/binary_data_type.cr), [canonical parser](../../src/crystal_click/binary_recursive_data_type_name_reader.cr), [binary descriptors](../../src/crystal_click/binary_data_type_codec.cr) | Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified. |
-| [BinaryValue](../../src/crystal_click/binary_value.cr), [value codec](../../src/crystal_click/binary_value_codec.cr), [bulk encoder](../../src/crystal_click/binary_bulk_encoder.cr) | Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate. |
-| [Codec budget](../../src/crystal_click/binary_codec_budget.cr), [compressed frames](../../src/crystal_click/compressed_block.cr) | Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context. |
-| [WidePartTableBatch](../../src/crystal_click/wide_part_table/wide_part_table_batch.cr), [CompactColumnarView](../../src/crystal_click/compact_columnar_view.cr) | The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation. |
-| [TypedPartTable](../../src/crystal_click/typed_part_table.cr), [OfflineTable](../../src/crystal_click/offline_table.cr) | Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate. |
-| [EmbeddedMergeTreeTable](../../src/crystal_click/embedded_merge_tree_table.cr) | Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim. |
+| [BinaryDataType](../../src/crystal-click/internal/binary_data_type.cr), [canonical parser](../../src/crystal-click/internal/binary_recursive_data_type_name_reader.cr), [binary descriptors](../../src/crystal-click/internal/binary_data_type_codec.cr) | Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified. |
+| [BinaryValue](../../src/crystal-click/internal/binary_value.cr), [value codec](../../src/crystal-click/internal/binary_value_codec.cr), [bulk encoder](../../src/crystal-click/internal/binary_bulk_encoder.cr) | Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate. |
+| [Codec budget](../../src/crystal-click/internal/binary_codec_budget.cr), [compressed frames](../../src/crystal-click/internal/compressed_block.cr) | Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context. |
+| [WidePartTableBatch](../../src/crystal-click/internal/wide_part_table/wide_part_table_batch.cr), [CompactColumnarView](../../src/crystal-click/internal/compact_columnar_view.cr) | The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation. |
+| [TypedPartTable](../../src/crystal-click/internal/typed_part_table.cr), [OfflineTable](../../src/crystal-click/internal/offline_table.cr) | Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate. |
+| [EmbeddedMergeTreeTable](../../src/crystal-click/internal/embedded_merge_tree_table.cr) | Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim. |
 
 ## Shared data contract
 
@@ -139,10 +139,10 @@ encoding from the values seen so far.
 
 ## Standalone Native IO
 
-The [core loader](../../src/crystal-click/core.cr) exposes [owned batches](../../src/crystal_click/batch.cr).
+The [core loader](../../src/crystal-click/core.cr) exposes [owned batches](../../src/crystal-click/internal/batch.cr).
 The [formats loader](../../src/crystal-click/formats.cr) adds
-[`Native::Reader`](../../src/crystal_click/native/reader.cr) and
-[`Native::Writer`](../../src/crystal_click/native/writer.cr) under `CrystalClick`.
+[`Native::Reader`](../../src/crystal-click/internal/native/reader.cr) and
+[`Native::Writer`](../../src/crystal-click/internal/native/writer.cr) under `CrystalClick`.
 Both accept `(io : IO, limits : Native::Limits = Native::Limits.new)`.
 See the [runnable example](../../README.md#standalone-native-streams).
 
@@ -175,7 +175,7 @@ appends one block. The caller manages flushing and closing.
   writer. Until then `schema` is `nil`. Clean EOF before a new block returns
   `nil`. A zero-row block with at least one column retains its schema.
   Zero-column blocks, including a TCP terminator, are outside this profile.
-- [Limits](../../src/crystal_click/native/limits.cr) default to 1,024 columns,
+- [Limits](../../src/crystal-click/internal/native/limits.cr) default to 1,024 columns,
   1,048,576 rows, 65,536 bytes per name, 16,777,216 flattened array elements
   across all columns and 64 MiB of encoded bytes including headers per block.
   `max_expanded_bytes` independently limits each decoded Native block and
@@ -206,8 +206,8 @@ selects the input profile. Arbitrary bytes cannot reliably identify it.
 
 The [client loader](../../src/crystal-click/client.cr) adds Crystal sockets,
 OpenSSL and UUIDs to `formats`. The [example](../../README.md#native-select)
-uses the public [Client](../../src/crystal_click/client.cr) and
-[QueryHandle](../../src/crystal_click/query_handle.cr). No storage or DB
+uses the public [Client](../../src/crystal-click/internal/client.cr) and
+[QueryHandle](../../src/crystal-click/internal/query_handle.cr). No storage or DB
 adapter import is required.
 
 **Endpoint.** Pass named arguments for `host`, `port`, `database`, `user`,
@@ -219,7 +219,7 @@ SQL or falling back to TCP. The [socket API](https://crystal-lang.org/api/1.22.0
 uses the supplied host for verification. A custom CA can be supplied for
 a private endpoint.
 
-**Exchange.** The [protocol](../../src/crystal_click/native/protocol.cr)
+**Exchange.** The [protocol](../../src/crystal-click/internal/native/protocol.cr)
 uses 54429 for fresh ordinary connections and [54459 for parameters](#typed-requests-and-delivery).
 Require a server advertising at least the selected revision. Keep both
 revisions in the attempt. Encode with the client revision throughout. See the pinned [revision gates](https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h)
@@ -264,7 +264,7 @@ and the [server matrix](02-reference-probes.md#native-client).
 
 ## S3 type profile
 
-The [Native reader and writer](#standalone-native-io) and [client mappings](../../src/crystal_click/mapping.cr)
+The [Native reader and writer](#standalone-native-io) and [client mappings](../../src/crystal-click/internal/mapping.cr)
 admit exactly 22 nominal shapes. The [two-way checks](02-reference-probes.md#s3-type-matrix)
 use canonical textual headers, uncompressed bytes and ordinary serialization.
 
@@ -277,7 +277,7 @@ use canonical textual headers, uncompressed bytes and ordinary serialization.
 | `Array(UInt8)`, `Array(UInt64)`, `Array(String)` | `Bytes` for UInt8, otherwise `Array(T)`. Typed access also accepts `Array(UInt8)`. | UInt64 cumulative ends then flattened values |
 | `Map(String, UInt64)`, `Map(String, String)` | `Array(Tuple(String, T))` | UInt64 cumulative ends, all keys, then all values. Preserve order and duplicate keys. |
 
-Use the [column factories](../../src/crystal_click/batch.cr) with arrays
+Use the [column factories](../../src/crystal-click/internal/batch.cr) with arrays
 of values, for example `Column.uint64("id", [UInt64::MAX])` and
 `Column.map_string_uint64("counts", [[{"x", 1_u64}, {"x", 2_u64}]])`.
 The three original factories above retain their physical buffer arguments.
@@ -287,7 +287,7 @@ bytes include empty strings' length prefixes and slots under NULL.
 ## Typed requests and delivery
 
 The [runnable example](../../README.md#typed-requests-and-results) uses a
-[QueryRequest](../../src/crystal_click/query_request.cr) with an unchanged
+[QueryRequest](../../src/crystal-click/internal/query_request.cr) with an unchanged
 SQL string and detached values. A request has no live connection or query
 ID. Use trusted SELECT text and `params:` with a Crystal named tuple.
 Parameter names are ASCII identifiers. Declare each as `{name:Type}`.
@@ -396,10 +396,10 @@ features before sending SQL whenever their absence is knowable.
 ### Writes and acknowledgement
 
 S5 admits one synchronous INSERT per group with explicit `ack: :sync`.
-The [write API](../../src/crystal_click/insert.cr) accepts `insert` for a
+The [write API](../../src/crystal-click/internal/insert.cr) accepts `insert` for a
 `Batch`, `insert_columns` for an array of columns, `insert_batches` for
 ordered blocks and `insert_rows` for a finite array of records or named
-tuples. [Batch.from_rows](../../src/crystal_click/insert_rows.cr) builds
+tuples. [Batch.from_rows](../../src/crystal-click/internal/insert_rows.cr) builds
 owned columns from field order and exact [S3 types](#s3-type-profile).
 Declare nullable fields explicitly and retain duplicate map entries as pairs.
 The input array and conversion allocations belong to the caller's memory
@@ -414,7 +414,7 @@ block against the larger 54459 layout, including a default serialization
 flag per column. The standalone format and 54429 omit that byte.
 
 **Exchange.** Share the SELECT lease, identity, TLS checks and watchdog.
-The [INSERT exchange](../../src/crystal_click/native/insert.cr) sets
+The [INSERT exchange](../../src/crystal-click/internal/native/insert.cr) sets
 `async_insert=0` as an important setting, including on a server with
 non-waiting async inserts enabled. The SELECT entry point keeps `readonly=2`.
 After the external Data terminator accept at most one bounded `TableColumns`
@@ -448,7 +448,7 @@ durability, atomicity or exactly-once promise follows from `Confirmed`.
 Server-side async modes, including a possible future `Buffered` receipt,
 remain outside S5.
 
-**Local buffering.** [Client#inserter](../../src/crystal_click/buffered_inserter.cr)
+**Local buffering.** [Client#inserter](../../src/crystal-click/internal/buffered_inserter.cr)
 owns one background writer and a fixed target, policy and ordered schema.
 Each nonempty batch is indivisible. Seal a group at 100,000 rows, 16 MiB
 of Native block bytes or one second from first admission by default.

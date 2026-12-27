@@ -14,7 +14,7 @@ owners = {
   "WidePartNullableNumericMapArrayRows" => "wide_part_nullable_numeric_map_array_rows",
   "WidePartNullableNumericMapRows" => "wide_part_nullable_numeric_map_rows",
   "WidePartTableBatch" => "wide_part_table_batch",
-}.transform_values { |name| "src/crystal_click/wide_part_table/#{name}.cr" }
+}.transform_values { |name| "src/crystal-click/internal/wide_part_table/#{name}.cr" }
 
 abort "usage: #{$PROGRAM_NAME} [--baseline REV]" unless ARGV.empty? || (ARGV.size == 2 && ARGV[0] == "--baseline")
 declaration = /^  (?:abstract )?(?:class|struct) (\w+)/
@@ -34,17 +34,20 @@ owners.each do |name, path|
   errors << "duplicate or displaced owner #{name}: #{homes.join(', ')}" unless homes == [path]
 end
 
-facade = "src/crystal_click/wide_part_table.cr"
+facade = "src/crystal-click/internal/wide_part_table.cr"
 errors << "scan facade still owns other top-level classes" unless sources.fetch(facade).scan(declaration).flatten == ["WidePartTable"]
-aliases = "src/crystal_click/wide_part_table/wide_part_table_type_aliases.cr"
+aliases = "src/crystal-click/internal/wide_part_table/wide_part_table_type_aliases.cr"
 errors << "missing alias-only owner" unless sources[aliases] && sources[aliases].scan(declaration).empty?
-loader = sources.fetch("src/crystal_click.cr")
+loader = sources.fetch("src/crystal-click.cr")
 load_paths = [aliases, *owners.values, facade].map { |path| path.delete_prefix("src/").delete_suffix(".cr") }
 positions = load_paths.map { |path| loader.index(%(require "./#{path}"\n)) }
 errors << "missing or out-of-order umbrella requires" unless positions.all? && positions.each_cons(2).all? { |a, b| a < b }
 
 if ARGV[0] == "--baseline"
   before, stderr, status = Open3.capture3("git", "-C", root, "show", "#{ARGV[1]}:#{facade}")
+  unless status.success?
+    before, stderr, status = Open3.capture3("git", "-C", root, "show", "#{ARGV[1]}:src/crystal_click/wide_part_table.cr")
+  end
   abort "cannot read baseline: #{stderr}" unless status.success?
   [*owners, ["WidePartTable", facade]].each do |name, path|
     pattern = /^  (?:abstract )?(?:class|struct) #{Regexp.escape(name)}\b.*?^  end\n/m

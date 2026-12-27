@@ -1,5 +1,5 @@
 require "spec"
-require "../src/crystal_click/wide_part/variant_discriminator_decoder"
+require "../src/crystal-click/internal/wide_part/variant_discriminator_decoder"
 
 class CrystalClick::WidePart
   def self.w115_test_decode_variant_discriminator(

@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 W75_KEYS                 = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64]
 W75_STRING_FIRST_VALUES  = ["alpha", 0_u64, nil, "", "a\0b", nil, UInt64::MAX] of CrystalClick::VariantStringUInt64Value

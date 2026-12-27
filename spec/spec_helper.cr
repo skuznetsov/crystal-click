@@ -1,6 +1,6 @@
 require "spec"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 FIXTURE = File.expand_path("../test/fixtures/public/wide_u64_lz4/part", __DIR__)
 

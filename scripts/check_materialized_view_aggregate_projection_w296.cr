@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 
 # Offline half of the W296 stock-native -> caller transform -> Compact

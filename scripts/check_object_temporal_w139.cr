@@ -6,7 +6,7 @@
 # JSONEachRow cells plus four library-written ATTACH cells.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W139TemporalOracle
   class Mismatch < Exception

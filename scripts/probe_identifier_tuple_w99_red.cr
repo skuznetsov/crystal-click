@@ -3,7 +3,7 @@
 # store. An exit 1 at the very end is the expected three-family reader RED;
 # any earlier error is a fixture, metadata, or oracle failure instead.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W99_STOCK_VERSION = "26.7.1.1315"
 W99_KEYS          = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

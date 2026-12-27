@@ -2,7 +2,7 @@
 # Root-owned execution only; stock runtime and source reference are pinned
 # independently by the paired Ruby oracle.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W158ObjectDynamicQualifier
   class Failure < Exception

@@ -4,7 +4,7 @@
 # current-reader RED; any earlier error is an unqualified instrument failure.
 require "json"
 require "set"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W101_STOCK_VERSION = "26.7.1.1315"
 W101_EXPECTED_HEAD = "4303639b1cfd9613c4e68e97be45a90a119bcf91"

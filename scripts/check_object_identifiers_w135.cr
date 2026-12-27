@@ -5,7 +5,7 @@
 # network bytes are compared against stock SQL and RowBinary.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w122_bulk_vectors"
 
 class W135Oracle

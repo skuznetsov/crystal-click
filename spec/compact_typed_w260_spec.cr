@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "../scripts/support/compact_typed_w260_fixture"
 require "../scripts/support/compact_physical_context_w259_fixture"
-require "../src/crystal_click/compact_binary_bulk_normalizer"
+require "../src/crystal-click/internal/compact_binary_bulk_normalizer"
 
 class CrystalClick::CompactPartPhysicalShard
   class_property w260_normalizer_bytes_probe_enabled = false

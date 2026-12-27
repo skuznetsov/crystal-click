@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 W57_ORACLE_KEYS   = Array(UInt64).new(13) { |index| (index + 1).to_u64 }
 W57_ORACLE_VALUES = [true, "alpha", 42_u64, false, true, false, nil, nil, nil, "", UInt64::MAX, "omega", 99_u64] of CrystalClick::VariantBoolStringUInt64Value

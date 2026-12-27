@@ -59,7 +59,7 @@ def discover(program: dict) -> tuple[dict, dict]:
                 location = member.get("location") or {}
                 path = location.get("filename", "")
                 line = location.get("line_number")
-                if not path.startswith("src/crystal_click/") or not line:
+                if not path.startswith("src/crystal-click/internal/") or not line:
                     continue
                 lines = (ROOT / path).read_text().splitlines()
                 # A documented method inside a record macro can point to its

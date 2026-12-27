@@ -27,7 +27,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_datetime_oracle.cr" <<'CRYSTAL'
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 DATETIME_KEYS = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64]
 DATETIME_SECONDS = [0_u32, 1_u32, 1_700_000_000_u32, 2_000_000_000_u32, UInt32::MAX]

@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W87_DATABASE   = "w87_projection_oracle"
 W87_COMPLETE   = "w87_complete"

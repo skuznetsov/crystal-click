@@ -28,7 +28,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_wide_integer_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W35_KEYS = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64, 11_u64, 13_u64, 17_u64, 19_u64, 21_u64, 25_u64, 31_u64, 40_u64]
 W35_SIGNED = [

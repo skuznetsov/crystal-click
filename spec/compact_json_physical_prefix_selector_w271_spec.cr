@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "../scripts/support/compact_physical_context_w259_fixture"
-require "../src/crystal_click/compact_json_object_site_framer"
-require "../src/crystal_click/compact_recursive_json_parent_mark_ledger"
+require "../src/crystal-click/internal/compact_json_object_site_framer"
+require "../src/crystal-click/internal/compact_recursive_json_parent_mark_ledger"
 
 private def w271_with_physical_selector_fixture(
   mode : CrystalClick::CompactMarkFormat,

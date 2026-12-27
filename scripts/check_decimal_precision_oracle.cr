@@ -3,7 +3,7 @@
 # from CrystalClick's parser or serializers.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W102O_VERSION     = "26.7.1.1315"
 W102O_KEYS        = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]

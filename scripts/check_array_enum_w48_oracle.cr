@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 alias W48_I8_ROWS = Array(Array(Int8))
 alias W48_NI8_ROWS = Array(Array(Int8?))

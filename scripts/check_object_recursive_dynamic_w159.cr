@@ -2,7 +2,7 @@
 # Root-owned execution only; the paired Ruby oracle pins and checks stock
 # behavior independently from this library-authored writer.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W159RecursiveDynamicQualifier
   class Failure < Exception

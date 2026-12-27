@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 unless ARGV.size == 1
   STDERR.puts "usage: crystal run examples/write_w15_decimal_part.cr -- NEW_PART_PATH"

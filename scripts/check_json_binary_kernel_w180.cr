@@ -1,6 +1,6 @@
 require "digest/sha256"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module W180JSONBinaryKernel
   PINNED_RUNTIME_SHA256     = "bb321871f53f215d1e9d1b72cc4c92473816a10d3d49b715b1e0db1c832a79e2"

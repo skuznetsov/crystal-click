@@ -4,7 +4,7 @@
 # separately documented recursive framing adapter. This is not an Object
 # reader, ATTACH test, complete part writer, or direct global-Native reader.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W143_SOURCE_REVISION    = "9007d227b64a3f8b667fc5258ceb2923f3cf477d"
 W143_CLICKHOUSE_VERSION = "ClickHouse local version 26.10.1.1201 (official build)."

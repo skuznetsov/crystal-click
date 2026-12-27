@@ -265,9 +265,9 @@ end
 
 def expected_source_paths
   paths = []
-  entrypoint = File.join(REPO_ROOT, "src/crystal_click.cr")
+  entrypoint = File.join(REPO_ROOT, "src/crystal-click.cr")
   paths << entrypoint if File.file?(entrypoint)
-  paths.concat(Dir.glob(File.join(REPO_ROOT, "src/crystal_click/**/*.cr")))
+  paths.concat(Dir.glob(File.join(REPO_ROOT, "src/crystal-click/**/*.cr")))
   paths << ORACLE_PATH
   paths.uniq.sort
 end

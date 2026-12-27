@@ -26,7 +26,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_wide_nullable_integer_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W36_KEYS = Array(UInt64).new(32) { |index| index.to_u64 + 1_u64 }
 W36_SIGNED = [

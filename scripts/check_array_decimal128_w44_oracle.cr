@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 alias W44_Rows = Array(Array(Int128))
 alias W44_NullableRows = Array(Array(Int128?))

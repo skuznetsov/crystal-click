@@ -3,7 +3,7 @@
 # are pinned independently. This does not claim a ClickHouse source build.
 require "file_utils"
 require "digest/sha256"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W151ObjectVariantOracle
   class Mismatch < Exception

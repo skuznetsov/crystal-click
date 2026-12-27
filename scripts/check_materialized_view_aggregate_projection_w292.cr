@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 
 # W292 offline half of the pinned stock-native aggregate projection witness.

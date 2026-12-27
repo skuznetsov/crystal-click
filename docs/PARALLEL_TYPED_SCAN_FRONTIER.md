@@ -1750,8 +1750,8 @@ and copied their values into packed `Array(UInt64)` buffers. The ClickHouse
 build's `SerializationNumber` deserializes the fixed-width data through
 `readBig` into a contiguous `ColumnVector` backing array. Those routes
 present different amounts of work to LLVM before machine-code generation.
-[Crystal fallback decode and accounting](../src/crystal_click/compact_part_table.cr),
-[Crystal typed conversion](../src/crystal_click/binary_value_typed_batch_adapter.cr#L101),
+[Crystal fallback decode and accounting](../src/crystal-click/internal/compact_part_table.cr),
+[Crystal typed conversion](../src/crystal-click/internal/binary_value_typed_batch_adapter.cr#L101),
 [ClickHouse bulk numeric deserialization][ch-serialization-number].
 
 The instrumented Release probe timed these regions over 20 checked
@@ -1782,8 +1782,8 @@ reopening readers summed to 4.613 ms and acknowledgement waits summed to
 4.226 ms. The ordered caller spent 72.840 ms receiving batches. The
 decoder accumulated the largest increase in worker elapsed time, and
 the caller's reduction was small on this fixture.
-[Compact range transport](../src/crystal_click/compressed_mark_reader.cr#L281),
-[Parallel scan handoff](../src/crystal_click/typed_part_table_parallel_scan.cr#L108).
+[Compact range transport](../src/crystal-click/internal/compressed_mark_reader.cr#L281),
+[Parallel scan handoff](../src/crystal-click/internal/typed_part_table_parallel_scan.cr#L108).
 
 [boehm-refill]: https://github.com/ivmai/bdwgc/blob/v8.2.12/mallocx.c#L284-L320
 [ch-serialization-number]: https://github.com/ClickHouse/ClickHouse/blob/d9bcb5ab007f0f6299f7f973f2642245bab3d028/src/DataTypes/Serializations/SerializationNumber.cpp#L320-L335

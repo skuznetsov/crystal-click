@@ -1,7 +1,7 @@
 # W121 qualifies the paired Dynamic discriminator stream/mark schedule owner.
 # It does not assemble or validate Dynamic child value lanes.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors" # Independent retained-part/schema baseline only.
 require "./w120_structure_vectors"

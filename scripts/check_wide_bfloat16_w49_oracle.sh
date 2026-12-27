@@ -22,7 +22,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_wide_bfloat16_w49_oracle.cr" <<'CRYSTAL'
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W49_KEYS = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64, 11_u64, 13_u64]
 W49_SCALAR = [0x0000_u16, 0x8000_u16, 0x3f80_u16, 0x0001_u16, 0x7f7f_u16, 0x7fc1_u16, 0xffe2_u16]

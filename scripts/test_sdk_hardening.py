@@ -99,6 +99,22 @@ class CoverageGateTest(unittest.TestCase):
         self.assertFalse(audit_sdk.documented_method(["", lines[1]], 2, {"doc": "Inherited"}))
         self.assertTrue(audit_sdk.documented_method(lines, 2, {"doc": "Report the delivery status."}))
 
+    def test_discovery_uses_internal_definitions_and_ignores_forwarders(self):
+        path = "src/crystal-click/internal/client.cr"
+        lines = (audit_sdk.ROOT / path).read_text().splitlines()
+        line = next(i for i, source in enumerate(lines, 1) if source.lstrip().startswith("def request("))
+        nodes = [{"full_name": "CrystalClick::" + name.replace("/", "::"), "doc": "Type"}
+                 for name in docs.API_TYPES]
+        client = next(node for node in nodes if node["full_name"] == "CrystalClick::Client")
+        client["instance_methods"] = [
+            {"name": "request", "location": {"filename": path, "line_number": line},
+             "doc": "Request", "def": {"visibility": "Public"}},
+            {"name": "request", "location": {"filename": "src/crystal_click.cr", "line_number": 1}},
+        ]
+        report, methods = audit_sdk.discover({"types": nodes})
+        self.assertEqual(report["landing"]["types"], len(docs.API_TYPES))
+        self.assertEqual(list(methods.values()), [(path, line - 1)])
+
     def test_missing_hit_even_if_summary_is_stale(self):
         self.assertEqual(audit_sdk.coverage_gaps(self.report), [])
         self.report["entered"].pop()

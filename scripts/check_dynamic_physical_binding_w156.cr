@@ -1,7 +1,7 @@
 # W156 finite stock Wide Dynamic physical binder qualifier.
 # Scope: the pinned W155 single_stream/BASIC fixture only; this is not a
 # general storage reader, full part writer, or qualification of other profiles.
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 class W156Mismatch < Exception
 end

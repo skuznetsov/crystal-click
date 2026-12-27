@@ -159,7 +159,7 @@ describe "CrystalClick::UInt64SlabVector" do
   end
 
   it "uses an overlap-safe primitive for byte copies" do
-    source = File.read(File.expand_path("../src/crystal_click/uint64_slab_vector.cr", __DIR__))
+    source = File.read(File.expand_path("../src/crystal-click/internal/uint64_slab_vector.cr", __DIR__))
     slab_start = source.index("def concat_le_bytes").not_nil!
     slab_end = source.index("def []", slab_start).not_nil!
     byte_append = source[slab_start, slab_end - slab_start]

@@ -42,7 +42,7 @@ def prepare(base: Path) -> tuple[set[str], set[str]]:
         'Spec.after_suite { S6MethodCoverage.flush }\n')
     methods, undocumented = set(), set()
     for relative, selection in SCOPE.items():
-        path = base / "src/crystal_click" / relative
+        path = base / "src/crystal-click/internal" / relative
         lines = path.read_text().splitlines()
         for label, location in instrument(path, relative, selection).items():
             methods.add(label)

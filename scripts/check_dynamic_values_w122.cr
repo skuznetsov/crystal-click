@@ -2,7 +2,7 @@
 # slice. Its literal rows/lanes come from W115/W116/W120/W121, not from the
 # production bulk or Dynamic codecs.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"

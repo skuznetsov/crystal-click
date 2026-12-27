@@ -1,5 +1,5 @@
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module JSONLegacyMapLayoutW254
   extend self

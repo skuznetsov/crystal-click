@@ -21,7 +21,7 @@ of `shard.yml`, merging with any existing dependencies.
 dependencies:
   crystal-click:
     github: skuznetsov/crystal-click
-    version: 0.10.0
+    version: 0.10.1
 ```
 
 Run `shards install` in the project directory. Save the program below
@@ -34,6 +34,25 @@ lockfile and use `shards install --frozen` in CI.
 For local files and embedded tables, see the
 [storage and data movement guide](library-guide.md). The storage
 loader also requires a system installation of libzstd.
+
+## Choose an entry point
+
+Use the shard name `crystal-click` in application imports. Choose the smallest
+entry point that exposes what you need.
+
+| Import | Exposes |
+| --- | --- |
+| `require "crystal-click/client"` | Native and HTTP clients, the inspector, inserts and transfers |
+| `require "crystal-click/formats"` | Native and RowBinary readers and writers |
+| `require "crystal-click/core"` | Batches and columns |
+| `require "crystal-click/storage"` | Storage with batch sources and sinks |
+| `require "crystal-click"` | The original MergeTree and offline catalog API |
+| `require "crystal-click/db"` | The optional crystal-db adapter, with an explicit `db` dependency |
+
+These imports and the `CrystalClick` namespace are unchanged in 0.10.1.
+The legacy checkout file `src/crystal_click.cr` forwards to the original
+storage API. Use the imports above in applications. Individual files under
+`src/crystal-click/internal/` rely on their loader's require order.
 
 ## Getting started
 
@@ -367,7 +386,7 @@ storage library remains available through `require "crystal-click"`.
 Start with the narrowest loader for your source and destination. Import
 `crystal-click/formats` for files, `crystal-click/client` for a server, and
 `crystal-click/storage` for parts or embedded tables. Combine loaders when
-crossing those boundaries. [Transfer](../src/crystal_click/transfer.cr) runs
+crossing those boundaries. [Transfer](../src/crystal-click/internal/transfer.cr) runs
 synchronously. It pulls the next batch only after the current sink returns.
 Each source is single-use, including after a break or a failed write.
 
@@ -428,7 +447,7 @@ retention, IO and other concurrent work.
 
 For sequential decoding without a report, use
 `RowBinary::Reader.new(io, schema, batch_rows: 8192).each`. The
-[codec](../src/crystal_click/row_binary.cr) preserves byte strings and ordered
+[codec](../src/crystal-click/internal/row_binary.cr) preserves byte strings and ordered
 map entries. A malformed row invalidates its entire in-progress batch. The
 caller owns open IO, including flush and close. Pass a path to `FileSource`
 to have the adapter open it lazily and close it on every exit.

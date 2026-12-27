@@ -27,7 +27,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_lowcard_string_oracle.cr" <<'CRYSTAL'
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 LC_KEYS = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64, 8_u64]
 LC_BINARY = String.new(Bytes[0x61_u8, 0_u8, 0xff_u8])

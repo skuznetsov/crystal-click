@@ -24,8 +24,8 @@ def instrument(root: Path) -> Path:
         raise RuntimeError("refusing to instrument the repository in place; pass an isolated source copy")
 
     path = root / "benchmarks" / "compact_json_filter_scan_probe.cr"
-    if not path.is_file() or not (root / "src" / "crystal_click").is_dir():
-        raise RuntimeError("--root must contain benchmarks/compact_json_filter_scan_probe.cr and src/crystal_click")
+    if not path.is_file() or not (root / "src" / "crystal-click" / "internal").is_dir():
+        raise RuntimeError("--root must contain benchmarks/compact_json_filter_scan_probe.cr and src/crystal-click/internal")
     source = path.read_text()
     if "GCBOEHM_TRACE_V1" in source:
         return path

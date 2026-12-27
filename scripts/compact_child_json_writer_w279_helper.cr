@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./support/compact_part_writer_w279_native_fixture"
 require "digest/sha256"
 require "json"

@@ -53,16 +53,16 @@ module VerifyMaterializedViewCompactTransformW286
     scripts/verify_compact_recursive_dynamic_w284.rb
   ].freeze
   SOURCE_INPUTS = %w[
-    src/crystal_click.cr
-    src/crystal_click/compact_part_transform_output.cr
-    src/crystal_click/compact_part_writer.cr
-    src/crystal_click/compact_part_writer/compact_part_operation.cr
-    src/crystal_click/compact_static_callback_plan.cr
-    src/crystal_click/offline_catalog.cr
-    src/crystal_click/offline_materialized_view_part_transform.cr
-    src/crystal_click/part_schema_binding.cr
-    src/crystal_click/wide_part_transform_output.cr
-    src/crystal_click/wide_part_writer/wide_part_schema_binding.cr
+    src/crystal-click.cr
+    src/crystal-click/internal/compact_part_transform_output.cr
+    src/crystal-click/internal/compact_part_writer.cr
+    src/crystal-click/internal/compact_part_writer/compact_part_operation.cr
+    src/crystal-click/internal/compact_static_callback_plan.cr
+    src/crystal-click/internal/offline_catalog.cr
+    src/crystal-click/internal/offline_materialized_view_part_transform.cr
+    src/crystal-click/internal/part_schema_binding.cr
+    src/crystal-click/internal/wide_part_transform_output.cr
+    src/crystal-click/internal/wide_part_writer/wide_part_schema_binding.cr
   ].freeze
 
   class Error < StandardError; end

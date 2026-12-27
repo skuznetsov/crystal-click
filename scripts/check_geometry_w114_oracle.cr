@@ -1,7 +1,7 @@
 # Independent W114 Geometry GREEN oracle. Stock expectations are literal
 # logical rows below; neither the reader nor writer supplies its own oracle.
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 private class W114GreenMismatch < Exception
 end

@@ -2,7 +2,7 @@
 # through production frame/mark APIs, then admitted by an isolated stock server.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"

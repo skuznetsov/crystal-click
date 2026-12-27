@@ -27,7 +27,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_array_oracle.cr" <<'CRYSTAL'
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 ARRAY_KEYS = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64]
 ARRAY_U64_VALUES = [

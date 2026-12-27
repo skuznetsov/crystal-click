@@ -9,7 +9,7 @@ retry rules and scope of an INSERT acknowledgement unchanged.
 ## Upgrading an application
 
 1. **Check the block size and retained data.** The new
-   [Native limits](../../src/crystal_click/native/limits.cr) apply
+   [Native limits](../../src/crystal-click/internal/native/limits.cr) apply
    `max_expanded_bytes` per decoded block. By default it equals
    `max_block_bytes` (64 MiB), even when the caller sets a smaller wire
    budget. A block that used to fit can now raise `Native::LimitError`.
@@ -43,7 +43,7 @@ retry rules and scope of an INSERT acknowledgement unchanged.
 
 ### HTTP completion
 
-The [HTTP client](../../src/crystal_click/http_client.cr) reads through EOF
+The [HTTP client](../../src/crystal-click/internal/http_client.cr) reads through EOF
 and inspects chunk trailers before publishing a batch or confirming a write.
 A late exception code or a conflicting identity, format, framing, encoding,
 summary or exception tag invalidates the response. A clean response and
@@ -60,7 +60,7 @@ without replay. The synthetic trailer is an injected condition.
 
 ### Expanded Native buffers
 
-The [reader](../../src/crystal_click/native/reader.cr) charges metadata,
+The [reader](../../src/crystal-click/internal/native/reader.cr) charges metadata,
 names, value and null lanes, reference arrays, string storage, map keys,
 and conservative allowances for offset scratch space and ownership copies.
 [Retained views](07-platform-qualification.md) preserve these logical charges.
@@ -99,7 +99,7 @@ not add a Date decoder.
 
 ### DNS and dispatch deadlines
 
-A [shared dialer](../../src/crystal_click/deadline_dialer.cr) divides the
+A [shared dialer](../../src/crystal-click/internal/deadline_dialer.cr) divides the
 remaining monotonic budget among eligible addresses. Both transports check
 expiry again before dispatch. At most eight isolated DNS lookups run per
 process. Cancellation or timeout releases the caller. A blocked OS lookup

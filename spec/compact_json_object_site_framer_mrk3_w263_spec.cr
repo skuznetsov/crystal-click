@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "../src/crystal_click/compact_json_object_site_framer"
+require "../src/crystal-click/internal/compact_json_object_site_framer"
 
 private def w263_mrk3_site_framer(bytes : Bytes) : CrystalClick::CompactJsonObjectSiteFramer
   shard = CrystalClick::CompactPartPhysicalShard.new(

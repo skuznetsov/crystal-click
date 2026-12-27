@@ -1,5 +1,5 @@
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W192_PROFILE_IDS = [
   "root_advanced_v2",

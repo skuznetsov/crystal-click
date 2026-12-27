@@ -1,4 +1,4 @@
 require "./core"
-require "../crystal_click"
-require "../crystal_click/part_source"
-require "../crystal_click/embedded_batches"
+require "../crystal-click"
+require "./internal/part_source"
+require "./internal/embedded_batches"

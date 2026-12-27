@@ -141,7 +141,7 @@ The live TCP results below measure GC bytes directly.
 
 ## Reader changes and failure boundaries
 
-* [StringLane](../../src/crystal_click/string_lane.cr) retains one
+* [StringLane](../../src/crystal-click/internal/string_lane.cr) retains one
   segment per consecutive interval in a backing allocation. Equal byte
   lengths use a stride. At the first different length the lane allocates
   an end per slot, originally Int32 and now also UInt16 on TCP.
@@ -151,16 +151,16 @@ The live TCP results below measure GC bytes directly.
   different slab. Later payloads skip the already validated wire prefix.
   Private packed segments contain no prefixes. Lookup never mutates a
   shared cursor. Interior segments use binary search.
-* The [receiver](../../src/crystal_click/native/receive_slabs.cr) reads
+* The [receiver](../../src/crystal-click/internal/native/receive_slabs.cr) reads
   a lane larger than the slab into its own allocation. It copies the
   pending prefix once and can fill that unpublished suffix again. Earlier
   borrowed bytes remain immutable. Short straddling slots consume their
   pending prefix normally to avoid repeated tiny transport reads.
-* [Column](../../src/crystal_click/batch.cr) resolves physical and
+* [Column](../../src/crystal-click/internal/batch.cr) resolves physical and
   logical counts at construction. It uses the charged wire length for
   a complete string lane. A partial row callback still accounts for
   exactly the completed prefix, including lengths and nested offsets.
-* The [reader](../../src/crystal_click/native/reader.cr) checks that
+* The [reader](../../src/crystal-click/internal/native/reader.cr) checks that
   every length in a string lane fits in one byte and that the entire
   lane fits inside the `IO#peek` window and wire allowance. On success it
   charges the lane before packing the bytes into private slabs of at
@@ -299,7 +299,7 @@ In `a716008`, a nonempty string needed a length read followed by a
 payload read, even when the next length was a single byte. A counting
 IO that fills every request observed 16,391 calls to `read` for one
 8,192-row mixed String column, including the block header. The updated
-[reader](../../src/crystal_click/native/reader.cr) made 8,207 calls.
+[reader](../../src/crystal-click/internal/native/reader.cr) made 8,207 calls.
 Short underlying reads can increase both counts.
 
 The streaming path now reads the first byte of the next length together
@@ -459,25 +459,25 @@ short straddling values into a fresh slab saved less than 0.07 B/row
 and slowed both profiles in that run. The receiver keeps the dedicated
 straddling allocation.
 
-* [Typed access](../../src/crystal_click/mapping.cr) checks nominal
+* [Typed access](../../src/crystal-click/internal/mapping.cr) checks nominal
   types at binding, retains the row bounds check and decodes non-nullable
   numbers from their little-endian byte lane. It accepts unaligned starts.
   Dynamic access, nullable flags, Bool and nested mappings retain their
   existing semantics.
-* The [decoder](../../src/crystal_click/native/reader.cr) consumes complete
+* The [decoder](../../src/crystal-click/internal/native/reader.cr) consumes complete
   one-byte-length slots already available in a receive slab. It checks each
   slot against the wire, block and shared allocation allowances and commits
   a run together. A split value, multi-byte prefix or limit boundary goes
   through the scalar decoder. It retains canonical VarUInt validation and
   the order of charges on failure. The next packet remains available.
-* The [index](../../src/crystal_click/string_lane.cr) uses a stride for
+* The [index](../../src/crystal-click/internal/string_lane.cr) uses a stride for
   equal widths. A varying TCP or TLS lane starts with UInt16 ends when
   possible. Each end is relative to its own backing allocation. The first
   end above 65,535 selects or promotes to Int32. Promotion copies only
   initialized ends and can temporarily hold both tables. An earlier
   uniform prefix has no stored entries to read. The S8 logical budget
   stays conservative.
-* The [client](../../src/crystal_click/client.cr) passes the current
+* The [client](../../src/crystal-click/internal/client.cr) passes the current
   query's observed schema as a hint for ordinary Data packets. At an
   empty buffer before a predicted large physical lane, the first refill
   asks for just the expected column header, including the serialization
@@ -657,7 +657,7 @@ of the lane in a contiguous allocation. Bounding a header read after the
 bytes had already arrived could not recover that copy.
 
 For a packet with a large first value buffer and a final plain String
-column, the [reader](../../src/crystal_click/native/reader.cr) can shorten
+column, the [reader](../../src/crystal-click/internal/native/reader.cr) can shorten
 one empty-buffer refill. After at least 16 KiB of complete string slots,
 the estimate is the mean wire width so far times the number of remaining
 slots, rounded down, plus 128 bytes for variation and a short next header.
@@ -677,7 +677,7 @@ prefix on the first fixed-tag fixture. The new bound in this fixture is
 
 ### Sequential string views
 
-Three replacements for the [indexed lookup](../../src/crystal_click/string_lane.cr)
+Three replacements for the [indexed lookup](../../src/crystal-click/internal/string_lane.cr)
 failed to improve both profiles on Linux 27.1.1.2357. In eight groups of
 nine queries, the mixed and fixed CPU medians were 17.96 and 14.30 ms
 for the control, 18.50 and 14.79 for a binary loop, 18.00 and 14.55
@@ -690,7 +690,7 @@ For a full column scan, `Column#each_string_view` and `#each_key_view`
 visit the segments in slot order. Each run stops at the next segment's
 first slot, even when a previous allocation is used again. Indexing and
 iteration share the stride, prefix and end-offset logic. There is no
-shared cursor or new per-row table. The [Native writer](../../src/crystal_click/native/writer.cr)
+shared cursor or new per-row table. The [Native writer](../../src/crystal-click/internal/native/writer.cr)
 uses these scans automatically. The [guide](../sdk-guide.md#keep-a-slice-without-copying-its-payload)
 explains physical slots, NULLs, flattened keys and retained slices.
 
@@ -854,7 +854,7 @@ Refresh the server matrix for a new ClickHouse build.
 
 ## Recycling receive storage
 
-The [TCP and TLS reader](../../src/crystal_click/native/receive_slabs.cr)
+The [TCP and TLS reader](../../src/crystal-click/internal/native/receive_slabs.cr)
 can immediately refill a consumed 16 KiB slab in place if it served only
 scalar reads, copies and unpublished prefixes. Returning a region or
 entering a buffered consumer records the published end before control
@@ -1134,7 +1134,7 @@ In a separate 320-query Linux profile, `perf record -e cpu-clock` put
 Both were hot with reuse disabled too. Two changes address different
 costs.
 
-* The [reader](../../src/crystal_click/native/reader.cr) checks the
+* The [reader](../../src/crystal-click/internal/native/reader.cr) checks the
   backing allocation at the first complete short string in a buffered
   run. No IO, refill or dedicated value can intervene before that loop
   ends. Every slot still passes length, wire and expanded checks and
@@ -1142,7 +1142,7 @@ costs.
   scalar decoder, then the next run checks storage again.
 * When at least 16,384 slots remain, even empty strings require a full
   ordinary slab of length bytes. If the remaining wire budget also
-  admits 65,535 bytes, the [receiver](../../src/crystal_click/native/receive_slabs.cr)
+  admits 65,535 bytes, the [receiver](../../src/crystal-click/internal/native/receive_slabs.cr)
   can replace an exhausted published slab with an existing 64 KiB
   buffer class. The window omits the last byte so that even an end
   exactly at the window boundary fits in `UInt16`. Actual reads may
@@ -1290,7 +1290,7 @@ be attributed to the SDK alone. Reusing the previous end while
 still consulting the index for every slot gave no clear improvement
 in an initial four-pair trial.
 
-The [decoder](../../src/crystal_click/string_lane.cr) now bounds an
+The [decoder](../../src/crystal-click/internal/string_lane.cr) now bounds an
 equal-width run by the rows left, the available wire bytes and the
 remaining expanded allocation allowance. It checks each length byte
 before advancing by a stride. An empty slot consumes one byte on the
@@ -1453,7 +1453,7 @@ not cover those empty bursts.
 
 ### Handoff and capacity
 
-The [cache](../../src/crystal_click/native/receive_slabs.cr) finds a
+The [cache](../../src/crystal-click/internal/native/receive_slabs.cr) finds a
 ready slot or a vacancy with a bit scan. A clear bit can also mean
 that a reader or finalizer is between its two atomic operations. A
 failed claim leaves the reference alone. A stale observation can claim

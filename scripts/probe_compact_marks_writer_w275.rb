@@ -42,20 +42,20 @@ module ProbeCompactMarksWriterW275
   MAX_RAW_FILE_BYTES = 16 * 1024 * 1024
   LOCAL_JSON_WINDOWS = {'full' => [0, 4], 'middle' => [1, 2], 'eof' => [4, 0]}.freeze
   SOURCE_LOCAL_FILES = %w[
-    src/crystal_click.cr
-    src/crystal_click/compact_mark_format.cr
-    src/crystal_click/compact_mark_file_adapter.cr
-    src/crystal_click/compact_mark_index.cr
-    src/crystal_click/compact_part_writer.cr
-    src/crystal_click/compact_part_writer/compact_part_metadata.cr
-    src/crystal_click/compact_part_writer/compact_part_operation.cr
-    src/crystal_click/compact_physical_mark_output.cr
-    src/crystal_click/compact_static_writer.cr
-    src/crystal_click/compressed_mark_files.cr
-    src/crystal_click/compressed_mark_reader.cr
-    src/crystal_click/compressed_mark_writer.cr
-    src/crystal_click/part_checksums.cr
-    src/crystal_click/part_writer_infrastructure/part_checksums_writer.cr
+    src/crystal-click.cr
+    src/crystal-click/internal/compact_mark_format.cr
+    src/crystal-click/internal/compact_mark_file_adapter.cr
+    src/crystal-click/internal/compact_mark_index.cr
+    src/crystal-click/internal/compact_part_writer.cr
+    src/crystal-click/internal/compact_part_writer/compact_part_metadata.cr
+    src/crystal-click/internal/compact_part_writer/compact_part_operation.cr
+    src/crystal-click/internal/compact_physical_mark_output.cr
+    src/crystal-click/internal/compact_static_writer.cr
+    src/crystal-click/internal/compressed_mark_files.cr
+    src/crystal-click/internal/compressed_mark_reader.cr
+    src/crystal-click/internal/compressed_mark_writer.cr
+    src/crystal-click/internal/part_checksums.cr
+    src/crystal-click/internal/part_writer_infrastructure/part_checksums_writer.cr
   ].freeze
 
   class Failure < StandardError; end

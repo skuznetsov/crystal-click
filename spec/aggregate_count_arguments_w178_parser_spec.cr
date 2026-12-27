@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "../src/crystal_click/binary_aggregate_count_argument_name_parser"
+require "../src/crystal-click/internal/binary_aggregate_count_argument_name_parser"
 
 describe CrystalClick::BinaryAggregateCountArgumentNameParser do
   primitive = ->(name : String) { CrystalClick::BinaryDataType.primitive(name) }

@@ -20,7 +20,7 @@ def install(root: Path) -> None:
 
     # The coordinator performs one shared UInt64 predicate and hit-index pass.
     replace_once(
-        "src/crystal_click/compact_static_json_bulk_column_reader.cr",
+        "src/crystal-click/internal/compact_static_json_bulk_column_reader.cr",
         "      selected_mark_rows = 0_u64\n"
         "      current_offset = 0_u64\n"
         "      @mark_count.times do |mark|\n",
@@ -32,15 +32,15 @@ def install(root: Path) -> None:
         "      @mark_count.times do |mark|\n",
     )
     replace_once(
-        "src/crystal_click/compact_static_json_bulk_column_reader.cr",
-        "        key_bytes = filter_capture.root_mark_shard_bytes_at(mark, 0)\n"
+        "src/crystal-click/internal/compact_static_json_bulk_column_reader.cr",
+        "        key_bytes = filter_capture.root_mark_shard_bytes_for_reader(mark, 0)\n"
         "        expected_bytes = checked_multiply(rows, sizeof(UInt64).to_u64)\n",
-        "        key_bytes = filter_capture.root_mark_shard_bytes_at(mark, 0)\n"
+        "        key_bytes = filter_capture.root_mark_shard_bytes_for_reader(mark, 0)\n"
         "        diagnostic_mask_key_bytes += key_bytes.size.to_u64\n"
         "        expected_bytes = checked_multiply(rows, sizeof(UInt64).to_u64)\n",
     )
     replace_once(
-        "src/crystal_click/compact_static_json_bulk_column_reader.cr",
+        "src/crystal-click/internal/compact_static_json_bulk_column_reader.cr",
         "        matching_rows = [] of Int32\n"
         "        rows.to_i.times do |row|\n"
         "          value = IO::ByteFormat::LittleEndian.decode(\n",
@@ -50,7 +50,7 @@ def install(root: Path) -> None:
         "          value = IO::ByteFormat::LittleEndian.decode(\n",
     )
     replace_once(
-        "src/crystal_click/compact_static_json_bulk_column_reader.cr",
+        "src/crystal-click/internal/compact_static_json_bulk_column_reader.cr",
         "      unless current_offset == @row_count\n"
         "        raise CorruptPartError.new(\"Compact filtered JSON key grid differs from the part row count\")\n"
         "      end\n\n      key_frames = filter_capture.authenticated_frames\n",
@@ -69,7 +69,7 @@ def install(root: Path) -> None:
     # Time allocation, initialization, and scatter as one explicit mark-local
     # row-map build; the source mask itself is measured above.
     replace_once(
-        "src/crystal_click/compact_json_columnar_batch.cr",
+        "src/crystal-click/internal/compact_json_columnar_batch.cr",
         "      reset!\n"
         "      required_map_size = source_rows.to_i\n",
         "      diagnostic_packed_map_started = Time.instant\n"
@@ -77,7 +77,7 @@ def install(root: Path) -> None:
         "      required_map_size = source_rows.to_i\n",
     )
     replace_once(
-        "src/crystal_click/compact_json_columnar_batch.cr",
+        "src/crystal-click/internal/compact_json_columnar_batch.cr",
         "      selected_rows.each_with_index do |row, destination_row|\n"
         "        @selected_output_rows[row] = destination_row.to_i32\n"
         "      end\n"
@@ -94,7 +94,7 @@ def install(root: Path) -> None:
         "      @cell_count = 0_u64\n",
     )
     replace_once(
-        "src/crystal_click/compact_json_columnar_batch.cr",
+        "src/crystal-click/internal/compact_json_columnar_batch.cr",
         "      column.complete_nullable_uint32_fill!(rows)\n"
         "      compact_selected_nullable_uint32!(column) if @selected_source_rows_active\n",
         "      column.complete_nullable_uint32_fill!(rows)\n"
@@ -111,7 +111,7 @@ def install(root: Path) -> None:
     # Compact Advanced plan materialization has disjoint setup, companion
     # column fill, finish, and final workspace validation spans.
     replace_once(
-        "src/crystal_click/compact_static_json_advanced_part_plan.cr",
+        "src/crystal-click/internal/compact_static_json_advanced_part_plan.cr",
         "      @advanced_marks[ordinal].decode_columnar_with_budget(budget, output)\n"
         "      @companion_columns.each do |name|\n",
         "      @advanced_marks[ordinal].decode_columnar_with_budget(budget, output)\n"
@@ -119,7 +119,7 @@ def install(root: Path) -> None:
         "      @companion_columns.each do |name|\n",
     )
     replace_once(
-        "src/crystal_click/compact_static_json_advanced_part_plan.cr",
+        "src/crystal-click/internal/compact_static_json_advanced_part_plan.cr",
         "        output.fill_uint64_column!(name, bytes, rows)\n"
         "      end\n"
         "      output.finish_selected_mark! if matching_rows\n"
@@ -150,7 +150,7 @@ def install(root: Path) -> None:
     # Split Copy index accounting into dictionary metadata, index/body scan,
     # owned dictionary materialization, and the selected value-envelope walk.
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "      budget.charge_wire_bytes(lane_bytes)\n"
         "      dictionary = ObjectSharedCopyDictionary.new(bucket_structures, budget)\n",
         "      budget.charge_wire_bytes(lane_bytes)\n"
@@ -163,7 +163,7 @@ def install(root: Path) -> None:
         "      )\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "    ) : UInt64\n"
         "      referenced_bytes = 0_u64\n"
         "      index_offset = 0\n"
@@ -175,7 +175,7 @@ def install(root: Path) -> None:
         "      row_index = 0\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "        row_index += 1\n"
         "      end\n"
         "      referenced_bytes\n"
@@ -193,7 +193,7 @@ def install(root: Path) -> None:
         "    end\n\n    private def self.write_counts_and_indexes(",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_dictionary.cr",
+        "src/crystal-click/internal/object_shared_copy_dictionary.cr",
         "      return nil if @materialized\n"
         "      if referenced_path_bytes > UInt64::MAX - @metadata_path_bytes\n",
         "      return nil if @materialized\n"
@@ -201,7 +201,7 @@ def install(root: Path) -> None:
         "      if referenced_path_bytes > UInt64::MAX - @metadata_path_bytes\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_dictionary.cr",
+        "src/crystal-click/internal/object_shared_copy_dictionary.cr",
         "      @materialized = true\n"
         "      nil\n"
         "    end\n\n    def index_width : Int32\n",
@@ -219,7 +219,7 @@ def install(root: Path) -> None:
     # Copy values lane. Its varuint/frame parsing remains part of this gross
     # fill span and is named explicitly in the report.
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "      dictionary.materialize!(budget, referenced_path_bytes)\n\n"
         "      values_context = BinaryCodecContext.new(budget.limits, values, false, budget, false)\n"
         "      index_offset = 0\n"
@@ -245,7 +245,7 @@ def install(root: Path) -> None:
         "\n          envelope_size = values_context.read_var_uint\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "      values_context.ensure_consumed\n"
         "      output.finish_selected_copy_reference_fill!\n"
         "      nil\n"
@@ -266,7 +266,7 @@ def install(root: Path) -> None:
     # rotated by mark index; only sampled calls read the clock and all timing
     # is accumulated locally before one thread-safe counter update.
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "      values_context = BinaryCodecContext.new(budget.limits, values, false, budget, false)\n"
         "      index_offset = 0\n"
         "      row_index = 0\n"
@@ -303,7 +303,7 @@ def install(root: Path) -> None:
         "          end\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_copy_codec.cr",
+        "src/crystal-click/internal/object_shared_copy_codec.cr",
         "      values_context.ensure_consumed\n"
         "      row_count.to_u64\n"
         "    end\n\n    private def self.read_dynamic_column_value(",
@@ -330,7 +330,7 @@ def install(root: Path) -> None:
     # the report. The outer masked span includes required selected-cell
     # appends; the parse split is nested within it and is never added twice.
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "      dictionary_index = 0\n"
         "      bucket_chunks.each do |bucket|\n"
         "        bucket.path_count.times do |path_index|\n"
@@ -352,7 +352,7 @@ def install(root: Path) -> None:
         "          references = output.selected_copy_references_for_path(dictionary_index.to_i32)\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "          output.with_path_comparison(row_count, binding_bytes) do |comparison_rows|\n"
         "            comparison = decode_path_for_column_verification(\n"
         "              path,\n"
@@ -381,7 +381,7 @@ def install(root: Path) -> None:
         "              reference_index = 0\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "                  output.append_column_cell!(column, row_offset + row_index, cell, binding_bytes)\n"
         "                  reference_index += 1\n",
         "                  diagnostic_append_seen += 1_u64\n"
@@ -396,7 +396,7 @@ def install(root: Path) -> None:
         "                  reference_index += 1\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "      unless dictionary_index == columns_by_index.size\n"
         "        raise CorruptPartError.new(\"Object shared path count disagrees with its Copy column bindings\")\n"
         "      end\n"
@@ -432,7 +432,7 @@ def install(root: Path) -> None:
     # then fully validates it against each SharedData path. Keep those spans
     # separately from the selected-reference ledger route.
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "      dictionary_index = 0\n"
         "      bucket_chunks.each do |bucket|\n"
         "        bucket.path_count.times do |path_index|\n"
@@ -475,7 +475,7 @@ def install(root: Path) -> None:
         "              row_index = 0\n",
     )
     replace_once(
-        "src/crystal_click/object_shared_advanced_chunk_codec.cr",
+        "src/crystal-click/internal/object_shared_advanced_chunk_codec.cr",
         "      unless dictionary_index == columns_by_index.size\n"
         "        raise CorruptPartError.new(\"Object shared path count disagrees with its Copy column bindings\")\n"
         "      end\n"
@@ -618,14 +618,14 @@ def install(root: Path) -> None:
     # batch as one coarse span. This call is separate from nullable packing and
     # SharedData companion fill.
     replace_once(
-        "src/crystal_click/object_document_codec.cr",
+        "src/crystal-click/internal/object_document_codec.cr",
         "      if target = columnar\n        append_ordinary_columns(",
         "      if target = columnar\n"
         "        diagnostic_ordinary_assembly_started = Time.instant\n"
         "        append_ordinary_columns(",
     )
     replace_once(
-        "src/crystal_click/object_document_codec.cr",
+        "src/crystal-click/internal/object_document_codec.cr",
         "        return [] of Array(ObjectDocument)\n"
         "      end\n\n      shared_rows = if object.shared_data_version == 0_u64\n",
         "        CrystalClick::CompactJSONFilterStageCounters.record!(\n"

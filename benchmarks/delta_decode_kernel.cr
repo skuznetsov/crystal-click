@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # Decoder-only control for the UInt64 Delta backend experiment. This intentionally
 # keeps the same hot input/output buffers across trials: it measures a warm

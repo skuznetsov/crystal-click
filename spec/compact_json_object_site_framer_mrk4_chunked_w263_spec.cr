@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "file_utils"
 require "../scripts/support/compact_physical_context_w259_fixture"
-require "../src/crystal_click/compact_json_object_site_framer"
+require "../src/crystal-click/internal/compact_json_object_site_framer"
 
 private def w263_chunked_framer_physical_context(
   &block : String, CrystalClick::CompactPartPhysicalContext ->

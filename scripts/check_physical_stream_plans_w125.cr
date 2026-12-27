@@ -2,7 +2,7 @@
 # W116/W122/W123 retain independent stream, role, and document expectations.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"

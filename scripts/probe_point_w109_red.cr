@@ -5,7 +5,7 @@
 # predictions and remain strict pinned-stock assertions until qualified.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W109_STOCK_VERSION = "26.7.1.1315"
 W109_TYPE          = "Point"

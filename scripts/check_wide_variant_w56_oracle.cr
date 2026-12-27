@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 W56_ORACLE_KEYS   = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64]
 W56_ORACLE_VALUES = ["alpha", 42_u64, nil, nil, nil, nil, ""] of String | UInt64 | Nil

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "digest/sha256"
 
 unless ARGV.size == 1

@@ -3,7 +3,7 @@
 # empty target table and independently checks the resulting detached part.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w116_json_physical_vectors"
 require "./w120_structure_vectors"

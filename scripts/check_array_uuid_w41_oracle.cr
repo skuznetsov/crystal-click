@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 alias W41_UUID_HALVES = Tuple(UInt64, UInt64)
 

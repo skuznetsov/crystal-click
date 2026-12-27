@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # Source-derived, literal-input expectations for the W116 JSON physical
 # comparison. This is an oracle helper, not a production JSON implementation.

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "file_utils"
 
 # W289 caller-precomputed mixed-format native fixture generator.

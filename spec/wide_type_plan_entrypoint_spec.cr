@@ -1,11 +1,11 @@
 require "spec"
 
 # Exercise the historical entry point without the aggregate library require.
-require "../src/crystal_click/errors"
-require "../src/crystal_click/wide_type_plan_node"
-require "../src/crystal_click/wide_type_plan_parser"
-require "../src/crystal_click/wide_type_expression"
-require "../src/crystal_click/wide_type_plan"
+require "../src/crystal-click/internal/errors"
+require "../src/crystal-click/internal/wide_type_plan_node"
+require "../src/crystal-click/internal/wide_type_plan_parser"
+require "../src/crystal-click/internal/wide_type_expression"
+require "../src/crystal-click/internal/wide_type_plan"
 
 describe "WideTypePlan compatibility entry point" do
   it "loads the nested physical owners under their original constant paths" do

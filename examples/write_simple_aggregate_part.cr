@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # Writes an ordinary MergeTree Wide part. The aggregate function is nominal
 # storage metadata; this example neither computes nor merges aggregate values.

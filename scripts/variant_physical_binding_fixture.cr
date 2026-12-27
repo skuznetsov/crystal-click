@@ -8,7 +8,7 @@
 require "file_utils"
 require "digest/sha256"
 require "set"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W149_SOURCE_REVISION = "9007d227b64a3f8b667fc5258ceb2923f3cf477d"
 W149_RUNTIME_SHA256  = "bb321871f53f215d1e9d1b72cc4c92473816a10d3d49b715b1e0db1c832a79e2"

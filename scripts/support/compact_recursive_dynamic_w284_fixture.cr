@@ -1,7 +1,7 @@
 # W284-only recursive Compact JSON + Dynamic fixture.
 # The JSON Dynamic context API is design-sealed but not present at this task's
 # base revision; do not compile this file until production integration lands.
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 
 module CompactRecursiveDynamicW284Fixture
   extend self

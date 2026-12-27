@@ -1,6 +1,6 @@
 require "spec"
 require "../../src/crystal-click/formats"
-require "../../src/crystal_click/native/protocol"
+require "../../src/crystal-click/internal/native/protocol"
 
 private class WireIO < IO
   getter output = IO::Memory.new

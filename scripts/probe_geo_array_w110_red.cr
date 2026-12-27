@@ -3,7 +3,7 @@
 # nodes below, independently of Crystal's reader/writer.
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W110_STOCK_VERSION     = "26.7.1.1315"
 W110_SOURCE_TABLE      = "w110_geo_source"

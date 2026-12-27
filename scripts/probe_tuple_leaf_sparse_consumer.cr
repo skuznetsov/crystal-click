@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # A test-only seam fixes the argument's static type to the failing consumer
 # specialization. Merely calling public constructors in one broad graph is

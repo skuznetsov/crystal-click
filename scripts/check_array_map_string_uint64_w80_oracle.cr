@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W80_KEYS       = [1_u64, 2_u64, 4_u64, 7_u64, 10_u64, 11_u64, 12_u64]
 W80_BINARY_KEY = String.new(Bytes[0x41_u8, 0_u8, 0xff_u8])

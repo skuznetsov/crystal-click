@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 require "file_utils"
 require "./support/compact_physical_context_w259_fixture"

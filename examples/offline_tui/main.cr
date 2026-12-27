@@ -1,5 +1,5 @@
 require "crystal_tui"
-require "../../src/crystal_click"
+require "../../src/crystal-click"
 require "./offline_table_browser_widget"
 
 if ARGV.size != 1

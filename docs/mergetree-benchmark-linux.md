@@ -435,14 +435,14 @@ macOS-only allocation replay.
 ### Make a standalone source archive
 
 From a Git checkout, use a committed revision that contains these files.
-The probe requires `src/crystal_click.cr` and its implementation directory.
-It does not load the public SDK entry points in `src/crystal-click/`.
+The probe loads `src/crystal-click.cr` and `src/crystal-click/internal/`.
+The archive omits the optional client loaders and the legacy forwarding file.
 This command packages the source and timing CSVs from the commit. Keep
 the raw JSON reports from your own runs separately.
 
 ```sh
 git archive --format=zip --prefix=CrystalClick-MergeTree/ HEAD -- \
-  LICENSE shard.yml src/crystal_click.cr src/crystal_click \
+  LICENSE shard.yml src/crystal-click.cr src/crystal-click/internal \
   benchmarks/compact_columnar_mark_probe.cr benchmarks/clickhouse_read_rows \
   docs/mergetree-benchmark.md docs/mergetree-benchmark-linux.md \
   scripts/{benchmark_mergetree,build_mergetree_reference,compact_nested_read_rows,compare_mergetree_allocators}.py \

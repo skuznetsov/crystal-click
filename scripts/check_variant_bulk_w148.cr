@@ -2,7 +2,7 @@
 # It compares only two manually bound stock Wide fixtures. The normalized
 # lanes are not a complete part format or a generic physical filename binder.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W148_SOURCE_REVISION = "9007d227b64a3f8b667fc5258ceb2923f3cf477d"
 W148_RUNTIME_SHA256  = "bb321871f53f215d1e9d1b72cc4c92473816a10d3d49b715b1e0db1c832a79e2"

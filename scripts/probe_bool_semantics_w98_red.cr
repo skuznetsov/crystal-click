@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 # W98 pre-production discriminator. This deliberately uses the existing public
 # reader APIs and a pinned stock producer; it is not the final bidirectional

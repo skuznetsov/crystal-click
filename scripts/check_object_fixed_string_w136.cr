@@ -6,7 +6,7 @@
 # readers, catalog ownership, and table consumers are checked against them.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w122_bulk_vectors"
 
 class W136Oracle

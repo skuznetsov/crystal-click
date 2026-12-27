@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 def w61_oracle_clickhouse(binary : String, store : String, query : String) : String
   output = IO::Memory.new

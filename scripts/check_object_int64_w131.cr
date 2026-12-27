@@ -7,7 +7,7 @@
 # fixtures; JSON number parsing is never used for expectations.
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w122_bulk_vectors"
 
 class W131Oracle

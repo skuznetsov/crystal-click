@@ -19,10 +19,10 @@ row and investigate that same execution later.
 
 ## S2 local API
 
-[`Client#start(sql)`](../../src/crystal_click/client.cr) returns a
-[`QueryHandle`](../../src/crystal_click/query_handle.cr) at submission.
+[`Client#start(sql)`](../../src/crystal-click/internal/client.cr) returns a
+[`QueryHandle`](../../src/crystal-click/internal/query_handle.cr) at submission.
 See the [runnable example](../../README.md#native-select). A single execution
-owner reads the response, updates [shared state](../../src/crystal_click/query_execution.cr)
+owner reads the response, updates [shared state](../../src/crystal-click/internal/query_execution.cr)
 and delivers batches or typed records inline. Pass a string or a reusable
 [request](00-crystal-click-sdk.md#typed-requests-and-delivery). A busy consumer
 stops further reads. No decoded queue accumulates and `queued_bytes` is zero.
@@ -117,7 +117,7 @@ service cannot provide the required coordinator affinity.
 | `i.observe(ref)` | A `Diagnostic(LiveQuery)` with state, server observation time in microseconds, elapsed seconds, read/write counters and memory bytes. A zero row estimate yields `estimated_rows == nil`. Poll starts on this Inspector are spaced at least 200 ms apart. |
 | `i.watch(ref, timeout: 30.seconds, interval: 1.second, cancel: stop) { ... }` | Yields live observations on the caller's fiber. Close the optional `Channel(Nil)` to stop only the watch. After disappearance, consult history. Stop on terminal, denied or ambiguous evidence, cancellation or deadline. Returns the decisive history if available, otherwise `nil`. Add up to 10% jitter and back off on empty polls. No background subscription or cached results. |
 | `i.history(ref)` | Up to 16 ordered, scoped log events with start and event times, rows, bytes, memory, duration, error code and ordered ProfileEvents. A start alone has no terminal meaning. Multiple starts, conflicting terminals or scopes remain `Ambiguous`. A terminal before the observed start, or a start paired with `ExceptionBeforeStart`, also prevents attribution. Equal timestamps are allowed. Input order does not select a winner. |
-| `i.profile(ref)` | An [ExecutionProfile](../../src/crystal_click/execution_profile.cr) keeps history, recorded plan, processor samples and metric samples separate. Each section has its own status. A terminal event never replaces the original client outcome. |
+| `i.profile(ref)` | An [ExecutionProfile](../../src/crystal-click/internal/execution_profile.cr) keeps history, recorded plan, processor samples and metric samples separate. Each section has its own status. A terminal event never replaces the original client outcome. |
 | `i.explain(request, kind: :plan, format: :json, indexes: true)` | Explicit fresh planning with the original parameters. PLAN supports text or JSON, PIPELINE supports text or DOT. Defaults are PLAN and text. `indexes: true` enables the two per-query overrides below. A captured request reports `capture_omitted?` on the fresh artifact. |
 | `i.capture(request, plan: :best_effort, processors: :required, metrics: :off)` | Returns a new request with `capture.settings` and `capture.gaps` available before sending. Each mode defaults to `:off`. Check visibility and writability of the settings and, for plans, the log column. Required gaps raise `CaptureError`. Enabled metrics request 1,000 ms samples. Capture is explicit and can increase log cost and retention of sensitive details. |
 
@@ -134,7 +134,7 @@ uniquely identify a replica. The SDK cannot validate identity behind a load
 balancer. `partial?` is always true for cluster coverage. `covered_nodes`
 lists observed node names, `missing_nodes` stays unknown without topology.
 
-Each [diagnostic](../../src/crystal_click/diagnostics.cr) carries its
+Each [diagnostic](../../src/crystal-click/internal/diagnostics.cr) carries its
 source, status, scope, target ID, available diagnostic attempt, UTC observation
 time, monotonic age, optional value and optional server error code. No raw
 SQL or exception is selected from history. The default diagnostic timeout
@@ -146,10 +146,10 @@ payload. Retain at most 4,096 rows per auxiliary source and mark overflow.
 Fresh artifacts have an adjustable `max_bytes` up to 1 MiB and 8,192 lines.
 Recorded plans have a 1 MiB limit. `Truncated` never exposes a parsed graph.
 Unrecognized complete JSON returns `RawOnly` with the original text. The
-[parser](../../src/crystal_click/plan_graph.cr) validates each schema,
+[parser](../../src/crystal-click/internal/plan_graph.cr) validates each schema,
 including roots, depth, duplicate keys, IDs, references and cycles.
 
-[Capture negotiation](../../src/crystal_click/capture.cr) probes on each
+[Capture negotiation](../../src/crystal-click/internal/capture.cr) probes on each
 call, caches nothing globally and expires after 30 seconds. Renegotiate on
 a changed endpoint or server. Lazy table creation can cause a gap even on
 a capable server. Per-setting constraints and permissions can still change
@@ -168,7 +168,7 @@ upper bound and the collision check allow one additional second. Multiple
 teardown timestamps are ambiguous. Processor and metric logs can appear
 after query history. Poll explicitly if needed. Selected row and byte
 counters in metric samples are interval deltas, while memory is a snapshot.
-The [processor profile](../../src/crystal_click/processor_profile.cr) retains
+The [processor profile](../../src/crystal-click/internal/processor_profile.cr) retains
 edges, missing links, work and wait times. Its duration sums can overlap.
 
 The sections below describe the lifecycle contract, including the limits
@@ -363,7 +363,7 @@ peak memory.
 
 ### Operational visibility and privacy
 
-Pass one [Telemetry](../../src/crystal_click/telemetry.cr) to a client or
+Pass one [Telemetry](../../src/crystal-click/internal/telemetry.cr) to a client or
 Cloud profile. Its caller owns it. `snapshot` returns detached cumulative
 counters and duration sums. With a shared meter, totals cover all attached
 clients. Use `Client#pool_stats` for occupancy on a particular pool.

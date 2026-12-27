@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 alias W46_IPV4_ROWS = Array(Array(UInt32))
 alias W46_NULLABLE_IPV4_ROWS = Array(Array(UInt32?))

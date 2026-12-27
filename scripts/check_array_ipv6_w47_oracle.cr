@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 alias W47_IPV6_ROW_ARRAYS = Array(Array(CrystalClick::IPv6Value))
 alias W47_NULLABLE_IPV6_ROW_ARRAYS = Array(Array(CrystalClick::IPv6Value?))

@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 struct W97BoolField
   getter name : String

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "json"
 require "file_utils"
 require "./support/wide_ragged_selected_metadata_w261_fixture"

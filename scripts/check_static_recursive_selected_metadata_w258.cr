@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "digest/sha256"
 require "json"
 require "./support/static_recursive_selected_metadata_w258_fixture"

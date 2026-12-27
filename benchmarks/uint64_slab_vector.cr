@@ -2,7 +2,7 @@
 # It supplies deterministic UInt64 values through four standalone release tracks;
 # it is not a benchmark of a compressed reader, decompressor, or disk format.
 
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 module CrystalClickUInt64SlabVectorBenchmark
   extend self

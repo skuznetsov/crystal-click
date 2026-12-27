@@ -1,5 +1,5 @@
 require "./spec_helper"
-require "../src/crystal_click/storage_column_depth_guard"
+require "../src/crystal-click/internal/storage_column_depth_guard"
 
 private def w186_depth_limits(max_depth : Int) : CrystalClick::BinaryCodecLimits
   CrystalClick::BinaryCodecLimits.new(

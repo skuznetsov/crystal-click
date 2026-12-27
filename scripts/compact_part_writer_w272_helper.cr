@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./support/compact_part_writer_w272_native_fixture"
 require "file_utils"
 require "json"

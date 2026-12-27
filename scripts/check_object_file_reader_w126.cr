@@ -2,7 +2,7 @@
 # raw column, typed schema, and explicit profiles/limits. W123 documents remain
 # the independent semantic expectation; no fixture roster assembles reader IO.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./w115_json_semantic_vectors"
 require "./w123_object_vectors"
 

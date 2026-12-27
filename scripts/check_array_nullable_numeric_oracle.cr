@@ -1,5 +1,5 @@
 require "file_utils"
-require "./../src/crystal_click"
+require "./../src/crystal-click"
 
 W31_ORACLE_COLUMNS = {
   {"arr_u8", "UInt8"},

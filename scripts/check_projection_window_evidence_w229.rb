@@ -476,7 +476,9 @@ module CheckProjectionWindowEvidenceW229
       PINNED_CODE_FILES.keys).sort
     assert!(code_pins.keys.sort == expected_code_paths, 'W229 source code pin roster differs')
     code_pins.each do |relative, hash|
-      file = File.join(REPO_ROOT, relative)
+      # Preserve historical pin names while checking the relocated source.
+      current = PINNED_CODE_FILES.key?(relative) ? relative.sub(%r{\Asrc/crystal_click/}, 'src/crystal-click/internal/') : relative
+      file = File.join(REPO_ROOT, current)
       plain_file!(file, "W229 source #{relative}")
       assert!(sha256_file(file) == hash, "W229 source code changed after capture: #{relative}")
     end

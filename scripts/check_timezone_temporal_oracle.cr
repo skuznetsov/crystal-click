@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W104_VERSION            = "26.7.1.1315"
 W104_KEYS               = [1_u64, 2_u64, 4_u64, 6_u64, 9_u64, 11_u64, 13_u64, 15_u64, 18_u64]

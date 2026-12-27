@@ -26,7 +26,7 @@ mkdir -p "$CRYSTAL_CACHE_DIR"
 crystal run --link-flags='-fuse-ld=ld' --stdin-filename "$ROOT/scripts/check_json_typed_general_writer_oracle.cr" <<'CRYSTAL'
 require "json"
 require "file_utils"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 alias JSONTypedPathColumn = CrystalClick::WidePartWriter::JSONTypedPathColumn
 

@@ -1,6 +1,6 @@
 require "json"
 require "digest/sha256"
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "./support/compact_json_w263_fixture"
 
 alias W263RootMatrixOperation = NamedTuple(

@@ -1,4 +1,4 @@
-require "../src/crystal_click"
+require "../src/crystal-click"
 require "../scripts/support/static_nested_handoff_w248_fixture"
 require "digest/sha256"
 require "json"

@@ -246,14 +246,14 @@ describe "WidePart UInt64 slab reader" do
         part.read_uint64_mark_range_slab("value", 0, 1, slab_shift: 4)
       end
 
-      source = File.read(File.expand_path("../src/crystal_click/wide_part.cr", __DIR__))
+      source = File.read(File.expand_path("../src/crystal-click/internal/wide_part.cr", __DIR__))
       source.should_not contain("UInt64SlabVector.new(expected_bytes")
       source.should_not contain("UInt64SlabVector.new(expected_rows")
     end
   end
 
   it "uses byte chunks instead of scalar pushes in the slab reader" do
-    source = File.read(File.expand_path("../src/crystal_click/wide_part.cr", __DIR__))
+    source = File.read(File.expand_path("../src/crystal-click/internal/wide_part.cr", __DIR__))
     slab_start = source.index("def read_uint64_mark_range_slab").not_nil!
     slab_end = source.index("def scan_uint64_mark_range_into", slab_start).not_nil!
     slab_reader = source[slab_start, slab_end - slab_start]

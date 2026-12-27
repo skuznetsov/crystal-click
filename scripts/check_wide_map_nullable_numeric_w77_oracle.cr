@@ -1,6 +1,6 @@
 require "file_utils"
 require "set"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W77_KEYS         = [1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64, 8_u64]
 W77_MARK_ROWS    = [2_u64, 2_u64, 2_u64, 2_u64, 0_u64]

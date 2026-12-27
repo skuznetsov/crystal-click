@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -16,6 +17,7 @@ from string import Template
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,7 @@ MANIFEST = ".sdk-docs-manifest.json"
 ASSETS = ROOT / "scripts/site"
 VERSION = re.search(r"^version: (\d+\.\d+\.\d+)$", (ROOT / "shard.yml").read_text(), re.M)[1]
 REPO = "https://github.com/skuznetsov/crystal-click"
+SOURCE_MARKER = "__crystal_click_source__"
 BENCHMARK_DIR = ROOT / "benchmarks/clickhouse_read_rows"
 # These benchmark sources changed after the latest shard tag. Keep the
 # measured harness and driver beside the CSV files in the offline site.
@@ -98,31 +101,235 @@ API_TYPES = {
     "EmbeddedSink": "Publish a sorted batch as one embedded part.",
 }
 SOURCE_TYPES = {
-    "src/crystal_click/native/limits.cr": "Native/Limits",
-    "src/crystal_click/native/reader.cr": "Native/Reader",
-    "src/crystal_click/native/writer.cr": "Native/Writer",
-    "src/crystal_click/batch.cr": "Batch",
-    "src/crystal_click/transfer.cr": "Transfer",
-    "src/crystal_click/client_transfers.cr": "QuerySource",
-    "src/crystal_click/row_binary.cr": "RowBinary/Reader",
-    "src/crystal_click/batch_file.cr": "BatchFile",
-    "src/crystal_click/part_source.cr": "PartSource",
-    "src/crystal_click/embedded_batches.cr": "EmbeddedSource",
-    "src/crystal_click/client.cr": "Client",
-    "src/crystal_click/query_handle.cr": "QueryHandle",
-    "src/crystal_click/inspector.cr": "Inspector",
-    "src/crystal_click/diagnostics.cr": "Inspector",
-    "src/crystal_click/insert.cr": "InsertReceipt",
-    "src/crystal_click/buffered_inserter.cr": "BufferedInserter",
-    "src/crystal_click/session.cr": "Session",
-    "src/crystal_click/native/pool.cr": "Endpoint",
-    "src/crystal_click/http_client.cr": "HTTPClient",
-    "src/crystal_click/cloud.cr": "Cloud",
-    "src/crystal_click/telemetry.cr": "Telemetry",
-    "src/crystal_click/db_adapter.cr": "DBConnection",
+    "src/crystal-click/internal/native/limits.cr": "Native/Limits",
+    "src/crystal-click/internal/native/reader.cr": "Native/Reader",
+    "src/crystal-click/internal/native/writer.cr": "Native/Writer",
+    "src/crystal-click/internal/batch.cr": "Batch",
+    "src/crystal-click/internal/transfer.cr": "Transfer",
+    "src/crystal-click/internal/client_transfers.cr": "QuerySource",
+    "src/crystal-click/internal/row_binary.cr": "RowBinary/Reader",
+    "src/crystal-click/internal/batch_file.cr": "BatchFile",
+    "src/crystal-click/internal/part_source.cr": "PartSource",
+    "src/crystal-click/internal/embedded_batches.cr": "EmbeddedSource",
+    "src/crystal-click/internal/client.cr": "Client",
+    "src/crystal-click/internal/query_handle.cr": "QueryHandle",
+    "src/crystal-click/internal/inspector.cr": "Inspector",
+    "src/crystal-click/internal/diagnostics.cr": "Inspector",
+    "src/crystal-click/internal/insert.cr": "InsertReceipt",
+    "src/crystal-click/internal/buffered_inserter.cr": "BufferedInserter",
+    "src/crystal-click/internal/session.cr": "Session",
+    "src/crystal-click/internal/native/pool.cr": "Endpoint",
+    "src/crystal-click/internal/http_client.cr": "HTTPClient",
+    "src/crystal-click/internal/cloud.cr": "Cloud",
+    "src/crystal-click/internal/telemetry.cr": "Telemetry",
+    "src/crystal-click/internal/db_adapter.cr": "DBConnection",
 }
 STORAGE_TYPES = ("OfflineCatalog", "OfflineTable", "TypedPartTable", "WidePart", "CompactPartTable",
                  "WidePartWriter", "CompactPartWriter", "EmbeddedMergeTreeTable")
+
+
+@lru_cache(maxsize=64)
+def markdown_anchors(text: str) -> dict[str, int]:
+    """Map GitHub-style Markdown heading slugs and explicit anchors to source lines."""
+    anchors: dict[str, int] = {}
+    headings: set[str] = set()
+    lines = text.splitlines()
+    fence = ""
+    for index, line in enumerate(lines):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            token = marker[1]
+            if not fence:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence):
+                fence = ""
+            continue
+        if fence:
+            continue
+        for explicit in re.finditer(r'<a\s+(?:[^>]*?\s)?(?:id|name)=["\']([^"\']+)["\']', line, re.I):
+            anchors[html.unescape(explicit[1])] = index + 1
+        atx = re.match(r"^ {0,3}#{1,6}(?:[ \t]+|$)(.*)$", line)
+        if atx:
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", atx[1]).strip()
+            number = index + 1
+        elif (index and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line)
+              and lines[index - 1].strip() and not re.match(r"^ {0,3}(?:[#>*+-]|\d+\.)\s", lines[index - 1])):
+            title, number = lines[index - 1].strip(), index
+        else:
+            continue
+        # Link destinations and Markdown delimiters do not appear in the heading text.
+        title = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", title)
+        title = re.sub(r"!?\[([^\]]+)\]\[[^\]]*\]", r"\1", title)
+        title = html.unescape(re.sub(r"<[^>]+>", "", title)).lower()
+        slug = "".join(c for c in title if c.isalnum() or c in "-_ " or
+                       unicodedata.category(c).startswith("M")).replace(" ", "-")
+        candidate, suffix = slug, 0
+        while candidate in headings:
+            suffix += 1
+            candidate = f"{slug}-{suffix}"
+        if candidate:
+            headings.add(candidate)
+            anchors[candidate] = number
+    return anchors
+
+
+@lru_cache(maxsize=1024)
+def source_line_count(data: bytes) -> int:
+    return data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
+
+
+def validate_fragment(path: str, data: bytes, fragment: str) -> None:
+    """Validate source line ranges and Markdown heading fragments against these bytes."""
+    if not fragment:
+        return
+    name = unquote(fragment.removeprefix("#"))
+    lines = re.fullmatch(r"L(\d+)(?:-L(\d+))?", name)
+    if lines:
+        start, end = int(lines[1]), int(lines[2] or lines[1])
+        if not 1 <= start <= end <= source_line_count(data):
+            raise ValueError(f"Missing source line: {path}{fragment}")
+    elif path.lower().endswith(".md") and name not in markdown_anchors(data.decode("utf-8")):
+        raise ValueError(f"Missing Markdown anchor: {path}{fragment}")
+
+
+class SourceLinks:
+    """Resolve source links against the actual revision, with offline snapshots for local changes."""
+
+    def __init__(self, root: Path, site: Path, version: str) -> None:
+        self.root, self.site = root.resolve(), site.resolve()
+        self.git = shutil.which("git")
+        self.ref: str | None = None
+        self.trees: dict[str, dict[str, str]] = {}
+        self.files: dict[str, bool] = {}
+        self.contents: dict[str, bytes] = {}
+        self.blobs: dict[str, bytes] = {}
+        self.checked_urls: set[str] = set()
+        self.object_format = "sha1"
+        if not self.git or self.git_output("rev-parse", "--show-toplevel") != str(self.root):
+            self.git = None
+            return
+        head = self.commit("HEAD")
+        if not head:
+            self.git = None
+            return
+        tag = f"v{version}"
+        self.ref = tag if self.commit(f"refs/tags/{tag}") == head else head
+        self.object_format = self.git_output("rev-parse", "--show-object-format") or "sha1"
+
+    def git_output(self, *args: str) -> str | None:
+        if not self.git:
+            return None
+        result = subprocess.run([self.git, "-C", str(self.root), *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    def commit(self, ref: str) -> str | None:
+        return self.git_output("rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}")
+
+    def tree(self, ref: str) -> dict[str, str]:
+        if ref not in self.trees:
+            commit = self.commit(ref)
+            if not commit:
+                raise ValueError(f"Unknown source revision: {ref}")
+            result = subprocess.run([self.git, "-C", str(self.root), "ls-tree", "-r", "-z", "--full-tree", commit],
+                                    capture_output=True, check=True)
+            entries = {}
+            for entry in result.stdout.split(b"\0"):
+                if entry:
+                    metadata, path = entry.split(b"\t", 1)
+                    mode, kind, oid = metadata.split()
+                    if kind == b"blob" and mode in (b"100644", b"100755"):
+                        entries[os.fsdecode(path)] = oid.decode("ascii")
+            self.trees[ref] = entries
+        return self.trees[ref]
+
+    def matches_revision(self, relative: str, data: bytes) -> bool:
+        if relative not in self.files:
+            oid = hashlib.new(self.object_format, b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+            self.files[relative] = bool(self.ref and self.tree(self.ref).get(relative) == oid)
+            if self.files[relative]:
+                self.blobs[oid] = data
+        return self.files[relative]
+
+    def link(self, relative: str, page: Path, fragment: str = "") -> str:
+        path = (self.root / relative).resolve()
+        if not path.is_relative_to(self.root) or not path.is_file():
+            raise ValueError(f"Missing source target: {relative}")
+        relative = path.relative_to(self.root).as_posix()
+        if relative not in self.contents:
+            self.contents[relative] = path.read_bytes()
+        data = self.contents[relative]
+        validate_fragment(relative, data, fragment)
+        if self.matches_revision(relative, data):
+            return f"{REPO}/blob/{self.ref}/{quote(relative, safe='/')}{fragment}"
+
+        # A dirty or archived checkout has no remotely addressable version of
+        # this file. Keep its source links useful in the generated offline site.
+        destination = self.site / "sources" / (relative + ".html")
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source = data.decode("utf-8", errors="replace")
+            lines = source.splitlines() or [""]
+            anchors: dict[int, list[str]] = {}
+            if relative.lower().endswith(".md"):
+                for name, line in markdown_anchors(source).items():
+                    anchors.setdefault(line, []).append(name)
+            def render_line(i: int, line: str) -> str:
+                ids = "".join(f'<span id="{html.escape(name, quote=True)}"></span>' for name in anchors.get(i, []))
+                return f'<span id="L{i}">{ids}<a href="#L{i}">{i:4}</a> {html.escape(line)}</span>'
+            body = "\n".join(render_line(i, line) for i, line in enumerate(lines, 1))
+            destination.write_text('<!doctype html><meta charset="utf-8">'
+                                   f'<title>{html.escape(relative)}</title>'
+                                   '<style>pre{line-height:1.5}a{color:#777;text-decoration:none}'
+                                   'span:target{background:#ffe7a0}</style>'
+                                   f'<h1>{html.escape(relative)}</h1><pre>{body}</pre>\n', encoding="utf-8")
+        # GitHub line ranges keep their complete fragment in the offline page.
+        line_range = re.fullmatch(r"#L(\d+)-L(\d+)", fragment)
+        if line_range:
+            text = destination.read_text(encoding="utf-8")
+            anchor = f"L{line_range[1]}-L{line_range[2]}"
+            if f'id="{anchor}"' not in text:
+                text = text.replace(f'<span id="L{line_range[1]}">',
+                                    f'<span id="{anchor}"></span><span id="L{line_range[1]}">', 1)
+                destination.write_text(text, encoding="utf-8")
+        local = os.path.relpath(destination, page.parent.resolve()).replace(os.sep, "/")
+        return quote(local, safe="/.") + fragment
+
+    def verify_url(self, url: str) -> None:
+        """Check repository blob links against the referenced Git tree, not the working tree."""
+        if url in self.checked_urls:
+            return
+        prefix = "/skuznetsov/crystal-click/blob/"
+        parsed = urlsplit(url)
+        if parsed.netloc != "github.com" or not parsed.path.startswith(prefix):
+            return
+        ref, separator, path = unquote(parsed.path.removeprefix(prefix)).partition("/")
+        if not separator or not self.git or path not in self.tree(ref):
+            raise ValueError(f"Missing source in Git revision: {url}")
+        if parsed.fragment:
+            oid = self.tree(ref)[path]
+            if oid not in self.blobs:
+                result = subprocess.run([self.git, "-C", str(self.root), "cat-file", "blob", oid],
+                                        capture_output=True, check=True)
+                self.blobs[oid] = result.stdout
+            validate_fragment(path, self.blobs[oid], "#" + parsed.fragment)
+        self.checked_urls.add(url)
+
+
+def resolve_site_sources(site: Path, links: SourceLinks) -> None:
+    """Replace compiler source placeholders in pages and API indexes."""
+    prefix = f"{REPO}/blob/{SOURCE_MARKER}/"
+    pattern = re.compile(re.escape(prefix) + r'([^"\'<>\s#]+)(#[^"\'<>\s]*)?')
+    paths = [path for path in site.rglob("*") if path.is_file() and path.suffix in (".html", ".json", ".js", ".css")]
+    for path in paths:
+        document = path.read_text(encoding="utf-8")
+        if prefix not in document:
+            continue
+
+        def replace(match: re.Match[str]) -> str:
+            target = unquote(html.unescape(match.group(1)))
+            return links.link(target, path, match.group(2) or "")
+
+        path.write_text(pattern.sub(replace, document), encoding="utf-8")
 
 
 def template(name: str, **values: str) -> str:
@@ -152,7 +359,7 @@ def landing(with_db: bool) -> str:
 def run_docs(cwd: Path, output: Path, sources: list[str], env: dict[str, str]) -> None:
     name = "CrystalClick Storage" if output.name == "storage" else "CrystalClick SDK"
     command = ["crystal", "docs", *sources, f"--project-name={name}", f"--project-version={VERSION}",
-               f"--source-refname=v{VERSION}", "--source-url-pattern=" + REPO + "/blob/%{refname}/%{path}#L%{line}",
+               f"--source-refname={SOURCE_MARKER}", "--source-url-pattern=" + REPO + "/blob/%{refname}/%{path}#L%{line}",
                f"--output={output}", "--no-color"]
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
@@ -267,24 +474,27 @@ def rewrite_links(content: str, source: Path, members: dict[str, str]) -> str:
             return match.group(0)
         target = (source.parent / unquote(parsed.path)).resolve()
         fragment = f"#{parsed.fragment}" if parsed.fragment else ""
-        if target in BENCHMARK_DOWNLOADS:
-            return f'<a href="../assets/{target.name}">{match.group(3)}</a>'
-        if target in by_path:
-            return f'<a href="{by_path[target]}.html{html.escape(fragment, quote=True)}">{match.group(3)}</a>'
         try:
             relative = target.relative_to(ROOT).as_posix()
-        except ValueError:
-            return match.group(3)
+        except ValueError as exc:
+            raise ValueError(f"Guide target outside repository in {source}: {target}") from exc
+        if not target.is_file():
+            kind = "source" if relative.startswith("src/") else "target"
+            raise ValueError(f"Missing guide {kind} in {source.relative_to(ROOT)}: {relative}")
+        if fragment:
+            validate_fragment(relative, target.read_bytes(), fragment)
+        if target in BENCHMARK_DOWNLOADS and not fragment:
+            return f'<a href="../assets/{target.name}">{match.group(3)}</a>'
+        if target in by_path and not re.fullmatch(r"#L\d+(?:-L\d+)?", fragment):
+            return f'<a href="{by_path[target]}.html{html.escape(fragment, quote=True)}">{match.group(3)}</a>'
         label = match.group(3)
-        if relative in SOURCE_TYPES and label in members:
+        if relative in SOURCE_TYPES and label in members and not fragment:
             return f'<a href="{members[label]}">{label}</a>'
         api = SOURCE_TYPES.get(relative)
-        if api:
+        if api and not fragment:
             return f'<a href="../api/CrystalClick/{api}.html">{match.group(3)}</a>'
-        if target.is_file():
-            url = f"{REPO}/blob/v{VERSION}/{quote(relative)}{fragment}"
-            return f'<a href="{html.escape(url, quote=True)}">{label}</a>'
-        return f'{match.group(3)} <small class="source">({html.escape(relative + fragment)})</small>'
+        url = f"{REPO}/blob/{SOURCE_MARKER}/{quote(relative, safe='/')}{fragment}"
+        return f'<a href="{html.escape(url, quote=True)}">{label}</a>'
 
     return re.sub(r'<a\b([^>]*?)href="([^"]*)"[^>]*>(.*?)</a>', replace, content, flags=re.S)
 
@@ -298,7 +508,9 @@ def git_tracked_at(path: Path) -> bool:
         ancestor = ancestor.parent
     git = shutil.which("git")
     if not git:
-        raise ValueError("Git is required to protect tracked files.")
+        if any((parent / ".git").exists() for parent in (ancestor, *ancestor.parents)):
+            raise ValueError("Git is required to protect tracked files.")
+        return False  # An unpacked source archive has no tracked files to protect.
     probe = subprocess.run([git, "-C", str(ancestor), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True)
     if probe.returncode:
@@ -395,12 +607,12 @@ def write_search(site: Path) -> None:
     (site / "assets/search-data.js").write_text(f"window.ccIndex={data}\n", encoding="utf-8")
 
 
-def verify_links(site: Path, with_db: bool) -> None:
+def verify_links(site: Path, with_db: bool, sources: SourceLinks) -> None:
     required = [site / "index.html", site / "api/CrystalClick.html"]
     required += [site / f"api/CrystalClick/{name}.html" for name in API_TYPES]
     required += [site / f"guides/{name}.html" for name in REFERENCES]
     required += [site / f"storage/CrystalClick/{name}.html" for name in STORAGE_TYPES]
-    required += [site / f"assets/{name}" for name in ("style.css", "site.js", "mark.svg", "search-data.js")]
+    required += [site / f"assets/{name}" for name in ("style.css", "site.js", "mark.svg", "search-data.js", "LICENSE")]
     if with_db:
         required.append(site / "api/CrystalClick/DBConnection.html")
     for path in required:
@@ -427,11 +639,7 @@ def verify_links(site: Path, with_db: bool) -> None:
         for href in parse(path).links:
             url = urlsplit(href)
             if url.scheme or url.netloc:
-                release = f"/skuznetsov/crystal-click/blob/v{VERSION}/"
-                if url.netloc == "github.com" and url.path.startswith(release):
-                    source = unquote(url.path.removeprefix(release))
-                    if not (ROOT / source).is_file():
-                        raise ValueError(f"Missing release source: {source}")
+                sources.verify_url(href)
                 continue
             checked += 1
             key = (path.parent, url.path) if url.path else (path, "")
@@ -504,7 +712,7 @@ def build(output: Path, db_src: Path | None) -> None:
         # A single entry point preserves require order for subclasses shared
         # between loaders. Separate docs inputs can visit a subclass first.
         # Keep the audited client API inventory separate from the storage graph.
-        sources = ["crystal-click/client", "crystal_click/part_source", "crystal_click/embedded_batches"]
+        sources = ["crystal-click/client", "crystal-click/internal/part_source", "crystal-click/internal/embedded_batches"]
         if db_src:
             sources.append("crystal-click/db")
         (project / "sdk_api.cr").write_text(
@@ -520,10 +728,13 @@ def build(output: Path, db_src: Path | None) -> None:
         (site / "assets").mkdir()
         for name in ("mark.svg", "style.css", "site.js"):
             shutil.copyfile(ASSETS / name, site / "assets" / name)
+        shutil.copyfile(ROOT / "LICENSE", site / "assets/LICENSE")
         for download in BENCHMARK_DOWNLOADS:
             shutil.copyfile(download, site / "assets" / download.name)
         write_search(site)
-        verify_links(site, bool(db_src))
+        sources = SourceLinks(ROOT, site, VERSION)
+        resolve_site_sources(site, sources)
+        verify_links(site, bool(db_src), sources)
         manifest = {"version": 1, "files": inventory(site)}
         (site / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         # Recheck immediately before replacing the destination.

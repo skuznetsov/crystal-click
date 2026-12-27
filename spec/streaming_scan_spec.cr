@@ -289,7 +289,7 @@ describe "borrowed UInt64 mark-range scanning" do
         part.read_uint64_mark_range("value", 0, 1)
       end
 
-      source = File.read(File.expand_path("../src/crystal_click/wide_part.cr", __DIR__))
+      source = File.read(File.expand_path("../src/crystal-click/internal/wide_part.cr", __DIR__))
       source.should_not contain("Array(UInt64).new(expected_bytes")
     end
   end
@@ -306,7 +306,7 @@ describe "borrowed UInt64 mark-range scanning" do
       part.scan_uint64_mark_range_into("value", part.mark_count, 1, Slice(UInt64).new(8)) { |_| }
     end
 
-    source = File.read(File.expand_path("../src/crystal_click/wide_part.cr", __DIR__))
+    source = File.read(File.expand_path("../src/crystal-click/internal/wide_part.cr", __DIR__))
     source.should_not contain("selected = IO::Memory")
     source.should_not contain("selected.to_slice")
     source.should contain("fill_uint64_scratch")

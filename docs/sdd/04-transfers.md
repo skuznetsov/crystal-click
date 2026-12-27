@@ -9,12 +9,12 @@ the exact builds and negative controls.
 
 | Input or destination | Loader | What to use |
 | --- | --- | --- |
-| Custom in-process producer or consumer | `crystal-click/core` | Implement `BatchSource#produce` or `BatchSink#accept`. Run once with [Transfer](../../src/crystal_click/transfer.cr). |
-| Existing IO or path | `crystal-click/formats` | Read with `FileSource`, write caller-owned IO with `IOSink`, publish a new file with [BatchFile](../../src/crystal_click/batch_file.cr). |
-| Native query | `crystal-click/client` | Construct a lazy [QuerySource](../../src/crystal_click/client_transfers.cr) from trusted SELECT text or a bound `QueryRequest`. |
+| Custom in-process producer or consumer | `crystal-click/core` | Implement `BatchSource#produce` or `BatchSink#accept`. Run once with [Transfer](../../src/crystal-click/internal/transfer.cr). |
+| Existing IO or path | `crystal-click/formats` | Read with `FileSource`, write caller-owned IO with `IOSink`, publish a new file with [BatchFile](../../src/crystal-click/internal/batch_file.cr). |
+| Native query | `crystal-click/client` | Construct a lazy [QuerySource](../../src/crystal-click/internal/client_transfers.cr) from trusted SELECT text or a bound `QueryRequest`. |
 | Server table | `crystal-click/client` | Use `InsertSink.new(client, "db.table", ack: :sync)` with a Native or HTTP client. |
-| Quiescent parts or catalog | `crystal-click/storage` | Use [PartSource](../../src/crystal_click/part_source.cr) or `OfflineSource`. The catalog retains authority over resolution and DDL. |
-| Embedded MergeTree | `crystal-click/storage` | Use [EmbeddedSource](../../src/crystal_click/embedded_batches.cr) and `EmbeddedSink`. The table retains authority over locks, inventory and publication. |
+| Quiescent parts or catalog | `crystal-click/storage` | Use [PartSource](../../src/crystal-click/internal/part_source.cr) or `OfflineSource`. The catalog retains authority over resolution and DDL. |
+| Embedded MergeTree | `crystal-click/storage` | Use [EmbeddedSource](../../src/crystal-click/internal/embedded_batches.cr) and `EmbeddedSink`. The table retains authority over locks, inventory and publication. |
 
 The loaders compose in either order. The storage loader includes the existing
 storage library and its system dependencies. Neither storage nor formats opens
@@ -63,7 +63,7 @@ reconciliation. They confer no permission to resume a different snapshot.
 ## Formats and publication
 
 [RowBinary](https://clickhouse.com/docs/reference/formats/RowBinary/RowBinary)
-is a headerless sequence of fields. Its [reader and writer](../../src/crystal_click/row_binary.cr)
+is a headerless sequence of fields. Its [reader and writer](../../src/crystal-click/internal/row_binary.cr)
 use the exact [22-type SDK profile](00-crystal-click-sdk.md#s3-type-profile).
 Construct `Schema.new(Array(Field))` or retain a batch's schema. A successful
 decode cannot establish that a supplied schema was the producer's schema.

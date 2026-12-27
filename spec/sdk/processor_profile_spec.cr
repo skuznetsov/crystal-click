@@ -1,6 +1,6 @@
 require "spec"
 require "../../src/crystal-click/client"
-require "../../src/crystal_click/processor_profile"
+require "../../src/crystal-click/internal/processor_profile"
 
 private def sample(id : UInt64, parents : Array(UInt64), *, node = "a", query_id = "q",
                    elapsed = 10_u64, input_wait = 2_u64, output_wait = 3_u64)

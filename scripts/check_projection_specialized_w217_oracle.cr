@@ -6,7 +6,7 @@
 require "digest/sha256"
 require "file_utils"
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W217_BINARY                     = "/private/tmp/crystal-click-w216-runtime-recovery.DmL9Kw/clickhouse-stripped"
 W217_BINARY_SHA256              = "bb321871f53f215d1e9d1b72cc4c92473816a10d3d49b715b1e0db1c832a79e2"
@@ -329,9 +329,9 @@ end
 
 private def w217_source_manifest(repo_root : String, script_path : String) : String
   paths = [] of String
-  root_entrypoint = File.join(repo_root, "src", "crystal_click.cr")
+  root_entrypoint = File.join(repo_root, "src", "crystal-click.cr")
   paths << root_entrypoint if File.file?(root_entrypoint)
-  paths.concat(Dir.glob(File.join(repo_root, "src", "crystal_click", "**", "*.cr")))
+  paths.concat(Dir.glob(File.join(repo_root, "src", "crystal-click", "**", "*.cr")))
   paths << script_path
   paths = paths.uniq.sort
 

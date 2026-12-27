@@ -31,10 +31,10 @@ boundary is the allocation carrying those bytes.
 
 | Input | Where a view points | When data moves |
 | --- | --- | --- |
-| Native TCP or TLS | An immutable interval of a 16 KiB [receive slab](../../src/crystal_click/native/receive_slabs.cr), a [64 KiB string buffer](08-native-read-cost.md#wide-string-windows-on-linux) or a dedicated allocation | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
+| Native TCP or TLS | An immutable interval of a 16 KiB [receive slab](../../src/crystal-click/internal/native/receive_slabs.cr), a [64 KiB string buffer](08-native-read-cost.md#wide-string-windows-on-linux) or a dedicated allocation | A fragmented read can append into the same allocation. A lane that cannot fit gets contiguous storage. Copy the received prefix once and read the rest straight into that storage. |
 | Immutable Native input | An interval of the original binary Crystal String | Decode unaligned UInt64 array ends in place. Allocate schema, headers and indexes separately. |
 | HTTP | An interval of the bounded, completed response | Assemble the body, check framing and trailers and validate every block before delivery. The transport and TLS have their own buffers. |
-| Arbitrary IO | Private storage filled by the [reader](../../src/crystal_click/native/reader.cr) | Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage. |
+| Arbitrary IO | Private storage filled by the [reader](../../src/crystal-click/internal/native/reader.cr) | Caller-owned mutable IO can be changed or reused. Small strings share private append-only storage. |
 | Mutable column factory input | An isolated copy | A caller can still modify the original buffer after construction. |
 
 The SDK never overwrites a live published interval. A copied, unpublished
@@ -50,7 +50,7 @@ pointer mutation and manual freeing are outside this contract.
 
 `Column#string_view` avoids creating a Crystal String. Logical string,
 array and map access can materialize values. Public `values`, `offsets`
-and `null_map` stay detached. The [Native writer](../../src/crystal_click/native/writer.cr)
+and `null_map` stay detached. The [Native writer](../../src/crystal-click/internal/native/writer.cr)
 can forward original payload lanes directly to IO. RowBinary still has to
 change layout and stage validated output. The existing per-block and
 aggregate [logical budgets](06-production-hardening.md#expanded-native-buffers)
@@ -144,7 +144,7 @@ The optional crystal-db version produced two deprecation warnings.
 
 ### Install and roll back
 
-For version 0.10.0, follow the [shard installation guide](../sdk-guide.md#install-the-shard).
+For the current version, follow the [shard installation guide](../sdk-guide.md#install-the-shard).
 The instructions below reproduce the earlier qualification.
 
 The client and codec source for this qualification is
@@ -181,7 +181,7 @@ does not undo stored rows.
 
 ## Operating-system boundaries
 
-The [publisher](../../src/crystal_click/part_writer_infrastructure/part_directory_publisher.cr)
+The [publisher](../../src/crystal-click/internal/part_writer_infrastructure/part_directory_publisher.cr)
 uses `renamex_np(RENAME_EXCL)` on Darwin and
 [`renameat2(RENAME_NOREPLACE)`](https://man7.org/linux/man-pages/man2/rename.2.html)
 on GNU/Linux. The latter requires the glibc wrapper (2.28 or newer) and
@@ -201,7 +201,7 @@ by rename preserved the phase check in the parent. All four SIGKILL
 windows then passed for 25 seeds (54459 through 54483).
 
 On macOS with Crystal 1.21.0, a refused IPv6 connection could return without
-a connected peer. The [dialer](../../src/crystal_click/deadline_dialer.cr)
+a connected peer. The [dialer](../../src/crystal-click/internal/deadline_dialer.cr)
 checks the peer inside the original pre-dispatch budget. A loopback test
 supplies refused IPv6 followed by a listening IPv4 address. This change
 does not retry an already dispatched query.

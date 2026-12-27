@@ -3,7 +3,7 @@
 # qualified before the unchanged typed-reader gate is expected to reject the
 # lower-than-maximum precision declarations.
 require "json"
-require "../src/crystal_click"
+require "../src/crystal-click"
 
 W102_STOCK_VERSION = "26.7.1.1315"
 W102_EXPECTED_HEAD = "bab43e5924f2807c9bf5902ccc2605f10664d178"
