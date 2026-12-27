@@ -44,7 +44,11 @@ def require(condition, reason):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    sha = hashlib.sha256()
+    with path.open("rb") as data:
+        for chunk in iter(lambda: data.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
 
 
 def layout_files(root, name):
@@ -302,6 +306,8 @@ def main():
     parser.add_argument("--require-disjoint-padded", action="store_true",
                         help="require the candidate profile to use padded decoding on every selected frame")
     parser.add_argument("--reverse-layouts", action="store_true")
+    parser.add_argument("--skip-native-allocations", action="store_true",
+                        help="omit the separate macOS malloc_logger replay")
     parser.add_argument("--pairs", type=int, default=20)
     parser.add_argument("--samples", type=int, default=20)
     args = parser.parse_args()
@@ -354,7 +360,6 @@ def main():
             controls(baseline, part, oracle, count, (crystal,))
             controls(baseline_profile, part, oracle, count, (crystal,))
         series = {label: [] for label, _, _ in arms}
-        series["cpp_allocations"] = []
         preparations = {}
         for pair in range(args.pairs):
             for index in orders[pair % len(orders)]:
@@ -363,8 +368,10 @@ def main():
                 series[label].extend(samples)
                 if isinstance(samples, ScanSamples) and samples.preparation:
                     preparations.setdefault(label, []).append(samples.preparation)
-        for _ in range(args.pairs):
-            series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
+        if not args.skip_native_allocations:
+            series["cpp_allocations"] = []
+            for _ in range(args.pairs):
+                series["cpp_allocations"].extend(native(args, part, oracle, count, allocations=True))
         require(layout_files(args.fixtures, name) == (part, oracle, hashes), "fixture changed")
         if args.profile_crystal:
             validate_profiles(series, name, count, args.require_disjoint_padded, args.reuse_mapping,

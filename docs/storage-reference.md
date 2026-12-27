@@ -160,9 +160,10 @@ Call `mark.write_row_binary(io)` to stream a mark from its validated lanes.
 Custom sinks must consume or copy each slice during `write`. See the
 [RowBinary writer](COMPACT_TYPED_READER_FRONTIER.md#recursive-rowbinary-output-from-compact-marks)
 and [prepared program measurements](COMPACT_TYPED_READER_FRONTIER.md#prepared-rowbinary-program-and-cursors).
-The [nested Compact benchmark](COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison)
-compares reading and RowBinary serialization separately with ClickHouse
-26.12 `readRows` on the same parts.
+The [MergeTree benchmark](mergetree-benchmark.md) compares reading and
+RowBinary serialization separately with ClickHouse 26.12 `readRows` on the
+same parts. See the [earlier nested Compact experiments](COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison)
+for the development history.
 
 For repeated reads of the same immutable part on Unix, keep one mapping
 open for the duration of the block. Here `reader` was opened with

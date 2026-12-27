@@ -23,10 +23,12 @@ MANIFEST = ".sdk-docs-manifest.json"
 ASSETS = ROOT / "scripts/site"
 VERSION = re.search(r"^version: (\d+\.\d+\.\d+)$", (ROOT / "shard.yml").read_text(), re.M)[1]
 REPO = "https://github.com/skuznetsov/crystal-click"
+BENCHMARK_SCANS = ROOT / "benchmarks/clickhouse_read_rows/scans.csv"
 REFERENCES = {
     "library": ROOT / "docs/library-guide.md",
     "examples": ROOT / "examples/README.md",
     "storage-reference": ROOT / "docs/storage-reference.md",
+    "mergetree-benchmark": ROOT / "docs/mergetree-benchmark.md",
     "releases": ROOT / "CHANGELOG.md",
     "getting-started": ROOT / "docs/sdk-guide.md",
     "architecture": ROOT / "docs/sdd/00-crystal-click-sdk.md",
@@ -43,6 +45,7 @@ TITLES = {
     "getting-started": "Client quickstart",
     "library": "Storage and data movement",
     "storage-reference": "Storage profiles",
+    "mergetree-benchmark": "MergeTree benchmark",
     "examples": "Runnable storage examples",
     "releases": "Release notes",
     "architecture": "SDK architecture",
@@ -253,6 +256,8 @@ def rewrite_links(content: str, source: Path, members: dict[str, str]) -> str:
             return match.group(0)
         target = (source.parent / unquote(parsed.path)).resolve()
         fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+        if target == BENCHMARK_SCANS:
+            return f'<a href="../assets/{target.name}">{match.group(3)}</a>'
         if target in by_path:
             return f'<a href="{by_path[target]}.html{html.escape(fragment, quote=True)}">{match.group(3)}</a>'
         try:
@@ -504,6 +509,7 @@ def build(output: Path, db_src: Path | None) -> None:
         (site / "assets").mkdir()
         for name in ("mark.svg", "style.css", "site.js"):
             shutil.copyfile(ASSETS / name, site / "assets" / name)
+        shutil.copyfile(BENCHMARK_SCANS, site / "assets" / BENCHMARK_SCANS.name)
         write_search(site)
         verify_links(site, bool(db_src))
         manifest = {"version": 1, "files": inventory(site)}

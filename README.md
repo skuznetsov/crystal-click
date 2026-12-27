@@ -10,7 +10,7 @@ Crystal-owned embedded table.
 [SDK guide](https://skuznetsov.github.io/crystal-click/guides/getting-started.html) ·
 [Documentation and API reference](https://skuznetsov.github.io/crystal-click/)
 
-[Install](#run-your-first-query) · [SELECT](#native-select) · [Progress](#progress-and-cancellation) · [Inspector](#inspect-a-query) · [INSERT](#native-insert) · [TLS](#remote-connections) · [Native IO](#standalone-native-streams) · [Transfers](#batch-transfers) · [Storage](#offline-storage)
+[Install](#run-your-first-query) · [SELECT](#native-select) · [Progress](#progress-and-cancellation) · [Inspector](#inspect-a-query) · [INSERT](#native-insert) · [TLS](#remote-connections) · [Native IO](#standalone-native-streams) · [Transfers](#batch-transfers) · [Storage](#offline-storage) · [MergeTree benchmark](docs/mergetree-benchmark.md)
 
 ## Run your first query
 
@@ -357,6 +357,11 @@ workflows. The [storage reference](docs/storage-reference.md) details
 supported type, mark and codec profiles, parallel scans, materialized views,
 projections and publication limits. The [examples guide](examples/README.md)
 lists complete programs and their arguments.
+
+The [MergeTree benchmark](docs/mergetree-benchmark.md) compares CrystalClick
+with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
+timings, build commands and separate results for reading and RowBinary
+serialization.
 
 ## Build from source
 
