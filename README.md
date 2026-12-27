@@ -56,6 +56,16 @@ exit, including when the query raises. Commit your application's
 
 ## Choose an entry point
 
+Use the shard name with a hyphen in application imports. For example,
+`require "crystal-click/client"` loads the client and its dependencies.
+With the dependency installed as `crystal-click`, Crystal cannot resolve
+`require "crystal_click"`. Some repository benchmarks use a relative path
+to `src/crystal_click.cr` that only works inside the checkout.
+
+In the source tree, `src/crystal-click/` contains the public entry points.
+The files under `src/crystal_click/` implement them. Importing an individual
+implementation file can skip required dependencies.
+
 | Require | Use it for |
 | --- | --- |
 | `crystal-click/client` | Native TCP/TLS queries, inserts, sessions, HTTP/HTTPS, diagnostics and transfers |
@@ -361,7 +371,7 @@ lists complete programs and their arguments.
 The [MergeTree benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary
-serialization.
+serialization on macOS arm64 and [Linux x86-64](docs/mergetree-benchmark-linux.md).
 
 ## Build from source
 

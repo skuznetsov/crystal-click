@@ -7,6 +7,9 @@ feeds the **same ClickHouse-created Compact parts** to the server's C++
 columnar reader. Both readers verify compressed checksums and must produce
 the exact same RowBinary bytes.
 
+See the [Linux x86-64 measurements](mergetree-benchmark-linux.md) for the
+same experiment on AMD EPYC with ClickHouse 26.12 and 27.1 testing.
+
 On the Apple M2 Max used here, ClickHouse's median read time was
 **1.15–1.58×** CrystalClick's across the three layouts and two runs.
 Including RowBinary serialization gives **1.50–2.24×**. The largest
@@ -33,7 +36,7 @@ order, alternating readers, sample counts and positive durations. Recomputing
 the table audits the arithmetic. Repeating the experiment below also tests
 the readers, data and oracle.
 
-## Results
+## Results on macOS arm64
 
 Each latency cell shows **p50 / p95 in microseconds per 8,192 rows**, pooled
 over 20 pairs × 20 scans per reader for that layout and run. The median
@@ -206,6 +209,12 @@ python3 -B scripts/build_mergetree_reference.py "$src" "$work/build" --jobs 4
 cpp="$work/build/read_rows/clickhouse-read-rows"
 ```
 
+The commands above default to the 26.12 reference. The
+[Linux instructions](mergetree-benchmark-linux.md#reproduce-on-linux) select
+the pinned 27.1 testing revision for both the build and the timed runs.
+They also show how to enable jemalloc with `--jemalloc`. The macOS
+measurement used `ENABLE_JEMALLOC=OFF`.
+
 The build helper checks the Git revision and rejects local changes and
 existing build directories. It clears inherited compiler and linker flags
 in the child process. A CMake project hook registers our
@@ -214,8 +223,8 @@ after ClickHouse declares `dbms`, without editing its source. The target
 links that library and compiles the harness and ClickHouse function
 registration sources. It embeds the source commit. CMake uses Ninja,
 Release, profiling off, and disables tests, benchmarks, optional libraries,
-ThinLTO, Rust and the embedded compiler. Inspect the generated build graph
-with `--configure-only` followed by
+ThinLTO, Rust, the compiler cache and the embedded compiler. Inspect the
+generated build graph with `--configure-only` followed by
 `ninja -C "$work/build" -t commands clickhouse-read-rows`. After that check use
 `cmake --build "$work/build" --target clickhouse-read-rows --parallel 4`
 to complete the same build directory.
@@ -271,8 +280,8 @@ Measured on 2026-12-27 on an Apple M2 Max with 64 GiB of RAM, macOS
 26.7.3, native arm64, local SSD, Crystal 1.22.3 (LLVM 23.1.8), Clang
 23.1.8 and Python 3.15.3. The host was shared, without CPU pinning.
 The two reported runs followed a rehearsal during build preparation.
-All tables above refer to the subsequent campaign after compilation
-finished. No Linux, x86, cold-cache or production workload is covered.
+The tables on this page refer to the subsequent campaign after compilation
+finished. Both platforms use warm caches and synthetic parts.
 
 * CrystalClick reader and probe came from `d85154a300ef488a9aa79b60868d6d42b36b04ae`.
 * The fixture generator was official ClickHouse 26.12.3.7 for macOS arm64.
@@ -280,8 +289,9 @@ finished. No Linux, x86, cold-cache or production workload is covered.
   the source revision recorded for release 26.12.4.8. The binary reports
   source-tree version 26.12.4.1. The driver checks the full Git revision.
 * The timing runs used an existing Release executable linked before the
-  profiling patch. Its archived harness and CMake target match this
-  checkout byte for byte. That build added the target in the top-level
+  profiling patch. Its archived harness and CMake target match commit
+  `2f2ff3d`. The Linux repeat adds a conditional include for the moved
+  `StorageID.h` header. The macOS build added the target in the top-level
   CMake file and adjusted Git status and license generation for the local
   build path. The new hook was checked separately by configuring a clean
   pinned tree and compiling the six target translation units. The full

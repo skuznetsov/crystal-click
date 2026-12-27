@@ -1,11 +1,53 @@
 """Focused contract tests for reusable-mapping probe output."""
 import argparse
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import compact_nested_read_rows as probe
+
+
+class NativeRevisionTests(unittest.TestCase):
+    def test_default_source_accepts_only_its_pinned_tree_version(self):
+        probe.check_native_revision({"source_revision": probe.SOURCE_REVISION, "version": "26.12.4.1"}, "26.12")
+        with self.assertRaisesRegex(ValueError, "source revision"):
+            probe.check_native_revision({"source_revision": probe.SOURCE_REVISION, "version": "26.12.4.8"}, "26.12")
+
+    def test_each_scan_checks_selected_source_and_tree_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            oracle = Path(temp) / "oracle"
+            oracle.write_bytes(b"expected")
+            args = argparse.Namespace(cpp="cpp", scratch=temp, samples=20, profile=False,
+                                      clickhouse_source="27.1")
+            row = dict(source_revision="5990dbacadd0f1d4cfbc52e5301140dd274fb90a", version="27.1.1.1",
+                       effective_workers=1, worker_marks=[list(range(4))], rows=8192,
+                       checksum_on_read_policy="enabled", rowbinary_bytes=8, prepare_ns=1, read_ns=2, write_ns=3)
+
+            def output(cmd, *unused, **kwargs):
+                work = Path(cmd[cmd.index("--work-dir") + 1])
+                (work / "rowbinary.bin").write_bytes(b"expected")
+                scans = [json.dumps(row)] * (probe.WARMUPS + args.samples)
+                if corrupt:
+                    scans[-1] = json.dumps(dict(row, **corrupt))
+                return ["READY", *scans]
+
+            corrupt = {}
+            with patch.object(probe, "checked_run", side_effect=output):
+                self.assertEqual(len(probe.native(args, "part", oracle, 4)), 20)
+                for corrupt in ({"source_revision": probe.SOURCE_REVISION}, {"version": "26.12.4.1"},
+                                {"version": "27.1.1.8"}):
+                    with self.assertRaisesRegex(ValueError, "source revision"):
+                        probe.native(args, "part", oracle, 4)
+                corrupt = {}
+                args.clickhouse_source = "26.12"
+                with self.assertRaisesRegex(ValueError, "source revision"):
+                    probe.native(args, "part", oracle, 4)
+
+    def test_unknown_source_rejected(self):
+        with self.assertRaises(ValueError):
+            probe.source_revision("arbitrary-hash")
 
 
 class ReusedProbeTests(unittest.TestCase):

@@ -23,12 +23,22 @@ MANIFEST = ".sdk-docs-manifest.json"
 ASSETS = ROOT / "scripts/site"
 VERSION = re.search(r"^version: (\d+\.\d+\.\d+)$", (ROOT / "shard.yml").read_text(), re.M)[1]
 REPO = "https://github.com/skuznetsov/crystal-click"
-BENCHMARK_SCANS = ROOT / "benchmarks/clickhouse_read_rows/scans.csv"
+BENCHMARK_DIR = ROOT / "benchmarks/clickhouse_read_rows"
+# These benchmark sources changed after the latest shard tag. Keep the
+# measured harness and driver beside the CSV files in the offline site.
+BENCHMARK_DOWNLOADS = (
+    BENCHMARK_DIR / "read_rows.cpp", ROOT / "scripts/compact_nested_read_rows.py",
+    ROOT / "scripts/compare_mergetree_allocators.py",
+    BENCHMARK_DIR / "allocator-pairs-linux-x86_64.jsonl", BENCHMARK_DIR / "scans.csv",
+    *(BENCHMARK_DIR / f"scans-linux-x86_64-{version}-{allocator}.csv"
+      for version in ("26.12", "27.1") for allocator in ("jemalloc", "musl")),
+)
 REFERENCES = {
     "library": ROOT / "docs/library-guide.md",
     "examples": ROOT / "examples/README.md",
     "storage-reference": ROOT / "docs/storage-reference.md",
     "mergetree-benchmark": ROOT / "docs/mergetree-benchmark.md",
+    "mergetree-benchmark-linux": ROOT / "docs/mergetree-benchmark-linux.md",
     "releases": ROOT / "CHANGELOG.md",
     "getting-started": ROOT / "docs/sdk-guide.md",
     "architecture": ROOT / "docs/sdd/00-crystal-click-sdk.md",
@@ -46,6 +56,7 @@ TITLES = {
     "library": "Storage and data movement",
     "storage-reference": "Storage profiles",
     "mergetree-benchmark": "MergeTree benchmark",
+    "mergetree-benchmark-linux": "MergeTree on Linux x86-64",
     "examples": "Runnable storage examples",
     "releases": "Release notes",
     "architecture": "SDK architecture",
@@ -256,7 +267,7 @@ def rewrite_links(content: str, source: Path, members: dict[str, str]) -> str:
             return match.group(0)
         target = (source.parent / unquote(parsed.path)).resolve()
         fragment = f"#{parsed.fragment}" if parsed.fragment else ""
-        if target == BENCHMARK_SCANS:
+        if target in BENCHMARK_DOWNLOADS:
             return f'<a href="../assets/{target.name}">{match.group(3)}</a>'
         if target in by_path:
             return f'<a href="{by_path[target]}.html{html.escape(fragment, quote=True)}">{match.group(3)}</a>'
@@ -509,7 +520,8 @@ def build(output: Path, db_src: Path | None) -> None:
         (site / "assets").mkdir()
         for name in ("mark.svg", "style.css", "site.js"):
             shutil.copyfile(ASSETS / name, site / "assets" / name)
-        shutil.copyfile(BENCHMARK_SCANS, site / "assets" / BENCHMARK_SCANS.name)
+        for download in BENCHMARK_DOWNLOADS:
+            shutil.copyfile(download, site / "assets" / download.name)
         write_search(site)
         verify_links(site, bool(db_src))
         manifest = {"version": 1, "files": inventory(site)}

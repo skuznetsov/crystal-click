@@ -10,7 +10,8 @@ import statistics
 import subprocess
 import sys
 
-from compact_nested_read_rows import LAYOUTS, SOURCE_REVISION, digest, summarize
+from compact_nested_read_rows import (DEFAULT_SOURCE, LAYOUTS, SOURCE_REVISIONS, digest,
+                                      source_revision, summarize)
 
 ROOT = Path(__file__).resolve().parents[1]
 ORDERS = (("crystal", "cpp"), ("cpp", "crystal"))
@@ -67,6 +68,8 @@ def report(source):
 
 
 def benchmark(args):
+    source = getattr(args, "clickhouse_source", DEFAULT_SOURCE)
+    revision = source_revision(source)
     work = args.work.absolute()
     generator = args.clickhouse.resolve(strict=True)
     cpp = args.cpp.resolve(strict=True)
@@ -86,13 +89,13 @@ def benchmark(args):
         "os": platform.platform(), "machine": platform.machine(), "python": platform.python_version(),
         "compiler": subprocess.check_output(["crystal", "--version"], text=True).strip(),
         "generator": subprocess.check_output([generator, "local", "--query", "SELECT version()"], text=True).strip(),
-        "generator_sha256": digest(generator), "source_revision": SOURCE_REVISION,
+        "generator_sha256": digest(generator), "clickhouse_source": source, "source_revision": revision,
         "crystal_sha256": digest(probe), "cpp_sha256": digest(cpp),
     }
     (work / "environment.json").write_text(json.dumps(metadata, indent=2) + "\n")
     driver = [sys.executable, "-B", ROOT / "scripts/compact_nested_read_rows.py",
               "--crystal", probe, "--cpp", cpp, "--scratch", tmp, "--skip-native-allocations",
-              "--samples", str(SAMPLES)]
+              "--samples", str(SAMPLES), "--clickhouse-source", source]
     runs = {}
     for run in ("forward", "reverse"):
         parts = work / f"parts-{run}"
@@ -102,7 +105,7 @@ def benchmark(args):
         subprocess.run([*driver, "--fixtures", parts, "--output", output, "--pairs", str(args.pairs),
                         *(["--reverse-layouts"] if run == "reverse" else [])], check=True)
         result = json.loads(output.read_text())
-        if any(result[k] != metadata[k] for k in ("source_revision", "cpp_sha256", "crystal_sha256")):
+        if any(result[k] != metadata[k] for k in ("clickhouse_source", "source_revision", "cpp_sha256", "crystal_sha256")):
             raise ValueError("reader changed between runs")
         if (result["orders"] != [list(order) for order in ORDERS] or result["crystal_mode"] != "immutable"
                 or result["pairs"] != args.pairs or result["samples"] != SAMPLES):
@@ -137,6 +140,8 @@ def main():
     run = actions.add_parser("run", help="build Crystal, generate two fixture sets and benchmark both readers")
     for name in ("clickhouse", "cpp", "work"):
         run.add_argument("--" + name, type=Path, required=True)
+    run.add_argument("--clickhouse-source", choices=SOURCE_REVISIONS, default=DEFAULT_SOURCE,
+                     help="pinned ClickHouse source used by the C++ reader")
     run.add_argument("--pairs", type=int, default=20)
     run.add_argument("--profile-cpp", type=Path, help="also run a separate four-round counter check")
     replay = actions.add_parser("report", help="recompute tables from scans.csv with Python alone")

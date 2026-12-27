@@ -13,9 +13,46 @@ from unittest.mock import patch
 import benchmark_mergetree as bench
 import build_mergetree_reference as build
 import compact_nested_read_rows as probe
+import compare_mergetree_allocators as allocators
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_selected_revision_is_required_for_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            pin = "5990dbacadd0f1d4cfbc52e5301140dd274fb90a"
+            with patch("subprocess.check_output", side_effect=[build.SOURCE_REVISION]), \
+                    self.assertRaisesRegex(ValueError, pin):
+                build.configure(Path(temp), out, "27.1")
+            self.assertFalse(out.exists())
+            with patch("subprocess.check_output", side_effect=[pin, ""]), patch("subprocess.run") as run, \
+                    patch.object(Path, "read_text", return_value="#define USE_JEMALLOC 0\n"):
+                build.configure(Path(temp), out, "27.1")
+            self.assertTrue(out.is_dir())
+            run.assert_called_once()
+            self.assertIn("-DCOMPILER_CACHE=disabled", run.call_args.args[0])
+
+    def test_jemalloc_requires_the_generated_clickhouse_setting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            for requested, actual in ((True, 0), (True, 1), (False, 1), (False, 0)):
+                with self.subTest(requested=requested, actual=actual):
+                    out = base / f"{requested}-{actual}"
+
+                    def configure(cmd, **kwargs):
+                        self.assertIn("-DENABLE_JEMALLOC=" + ("ON" if requested else "OFF"), cmd)
+                        config = out / "includes/configs/config.h"
+                        config.parent.mkdir(parents=True)
+                        config.write_text(f"#define USE_JEMALLOC {actual}\n")
+
+                    with patch("subprocess.check_output", side_effect=[build.SOURCE_REVISION, ""]), \
+                            patch("subprocess.run", side_effect=configure):
+                        if requested == bool(actual):
+                            build.configure(base, out, jemalloc=requested)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "USE_JEMALLOC"):
+                                build.configure(base, out, jemalloc=requested)
+
     def test_require_clean_pinned_tree_before_creating_build(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "out"
@@ -63,6 +100,41 @@ class ReferenceTests(unittest.TestCase):
 
 
 class CampaignTests(unittest.TestCase):
+    def test_run_cli_passes_explicit_source_choice(self):
+        argv = ["benchmark", "run", "--clickhouse", "generator", "--cpp", "reader", "--work", "work"]
+        for extra, expected in (([], "26.12"), (["--clickhouse-source", "27.1"], "27.1")):
+            with patch("sys.argv", argv + extra), patch.object(bench, "benchmark") as run:
+                bench.main()
+            self.assertEqual(run.call_args.args[0].clickhouse_source, expected)
+
+    def test_campaign_forwards_pin_and_rejects_wrong_driver_revision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            generator, cpp = base / "generator", base / "cpp"
+            generator.write_bytes(b"generator")
+            cpp.write_bytes(b"cpp")
+            args = argparse.Namespace(work=base / "work", pairs=2, clickhouse=generator, cpp=cpp,
+                                      profile_cpp=None, clickhouse_source="27.1")
+            commands = []
+
+            def run(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd[:2] == ["crystal", "build"]:
+                    Path(cmd[cmd.index("-o") + 1]).write_bytes(b"probe")
+                elif "--output" in cmd:
+                    self.assertEqual(cmd[cmd.index("--clickhouse-source") + 1], "27.1")
+                    Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps({
+                        "clickhouse_source": "27.1", "source_revision": probe.SOURCE_REVISION,
+                    }))
+
+            with patch("subprocess.run", side_effect=run), patch("subprocess.check_output", return_value="version\n"), \
+                    patch.object(bench.platform, "platform", return_value="test"), \
+                    self.assertRaisesRegex(ValueError, "reader changed"):
+                bench.benchmark(args)
+            metadata = json.loads((args.work / "environment.json").read_text())
+            self.assertEqual(metadata["clickhouse_source"], "27.1")
+            self.assertEqual(metadata["source_revision"], "5990dbacadd0f1d4cfbc52e5301140dd274fb90a")
+
     def test_reject_ambiguous_profile_and_existing_output_before_build(self):
         with tempfile.TemporaryDirectory() as temp, patch("subprocess.run") as run:
             args = argparse.Namespace(work=Path(temp), pairs=2, clickhouse=Path(__file__),
@@ -94,7 +166,61 @@ class CampaignTests(unittest.TestCase):
                 out.unlink()
 
 
+class AllocatorTests(unittest.TestCase):
+    def setUp(self):
+        self.raw = bench.ROOT / "benchmarks/clickhouse_read_rows/allocator-pairs-linux-x86_64.jsonl"
+        self.rows = [json.loads(line) for line in self.raw.read_text().splitlines()]
+
+    def test_recompute_interleaved_check(self):
+        guide = (bench.ROOT / "docs/mergetree-benchmark-linux.md").read_text()
+        self.assertEqual(len(self.rows), 48)
+        self.assertIn(probe.digest(self.raw), guide)
+        self.assertIn(allocators.report(self.rows), guide)
+        self.assertEqual([row["config"] for row in self.rows[:4]], ["musl", "jemalloc", "jemalloc", "musl"])
+
+    def test_reject_unbalanced_or_invalid_readings(self):
+        for rows in (self.rows[:-1], [self.rows[1], self.rows[0], *self.rows[2:]]):
+            with self.assertRaises(ValueError):
+                allocators.report(rows)
+        for change in (dict(read_ns=[1] * 19), dict(read_ns=[0] * 20),
+                       dict(minor_faults=-1), dict(major_faults=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                allocators.report([{**self.rows[0], **change}, *self.rows[1:]])
+
+    def test_reject_a_changed_or_duplicate_reader_before_running(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            campaign = root / "linux-26.12"
+            campaign.mkdir()
+            reader = root / "plain-26.12"
+            reader.write_bytes(b"original")
+            (campaign / "environment.json").write_text(json.dumps({
+                "cpp_sha256": probe.digest(reader), "source_revision": probe.SOURCE_REVISION,
+                "clickhouse_source": "26.12",
+            }))
+            with self.assertRaisesRegex(ValueError, "identical"):
+                next(allocators.run(root, root))
+            reader.write_bytes(b"different")
+            with self.assertRaisesRegex(ValueError, "measured binary"):
+                next(allocators.run(root, root))
+
+
 class PublishedBenchmarkTests(unittest.TestCase):
+    def test_recompute_linux_tables_for_each_pinned_source(self):
+        guide = (bench.ROOT / "docs/mergetree-benchmark-linux.md").read_text()
+        for version, revision in probe.SOURCE_REVISIONS.items():
+            for allocator in ("jemalloc", "musl"):
+                with self.subTest(version=version, allocator=allocator):
+                    scans = bench.ROOT / "benchmarks/clickhouse_read_rows" / f"scans-linux-x86_64-{version}-{allocator}.csv"
+                    section = guide.split(f"## ClickHouse {version} with {allocator}\n", 1)[1].split("\n## ", 1)[0]
+                    self.assertIn(scans.name, section)
+                    self.assertIn(probe.digest(scans), guide)
+                    self.assertIn(revision, guide)
+                    self.assertEqual(len(scans.read_text().splitlines()), 241)
+                    with scans.open() as source:
+                        expected = bench.report(source).replace("### ", f"### {version} {allocator} ")
+                    self.assertIn(expected, section)
+
     def test_recompute_published_tables(self):
         scans = bench.ROOT / "benchmarks/clickhouse_read_rows/scans.csv"
         guide = (bench.ROOT / "docs/mergetree-benchmark.md").read_text()

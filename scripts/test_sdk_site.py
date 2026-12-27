@@ -17,6 +17,16 @@ class SiteTests(unittest.TestCase):
         self.assertIn("releases/tag/v" + docs.VERSION, (docs.ROOT / "README.md").read_text())
         self.assertEqual(set(docs.TITLES), set(docs.REFERENCES))
 
+    def test_benchmark_downloads_stay_local(self):
+        source = docs.ROOT / "docs/mergetree-benchmark-linux.md"
+        self.assertEqual(len(docs.BENCHMARK_DOWNLOADS), 9)
+        for path in docs.BENCHMARK_DOWNLOADS:
+            link = f'<a href="../{path.relative_to(docs.ROOT).as_posix()}">raw</a>'
+            self.assertEqual(docs.rewrite_links(link, source, {}), f'<a href="../assets/{path.name}">raw</a>')
+        guide = '<a href="mergetree-benchmark-linux.md">Linux</a>'
+        self.assertEqual(docs.rewrite_links(guide, source, {}),
+                         '<a href="mergetree-benchmark-linux.html">Linux</a>')
+
     def test_landing_supports_both_api_trees_and_optional_adapter(self):
         for with_db in (True, False):
             page = docs.landing(with_db)

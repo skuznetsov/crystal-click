@@ -47,7 +47,11 @@
 #include <Databases/LoadingStrictnessLevel.h>
 #include <IO/SharedThreadPools.h>
 #include <Interpreters/Context.h>
+#if __has_include(<Parsers/StorageID.h>)
+#include <Parsers/StorageID.h>
+#else
 #include <Interpreters/StorageID.h>
+#endif
 #include <Formats/FormatFactory.h>
 #include <Functions/registerFunctions.h>
 #include <IO/WriteBufferFromString.h>
