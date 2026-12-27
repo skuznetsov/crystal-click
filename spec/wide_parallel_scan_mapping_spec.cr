@@ -60,6 +60,19 @@ module CrystalClick::WideParallelScanMappingProbe
 end
 
 module CrystalClick::MMapDataSource
+  {% if flag?(:unix) %}
+    def self.open_mapped_file_without_following(
+      path : String, expected_size : Int64, max_size : Int64,
+      & : File::Info -> Nil
+    ) : MappedFile
+      mapped_file = previous_def(path, expected_size, max_size) { |info| yield info }
+      if WideParallelScanMappingProbe.watching?(path)
+        WideParallelScanMappingProbe.record_open(path, mapped_file.bytes.to_unsafe.address.to_u64)
+      end
+      mapped_file
+    end
+  {% end %}
+
   def self.open_mapped_file(path : String, expected_size : Int64, max_size : Int64, shared : Bool = false) : MappedFile
     mapped_file = previous_def(path, expected_size, max_size, shared: shared)
     if WideParallelScanMappingProbe.watching?(path)
@@ -423,6 +436,31 @@ describe "Wide parallel typed scan mapping" do
     ensure
       CrystalClick::WideParallelScanMappingProbe.stop_observing
       FileUtils.rm_rf(root)
+    end
+  end
+end
+
+describe "Scoped Wide numeric mapping" do
+  it "opens exactly one mapping and closes it on normal and exceptional exits" do
+    paths = Dir.glob(File.join(FIXTURE, "*.bin"))
+    {false, true}.each do |abort|
+      CrystalClick::WideParallelScanMappingProbe.begin_observing(paths)
+      begin
+        begin
+          CrystalClick::WidePart.open_reusable_numeric(FIXTURE, "value") do |reader|
+            3.times { |i| reader.read_numeric_mark_range("value", i, 1, UInt64) }
+            CrystalClick::WideParallelScanMappingProbe.snapshot[2].should eq(paths)
+            raise ArgumentError.new("abort scan") if abort
+          end
+          abort.should be_false
+        rescue ex : ArgumentError
+          abort.should be_true
+          ex.message.should eq("abort scan")
+        end
+        wide_mapping_assert_one_per_path(paths)
+      ensure
+        CrystalClick::WideParallelScanMappingProbe.stop_observing
+      end
     end
   end
 end

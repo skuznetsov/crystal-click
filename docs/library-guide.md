@@ -12,6 +12,7 @@ for network clients, query execution and server writes.
 | --- | --- |
 | Inspect a local Atomic data root | `OfflineCatalog` and `OfflineTable` |
 | Read selected columns from known part directories | `TypedPartTable.open_selected_typed` |
+| Repeat numeric range reads from an immutable Wide part | [`WidePart.open_reusable_numeric`](mergetree-wide-reuse.md) |
 | Read a range of a simple UInt64 primary key | `scan_uint64_pk_candidates` and an exact row filter |
 | Create a standalone part | `WidePartWriter` or `CompactPartWriter` |
 | Insert, merge and reopen a local table owned by Crystal | `EmbeddedMergeTreeTable` |

@@ -52,6 +52,16 @@ describe CrystalClick::WidePart do
         part.read_uint64_mark_range("value", mark_index, 1)
       end
       error.message.not_nil!.should contain("compressed frame checksum mismatch")
+
+      # First read a valid prefix. A later read through the same mapping
+      # must check the next frame when it actually becomes part of the range.
+      CrystalClick::WidePart.open_reusable_numeric(path, "value") do |reader|
+        reader.read_numeric_mark_range("value", 0, mark_index, UInt64).should eq(selected)
+        dst = Slice(UInt64).new(reader.mark_row_counts[mark_index].to_i)
+        expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+          reader.read_numeric_mark_range_into("value", mark_index, 1, dst)
+        end
+      end
     end
   end
 

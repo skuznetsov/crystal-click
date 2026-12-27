@@ -11771,6 +11771,7 @@ module CrystalClick
       compressed_projection_child : Bool = false,
       verify_data_checksums : Bool = false,
       shared_primitive_metadata : WidePartSharedPrimitiveNumericMetadata? = nil,
+      reuse_source : ReuseSource? = nil,
     )
       @path = path
       @flattened_nested_context = flattened_nested_context
@@ -11807,6 +11808,7 @@ module CrystalClick
       physical_streams.each do |stream_name|
         PartMetadataTextParser.validate_selected_stream_name(stream_name)
         data_path, mark_path, compressed_marks = resolve_stream(stream_name)
+        reuse_source.try &.watch_stream(data_path, mark_path)
         authenticated_canonical_marks = nil.as(Bytes?)
         if strict_projection_mark_profile && (compressed_projection_child || compressed_marks)
           unless projection_mark_source

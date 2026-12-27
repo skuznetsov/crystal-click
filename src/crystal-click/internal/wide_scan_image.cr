@@ -17,13 +17,20 @@ module CrystalClick
       new(paths, max_size, shared)
     end
 
-    private def initialize(paths : Array(String), max_size : Int64, shared : Bool)
+    # :nodoc:
+    # Bind one immutable data file to its admission identity. Check the
+    # descriptor itself before mmap, including a no-follow open on Unix.
+    def self.open_bound(path : String, expected : File::Info) : WideScanImage
+      new([path], WidePart::MAX_DATA_FILE_BYTES, true, expected)
+    end
+
+    private def initialize(paths : Array(String), max_size : Int64, shared : Bool, expected : File::Info? = nil)
       @files = Hash(String, MMapDataSource::MappedFile).new
       @closed = false
       @mapping_count = 0_u64
       @mapped_bytes = 0_u64
       begin
-        paths.each { |path| map_file(path, max_size, shared) }
+        paths.each { |path| map_file(path, max_size, shared, expected) }
       rescue ex
         begin
           close
@@ -57,13 +64,25 @@ module CrystalClick
       nil
     end
 
-    private def map_file(path : String, max_size : Int64, shared : Bool) : Nil
+    private def map_file(path : String, max_size : Int64, shared : Bool, expected : File::Info?) : Nil
       raise CorruptPartError.new("Wide scan image is closed") if @closed
       return nil if @files.has_key?(path)
 
-      size = File.size(path)
+      size = expected.try(&.size) || File.size(path)
       raise CorruptPartError.new("data file exceeds limit") if size <= 0 || size > max_size
-      file = MMapDataSource.open_mapped_file(path, size, max_size, shared: shared)
+      file = if expected
+               {% if flag?(:unix) %}
+                 MMapDataSource.open_mapped_file_without_following(path, size, max_size) do |opened|
+                   unless expected.same_file?(opened) && expected.modification_time == opened.modification_time
+                     raise CorruptPartError.new("Wide data source changed before mmap")
+                   end
+                 end
+               {% else %}
+                 raise UnsupportedFormatError.new("Bound Wide mappings require Unix")
+               {% end %}
+             else
+               MMapDataSource.open_mapped_file(path, size, max_size, shared: shared)
+             end
       @files[path] = file
       @mapping_count += 1_u64
       @mapped_bytes += file.bytes.size.to_u64

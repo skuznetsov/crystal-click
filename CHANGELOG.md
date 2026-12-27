@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add [`WidePart.open_reusable_numeric`](docs/mergetree-wide-reuse.md)
+  for repeated reads of one numeric column from an immutable offline
+  part on Unix. A block owns the mapping and read access expires on exit.
+
 - Speed up numeric Wide range reads and batch private scalar payloads for
   primitive numeric bulk decoding. See the [paired measurements](docs/mergetree-wide-rowbinary.md)
   and the separate ClickHouse RowBinary formatter and HTTP controls.

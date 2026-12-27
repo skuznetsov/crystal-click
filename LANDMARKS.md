@@ -39,6 +39,14 @@
   on build, data, cache or path changes with
   `python3 -B scripts/report_wide_first_use.py --check --check-source`.
 
+- [Scoped Wide reuse](docs/mergetree-wide-reuse.md) requires one immutable
+  offline part and one fiber. Reopening a pathname can silently pair old
+  marks with valid replacement data. Bind the descriptor, recheck source
+  identity and expire all reader copies together. A concurrent truncation
+  remains unsafe. Repeat both the complete warm batches and separate
+  setup measurements on lifetime, guard, compiler, data or host changes.
+  Replay with `python3 -B scripts/report_wide_reuse.py --check --check-source`.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

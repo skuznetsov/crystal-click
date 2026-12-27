@@ -392,6 +392,11 @@ The [follow-up measurements](docs/mergetree-wide-first-use.md) compare
 WidePart open times for ten numeric types, verify MarkCache hits and
 misses, and test two LZ4 changes inside the 27.1 C++ reader.
 
+For repeated reads of one direct numeric column in an immutable offline
+part, [reuse a checked WidePart](docs/mergetree-wide-reuse.md) within a
+block. The reader keeps the marks and a read-only mapping, checks the
+source before each range and verifies every compressed frame it reads.
+
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw
 timings, build commands and separate results for reading and RowBinary

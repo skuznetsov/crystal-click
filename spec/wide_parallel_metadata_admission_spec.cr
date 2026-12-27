@@ -310,3 +310,18 @@ describe "Wide parallel metadata admission" do
     end
   end
 end
+
+describe "Scoped Wide numeric admission" do
+  it "parses the selected schema, roster and marks once across repeated reads" do
+    probe = CrystalClick::WideParallelMetadataAdmissionProbe
+    probe.begin_observing([FIXTURE])
+    begin
+      CrystalClick::WidePart.open_reusable_numeric(FIXTURE, "value") do |reader|
+        3.times { |i| reader.read_numeric_mark_range("value", i, 1, UInt64).first.should eq(i * 1024) }
+      end
+      probe.snapshot.map(&.[0]).sort.should eq([:columns_parse, :shared_roster_parse, :mark_parse].sort)
+    ensure
+      probe.stop_observing
+    end
+  end
+end

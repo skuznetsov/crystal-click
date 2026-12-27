@@ -86,3 +86,29 @@ single-column numeric bulk copy in all six writer orders. A real server
 must also read copies of the same parts and return the ordered bytes.
 Null controls and loopback timings include other query work. They cannot
 establish formatter cost or the benefit of a hypothetical server change.
+
+## Scoped reuse of a checked Wide numeric reader
+
+Admit one immutable offline directory, one direct primitive numeric
+column, one owning fiber and one block on Unix. Validate schema, roster
+and marks once, bind a read-only mapping to the resolved file, then
+recheck admission before yielding. Never cache by path or upgrade a
+previously unchecked reader. Verify frames on every read.
+
+Reject observed changes to the directory, admission files, marks or data
+before writing the destination. Invalidate the handle on source failure
+and before cleanup on any exit. Independent arrays remain valid. Discard
+the caller's buffer contents after errors. The guard cannot synchronize
+writers, make concurrent truncation safe or verify whole-part checksums.
+
+Exercise same-shaped replacement, restored mtime, competing names, corrupt
+frames, invalid ranges, foreign fibers and escaped handles in
+`spec/wide_reusable_numeric_spec.cr`. Compare fresh open plus read with
+guarded reuse on identical caller-owned storage. Charge retained setup
+separately. Keep this direct API experiment separate from the combined
+RowBinary scan ranking and check the complete server oracle each time.
+
+For the [UInt64 crossover](../mergetree-wide-reuse.md#complete-batches),
+time both APIs from entry through cleanup in the same warm process.
+Retain and verify every output after timing. Report setup from a new
+process separately, since it changes the estimated crossover.
