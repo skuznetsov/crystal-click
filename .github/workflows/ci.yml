@@ -1,0 +1,43 @@
+name: Crystal CI
+
+on:
+  schedule:
+    - cron: "23 6 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: SDK and offline catalog on stable Crystal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: crystal-lang/install-crystal@47f17b5ecff0cc09e96fa95f5220311329bf4bc8 # v1.10.0
+        with:
+          crystal: latest
+      - name: Install storage and development dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends libzstd-dev
+          shards install --skip-postinstall --skip-executables
+      # Keep separate compilations to bound peak memory on hosted runners.
+      - name: Test the SDK and storage integration
+        run: |
+          crystal --version
+          crystal spec spec/sdk spec/integration --no-debug --threads 2 --order 86019
+      - name: Test the offline catalog with public fixtures
+        run: crystal spec spec/offline_catalog_spec.cr --no-debug --threads 2 --order 86019
+      - name: Test the optional crystal-db adapter
+        run: |
+          export CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)"
+          crystal spec -Dcrystal_click_db spec/db_adapter --no-debug --threads 2 --order 86019
+      - name: Build API docs from all entry points
+        run: |
+          crystal docs --output=build/api
+          for type in Client DBConnection OfflineCatalog; do
+            test -s "build/api/CrystalClick/$type.html"
+          done
