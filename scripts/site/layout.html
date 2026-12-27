@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title · CrystalClick</title>
+<meta name="description" content="CrystalClick $version documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="${prefix}assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="${prefix}assets/style.css">
+<script src="${prefix}assets/site.js" defer></script>
+</head>
+<body data-root="$prefix">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="${prefix}index.html"><img width="34" height="34" src="${prefix}assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="${prefix}guides/releases.html">v$version</a>
+<a class="wide" href="${prefix}guides/getting-started.html">Guides</a>
+<a class="wide" href="${prefix}index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main">$body</main>
+<footer><div class="wrap"><span>CrystalClick · v$version</span>
+<a href="${prefix}guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v$version/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

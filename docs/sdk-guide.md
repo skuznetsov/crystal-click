@@ -11,6 +11,30 @@ records the earlier behavior and server-specific inferred types.
 See [platform qualification](sdd/07-platform-qualification.md) for the
 minimum compiler, Linux storage checks and sustained workloads.
 
+## Install the shard
+
+Use Crystal 1.21 or later and Shards. In a new project, run
+`crystal init app ch_demo` and `cd ch_demo`. Add this to the top level
+of `shard.yml`, merging with any existing dependencies.
+
+```yaml
+dependencies:
+  crystal-click:
+    github: skuznetsov/crystal-click
+    version: 0.10.0
+```
+
+Run `shards install` in the project directory. Save the program below
+as `src/ch_demo.cr` and run `crystal run src/ch_demo.cr`. With the
+local passwordless `default` user, the first three lines are `10`,
+`42` and `1`, followed by the pool statistics. For a remote server,
+use [verified TLS](#remote-services-and-routing). Keep the application
+lockfile and use `shards install --frozen` in CI.
+
+For local files and embedded tables, see the
+[storage and data movement guide](library-guide.md). The storage
+loader also requires a system installation of libzstd.
+
 ## Getting started
 
 Require the narrow client loader in a Crystal application. Local examples use

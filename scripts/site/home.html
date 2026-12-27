@@ -1,0 +1,65 @@
+<section class="hero">
+<div class="intro">
+<p class="label"><i></i> Crystal shard &nbsp; / &nbsp; v$version</p>
+<h1>ClickHouse<br>for Crystal<span>.</span></h1>
+<p class="lead">Stream queries over Native TCP or TLS, write columnar batches, and read MergeTree parts directly from disk.</p>
+<div class="actions"><a class="primary" href="guides/getting-started.html#install-the-shard">Get started <span>→</span></a><a href="#reference">Explore the API</a></div>
+</div>
+<div class="demo">
+<div class="tabs"><button aria-pressed="true" data-example="query">query.cr</button><button aria-pressed="false" data-example="install">shard.yml</button><button aria-pressed="false" data-example="local">catalog.cr</button></div>
+<div id="query" class="sample">
+<pre><code><b>require</b> <em>"crystal-click/client"</em>
+
+<strong>CrystalClick::Client</strong>.open <b>do</b> |db|
+  count = db.scalar(
+    <em>"SELECT count() FROM numbers(10)"</em>,
+    as: <strong>UInt64</strong>
+  )
+  puts count
+<b>end</b></code></pre>
+<div class="output"><span>Output</span><samp>10</samp></div>
+</div>
+<div id="install" class="sample" hidden>
+<pre><code><strong>dependencies:</strong>
+  <strong>crystal-click:</strong>
+    github: <em>skuznetsov/crystal-click</em>
+    version: <em>$version</em></code></pre>
+<div class="output"><span>Run</span><samp>shards install</samp></div>
+</div>
+<div id="local" class="sample" hidden>
+<pre><code><b>require</b> <em>"crystal-click/storage"</em>
+
+catalog = <strong>CrystalClick::OfflineCatalog</strong>.open(
+  <strong>ARGV</strong>[0]
+)
+catalog.databases.each <b>do</b> |db|
+  puts db.name
+<b>end</b></code></pre>
+<div class="output"><span>Input</span><samp>Offline Atomic data root</samp></div>
+</div>
+</div>
+</section>
+<section class="paths">
+<h2>Choose a starting point</h2>
+<div class="cards">
+<a href="guides/getting-started.html">
+<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="3"/><path d="m8 12 5 4-5 4m9 0h6"/></svg>
+<h3>Native client <span>↗</span></h3><p>Connect to a server, bind parameters, follow progress and confirm inserts.</p></a>
+<a href="guides/getting-started.html#batch-transfers">
+<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 10h25l-6-6m6 18H3l6 6M9 14v4m7-4v4m7-4v4"/></svg>
+<h3>Formats &amp; transfers <span>↗</span></h3><p>Read Native and RowBinary streams or move batches between files and tables.</p></a>
+<a href="guides/library.html">
+<svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
+<h3>MergeTree storage <span>↗</span></h3><p>Browse an offline catalog, scan selected columns and build local parts.</p></a>
+</div>
+</section>
+<section id="reference"><h2>API reference</h2>
+<div class="columns">
+<div><h3><a href="api/index.html">Client &amp; formats →</a></h3>
+<p>Queries, typed data, transport and delivery.</p>
+<div class="chips">$client_links</div></div>
+<div><h3><a href="storage/index.html">Storage →</a></h3>
+<p>Catalogs, local readers, writers and embedded tables.</p>
+<div class="chips">$storage_links</div></div>
+</div></section>
+<section class="reading"><h2>Deployment and internals</h2><div class="reading-list">$guides</div></section>

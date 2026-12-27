@@ -144,6 +144,9 @@ The optional crystal-db version produced two deprecation warnings.
 
 ### Install and roll back
 
+For version 0.10.0, follow the [shard installation guide](../sdk-guide.md#install-the-shard).
+The instructions below reproduce the earlier qualification.
+
 The client and codec source for this qualification is
 `82cf078f6af0d6a42b973e30502bb99dd72fca64`. This is a local Git identity.
 Use a repository that contains the commit. The check used a local Git URL
