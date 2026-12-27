@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Query observability · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html" aria-current="page">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="query-observability-and-execution-analysis" class="anchor" href="#query-observability-and-execution-analysis">  
+</a>Query observability and execution analysis</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#s2-local-api">S2 local API</a><a href="#one-request-three-independent-views">One request, three independent views</a><a href="#s4-native-inspector">S4 Native Inspector</a><a href="#identity-and-lifetime">Identity and lifetime</a><a href="#progress-without-invented-precision">Progress without invented precision</a><a href="#observing-by-id">Observing by ID</a><a href="#plans-pipelines-and-measured-work">Plans, pipelines and measured work</a><a href="#acceptance-cases">Acceptance cases</a></div></details>
+<p><strong>Status · S6 operational telemetry, 2026-12-26.</strong> Companion to the
+<a href="architecture.html">SDK architecture</a>. The <a href="qualification.html#native-client">Native client checks</a>
+exercise progress, cancellation and terminal boundaries on real servers.
+The <a href="qualification.html#s4-native-inspector">S4 matrix</a> adds independent
+observation, planning and historical analysis over TCP and TLS.
+<a href="qualification.html#s6-deployment">S6</a> adds a bounded exporter and
+ties inspection to the original direct route. Distributed coverage and
+session reconstruction remain outside this profile.</p>
+<p>A user should be able to follow a long aggregation before its first result
+row and investigate that same execution later.</p>
+<ol>
+<li>Is the application waiting for a connection, receiving data or waiting on my consumer?</li>
+<li>What work has the server reported, and how recent is that evidence?</li>
+<li>Can I stop my operation and safely reuse the client?</li>
+<li>Which plan would ClickHouse build, and what did the observed run actually do?</li>
+</ol>
+<h2><a id="s2-local-api" class="anchor" href="#s2-local-api">
+  
+</a>S2 local API</h2>
+<p><a href="../api/CrystalClick/Client.html"><code>Client#start(sql)</code></a> returns a
+<a href="../api/CrystalClick/QueryHandle.html"><code>QueryHandle</code></a> at submission.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#native-select">runnable example</a>. A single execution
+owner reads the response, updates <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/query_execution.cr">shared state</a>
+and delivers batches or typed records inline. Pass a string or a reusable
+<a href="architecture.html#typed-requests-and-delivery">request</a>. A busy consumer
+stops further reads. No decoded queue accumulates and <code>queued_bytes</code> is zero.
+The owner publishes delivery counters at the end of each block. Count only
+callbacks that returned normally, including the completed prefix when a
+row callback fails or stops. Payload bytes include fixed-width slots, string
+lengths and contents, map keys, null flags and UInt64 offsets. Headers and
+packet framing are excluded. Input bytes come separately from Progress.</p>
+<ul>
+<li><code>snapshot</code> returns the latest immutable value. <code>next_snapshot(after: seq, wait: span)</code> waits for an update or a timeout, coalescing notifications
+while retaining all accepted deltas. <code>skipped</code> counts missed intermediate
+sequences. <code>progress_age</code> uses the last Progress packet. A zero estimate
+remains unknown. The selected revision has no server elapsed counter.</li>
+<li><code>snapshot.attempt?</code> and <code>outcome.attempt?</code> identify the single dispatch.
+Read the raw server Hello from <code>attempt.server</code> and the client revision
+from <code>attempt.protocol_revision</code>. <code>reused?</code> reports whether
+this operation checked out a previously used socket. Keep the operation
+ID even when cancellation or a handshake failure leaves <code>NotSent</code>.</li>
+<li><code>cancel</code> freezes the stop request if the exchange has no decision yet.
+The owner can send Cancel between complete packets and drain within
+the cleanup budget. If a read is stuck, the watchdog can retire the
+connection without sending Cancel. <code>cancel_sent?</code> records a flushed
+packet. <code>boundary</code> records <code>NotSent</code>, <code>Unknown</code>, <code>EndOfStream</code> or
+<code>ServerException</code>. None proves how much work the server avoided.</li>
+<li><code>await</code> returns the same terminal outcome after lease disposition.
+Inspect <code>error</code> and <code>failure_phase</code> on failure, or <code>stop_reason</code> on stop.
+A callback in progress must return. Use synchronous <code>query</code> for <code>break</code>
+and <code>job.cancel</code> for asynchronous cancellation. No automatic status SQL,
+administrative cancellation or second connection is involved.</li>
+</ul>
+<h2><a id="one-request-three-independent-views" class="anchor" href="#one-request-three-independent-views">
+  
+</a>One request, three independent views</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">View</th><th scope="col">Access and cost</th><th scope="col">What it can establish</th></tr></thead><tbody><tr><td><code>QueryHandle</code></td><td>Local, no SQL or extra connection</td><td>Application phase, latest protocol counters, delivered rows, consumer pressure, cancellation request and final client outcome.</td></tr><tr><td><code>Inspector</code></td><td>Explicit, separately budgeted SQL</td><td>Live observations and historical events on named nodes, subject to visibility, permissions, sampling and retention. Works from another process with an attempt reference.</td></tr><tr><td><code>Explain</code> and <code>ExecutionProfile</code></td><td>A separate planning request or retrieval of already collected runtime data</td><td>A fresh plan and processor topology, or a captured plan and measurements of a specific past attempt. Each report identifies its source.</td></tr></tbody></table></div>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#inspect-a-query">runnable example</a> uses a generated
+data source. For a sales application the same interface looks like this.
+The block consumes owned batches on the execution fiber.
+<code>start</code> returns before checkout completes. The observer can run on the caller's
+fiber even if the aggregate returns a single row after minutes of work.</p>
+<pre><code class="language-crystal">request <span class="o">=</span> db.request(<span class="s">&quot;SELECT category, sum(amount) FROM sales &quot;</span> \
+                     <span class="s">&quot;WHERE account = {id:UInt64} GROUP BY category&quot;</span>,
+  params: {id: <span class="n">42_u64</span>})
+
+job <span class="o">=</span> db.start(request) { <span class="o">|</span>batch<span class="o">|</span> consume(batch) }
+snapshot <span class="o">=</span> job.snapshot
+<span class="k">until</span> snapshot.terminal?
+  render(snapshot)
+  snapshot <span class="o">=</span> job.next_snapshot(after: snapshot.sequence, wait: <span class="n">1</span>.second)
+<span class="k">end</span>
+outcome <span class="o">=</span> job.await
+
+<span class="k">if</span> ref <span class="o">=</span> outcome.attempt?
+  db.inspector <span class="k">do</span> <span class="o">|</span>inspector<span class="o">|</span>
+    <span class="c"># Another process can use the same ID and dispatch time under this scope.</span>
+    observation <span class="o">=</span> inspector.observe(ref.query_id, dispatched_at: ref.dispatched_at)
+    profile <span class="o">=</span> inspector.profile(ref)
+  <span class="k">end</span>
+<span class="k">end</span>
+
+<span class="c"># These issue distinct diagnostic requests with their own IDs.</span>
+plan <span class="o">=</span> db.explain(request, kind: <span class="n">:plan</span>, format: <span class="n">:json</span>)
+pipeline <span class="o">=</span> db.explain(request, kind: <span class="n">:pipeline</span>, format: <span class="n">:dot</span>)</code></pre>
+<p>The example assumes a dispatched attempt. Before dispatch there may be no
+<code>AttemptRef</code>. A running handle exposes its current reference through
+<code>snapshot.attempt?</code>, so another observer can attach while the query runs.
+A handle never requires the caller to drain a second event stream. <code>await</code>
+returns the same immutable result on repeated calls. Synchronous helpers
+translate failed outcomes to typed errors and keep the underlying outcome.</p>
+<h2><a id="s4-native-inspector" class="anchor" href="#s4-native-inspector">
+  
+</a>S4 Native Inspector</h2>
+<p><code>db.inspector { |i| ... }</code> owns one independent Native lease with the same
+database, credentials and verified TLS configuration. The non-block form
+requires <code>i.close</code>. Reuse one Inspector for repeated work. <code>db.explain</code> is
+a convenience that opens a temporary Inspector for that call. Neither
+construction nor a local <code>job.snapshot</code> issues SQL. Explicit diagnostics
+run synchronously and use fresh diagnostic IDs. With several configured
+endpoints, use <code>db.inspector(attempt)</code> to follow the actual route. A proxied
+service cannot provide the required coordinator affinity.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Operation</th><th scope="col">Evidence and limits</th></tr></thead><tbody><tr><td><code>i.observe(ref)</code></td><td>A <code>Diagnostic(LiveQuery)</code> with state, server observation time in microseconds, elapsed seconds, read/write counters and memory bytes. A zero row estimate yields <code>estimated_rows == nil</code>. Poll starts on this Inspector are spaced at least 200 ms apart.</td></tr><tr><td><code>i.watch(ref, timeout: 30.seconds, interval: 1.second, cancel: stop) { ... }</code></td><td>Yields live observations on the caller's fiber. Close the optional <code>Channel(Nil)</code> to stop only the watch. After disappearance, consult history. Stop on terminal, denied or ambiguous evidence, cancellation or deadline. Returns the decisive history if available, otherwise <code>nil</code>. Add up to 10% jitter and back off on empty polls. No background subscription or cached results.</td></tr><tr><td><code>i.history(ref)</code></td><td>Up to 16 ordered, scoped log events with start and event times, rows, bytes, memory, duration, error code and ordered ProfileEvents. A start alone has no terminal meaning. Multiple starts, conflicting terminals or scopes remain <code>Ambiguous</code>. A terminal before the observed start, or a start paired with <code>ExceptionBeforeStart</code>, also prevents attribution. Equal timestamps are allowed. Input order does not select a winner.</td></tr><tr><td><code>i.profile(ref)</code></td><td>An <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/execution_profile.cr">ExecutionProfile</a> keeps history, recorded plan, processor samples and metric samples separate. Each section has its own status. A terminal event never replaces the original client outcome.</td></tr><tr><td><code>i.explain(request, kind: :plan, format: :json, indexes: true)</code></td><td>Explicit fresh planning with the original parameters. PLAN supports text or JSON, PIPELINE supports text or DOT. Defaults are PLAN and text. <code>indexes: true</code> enables the two per-query overrides below. A captured request reports <code>capture_omitted?</code> on the fresh artifact.</td></tr><tr><td><code>i.capture(request, plan: :best_effort, processors: :required, metrics: :off)</code></td><td>Returns a new request with <code>capture.settings</code> and <code>capture.gaps</code> available before sending. Each mode defaults to <code>:off</code>. Check visibility and writability of the settings and, for plans, the log column. Required gaps raise <code>CaptureError</code>. Enabled metrics request 1,000 ms samples. Capture is explicit and can increase log cost and retention of sensitive details.</td></tr></tbody></table></div>
+<p>For the first four operations pass the <code>AttemptRef</code> from <code>snapshot.attempt?</code>
+or <code>outcome.attempt?</code>, or pass a string ID with <code>dispatched_at: time</code>.
+The endpoint, port, TLS mode, authenticated user and database must match.
+Only initial coordinator events with the same current and initial user and
+ID qualify. Match query starts within ±10 s of dispatch. Live starts are
+estimated from the server clock and elapsed time. Keep server clocks
+synchronized. <code>query_log.hostname</code> is matched against <code>FQDN()</code>. This
+profile assumes a <strong>direct single-node endpoint</strong>. A different server Hello
+invalidates a reference or negotiation. Identical Hello fields do not
+uniquely identify a replica. The SDK cannot validate identity behind a load
+balancer. <code>partial?</code> is always true for cluster coverage. <code>covered_nodes</code>
+lists observed node names, <code>missing_nodes</code> stays unknown without topology.</p>
+<p>Each <a href="../api/CrystalClick/Inspector.html">diagnostic</a> carries its
+source, status, scope, target ID, available diagnostic attempt, UTC observation
+time, monotonic age, optional value and optional server error code. No raw
+SQL or exception is selected from history. The default diagnostic timeout
+is three seconds, configurable up to 30 seconds. Profile sections share a
+deadline. A stalled exchange has an additional 100 ms cleanup budget.
+Blocking application callbacks must return. Bound each diagnostic block
+to 4 MiB, 64 columns and 8,192 rows and each log result to 4 MiB of accepted
+payload. Retain at most 4,096 rows per auxiliary source and mark overflow.
+Fresh artifacts have an adjustable <code>max_bytes</code> up to 1 MiB and 8,192 lines.
+Recorded plans have a 1 MiB limit. <code>Truncated</code> never exposes a parsed graph.
+Unrecognized complete JSON returns <code>RawOnly</code> with the original text. The
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/plan_graph.cr">parser</a> validates each schema,
+including roots, depth, duplicate keys, IDs, references and cycles.</p>
+<p><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/capture.cr">Capture negotiation</a> probes on each
+call, caches nothing globally and expires after 30 seconds. Renegotiate on
+a changed endpoint or server. Lazy table creation can cause a gap even on
+a capable server. Per-setting constraints and permissions can still change
+between preflight and dispatch. No automatic retry follows a server error.
+Supply a trusted, self-contained SELECT. Mark session dependencies with
+<code>requires_session: true</code> to reject planning locally. The scanner rejects
+statement separators, output directives and conflicting diagnostic settings.
+It cannot resolve arbitrary SQL dependencies or reconstruct a pinned session.</p>
+<p>Auxiliary logs lack an authenticated user field. They require one visible
+scoped terminal, a separate check for visible overlapping IDs and a matching
+node. <code>correlation_only?</code> is true for both sources. Use unique IDs. Sampled,
+unflushed or hidden conflicting events cannot be excluded. Metrics use the
+execution interval. Processor rows can be stamped during teardown, so their
+upper bound and the collision check allow one additional second. Multiple
+teardown timestamps are ambiguous. Processor and metric logs can appear
+after query history. Poll explicitly if needed. Selected row and byte
+counters in metric samples are interval deltas, while memory is a snapshot.
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/processor_profile.cr">processor profile</a> retains
+edges, missing links, work and wait times. Its duration sums can overlap.</p>
+<p>The sections below describe the lifecycle contract, including the limits
+for future transports, retries and cluster inspection.</p>
+<h2><a id="identity-and-lifetime" class="anchor" href="#identity-and-lifetime">
+  
+</a>Identity and lifetime</h2>
+<ul>
+<li>Allocate an opaque local <code>operation_id</code> at submission. Before each send,
+allocate a fresh <code>query_id</code> and attempt index. Freeze these in <code>AttemptRef</code>
+with logical target, authenticated scope, dispatch time and actual node
+when known. An unresolved load balancer is not a node identity. Use monotonic
+time locally and a bounded wall-clock range with skew allowance for log lookup.
+A caller correlation label, trace ID and insert deduplication token serve
+different purposes. An ID alone grants no access.</li>
+<li>Publish a reference before the first query byte. Keep earlier attempts
+separately, including their outcomes. Never combine retry counters or apply
+a stale cancellation to a later attempt. Bound retry count and history
+together. An externally supplied ID without scope or with multiple plausible
+matches yields an ambiguous observation.</li>
+<li>The handle owns a bounded snapshot, attempt history and completion signal.
+One execution owner controls the lease, decoder, delivery and terminal
+transition. An independently scheduled cancel signal can interrupt waits
+without a second packet reader or interleaved writes. Only the owner may
+release or retire the lease. No callback runs under the snapshot lock.</li>
+</ul>
+<h3><a id="state-and-termination" class="anchor" href="#state-and-termination">
+  
+</a>State and termination</h3>
+<p><code>Queued → Acquiring → Sending → AwaitingResponse → Streaming → Draining</code> is
+the normal local path. A stage may be skipped. Draining includes cleanup after
+early exit. The snapshot also reports whether delivery is blocked by the
+consumer. Local phase names make no assertion about server scheduling.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Observed event</th><th scope="col">Local record and action</th></tr></thead><tbody><tr><td>Timeout or cancel before dispatch</td><td>Finish with the reason and <code>NotSent</code>. Remove the waiter.</td></tr><tr><td>Header, empty block, first row, last apparent row, progress near 100%</td><td>Keep reading. None terminates a query.</td></tr><tr><td>Full valid response and completed delivery</td><td><code>Succeeded</code> with a summary, totals and extremes if supplied.</td></tr><tr><td>Server exception, decode error or consumer exception</td><td><code>Failed</code> with phase, cause and partial delivery. Preserve the primary cause through cleanup.</td></tr><tr><td>Break, deadline or requested stop wins the race</td><td>Record <code>Stopped</code>, reason and partial delivery. Attempt cancellation and bounded cleanup. Keep server acknowledgement separate.</td></tr><tr><td>Lost transport after send</td><td><code>Failed</code> locally. Server outcome may be unknown even if rows arrived. Apply the <a href="architecture.html#writes-and-acknowledgement">write receipt rules</a>.</td></tr></tbody></table></div>
+<p>Freeze the first terminal decision exactly once. An observed full completion
+that wins the race stays successful. A later clean protocol boundary after a
+local stop only proves the exchange ended. It cannot restore discarded rows
+or prove that cancellation prevented server work. Cleanup status and server
+history are additional evidence. Neither can turn failure into delivered success.</p>
+<p><code>job.cancel</code> is idempotent. Stop new attempts and new delivery, signal the
+current exchange and bound the wait for cleanup. On Native, send Cancel at a
+legal packet boundary and consume through EndOfStream or handled Exception,
+otherwise discard the socket. Bound blocked reads and writes. A user callback
+already executing must cooperate to return. A wakeup cannot preempt arbitrary
+Crystal code. On HTTP, closing a response can leave server work running.
+No implicit <code>KILL QUERY</code>, broad predicate, cluster-wide action or connection
+reuse after uncertain framing. Out-of-band administrative cancellation is
+outside the initial inspector. A future explicit operation must match the
+authorized attempt and report no match, failure and racing completion separately.</p>
+<h2><a id="progress-without-invented-precision" class="anchor" href="#progress-without-invented-precision">
+  
+</a>Progress without invented precision</h2>
+<p><code>QuerySnapshot</code> carries sequence, phase, attempt, time since submission,
+checkout and dispatch durations, observation age, optional source counters,
+delivered rows and bytes, queued bytes, consumer wait and stop reason. Keep
+the last server event time distinct from a local UI refresh. Missing fields
+stay unknown. Show the server and client clocks separately.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Source</th><th scope="col">Reduction within one attempt</th></tr></thead><tbody><tr><td>Native <a href="https://clickhouse.com/docs/resources/develop-contribute/native-protocol/protocol">Progress</a></td><td>Accumulate each negotiated delta once, including increments to estimated input totals and server elapsed time. Check overflow. Reset at the next attempt.</td></tr><tr><td>Native ProfileInfo, ProfileEvents, Log</td><td>Decode under the negotiated revision. Keep event names, units, scope and counter or gauge semantics. Preserve unknowns separately. Never sum every block as if all fields were deltas.</td></tr><tr><td><a href="https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http">HTTP progress headers and summary</a></td><td>Use qualified snapshot semantics. Headers may be absent, coalesced or delayed by a proxy. Never add them to Native deltas or application delivery.</td></tr><tr><td><code>system.processes</code> and log rows</td><td>Keep timestamped snapshots by node and source. Never add successive polls, child totals and coordinator totals, or log values to the stream counters.</td></tr></tbody></table></div>
+<p>Render “12 M rows read, 840 MiB, 18 s elapsed, no result rows yet” when totals
+are unknown. When a positive estimate is available, an optional read fraction
+is <code>read_rows / estimated_rows</code>. It can decrease as sources appear or exceed
+one. Label it as an estimate of <strong>input read</strong>, preserve raw numbers and omit
+a misleading percentage if inconsistent. Sorting, joining, aggregation or
+delivery may continue after all reads. No completion percentage, ETA or
+automatic stall verdict follows from this ratio. Rates require two comparable
+samples on one monotonic clock. Silence can also mean consumer backpressure.</p>
+<p>Fold deltas before coalescing notifications. <code>next_snapshot</code> waits for a
+newer sequence or a bounded timeout, returning the current snapshot on timeout.
+Slow observers can miss intermediate snapshots. Expose skipped updates and
+keep terminal state readable. Cap diagnostic logs and profile detail. The
+consumer queue applies real backpressure. Telemetry subscribers must never
+block a query, consume its rows or convert a successful query to failure.</p>
+<h2><a id="observing-by-id" class="anchor" href="#observing-by-id">
+  
+</a>Observing by ID</h2>
+<p>Inspection is opt-in. Use a separate bounded connection budget with short
+timeouts, capped rows and bytes, a minimum polling interval, jitter and
+backoff. Share an in-flight poll only within the same authenticated scope,
+target and attempt. Stop watches on cancellation, deadline or terminal
+evidence. A stale sample carries its age. Do not wake the server on every
+<code>job.snapshot</code> call. Each poll has its own ID and no inherited target session.</p>
+<ol>
+<li>Query <a href="https://clickhouse.com/docs/reference/system-tables/processes">system.processes</a>
+for the exact attempt and authorized user on the known coordinator.
+Return <code>Running</code> or <code>Cancelling</code> when supported, with elapsed time,
+reads, writes, approximate total and memory where available. A missing
+row means <code>NotObserved</code>. Queueing, completion, routing and permissions
+can all affect visibility.</li>
+<li>For historical evidence look up bounded, scoped
+<a href="https://clickhouse.com/docs/reference/system-tables/query_log">system.query_log</a>
+rows. <code>QueryStart</code> proves a start. <code>QueryFinish</code> records server completion.
+<code>ExceptionBeforeStart</code> and <code>ExceptionWhileProcessing</code> preserve the phase.
+A pending or missing log is inconclusive. Never issue <code>SYSTEM FLUSH LOGS</code>
+from the SDK. Preserve conflicting evidence and its timestamps.</li>
+<li>Return source, observation time, endpoint, covered nodes, missing nodes
+and any <code>Unavailable</code>, <code>Denied</code>, <code>TimedOut</code> or <code>Ambiguous</code> reason alongside
+the evidence. A disabled log can be indistinguishable from missing data.
+A control query error only affects inspection. Stop at the observation
+deadline, even if no terminal evidence was found.</li>
+<li>Cluster scope requires explicit topology and authorization. Separate
+initial rows from children linked by <code>initial_query_id</code> and retain the
+child's own node and <code>query_id</code>. A Cloud endpoint can reach a different
+replica. Mark uncertain coverage partial. Never silently fan out or
+manufacture a cluster total. Cluster-wide inspection requires a separate
+qualification from single-node lookup.</li>
+</ol>
+<h2><a id="plans-pipelines-and-measured-work" class="anchor" href="#plans-pipelines-and-measured-work">
+  
+</a>Plans, pipelines and measured work</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Question</th><th scope="col">Explicit operation</th><th scope="col">Output</th></tr></thead><tbody><tr><td>Which scans, filters, joins and aggregations are planned?</td><td><code>EXPLAIN PLAN json=1</code></td><td>Ordered step tree, node IDs, descriptions, child plans and optional index details.</td></tr><tr><td>Which processors and parallel branches would run?</td><td><code>EXPLAIN PIPELINE</code>, optionally <code>graph=1, compact=0</code></td><td>Text or DOT graph, including fan-in, fan-out and parallel lanes.</td></tr><tr><td>Which plan did attempt X use?</td><td><code>inspector.profile(ref).recorded_plan</code></td><td>The optional <code>query_plan</code> from the original log event, with step statistics when present. No SQL replay.</td></tr><tr><td>Where did X spend time?</td><td><code>inspector.profile(ref)</code></td><td>Query log summary, optional ProfileEvents, processor records and sampled memory history of X.</td></tr><tr><td>What happens if I execute it again with instrumentation?</td><td>Separate, future <code>analyze</code> operation</td><td><a href="https://clickhouse.com/docs/reference/statements/explain">EXPLAIN ANALYZE</a> actually executes SQL and discards result rows. Never invoke it as an explanation fallback.</td></tr></tbody></table></div>
+<p><strong>Planning.</strong> Accept one supported read request with its original typed
+parameters, database, settings and required session context. Use an allowlist
+of explain kinds and options. Reject unsupported multi-statements and
+non-replayable dependencies before sending. A temporary table on a busy pinned
+session cannot be assumed to exist on the inspector. Require an idle matching
+lease or report missing context. Treat planning as separate server work with
+its own deadline, privileges and costs. No automatic EXPLAIN on slow queries.
+Never reconstruct executable SQL from logs.</p>
+<p>Return a bounded, caller-visible raw artifact plus optional parsed form,
+kind, diagnostic query ID, server version, time, relevant setting overrides
+and context differences. Preserve unknown fields. Unsupported syntax or
+changed output yields an explicit unsupported or raw-only result. Mark
+truncation and refuse a definitive partial graph. Treat DOT as data.
+On servers <a href="https://clickhouse.com/docs/reference/statements/explain">documenting index diagnostics</a>
+that require <code>use_query_condition_cache=0</code> and <code>use_skip_indexes_on_data_read=0</code>,
+offer explicit per-diagnostic overrides. Never mutate the original request.</p>
+<p><strong>Captured plan.</strong> Inspect capabilities on the actual node and under the
+caller's identity. Check <code>system.settings</code> for <code>log_query_plans</code> and
+<code>system.columns</code> for <code>system.query_log.query_plan</code> separately. A log table
+can be created lazily. A missing or denied probe must not poison a global
+capability cache. Key results by endpoint, server build and access scope,
+bound their lifetime and invalidate on reconnect or schema mismatch.</p>
+<p>For a requested capture, expose the negotiated settings before dispatch.
+Use <code>log_queries=1</code> and <code>log_query_plans=1</code> only with caller opt-in and
+permission. A required but unsupported capture fails preflight. Best-effort
+mode declares the gap and runs the original request once. Even accepted
+settings cannot guarantee later log visibility. Read the exact scoped
+terminal <a href="https://clickhouse.com/docs/reference/system-tables/query_log">query log event</a>.
+<code>QueryStart</code> can have an empty plan. A failed attempt may have a partial
+plan without statistics. Return an explicit missing reason if available.
+Never substitute a newly explained plan for a missing historical one.</p>
+<p>Decode captured JSON independently of <code>EXPLAIN PLAN json=1</code>. The
+<a href="qualification.html#recorded-plan">26.11 probe</a> produced a list of
+<code>Nodes</code> with <code>NodeId</code>, <code>Children</code> and <code>Statistics</code>. Fresh planning returned
+a nested <code>Plan</code> with <code>Node Id</code> and <code>Plans</code>. Preserve the original source,
+schema, units and bounded raw representation. Validate references, repeated
+IDs, cycles and limits before traversal. A combined display may compare
+them, but must label which edges and measurements belong to which run.</p>
+<p><strong>Processor and time-series evidence.</strong> If requested before execution and
+permitted, enable <code>log_processors_profiles</code> on that attempt. Read
+<a href="https://clickhouse.com/docs/reference/system-tables/processors_profile_log">system.processors_profile_log</a>
+where configured. Scope processor IDs and parent links to node and attempt.
+Show processor names, input/output rows and bytes, work time and input/output
+wait in microseconds. Preserve missing links and parallelism. Waiting for
+input suggests upstream delay. Waiting for output suggests downstream pressure.
+Neither establishes root cause. Sum of concurrent processor times is not
+wall time. A fresh plan can differ after settings, schema, statistics or
+replica changes. Never join it to old processors solely by name, position or
+coincidentally equal IDs. Keep profiles and plans side by side when identity
+cannot be proved. Where available, use
+<a href="https://clickhouse.com/docs/reference/system-tables/query_metric_log">system.query_metric_log</a>
+for bounded, timestamped memory and counter samples. Leave gaps visible.
+The absence of samples for a short or unlogged query says nothing about
+peak memory.</p>
+<h3><a id="operational-visibility-and-privacy" class="anchor" href="#operational-visibility-and-privacy">
+  
+</a>Operational visibility and privacy</h3>
+<p>Pass one <a href="../api/CrystalClick/Telemetry.html">Telemetry</a> to a client or
+Cloud profile. Its caller owns it. <code>snapshot</code> returns detached cumulative
+counters and duration sums. With a shared meter, totals cover all attached
+clients. Use <code>Client#pool_stats</code> for occupancy on a particular pool.</p>
+<ul>
+<li>Count local operations, dispatched attempts and diagnostic operations
+separately. <code>operations</code> includes diagnostics and excludes attempts.
+<code>count</code> partitions the fixed kind, transport, status and scope labels.
+A Native operation starts before admission. A dispatch creates an attempt.
+A route rejected during connect has no attempt span.</li>
+<li><code>pool_wait_seconds</code> measures checkout. Native span <code>checkout_wait</code> also
+includes connection establishment and Hello. Compare the first-batch
+latency with the operation duration and the snapshot's consumer time.
+An empty query may have no first batch. Concurrent duration sums overlap.
+The HTTP first batch follows validation of the complete response.</li>
+<li><code>rows</code> and <code>bytes</code> count delivered data. <code>confirmed_insert_rows</code> counts
+requested input in confirmed groups. <code>insert_count</code> separates receipt
+status by transport, including validation failures before any attempt.
+Each buffered group contributes one receipt. A local stop and server
+delivery evidence are independent.</li>
+<li><code>coalesced</code> sums missed sequence numbers reported by observers. Two readers
+may report the same gap. Queue depth is the last report from a pool,
+while the peak is the largest observed depth.</li>
+</ul>
+<p>With an exporter block, a dedicated execution context consumes a bounded
+queue (default 256 spans). A full or closed queue increments <code>export_dropped</code>.
+An exporter exception increments <code>export_errors</code>. <code>close</code> stops accepting
+exports and discards pending spans without waiting for a running callback.
+A permanently blocked callback retains its execution context. Give exporters
+their own I/O deadlines. Local counters continue to work.</p>
+<p>Exported spans exclude SQL, parameters, endpoint names, credentials, raw
+exceptions, logs and plans. Canonical UUIDs require <code>include_query_ids: true</code>.
+Limit trace access and retention. Raw outcomes and diagnostic artifacts can
+contain sensitive data. Treat them separately from operational telemetry.</p>
+<h2><a id="acceptance-cases" class="anchor" href="#acceptance-cases">
+  
+</a>Acceptance cases</h2>
+<p>The <a href="qualification.html#native-client">S2 and S3 controls</a> cover Native
+local paths. The <a href="qualification.html#s4-native-inspector">S4 checks</a>
+qualify single-node inspection and logged evidence. <a href="qualification.html#s6-deployment">S6</a>
+covers route affinity, pre-dispatch failover, buffered HTTP and exporter
+isolation. Distributed child attribution and continued execution after
+transport loss need separate evidence.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Test</th><th scope="col">Required signal</th></tr></thead><tbody><tr><td>Aggregate with no early rows, totals initially zero, deltas <code>10, 15</code> and estimate increments <code>20, 80</code></td><td>Local snapshot before delivery. Read rows 25, estimated input 100. A slow observer sees the same totals and exactly one terminal outcome.</td></tr><tr><td>Header and empty block, then rows, then server exception or HTTP 200 with late error</td><td>Native reports any delivered prefix. Buffered HTTP yields zero callbacks. No successful whole result, replay or poisoned lease.</td></tr><tr><td>One lease, blocked consumer, simultaneous cancel, timeout and completion</td><td>Interruptible I/O, bounded cleanup, one decision and clean next query. An expired attempt cannot cancel its successor. Polls do not queue behind the original lease.</td></tr><tr><td>Original connection lost, query still running, delayed finish, denied or disabled logs</td><td>Preserve local failure, optional running observation and subsequent server evidence independently. Monitoring failure never terminates data work.</td></tr><tr><td>Two nodes with parent and child, a missing replica and an unrelated reused ID</td><td>Keep identity and partial coverage. No false success, duplicate accounting or cross-user attribution.</td></tr><tr><td>Alter parameters, schema or settings between plan and execution. Remove a processor parent or add an unknown plan field</td><td>Preserve context mismatch, raw evidence and incomplete edges. No invented linkage. Assert zero extra executions of the target SQL during inspection.</td></tr><tr><td>Capture on a capable node, reconnect to a node without the setting, then read an empty start event</td><td>Decode the first recorded plan and keep its statistics. No unsupported column query on the second node, stale capability or replay.</td></tr><tr><td>Missing plan privilege, unsupported options, unresponsive exporter, SQL containing a unique test literal</td><td>Bounded diagnostic failure. No fallback to ANALYZE. No literal in default telemetry.</td></tr></tbody></table></div>
+<p>Recheck reducer and cancellation tests after protocol, scheduler or pool
+changes. Refresh identity, plan and profiling controls on server upgrades,
+proxy changes, settings or topology changes. Keep unsupported capabilities
+disabled until the corresponding behavior is observed.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

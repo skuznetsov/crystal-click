@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storage profiles · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html" aria-current="page">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="storage-reference" class="anchor" href="#storage-reference">  
+</a>Storage reference</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#read-and-write-profiles">Read and write profiles</a><a href="#offline-atomic-catalog-and-scans">Offline Atomic catalog and scans</a><a href="#materialized-views-and-projections">Materialized views and projections</a><a href="#standalone-parts-and-embedded-storage">Standalone parts and embedded storage</a></div></details>
+<p>This reference collects the detailed profiles for offline catalogs, MergeTree
+part readers and writers, embedded tables, materialized views and projections.
+The snippets in this document illustrate individual APIs and may depend on
+variables introduced in surrounding text. For complete programs, see the
+<a href="examples.html">examples guide</a>. For installation and the Native client,
+start with the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md">project README</a>.</p>
+<h2><a id="read-and-write-profiles" class="anchor" href="#read-and-write-profiles">
+  
+</a>Read and write profiles</h2>
+<p>Compatibility depends on the part format, column types, serialization, codec,
+and mark layout. Each reader and writer has its own supported combinations.
+The profiles document the ClickHouse builds and layouts used for native
+<code>ATTACH PART</code>, <code>CHECK TABLE</code>, and readback where those checks were exercised.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Surface</th><th scope="col">Profile reference</th></tr></thead><tbody><tr><td>Wide table reads</td><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/TABLE_READER_FRONTIER.md">Wide table reader</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/WIDE_RAGGED_SELECTED_METADATA_FRONTIER.md">ragged columns</a>, and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPRESSED_MARKS_ZSTD_FRONTIER.md">compressed marks and ZSTD</a></td></tr><tr><td>Wide part writes</td><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/SCHEMA_WIDE_PART_WRITER_FRONTIER.md">Schema-aware Wide writer</a></td></tr><tr><td>Compact typed reads</td><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md">Compact reader profiles</a></td></tr><tr><td>Compact part writes</td><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_PART_WRITER_FRONTIER.md">Compact writer profiles</a></td></tr><tr><td>Offline table scans and part resolution</td><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/OFFLINE_CATALOG_FRONTIER.md">Offline catalog</a> and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/OFFLINE_MERGETREE_PART_RESOLUTION_FRONTIER.md">MergeTree part resolution</a></td></tr></tbody></table></div>
+<p>Wide readers have profiles for adaptive <code>.mrk2</code> and compressed <code>.cmrk2</code>
+marks. Compact parts share <code>data.bin</code> across columns, with qualified
+<code>.mrk3</code>, <code>.mrk4</code>, <code>.cmrk3</code>, and <code>.cmrk4</code> layouts. The linked profiles give
+the supported combinations for the following type families.</p>
+<ul>
+<li>Fixed-width signed and unsigned integers, including raw <code>Int128</code>, <code>UInt128</code>,
+<code>Int256</code>, and <code>UInt256</code> carriers, <code>Float32</code>, <code>Float64</code>, and <code>BFloat16</code>.</li>
+<li><code>String</code>, <code>FixedString</code>, temporal values, UUID, IPv4, IPv6, Decimal
+coefficients, Bool, and declared Enum8/Enum16 mappings.</li>
+<li>Recursive Array, Tuple, Map, Nullable, LowCardinality, and flattened
+<code>Nested</code> compositions for explicitly admitted schemas.</li>
+<li>Specialized <code>Variant</code>, <code>Dynamic</code>, JSON/Object, QBit, and Geo paths with
+API-specific storage and type profiles.</li>
+<li>Selected serialized <code>AggregateFunction</code> states and raw storage values for
+supported <code>SimpleAggregateFunction</code> declarations.</li>
+</ul>
+<p>Useful family references include <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/DECIMAL_PRECISION_FRONTIER.md">Decimal precision</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/IDENTIFIER_TUPLE_FRONTIER.md">identifiers</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/TEMPORAL_TUPLE_FRONTIER.md">temporal tuples</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/NESTED_TUPLE_FRONTIER.md">recursive Tuples</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/ARRAY_TUPLE_COMPOSITION_FRONTIER.md">Array of Tuple composition</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/VARIANT_PHYSICAL_BINDING_FRONTIER.md">Variant binding</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/DYNAMIC_TABLE_CONSUMER_FRONTIER.md">Dynamic table consumers</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/JSON_GENERAL_STORAGE_FRONTIER.md">JSON/Object storage</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_RECURSIVE_DYNAMIC_FRONTIER.md">recursive Compact JSON and Dynamic</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/QBIT_FRONTIER.md">QBit</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/GEO_TYPES_FRONTIER.md">Geo types</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/SIMPLE_AGGREGATE_FRONTIER.md">SimpleAggregateFunction</a>,
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/AGGREGATE_FUNCTION_SUM_FRONTIER.md">AggregateFunction sum states</a>.</p>
+<h2><a id="offline-atomic-catalog-and-scans" class="anchor" href="#offline-atomic-catalog-and-scans">
+  
+</a>Offline Atomic catalog and scans</h2>
+<p>Open an immutable, quiescent copy of a single-disk Atomic data root.
+<code>OfflineCatalog.open(data_root)</code> reads <code>metadata/</code> and <code>store/</code>. Use
+<code>catalog.databases</code> and <code>database.tables</code> to enumerate metadata, or index
+by name. <code>table.part_candidates</code> lists physical parts with row counts and
+partition IDs (<code>part.info.partition_id</code>).</p>
+<p>For scans of stored MergeTree rows, the resolver chooses maximal covering
+parts and rejects partial overlaps, ambiguous duplicates, and transactional
+metadata. The full physical inventory remains available. The resolved set
+describes the files selected for this scan. Server <code>Active</code> state requires
+the server's own catalog.</p>
+<p>The synthetic <code>system.part_candidates</code> table exposes the physical inventory
+through the same indexing API. Its <code>rows</code> column comes from <code>count.txt</code>.</p>
+<pre><code class="language-crystal">data_root <span class="o">=</span> <span class="s">&quot;/path/to/immutable/clickhouse-data-root&quot;</span>
+catalog <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">OfflineCatalog</span>.open(data_root)
+candidate_rows <span class="o">=</span> catalog[<span class="s">&quot;system&quot;</span>][<span class="s">&quot;part_candidates&quot;</span>][<span class="s">&quot;rows&quot;</span>].values
+candidate_rows.each { <span class="o">|</span>row_count<span class="o">|</span> puts row_count }
+
+table <span class="o">=</span> catalog[<span class="s">&quot;analytics&quot;</span>][<span class="s">&quot;events&quot;</span>]
+left_values <span class="o">=</span> table[<span class="s">&quot;left&quot;</span>].values(max_rows: <span class="n">10_000_u64</span>)</code></pre>
+<p><code>.values</code> returns an owned array for a supported column and raises if the
+complete result exceeds its limits. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/OFFLINE_PHYSICAL_COLUMN_VALUES_FRONTIER.md">physical column profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/OFFLINE_PART_CANDIDATE_VALUES_FRONTIER.md">synthetic candidate profile</a>.</p>
+<p><code>OfflineTable</code> supports typed scans and bounded windows. Window limits bound
+rows delivered to callbacks. The reader may decode complete marks that
+intersect a window. For a table with <code>ORDER BY pk</code> and <code>UInt64</code> columns
+<code>pk</code> and <code>metric</code>, select candidate granules and apply the inclusive key
+predicate inside the callback.</p>
+<pre><code class="language-crystal">table <span class="o">=</span> catalog[<span class="s">&quot;analytics&quot;</span>][<span class="s">&quot;metrics&quot;</span>]
+table.scan_uint64_pk_candidates(
+  [<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;metric&quot;</span>],
+  lower_bound: <span class="n">100_u64</span>,
+  upper_bound: <span class="n">200_u64</span>
+) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>)
+  values <span class="o">=</span> batch.values_for(<span class="s">&quot;metric&quot;</span>)
+  keys.each_with_index <span class="k">do</span> <span class="o">|</span>key, index<span class="o">|</span>
+    puts <span class="s">&quot;</span><span class="i">#{</span>key<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>values[index]<span class="i">}</span><span class="s">&quot;</span> <span class="k">if</span> <span class="n">100_u64</span> <span class="o">&lt;=</span> key <span class="o">&amp;&amp;</span> key <span class="o">&lt;=</span> <span class="n">200_u64</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>Scan callbacks receive borrowed slices. Copy data you intend to retain after
+the callback returns.</p>
+<p>For direct part use, <code>TypedPartTable.open_selected_typed(parts, columns)</code> opens
+a caller-selected ordered list of compatible Wide and Compact part paths. Its
+<code>scan_typed</code> and <code>scan_typed_window</code> methods provide aligned batches over that
+explicit list. The preflight checks selected schemas and rejects overlapping
+part identities within a partition.</p>
+<p>To decode ordinary Wide and Compact parts concurrently, opt in from the
+catalog or the direct part reader. The catalog checks the DDL and resolves
+the parts as it does for <code>scan_typed</code>.</p>
+<pre><code class="language-crystal">total <span class="o">=</span> <span class="n">0_u64</span>
+table.scan_typed_parallel([<span class="s">&quot;metric&quot;</span>], workers: <span class="n">4</span>) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  batch.values_for(<span class="s">&quot;metric&quot;</span>, <span class="t">UInt64</span>).each { <span class="o">|</span>value<span class="o">|</span> total <span class="o">&amp;+=</span> value }
+<span class="k">end</span></code></pre>
+<p>The callback runs on the calling fiber in part and row order. The reader
+assigns distinct physical marks to workers, including within a single part.
+The threaded path supports primitive 8–64-bit integer and 32/64-bit float columns
+with Crystal execution contexts. On little-endian hosts it also supports one
+root <code>LowCardinality(String)</code> column with optional ordinary <code>UInt64</code> columns
+in Compact MRK3 and MRK4 parts. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md#public-compact-lowcardinalitystring-parallel-scan">Compact LowCardinality scan profile</a>.
+Selecting one ordinary <code>UInt64</code> and one <code>Array(Nullable(UInt64))</code> also
+supports parallel scans of Compact MRK4 parts on little-endian Unix hosts.
+Workers share one read-only mapping per part. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md#parallel-compact-uint64-and-nullable-array-scans">Compact nullable-array scan profile</a>.
+For repeated scans of this pair, <code>TypedPartTable#with_compact_nullable_pair_snapshot</code>
+captures a checked copy of the compressed part and delivers up to four marks
+per group. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md#compact-nullable-pair-snapshot-and-grouped-batches">snapshot API and buffer lifetimes</a>.</p>
+<p>For a Compact MRK4 <code>UInt64</code> key and <code>Array(Tuple(a UInt64, b String))</code> pair,
+<code>scan_typed_event_views</code> delivers callback-scoped slices. Repeated scans can
+reuse a checked compressed image with <code>with_compact_event_snapshot</code>. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#callback-scoped-event-views">event view API</a>.</p>
+<p>For one ordinary Compact MRK4 column, <code>read_columnar_mark</code> exposes retained
+array ranges, tuple fields, NULL flags, and read-only leaf slices.
+Use <code>each_columnar_mark</code> for a contiguous window. It charges a retained
+mapping once per scan and reuses a shared boundary frame after checking its
+live checksum. The reader binds checked physical slices directly to the plan.
+Returned marks can outlive the scan and keep their physical buffers and
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#direct-compact-lane-binding-and-scan-local-slabs">metadata and offset slabs</a>
+alive. By default the reader
+reopens the path and validates frame geometry for every mark. If you can
+keep the part unchanged throughout the scan, use
+<code>reader.each_columnar_mark(0, reader.mark_count, immutable: true) { |mark| ... }</code>
+to check geometry once on a single mapping. This is a caller guarantee.
+The mapping is not a snapshot. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#scan-budgets-and-frame-cursor">scan budgets and frame cursor</a>
+and the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-columnar-marks">recursive columnar mark profile</a>.
+Call <code>mark.write_row_binary(io)</code> to stream a mark from its validated lanes.
+Custom sinks must consume or copy each slice during <code>write</code>. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#recursive-rowbinary-output-from-compact-marks">RowBinary writer</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#prepared-rowbinary-program-and-cursors">prepared program measurements</a>.
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#direct-nested-readrows-comparison">nested Compact benchmark</a>
+compares reading and RowBinary serialization separately with ClickHouse
+26.12 <code>readRows</code> on the same parts.</p>
+<p>For repeated reads of the same immutable part on Unix, keep one mapping
+open for the duration of the block. Here <code>reader</code> was opened with
+<code>columnar: true</code> and <code>io</code> is the RowBinary destination.</p>
+<pre><code class="language-crystal">reader.with_reused_columnar_mmap <span class="k">do</span> <span class="o">|</span>session<span class="o">|</span>
+  session.each_columnar_mark(<span class="n">0</span>, <span class="n">1</span>) { <span class="o">|</span>mark<span class="o">|</span> puts mark.row_count }
+  session.each_columnar_mark(<span class="n">0</span>, reader.mark_count) { <span class="o">|</span>mark<span class="o">|</span> mark.write_row_binary(io) }
+<span class="k">end</span></code></pre>
+<p>Keep the part unchanged for the whole block and run one scan at a time
+on the calling fiber. Each nonempty scan checks the frame layout, charges
+the reader's cumulative transport budget and verifies the checksums of the
+frames it reads. The session expires at block exit. Retained marks stay
+valid. See <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#reusing-a-compact-mapping">mapping lifetime and measurements</a>.</p>
+<p>If you already have a writable <code>Bytes</code> buffer, a scoped scan can
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#reserving-rowbinary-output-for-numeric-groups">write RowBinary directly into it</a>.
+Here <code>destination</code> is caller-owned and <code>io</code> consumes the resulting bytes.</p>
+<pre><code class="language-crystal">reader.with_reused_columnar_mmap <span class="k">do</span> <span class="o">|</span>session<span class="o">|</span>
+  session.with_reusable_columnar_scan(<span class="n">0</span>, reader.mark_count) <span class="k">do</span> <span class="o">|</span>scan<span class="o">|</span>
+    written <span class="o">=</span> scan.write_row_binary(destination)
+    io.write(destination[<span class="n">0</span>, written])
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>A short buffer raises <code>ArgumentError</code> and may contain a partial result.
+Retry the entire write inside the scan block or use <code>scan.write_row_binary(io)</code>
+when the output size is unknown.</p>
+<p>For repeated Compact <code>LowCardinality(String)</code> scans of the same sealed
+parts, keep the <code>TypedPartTable</code> returned by <code>open_selected_typed</code> and call
+<code>scan_typed_parallel</code> on it again. It reuses the admitted metadata and mark
+index and checks the data frames on each scan. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md#reusing-an-admitted-compact-reader">retained reader contract</a>.</p>
+<p>To also keep the read-only <code>data.bin</code> mappings between scans, open a scoped
+session on that reader.</p>
+<pre><code class="language-crystal">reader <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">TypedPartTable</span>.open_selected_typed([part_path], [<span class="s">&quot;id&quot;</span>, <span class="s">&quot;lc&quot;</span>])
+reader.with_retained_compact_mmaps <span class="k">do</span> <span class="o">|</span>session<span class="o">|</span>
+  [<span class="n">1</span>, <span class="n">4</span>].each <span class="k">do</span> <span class="o">|</span>workers<span class="o">|</span>
+    session.scan_typed_parallel(workers: workers) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+      pp batch.values_for(<span class="s">&quot;id&quot;</span>, <span class="t">UInt64</span>).first
+    <span class="k">end</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>Use the session for sequential scans of sealed parts. The mappings open on
+first use and close at block exit. Each scan still checks the frame headers
+and selected checksums. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md#retaining-compact-lowcardinality-data-mappings">mapping session contract</a>.</p>
+<p>Workers share one plan per part for a Compact MRK4 JSON root using Advanced
+SharedData v2 or v3 with two buckets. The selection can include ordinary
+<code>UInt64</code> columns. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#shared-advanced-json-part-plan">shared part plan</a>.</p>
+<p>For path-oriented access to that Compact JSON profile, call
+<code>TypedPartTable#scan_compact_json_columnar</code> with the JSON root and any
+ordinary <code>UInt64</code> companions selected. The callback receives reusable JSON
+path columns aligned with the companion columns. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_TYPED_READER_FRONTIER.md#borrowed-columnar-json-batches">columnar JSON example</a>.</p>
+<p>For one Compact MRK4 part with an Advanced JSON root, select the root and
+one ordinary <code>UInt64</code> column. The filtered scan reads the key first and
+decodes JSON only for marks with matching rows. Use the packed-row API to
+work directly with the matches inside those marks.</p>
+<pre><code class="language-crystal">reader <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">TypedPartTable</span>.open_selected_typed([part_path], [<span class="s">&quot;id&quot;</span>, <span class="s">&quot;doc&quot;</span>])
+predicate <span class="o">=</span> <span class="o">-&gt;</span>(id : <span class="t">UInt64</span>) { id <span class="o">%</span> <span class="n">4_u64</span> <span class="o">==</span> <span class="n">0</span> }
+reader.scan_compact_json_filtered_rows(<span class="s">&quot;id&quot;</span>, predicate, workers: <span class="n">4</span>) <span class="k">do</span> <span class="o">|</span>batch, matching_rows<span class="o">|</span>
+  ids <span class="o">=</span> batch.uint64_column(<span class="s">&quot;id&quot;</span>)
+  rank <span class="o">=</span> batch.column_for(<span class="s">&quot;rank&quot;</span>)
+  matching_rows.each_with_index <span class="k">do</span> <span class="o">|</span>mark_row, i<span class="o">|</span>
+    source_row <span class="o">=</span> batch.source_row_offset <span class="o">+</span> mark_row.to_u64
+    pp({source_row, ids[i], rank.try(<span class="o">&amp;</span>.value_at(i))})
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>The callback borrows the packed batch and physical offsets until it returns.
+<code>scan_compact_json_filtered</code> yields the full mark with the same matching
+offsets. Both scans check the frames read for the key and selected JSON marks
+before delivery. They assemble SharedData from <code>Copy</code> and skip its per-path
+<code>Data</code> streams. Pass <code>verify_copy_data: true</code> to read both representations
+and compare them across each selected mark.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_JSON_READER_FRONTIER.md#copy-based-reads-of-filtered-compact-json">filtered JSON read policy</a>.</p>
+<p><code>workers: 1</code> scans serially. For repeated scans of ordinary Wide numeric parts
+with <code>.mrk2</code> marks, retain the
+<code>TypedPartTable</code> instance and call <code>scan_typed_parallel(workers: 4)</code> on it for
+each pass. The reader reuses the admitted metadata and mark indexes and opens
+fresh data mappings for each scan. For direct <code>UInt64</code> selections from these
+parts, scans requesting two to four workers can also reuse idle worker
+contexts and channels. Nested scans use their own workers while the outer
+scan holds the pool. Keep the parts immutable for the reader's lifetime and
+use a separate reader for each concurrent scan. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PARALLEL_TYPED_SCAN_FRONTIER.md">parallel scan profile and comparison</a>.</p>
+<h2><a id="materialized-views-and-projections" class="anchor" href="#materialized-views-and-projections">
+  
+</a>Materialized views and projections</h2>
+<p>The offline catalog exposes persisted materialized-view targets and SELECT
+text. In an exclusively owned offline copy, <code>materialize_view_part</code> handles
+the qualified identity SELECT shape. <code>transform_materialized_view_part</code>
+uses a caller-supplied Crystal transformation and writes Wide output by
+default. Pass <code>mark_format:</code> and return a <code>CompactPartTransformOutput</code> to
+write Compact output for the supported target schema. Both operations take
+one source part and publish a detached part under the declared target. The
+caller chooses when to recompute and attach it. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_METADATA_FRONTIER.md">MV metadata profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md">transform profile</a>.</p>
+<p>For a target with a simple <code>PROJECTION p (SELECT key, value ORDER BY key)</code>,
+compute the projection rows from the transformed rows in the callback. Pass
+the precomputed child to <code>WidePartTransformOutput.new(keys, columns, projections: [child])</code> or use the same keyword with
+<code>CompactPartTransformOutput</code>. Each child may be Wide or Compact and has its
+own mark grid. The transform binds the returned children to the target DDL
+and publishes them with the parent in <code>detached</code>. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#projection-publication-from-a-transform-w290">transform projection profile</a>.</p>
+<p>For <code>PROJECTION p (SELECT key, _part_offset ORDER BY key)</code>, capture the
+zero-based positions of the transformed rows in the parent part, then sort
+the <code>(key, position)</code> pairs by the UInt64 projection key. Pass the positions
+as the <code>_parent_part_offset UInt64</code> value column of the precomputed child.
+The transform checks that the offsets cover the parent once and match its
+key values. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#parent-row-offsets-in-ordered-projections-w302">parent offset profile</a>.</p>
+<p>For <code>PROJECTION by_group (SELECT group_key, count() GROUP BY group_key)</code>,
+<code>group_keys</code> below contains the UInt64 group key of every transformed parent
+row. Count them in the callback and pass the child through the same
+<code>projections:</code> keyword for a Wide or Compact parent.</p>
+<pre><code class="language-crystal">counts <span class="o">=</span> <span class="t">Hash</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>).new(<span class="n">0_u64</span>)
+group_keys.each { <span class="o">|</span>key<span class="o">|</span> counts[key] <span class="o">+=</span> <span class="n">1_u64</span> }
+keys <span class="o">=</span> counts.keys.sort!
+states <span class="o">=</span> keys.map { <span class="o">|</span>key<span class="o">|</span> counts[key] }
+child <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjection</span>.precomputed_count(
+  <span class="s">&quot;by_group&quot;</span>, <span class="s">&quot;group_key&quot;</span>,
+  keys.to_unsafe.to_slice(keys.size), states.to_unsafe.to_slice(states.size),
+)</code></pre>
+<p>The child stores one <code>AggregateFunction(count)</code> state per group. The writer
+checks that the counts add up to the parent row count. Use
+<code>CompactPartProjection.precomputed_count</code> with the same arguments to write
+a Compact MRK4 child. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#count-projection-publication-from-a-transform-w291">Wide Count profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#compact-count-projection-publication-from-a-transform-w295">Compact Count profile</a>.</p>
+<p>For <code>PROJECTION by_group (SELECT group_key, count(), sum(value) GROUP BY group_key)</code>, let <code>values</code> hold the UInt64 <code>value</code> column aligned with
+<code>group_keys</code>. Build both state columns in SELECT order and pass the child
+through the same <code>projections:</code> keyword.</p>
+<pre><code class="language-crystal">counts <span class="o">=</span> <span class="t">Hash</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>).new(<span class="n">0_u64</span>)
+sums <span class="o">=</span> <span class="t">Hash</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>).new(<span class="n">0_u64</span>)
+group_keys.each_with_index <span class="k">do</span> <span class="o">|</span>key, index<span class="o">|</span>
+  counts[key] <span class="o">+=</span> <span class="n">1_u64</span>
+  sums[key] <span class="o">=</span> sums[key] <span class="o">&amp;+</span> values[index]
+<span class="k">end</span>
+keys <span class="o">=</span> counts.keys.sort!
+count_states <span class="o">=</span> keys.map { <span class="o">|</span>key<span class="o">|</span> counts[key] }
+sum_states <span class="o">=</span> keys.map { <span class="o">|</span>key<span class="o">|</span> sums[key] }
+child <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjection</span>.precomputed_aggregate(
+  <span class="s">&quot;by_group&quot;</span>, <span class="s">&quot;group_key&quot;</span>, keys.to_unsafe.to_slice(keys.size),
+  [
+    <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjectionAggregate</span>.count(count_states.to_unsafe.to_slice(count_states.size)),
+    <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjectionAggregate</span>.sum_uint64(<span class="s">&quot;value&quot;</span>, sum_states.to_unsafe.to_slice(sum_states.size)),
+  ],
+)</code></pre>
+<p><code>sum(value)</code> can also be the sole aggregate. Its state is a little-endian
+UInt64, so <code>&amp;+</code> matches ClickHouse's wraparound. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#uint64-sum-projection-publication-from-a-transform-w292">Sum projection profile</a>.</p>
+<p>For <code>PROJECTION by_group (SELECT min(value), max(value) GROUP BY group_key)</code>,
+compute the extrema in the same callback using the aligned UInt64 columns
+<code>group_keys</code> and <code>values</code>. Each state column follows the same sorted group
+keys.</p>
+<pre><code class="language-crystal">minima <span class="o">=</span> <span class="t">Hash</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>).new(<span class="t">UInt64</span><span class="t">::</span><span class="t">MAX</span>)
+maxima <span class="o">=</span> <span class="t">Hash</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>).new(<span class="n">0_u64</span>)
+group_keys.each_with_index <span class="k">do</span> <span class="o">|</span>key, index<span class="o">|</span>
+  value <span class="o">=</span> values[index]
+  minima[key] <span class="o">=</span> <span class="t">Math</span>.min(minima[key], value)
+  maxima[key] <span class="o">=</span> <span class="t">Math</span>.max(maxima[key], value)
+<span class="k">end</span>
+keys <span class="o">=</span> minima.keys.sort!
+min_states <span class="o">=</span> keys.map { <span class="o">|</span>key<span class="o">|</span> minima[key] }
+max_states <span class="o">=</span> keys.map { <span class="o">|</span>key<span class="o">|</span> maxima[key] }
+child <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjection</span>.precomputed_aggregate(
+  <span class="s">&quot;by_group&quot;</span>, <span class="s">&quot;group_key&quot;</span>, keys.to_unsafe.to_slice(keys.size),
+  [
+    <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjectionAggregate</span>.min_uint64(<span class="s">&quot;value&quot;</span>, min_states.to_unsafe.to_slice(min_states.size)),
+    <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjectionAggregate</span>.max_uint64(<span class="s">&quot;value&quot;</span>, max_states.to_unsafe.to_slice(max_states.size)),
+  ],
+)</code></pre>
+<p>Pass the child through <code>projections:</code> for either parent layout. Use
+<code>CompactPartProjection.precomputed_aggregate</code> with the same arguments to
+write a Compact MRK4 child with one UInt64 group key. The Compact API
+accepts <code>sum</code>, <code>min</code>, <code>max</code>, and <code>count</code> states individually or together in
+SELECT order. Read Sum and extrema through <code>batch.binary_bulk_values_for</code>.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#uint64-min-and-max-projection-publication-from-a-transform-w293">Wide Min and Max profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#compact-uint64-aggregate-projection-publication-from-a-transform-w296">Compact aggregate profile</a>.</p>
+<p>For <code>PROJECTION by_group (SELECT count() GROUP BY region, day, bucket)</code>,
+pass the UInt64 key columns in GROUP BY order. Here <code>regions</code>, <code>days</code>
+and <code>buckets</code> are aligned arrays from the transformed rows.</p>
+<pre><code class="language-crystal">counts <span class="o">=</span> <span class="t">Hash</span>(<span class="t">Tuple</span>(<span class="t">UInt64</span>, <span class="t">UInt64</span>, <span class="t">UInt64</span>), <span class="t">UInt64</span>).new(<span class="n">0_u64</span>)
+regions.each_with_index <span class="k">do</span> <span class="o">|</span>region, index<span class="o">|</span>
+  counts[{region, days[index], buckets[index]}] <span class="o">+=</span> <span class="n">1_u64</span>
+<span class="k">end</span>
+groups <span class="o">=</span> counts.keys.sort!
+key_columns <span class="o">=</span> [groups.map(<span class="o">&amp;</span>.[<span class="n">0</span>]), groups.map(<span class="o">&amp;</span>.[<span class="n">1</span>]), groups.map(<span class="o">&amp;</span>.[<span class="n">2</span>])]
+states <span class="o">=</span> groups.map { <span class="o">|</span>group<span class="o">|</span> counts[group] }
+child <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjection</span>.precomputed_aggregate(
+  <span class="s">&quot;by_group&quot;</span>, [<span class="s">&quot;region&quot;</span>, <span class="s">&quot;day&quot;</span>, <span class="s">&quot;bucket&quot;</span>],
+  key_columns.map { <span class="o">|</span>keys<span class="o">|</span> keys.to_unsafe.to_slice(keys.size) },
+  [<span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartProjectionAggregate</span>.count(states.to_unsafe.to_slice(states.size))],
+)</code></pre>
+<p>The groups must be distinct and lexicographically sorted. The API also
+accepts <code>sum(value)</code>, <code>min(value)</code>, and <code>max(value)</code> states. Use
+<code>CompactPartProjection.precomputed_aggregate</code> with the same arguments to write
+a Compact MRK4 child. Both child layouts work under either parent layout.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md#ordered-uint64-group-keys-in-aggregate-projections-w298">ordered UInt64 key profile</a>.</p>
+<p>Pass <code>compress_marks: true</code> to <code>WidePartProjection.precomputed_aggregate</code>
+or <code>WidePartProjection.precomputed_count</code> to write <code>.cmrk2</code> marks for all
+keys and states in the Wide child. The default is <code>.mrk2</code>. Either parent
+layout can use either Wide child mark format. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_PUBLICATION_FRONTIER.md#compressed-wide-aggregate-projection-marks-w299">compressed Wide mark profile</a>.</p>
+<p>Pass <code>compress_primary_key: true</code> to <code>precomputed_aggregate</code> or
+<code>precomputed_count</code> on <code>WidePartProjection</code> or <code>CompactPartProjection</code> to
+write the child's <code>primary.cidx</code>. With either parent layout, the Wide child
+can use <code>.mrk2</code> or <code>.cmrk2</code> and the Compact child can use <code>data.mrk4</code> or
+<code>data.cmrk4</code>. The default writes <code>primary.idx</code>. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_PUBLICATION_FRONTIER.md#compressed-wide-aggregate-projection-indexes-w300">Wide index profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_PUBLICATION_FRONTIER.md#compressed-compact-aggregate-projection-indexes-w301">Compact index profile</a>.</p>
+<p><code>OfflineTable#projections</code> exposes declared projection metadata. For a table
+with a physical Wide or Compact projection <code>p</code> containing a <code>UInt64</code> column
+<code>pk</code>, call <code>scan_projection_typed_window</code> with the projection name and row
+range. The reader matches each selected child's checksum manifest to its
+parent before yielding rows. Offsets follow the child's marks, and batches
+identify the parent part.</p>
+<pre><code class="language-crystal">table.scan_projection_typed_window(<span class="s">&quot;p&quot;</span>, [<span class="s">&quot;pk&quot;</span>], <span class="n">0_u64</span>, <span class="n">64</span>) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  batch.values_for(<span class="s">&quot;pk&quot;</span>, <span class="t">UInt64</span>).each { <span class="o">|</span>key<span class="o">|</span> puts key }
+<span class="k">end</span></code></pre>
+<p>Compute projection rows in your application and pass them as <code>projections:</code>
+to either part writer's <code>write_uint64_columns</code>. Use
+<code>WidePartProjection.precomputed</code> or <code>CompactPartProjection.precomputed</code>
+for each child. Children keep their own mark grids and are published with
+the parent in one directory rename. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_WINDOW_FRONTIER.md">projection window profile</a> and
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_PUBLICATION_FRONTIER.md">projection publication profile</a>.</p>
+<h2><a id="standalone-parts-and-embedded-storage" class="anchor" href="#standalone-parts-and-embedded-storage">
+  
+</a>Standalone parts and embedded storage</h2>
+<p><code>WidePartWriter</code> and <code>CompactPartWriter</code> create complete standalone parts for
+their supported profiles. Write to a new destination outside a running server's
+data root, then manage attachment separately. Exclusive atomic publication
+uses Darwin <code>renamex_np(RENAME_EXCL)</code> or Linux
+<code>renameat2(RENAME_NOREPLACE)</code>. An unsupported filesystem fails the operation.
+An existing empty directory or symlink remains untouched.</p>
+<p><code>EmbeddedMergeTreeTable</code> is a separate Crystal-owned local table built from
+bounded immutable parts in one partition. Use a sorted <code>UInt64</code> key with a
+<code>String</code> payload or the separate profile for declared scalar JSON paths.
+It supports insert, adjacent-part merge, reopen, and typed scans. Store it
+outside ClickHouse server data roots. It uses the same exclusive publisher and
+requires cooperating processes and local advisory locks.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/EMBEDDED_MERGETREE_FRONTIER.md">embedded table profile</a>.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

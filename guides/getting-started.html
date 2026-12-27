@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client quickstart · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html" aria-current="page">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="crystal-click-sdk-guide" class="anchor" href="#crystal-click-sdk-guide">  
+</a>CrystalClick SDK guide</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#install-the-shard">Install the shard</a><a href="#getting-started">Getting started</a><a href="#keep-a-slice-without-copying-its-payload">Keep a slice without copying its payload</a><a href="#remote-services-and-routing">Remote services and routing</a><a href="#sessions-and-writes">Sessions and writes</a><a href="#query-progress-and-diagnostics">Query progress and diagnostics</a><a href="#operational-telemetry">Operational telemetry</a><a href="#http-and-standalone-formats">HTTP and standalone formats</a><a href="#batch-transfers">Batch transfers</a><a href="#optional-crystal-db-adapter">Optional crystal-db adapter</a></div></details>
+<p>CrystalClick provides a Native client, a bounded HTTP client and standalone
+format readers and writers for ClickHouse. Start with the <a href="architecture.html">SDK architecture</a>
+for the data contract and <a href="deployment.html">deployment profiles</a> for
+transport limits. The <a href="observability.html">query observability guide</a>
+explains the separate local, live and historical views.
+See <a href="hardening.html">S8 production hardening</a> for tested
+builds, memory limits and failure handling. The <a href="readiness.html">original audit</a>
+records the earlier behavior and server-specific inferred types.
+See <a href="platform.html">platform qualification</a> for the
+minimum compiler, Linux storage checks and sustained workloads.</p>
+<h2><a id="install-the-shard" class="anchor" href="#install-the-shard">
+  
+</a>Install the shard</h2>
+<p>Use Crystal 1.21 or later and Shards. In a new project, run
+<code>crystal init app ch_demo</code> and <code>cd ch_demo</code>. Add this to the top level
+of <code>shard.yml</code>, merging with any existing dependencies.</p>
+<pre><code class="language-yaml">dependencies:
+  crystal-click:
+    github: skuznetsov/crystal-click
+    version: 0.10.0</code></pre>
+<p>Run <code>shards install</code> in the project directory. Save the program below
+as <code>src/ch_demo.cr</code> and run <code>crystal run src/ch_demo.cr</code>. With the
+local passwordless <code>default</code> user, the first three lines are <code>10</code>,
+<code>42</code> and <code>1</code>, followed by the pool statistics. For a remote server,
+use <a href="#remote-services-and-routing">verified TLS</a>. Keep the application
+lockfile and use <code>shards install --frozen</code> in CI.</p>
+<p>For local files and embedded tables, see the
+<a href="library.html">storage and data movement guide</a>. The storage
+loader also requires a system installation of libzstd.</p>
+<h2><a id="getting-started" class="anchor" href="#getting-started">
+  
+</a>Getting started</h2>
+<p>Require the narrow client loader in a Crystal application. Local examples use
+a ClickHouse Native listener on port 9000. Service examples use environment
+variables and expect the default secure ports. The scoped form closes
+the pool when the block exits, including on an exception.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open(pool_size: <span class="n">4</span>, checkout_timeout: <span class="n">2</span>.seconds) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  puts db.scalar(<span class="s">&quot;SELECT count() FROM numbers(10)&quot;</span>, <span class="k">as</span>: <span class="t">UInt64</span>)
+
+  request <span class="o">=</span> db.request(<span class="s">&quot;SELECT {id:UInt64} AS id&quot;</span>, params: {id: <span class="n">42_u64</span>})
+  outcome <span class="o">=</span> db.query(request) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+    puts batch[<span class="s">&quot;id&quot;</span>][<span class="n">0</span>] <span class="k">if</span> batch.row_count <span class="o">&gt;</span> <span class="n">0</span>
+  <span class="k">end</span>
+  puts outcome.delivered_rows
+
+  <span class="c"># Scan raw bytes without constructing a String for every tag.</span>
+  matches <span class="o">=</span> <span class="n">0</span>
+  db.query_columns(<span class="s">&quot;SELECT toString(number) AS tag FROM numbers(10000)&quot;</span>) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+    batch[<span class="s">&quot;tag&quot;</span>].each_string_view { <span class="o">|</span>tag<span class="o">|</span> matches <span class="o">+=</span> <span class="n">1</span> <span class="k">if</span> tag <span class="o">==</span> <span class="s">&quot;42&quot;</span>.to_slice }
+  <span class="k">end</span>
+  raise <span class="s">&quot;wrong match count&quot;</span> <span class="k">unless</span> matches <span class="o">==</span> <span class="n">1</span>
+  p db.pool_stats
+<span class="k">end</span></code></pre>
+<p>Use a typed request for values supplied by the application. The request
+validates placeholders locally and preserves their types. Identifiers are not
+bound as values. Raw SQL is appropriate for trusted statements. The client
+delivers owned batches inline, so a slow consumer applies backpressure.
+Use <code>query_rows</code> for individual rows or <code>query(sql, as: RecordType)</code> for
+checked Crystal record mapping. <code>scalar</code> requires exactly one column and one
+row of the requested type.</p>
+<h2><a id="keep-a-slice-without-copying-its-payload" class="anchor" href="#keep-a-slice-without-copying-its-payload">
+  
+</a>Keep a slice without copying its payload</h2>
+<p>Use <code>batch[&quot;tag&quot;].string_view(i)</code> for a binary string or
+<code>batch[&quot;id&quot;].values_view</code> for an entire fixed-width little-endian lane.
+Both return a read-only <code>Bytes</code> (Crystal's <code>Slice(UInt8)</code>). A slice may
+outlive the callback, reader, batch and connection. No manual release is
+required. Drop the last reference to let the garbage collector reclaim
+its storage. Never mutate a read-only slice through a raw pointer.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Need</th><th scope="col">Accessor</th><th scope="col">What it keeps</th></tr></thead><tbody><tr><td>Fixed-width payload</td><td><code>values_view</code></td><td>Physical slots, including slots under NULL</td></tr><tr><td>Nullable flags</td><td><code>null_map_view</code></td><td>One byte per row, or <code>nil</code> for a non-nullable column</td></tr><tr><td>String payload</td><td><code>string_view(slot)</code></td><td>One length-delimited value without the length prefix</td></tr><tr><td>Map key</td><td><code>key_view(slot)</code></td><td>One key in original order, including duplicates</td></tr><tr><td>All string values</td><td><code>each_string_view</code></td><td>One read-only payload per physical slot, including slots under NULL</td></tr><tr><td>All Map keys</td><td><code>each_key_view</code></td><td>Flattened read-only keys in input order, including duplicates</td></tr><tr><td>Independent storage</td><td><code>view.dup</code>, <code>values</code>, <code>offsets</code>, <code>null_map</code></td><td>A detached copy suitable for mutation</td></tr></tbody></table></div>
+<p>A slot is a physical index. For arrays and maps, the row's range starts
+at the preceding cumulative offset (zero for the first row) and ends just
+before the current offset. For <code>Nullable(String)</code>, check the flag before
+reading a slot. An empty string and a NULL can have identical payloads.
+When iterating nested rows, fetch <code>column.offsets</code> once outside the loop.
+Each call returns a fresh array.
+Use <code>column[row]</code> for logical values with NULL handling and materialized
+strings, arrays or maps.</p>
+<p>A tiny slice can keep a whole allocation alive. Native TCP and TLS normally
+use 16 KiB receive slabs. Long string lanes can also use 64 KiB buffers,
+so retaining a single tag can pin 64 KiB. A value spanning windows can
+have its own contiguous allocation. Keep the slice or any sub-slice as
+long as needed, even after the callback, a later query or client shutdown.
+No release call is needed.
+For example, <code>batch[0].values_view[8, 8]</code> can retain a full numeric lane.
+Use <code>.dup</code> for a small long-lived field and let the original views go.</p>
+<p>With the standard Crystal collector, the client can reuse storage after
+the last view becomes unreachable and GC finalizes that allocation.
+The process shares up to 32 idle buffers of 16 KiB, 32 of 64 KiB and
+four of 512 KiB (4.5 MiB of idle payload in total). Active views, allocations
+awaiting GC and heap overhead can take more memory. Builds with
+<code>-Dcrystal_click_no_receive_cache</code> skip this cache. The same query,
+budget checks and slice lifetime apply in either build. Compare
+<a href="read-cost.html#wide-string-windows-on-linux">CPU, allocation traffic and peak RSS</a>
+at the block size and view lifetime your application uses.</p>
+<p>HTTP retains the bounded response. With
+<code>Native::Reader.new(binary_string)</code>, the backing allocation is the entire
+immutable input, even if only one field survives. When reading from arbitrary
+mutable IO, the decoder fills private storage and isolates later writes.</p>
+<p>For a tight scan, bind the column once outside the loop. For example,
+<code>ids = batch.column(&quot;id&quot;, UInt64)</code> checks the nominal type once. Each
+<code>ids[i]</code> decodes the retained little-endian bytes at that row. Use
+<code>column.string_view(i)</code> for selected slots. For a full scan, use
+<code>column.each_string_view { |bytes| ... }</code> as in the first example.
+Each traversal visits the segments in order, so it can skip the search
+for the segment of every slot. You can stop early with <code>break</code>, start
+again or perform indexed lookups inside the block. For a Map, the key
+and value scans use the same flattened order. Both scans yield nothing
+for an empty lane and raise <code>ArgumentError</code> for a missing lane.
+Repeated logical access to a decoded string can allocate a new Crystal
+String each time.
+Equal byte lengths allow the reader to locate each slot by stride. A
+variable-width column also needs an index. Native TCP and TLS use two
+bytes per slot when the ends fit, widening to four when required.
+The receive buffers, schema and index still allocate even when a
+payload is borrowed. See the
+<a href="read-cost.html">Native read measurements</a> for the cost of
+each path and the limits of the comparison.</p>
+<p>Check the expression's output type with <code>toTypeName(expr)</code> when changing
+server versions. On the tested 27.1 builds, a <code>multiIf</code> over string
+constants could produce <code>LowCardinality(String)</code>, which this SDK cannot
+decode. Use <code>CAST(expr AS String) AS tag</code> when you want a plain String
+lane. The cast runs on the server before transmission.</p>
+<h2><a id="remote-services-and-routing" class="anchor" href="#remote-services-and-routing">
+  
+</a>Remote services and routing</h2>
+<p>Use a verified TLS connection for remote services. A Cloud profile uses Native
+port 9440 and HTTPS port 8443 by default. Supply the service DNS hostname
+without a scheme or port. Load credentials from an authorized source.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+service <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Cloud</span>.new(
+  host: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_HOST&quot;</span>],
+  user: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_USER&quot;</span>],
+  password: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_PASSWORD&quot;</span>],
+  database: <span class="t">ENV</span>.fetch(<span class="s">&quot;CLICKHOUSE_DATABASE&quot;</span>, <span class="s">&quot;default&quot;</span>)
+)
+service.native(pool_size: <span class="n">4</span>) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  puts db.scalar(<span class="s">&quot;SELECT toUInt64(1)&quot;</span>, <span class="k">as</span>: <span class="t">UInt64</span>)
+<span class="k">end</span>
+service.https.query(<span class="s">&quot;SELECT version()&quot;</span>) { <span class="o">|</span>batch<span class="o">|</span> p batch.row_count }</code></pre>
+<p>Both profiles verify the hostname and issuer. Set <code>ca_file</code> for a private CA.
+The profile supports port overrides for private listeners. When a non-block
+<code>native</code> client is requested, call <code>close</code> after use.</p>
+<p>For explicitly configured equivalent Native replicas, construct a client with
+<code>endpoints: [CrystalClick::Endpoint.new(&quot;replica-a&quot;, 9440), CrystalClick::Endpoint.new(&quot;replica-b&quot;, 9440)]</code> and <code>tls: true</code>.
+Round-robin routing advances at admission. Ordered routing starts with the
+first endpoint. Failover can follow an eligible TCP connection failure before
+dispatch. TLS, handshake and dispatched-query failures remain terminal.
+Use <code>proxied: true</code> behind a load balancer. Node-local inspection requires a
+direct, stable server endpoint.</p>
+<p>Set <code>connect_timeout</code> for the entire DNS and TCP dial across addresses and
+routes. <code>query_timeout</code> includes checkout on Native. A stopped query without
+an attempt never dispatched. An OS lookup can outlive the caller and hold
+one of eight shared resolver slots. See <a href="deployment.html#native-admission-and-routing">admission and routing</a>
+for saturation and platform behavior.</p>
+<h2><a id="sessions-and-writes" class="anchor" href="#sessions-and-writes">
+  
+</a>Sessions and writes</h2>
+<p>A session pins one physical connection to the owning fiber. It retains
+temporary tables and supported settings until the session exits. When the
+connection is lost, the session fails. Create a new session and rebuild the
+required state explicitly.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  db.session <span class="k">do</span> <span class="o">|</span>session<span class="o">|</span>
+    batch <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Batch</span>.from_rows([{id: <span class="n">42_u64</span>}])
+    session.set(<span class="n">:max_threads</span>, <span class="n">2</span>)
+    session.create_temporary_table(<span class="s">&quot;picked&quot;</span>, batch.schema)
+    receipt <span class="o">=</span> session.insert(<span class="s">&quot;picked&quot;</span>, batch, ack: <span class="n">:sync</span>)
+    raise <span class="s">&quot;insert unconfirmed&quot;</span> <span class="k">unless</span> receipt.confirmed?
+    puts session.scalar(<span class="s">&quot;SELECT id FROM picked&quot;</span>, <span class="k">as</span>: <span class="t">UInt64</span>)
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>For a permanent table, send a batch with <code>db.insert(&quot;database.table&quot;, batch, ack: :sync)</code> or map an array
+with <code>db.insert_rows</code>. A receipt distinguishes <code>NotSent</code>, <code>Rejected</code>,
+<code>Confirmed</code> and <code>Unknown</code>. Only <code>confirmed?</code> establishes a successful
+terminal acknowledgement. An unknown write may have been applied.
+Reconcile with application-owned evidence before any retry. A query ID is
+an observation key and does not provide idempotency.</p>
+<h2><a id="query-progress-and-diagnostics" class="anchor" href="#query-progress-and-diagnostics">
+  
+</a>Query progress and diagnostics</h2>
+<p>Use <code>start</code> to observe a query while it runs. Snapshots are local and do not
+issue SQL. A slow observer can skip updates. The handle preserves the final
+outcome and delivered counters.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  job <span class="o">=</span> db.start(<span class="s">&quot;SELECT count() FROM numbers(1000000)&quot;</span>) { <span class="o">|</span>batch<span class="o">|</span> p batch.row_count }
+  snapshot <span class="o">=</span> job.snapshot
+  <span class="k">until</span> snapshot.terminal?
+    snapshot <span class="o">=</span> job.next_snapshot(after: snapshot.sequence, wait: <span class="n">250</span>.milliseconds)
+    p snapshot.read_rows
+  <span class="k">end</span>
+  outcome <span class="o">=</span> job.await
+  puts outcome.phase
+<span class="k">end</span></code></pre>
+<p>Call <code>job.cancel</code> to request a stop, then await the outcome. A callback in
+progress must return before the operation can finish. The outcome records the
+strongest observed protocol boundary and may contain an error with sensitive
+details. Handle synchronous <code>QueryError</code> through its <code>outcome</code>.</p>
+<p>For server evidence, use a separate <code>db.inspector</code> block with the
+<code>attempt?</code> reference from a snapshot or outcome. On a pool with multiple
+replicas, passing the original attempt selects the matching direct route. Explicit inspection and
+<code>db.explain</code> issue separately budgeted diagnostic SQL. Visibility, logging,
+sampling and retention can limit the evidence. The SDK cannot establish
+cluster-wide identity behind a load balancer. See <a href="observability.html">query observability</a>
+for the diagnostic statuses and limits.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  sql <span class="o">=</span> <span class="s">&quot;SELECT count() FROM numbers(100000)&quot;</span>
+  result <span class="o">=</span> db.query(sql) { <span class="o">|</span>batch<span class="o">|</span> p batch[<span class="n">0</span>][<span class="n">0</span>] }
+  <span class="k">if</span> attempt <span class="o">=</span> result.attempt?
+    db.inspector(attempt) <span class="k">do</span> <span class="o">|</span>inspector<span class="o">|</span>
+      p inspector.history(attempt).status
+      p inspector.explain(sql, kind: <span class="n">:plan</span>).status
+      p inspector.explain(sql, kind: <span class="n">:pipeline</span>).status
+    <span class="k">end</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>The history lookup can precede log publication. Keep its status separate
+from the query outcome. The two EXPLAIN calls ask for fresh plans. Only
+captured profiles describe work measured during the original execution.
+When history is <code>Ambiguous</code>, retain the events for investigation. Avoid
+attributing a terminal event, counters or a recorded plan to this attempt.</p>
+<h2><a id="operational-telemetry" class="anchor" href="#operational-telemetry">
+  
+</a>Operational telemetry</h2>
+<p>Pass a shared telemetry instance to a client or Cloud profile. Without an
+exporter it keeps bounded local aggregates. With an exporter, sanitized spans
+are offered to a bounded queue on a separate execution context. A full queue
+drops spans and increments the drop count. Exporter exceptions are counted.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+telemetry <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Telemetry</span>.new(capacity: <span class="n">128</span>) <span class="k">do</span> <span class="o">|</span>span<span class="o">|</span>
+  <span class="t">STDERR</span>.puts <span class="s">&quot;</span><span class="i">#{</span>span.kind<span class="i">}</span><span class="s"> </span><span class="i">#{</span>span.status<span class="i">}</span><span class="s"> </span><span class="i">#{</span>span.duration.total_seconds<span class="i">}</span><span class="s">s&quot;</span>
+<span class="k">end</span>
+<span class="k">begin</span>
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open(telemetry: telemetry) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+    puts db.scalar(<span class="s">&quot;SELECT toUInt64(1)&quot;</span>, <span class="k">as</span>: <span class="t">UInt64</span>)
+  <span class="k">end</span>
+  metrics <span class="o">=</span> telemetry.snapshot
+  puts <span class="s">&quot;operations=</span><span class="i">#{</span>metrics.operations<span class="i">}</span><span class="s"> dropped=</span><span class="i">#{</span>metrics.export_dropped<span class="i">}</span><span class="s">&quot;</span>
+  puts <span class="s">&quot;unknown Native inserts=</span><span class="i">#{</span>metrics.insert_count(<span class="n">:native</span>, <span class="n">:unknown</span>)<span class="i">}</span><span class="s">&quot;</span>
+  puts <span class="s">&quot;confirmed input rows=</span><span class="i">#{</span>metrics.confirmed_insert_rows<span class="i">}</span><span class="s">&quot;</span>
+<span class="k">ensure</span>
+  telemetry.close
+<span class="k">end</span></code></pre>
+<p>The caller owns the telemetry instance. Closing it does not wait for a
+blocking exporter. An exporter that never returns retains its dedicated
+execution context. SQL, parameter values, credentials, endpoints and raw
+exceptions are excluded. IDs are omitted by default. Enable
+<code>include_query_ids: true</code> only for an authorized exporter. Use snapshot
+counters for pool waits, rejections, timeouts, cancellations, and export
+errors. Times use the client monotonic clock.</p>
+<h2><a id="http-and-standalone-formats" class="anchor" href="#http-and-standalone-formats">
+  
+</a>HTTP and standalone formats</h2>
+<p><code>HTTPClient#query</code> buffers and validates the complete response before
+delivering owned batches. Configure <code>max_response_bytes</code> and <code>max_blocks</code>
+to bound the response. The byte allowance applies independently to the
+encoded body and cumulative expanded Native buffers. Both can coexist.
+The client opens a socket per exchange and does not
+automatically retry or follow redirects. A late exception or invalid terminal
+boundary fails the exchange even if the HTTP status was 200. No close is
+needed for a shared HTTP client. Use <code>tls: true</code> and verified CA settings
+for remote endpoints. Typed HTTP parameters travel in the URL. Restrict
+access to proxy and server logs or use Native for sensitive values.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+http <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">HTTPClient</span>.new(
+  host: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_HOST&quot;</span>],
+  user: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_USER&quot;</span>],
+  password: <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_PASSWORD&quot;</span>],
+  database: <span class="t">ENV</span>.fetch(<span class="s">&quot;CLICKHOUSE_DATABASE&quot;</span>, <span class="s">&quot;default&quot;</span>),
+  tls: <span class="n">true</span>,
+  max_response_bytes: <span class="n">16_i64</span> <span class="o">*</span> <span class="n">1024</span> <span class="o">*</span> <span class="n">1024</span>
+)
+request <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">QueryRequest</span>.new(
+  <span class="s">&quot;SELECT {id:UInt64} AS id&quot;</span>, params: {id: <span class="n">42_u64</span>}
+)
+<span class="k">begin</span>
+  result <span class="o">=</span> http.query(request) { <span class="o">|</span>batch<span class="o">|</span> puts batch[<span class="s">&quot;id&quot;</span>][<span class="n">0</span>] <span class="k">if</span> batch.row_count <span class="o">&gt;</span> <span class="n">0</span> }
+  puts result.rows
+<span class="k">rescue</span> ex : <span class="t">CrystalClick</span><span class="t">::</span><span class="t">HTTPError</span>
+  <span class="t">STDERR</span>.puts <span class="s">&quot;HTTP phase=</span><span class="i">#{</span>ex.phase<span class="i">}</span><span class="s"> dispatched=</span><span class="i">#{</span>ex.dispatched<span class="i">}</span><span class="s"> status=</span><span class="i">#{</span>ex.status<span class="i">}</span><span class="s">&quot;</span>
+  raise ex
+<span class="k">end</span></code></pre>
+<p>For <code>:decode</code>, inspect <code>ex.cause</code> for an unsupported type, a malformed block
+or an exceeded limit. Save <code>ex.query_id</code> only in authorized diagnostics.
+A conflicting chunk trailer invalidates the result before the first callback.
+For an INSERT with uncertain delivery, reconcile the write before any retry.</p>
+<p>The standalone <code>crystal-click/formats</code> loader provides Native readers and
+writers over <code>IO</code> without a network client or catalog. The
+<a href="architecture.html#standalone-native-io">architecture</a> describes
+the supported type profile, ownership and limits. The separate
+storage library remains available through <code>require &quot;crystal-click&quot;</code>.</p>
+<h2><a id="batch-transfers" class="anchor" href="#batch-transfers">
+  
+</a>Batch transfers</h2>
+<p>Start with the narrowest loader for your source and destination. Import
+<code>crystal-click/formats</code> for files, <code>crystal-click/client</code> for a server, and
+<code>crystal-click/storage</code> for parts or embedded tables. Combine loaders when
+crossing those boundaries. <a href="../api/CrystalClick/Transfer.html">Transfer</a> runs
+synchronously. It pulls the next batch only after the current sink returns.
+Each source is single-use, including after a break or a failed write.</p>
+<h3><a id="read-a-file-with-a-known-schema" class="anchor" href="#read-a-file-with-a-known-schema">
+  
+</a>Read a file with a known schema</h3>
+<p>Standard RowBinary contains neither names nor types. Keep the exact ordered
+schema alongside the file. Specify the expected row count when the producer
+knows it. A cut between complete rows otherwise looks like normal EOF.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/formats&quot;</span>
+
+batch <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Batch</span>.new([
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.uint64(<span class="s">&quot;id&quot;</span>, [<span class="n">7_u64</span>, <span class="n">8_u64</span>]),
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.nullable_string(<span class="s">&quot;tag&quot;</span>, [<span class="s">&quot;a\0b&quot;</span>, <span class="n">nil</span>] <span class="k">of</span> <span class="t">String</span>?),
+])
+buffer <span class="o">=</span> <span class="t">IO</span><span class="t">::</span><span class="t">Memory</span>.new
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">RowBinary</span><span class="t">::</span><span class="t">Writer</span>.new(buffer, batch.schema).write(batch)
+buffer.rewind
+schema <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Schema</span>.new([
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Field</span>.new(<span class="s">&quot;id&quot;</span>, <span class="t">CrystalClick</span><span class="t">::</span><span class="t">ColumnType</span><span class="t">::</span><span class="t">UInt64</span>),
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Field</span>.new(<span class="s">&quot;tag&quot;</span>, <span class="t">CrystalClick</span><span class="t">::</span><span class="t">ColumnType</span><span class="t">::</span><span class="t">NullableString</span>),
+])
+source <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">FileSource</span>.new(buffer, <span class="n">:row_binary</span>, schema: schema,
+  batch_rows: <span class="n">1</span>, expected_rows: <span class="n">2_u64</span>)
+output <span class="o">=</span> <span class="t">IO</span><span class="t">::</span><span class="t">Memory</span>.new
+report <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Transfer</span>.run(source, <span class="t">CrystalClick</span><span class="t">::</span><span class="t">IOSink</span>.new(output))
+raise <span class="s">&quot;conversion failed&quot;</span> <span class="k">unless</span> report.success?
+raise <span class="s">&quot;wrong row boundaries&quot;</span> <span class="k">unless</span> report.receipts.map(<span class="o">&amp;</span>.position.byte_offset) <span class="o">==</span> [<span class="n">0</span>, <span class="n">13</span>]
+output.rewind
+limits <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Native</span><span class="t">::</span><span class="t">Limits</span>.new(max_block_bytes: <span class="n">4096_i64</span>, max_expanded_bytes: <span class="n">8192_i64</span>)
+budget <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Native</span><span class="t">::</span><span class="t">AllocationBudget</span>.new(<span class="n">16384_i64</span>)
+blocks <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Native</span><span class="t">::</span><span class="t">Reader</span>.new(output, limits, allocation_budget: budget).to_a
+raise <span class="s">&quot;wrong IDs&quot;</span> <span class="k">unless</span> blocks.map { <span class="o">|</span>block<span class="o">|</span> block[<span class="s">&quot;id&quot;</span>][<span class="n">0</span>] } <span class="o">==</span> [<span class="n">7_u64</span>, <span class="n">8_u64</span>]
+raise <span class="s">&quot;lost a NULL&quot;</span> <span class="k">unless</span> blocks.last[<span class="s">&quot;tag&quot;</span>][<span class="n">0</span>].<span class="k">nil?</span>
+
+<span class="c"># If the input is already a binary String, pass it directly. This fixture</span>
+<span class="c"># makes one snapshot because the preceding example wrote to mutable IO.</span>
+frozen_input <span class="o">=</span> output.to_s
+first <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Native</span><span class="t">::</span><span class="t">Reader</span>.new(frozen_input, limits).read.not_nil!
+tag <span class="o">=</span> first[<span class="s">&quot;tag&quot;</span>]
+raise <span class="s">&quot;unexpected NULL&quot;</span> <span class="k">unless</span> tag.null_map_view.not_nil![<span class="n">0</span>] <span class="o">==</span> <span class="n">0</span>
+view <span class="o">=</span> tag.string_view(<span class="n">0</span>)
+raise <span class="s">&quot;wrong bytes&quot;</span> <span class="k">unless</span> view.read_only? <span class="o">&amp;&amp;</span> view <span class="o">==</span> <span class="t">Bytes</span>[<span class="n">97</span>, <span class="n">0</span>, <span class="n">98</span>]</code></pre>
+<p>The call to <code>.to_a</code> retains both blocks. Each has its own wire and
+expanded limit. The shared budget includes conservative allowances for
+temporary copies, with no refunds. The separate reader over <code>frozen_input</code>
+retains the original input and reads only its first block.
+On caller-owned IO, a successful <code>read</code> leaves the logical cursor just
+after that block. Keep using the same IO wrapper if it buffers input.
+The reader accepts short reads and needs neither <code>peek</code> nor seek. Use
+one budget per sequential operation. On a decode error discard the
+stream, the reader and its budget. Previously delivered batches remain
+valid. Process memory also includes runtime overhead, application
+retention, IO and other concurrent work.</p>
+<p>For sequential decoding without a report, use
+<code>RowBinary::Reader.new(io, schema, batch_rows: 8192).each</code>. The
+<a href="../api/CrystalClick/RowBinary/Reader.html">codec</a> preserves byte strings and ordered
+map entries. A malformed row invalidates its entire in-progress batch. The
+caller owns open IO, including flush and close. Pass a path to <code>FileSource</code>
+to have the adapter open it lazily and close it on every exit.</p>
+<h3><a id="export-a-select-without-replacing-an-existing-file" class="anchor" href="#export-a-select-without-replacing-an-existing-file">
+  
+</a>Export a SELECT without replacing an existing file</h3>
+<p>Choose a new name in a trusted local directory. The example creates a private
+directory, reads the published Native file, then removes the directory.
+Use <code>published?</code> to decide whether the final name exists from this operation.
+Earlier accepted writes alone describe the temporary file.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+<span class="k">require</span> <span class="s">&quot;file_utils&quot;</span>
+
+directory <span class="o">=</span> <span class="t">File</span>.tempname(<span class="s">&quot;sdk-export&quot;</span>)
+<span class="t">Dir</span>.mkdir(directory, <span class="n">0o700</span>)
+<span class="k">begin</span>
+  target <span class="o">=</span> <span class="t">File</span>.join(directory, <span class="s">&quot;numbers.native&quot;</span>)
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+    request <span class="o">=</span> db.request(<span class="s">&quot;SELECT number AS id FROM numbers({n:UInt64}) ORDER BY id&quot;</span>,
+      params: {n: <span class="n">7_u64</span>})
+    source <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">QuerySource</span>.new(db, request)
+    result <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">BatchFile</span>.write(target, source)
+    raise <span class="s">&quot;file unpublished&quot;</span> <span class="k">unless</span> result.published?
+    raise <span class="s">&quot;staging cleanup failed&quot;</span> <span class="k">if</span> result.cleanup_error
+    raise <span class="s">&quot;missing terminal success&quot;</span> <span class="k">unless</span> source.outcome.try(<span class="o">&amp;</span>.succeeded?)
+  <span class="k">end</span>
+  ids <span class="o">=</span> <span class="o">[]</span> <span class="k">of</span> <span class="t">UInt64</span>
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">FileSource</span>.new(target, expected_rows: <span class="n">7_u64</span>).each <span class="k">do</span> <span class="o">|</span>block, at<span class="o">|</span>
+    raise <span class="s">&quot;offset mismatch&quot;</span> <span class="k">unless</span> at.source_row_offset <span class="o">==</span> ids.size
+    block.row_count.times { <span class="o">|</span>i<span class="o">|</span> ids <span class="o">&lt;&lt;</span> block[<span class="s">&quot;id&quot;</span>][i].<span class="k">as</span>(<span class="t">UInt64</span>) }
+  <span class="k">end</span>
+  raise <span class="s">&quot;unexpected result&quot;</span> <span class="k">unless</span> ids <span class="o">==</span> (<span class="n">0_u64</span>...<span class="n">7_u64</span>).to_a
+<span class="k">ensure</span>
+  <span class="t">FileUtils</span>.rm_rf(directory)
+<span class="k">end</span></code></pre>
+<h3><a id="load-a-table-and-inspect-delivery" class="anchor" href="#load-a-table-and-inspect-delivery">
+  
+</a>Load a table and inspect delivery</h3>
+<p>This example writes three rows only when <code>CLICKHOUSE_SDK_INSERT_TABLE</code> names
+an existing, disposable table with a single <code>id UInt64</code> column. Set it only
+for a table you may change. Each execution appends rows. With a shared Native
+client, the streaming SELECT holds one lease while the INSERT takes a second.
+For concurrent transfers, separate clients avoid contention for those leases.
+An <code>HTTPClient</code> can also serve as the INSERT destination.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="k">if</span> table <span class="o">=</span> <span class="t">ENV</span>[<span class="s">&quot;CLICKHOUSE_SDK_INSERT_TABLE&quot;</span>]?
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open(pool_size: <span class="n">2</span>) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+    source <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">QuerySource</span>.new(db,
+      <span class="s">&quot;SELECT number AS id FROM numbers(3) SETTINGS max_threads=1, max_block_size=2&quot;</span>)
+    sink <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">InsertSink</span>.new(db, table, ack: <span class="n">:sync</span>)
+    report <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Transfer</span>.run(source, sink)
+    report.receipts.each <span class="k">do</span> <span class="o">|</span>attempt<span class="o">|</span>
+      puts({attempt.position.source_row_offset, attempt.rows, attempt.receipt.status})
+    <span class="k">end</span>
+    raise <span class="s">&quot;reconcile the accepted prefix before retrying&quot;</span> <span class="k">unless</span> report.success?
+    raise <span class="s">&quot;unexpected count&quot;</span> <span class="k">unless</span> report.accepted_rows <span class="o">==</span> <span class="n">3</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>Inspect <code>source_error</code>, <code>sink_error</code> and the last receipt on failure. For a
+submitted INSERT, <code>receipt.as(CrystalClick::InsertBatchReceipt).insert</code>
+retains the native or HTTP evidence. A lost reply can leave rows in the
+table. Keep the application batch identity and reconcile before any retry.
+The <a href="transfers.html#recovery">recovery guide</a> distinguishes every status.</p>
+<h3><a id="move-embedded-data-into-a-portable-file" class="anchor" href="#move-embedded-data-into-a-portable-file">
+  
+</a>Move embedded data into a portable file</h3>
+<p>Embedded publication supports macOS and Linux with glibc and a compatible
+filesystem. This example creates
+a fresh table, publishes one part, and exports it as Native. A scan keeps
+the table's shared lock while the consumer runs. Finish the scan before
+writing back to the same table.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+<span class="k">require</span> <span class="s">&quot;crystal-click/formats&quot;</span>
+<span class="k">require</span> <span class="s">&quot;file_utils&quot;</span>
+
+<span class="o">{%</span> <span class="k">if</span> flag?(<span class="n">:darwin</span>) <span class="o">||</span> (flag?(<span class="n">:linux</span>) <span class="o">&amp;&amp;</span> flag?(<span class="n">:gnu</span>)) <span class="o">%}</span>
+  directory <span class="o">=</span> <span class="t">File</span>.tempname(<span class="s">&quot;sdk-table&quot;</span>)
+  <span class="t">Dir</span>.mkdir(directory, <span class="n">0o700</span>)
+  <span class="k">begin</span>
+    table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">EmbeddedMergeTreeTable</span>.create(<span class="t">File</span>.join(directory, <span class="s">&quot;table&quot;</span>), <span class="s">&quot;pk&quot;</span>, <span class="s">&quot;value&quot;</span>)
+    batch <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Batch</span>.new([
+      <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.uint64(<span class="s">&quot;pk&quot;</span>, [<span class="n">1_u64</span>, <span class="n">2_u64</span>]),
+      <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.string(<span class="s">&quot;value&quot;</span>, [<span class="s">&quot;first&quot;</span>, <span class="s">&quot;second&quot;</span>]),
+    ])
+    receipt <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">EmbeddedSink</span>.new(table).accept(batch)
+    raise <span class="s">&quot;part publication failed&quot;</span> <span class="k">unless</span> receipt.status.published?
+    source <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">EmbeddedSource</span>.new(table, batch_rows: <span class="n">1</span>)
+    export <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">BatchFile</span>.write(<span class="t">File</span>.join(directory, <span class="s">&quot;data.native&quot;</span>), source)
+    raise <span class="s">&quot;file publication failed&quot;</span> <span class="k">unless</span> export.published?
+    attempts <span class="o">=</span> export.transfer.not_nil!.receipts
+    raise <span class="s">&quot;lost provenance&quot;</span> <span class="k">unless</span> attempts.map(<span class="o">&amp;</span>.position.part_row_offset) <span class="o">==</span> [<span class="n">0</span>, <span class="n">1</span>]
+  <span class="k">ensure</span>
+    <span class="t">FileUtils</span>.rm_rf(directory)
+  <span class="k">end</span>
+<span class="o">{%</span> <span class="k">end</span> <span class="o">%}</span></code></pre>
+<p>For immutable Wide or Compact parts, open a selected typed reader and wrap
+it in <code>PartSource</code>. For a resolved offline table, declare the selected names
+and pass <code>quiescent: true</code> only when DDL and files stay fixed for the scan.
+The <a href="transfers.html#storage-sources">storage contract</a> lists the six
+admitted types and distinguishes size checks from content verification.</p>
+<h2><a id="optional-crystal-db-adapter" class="anchor" href="#optional-crystal-db-adapter">
+  
+</a>Optional crystal-db adapter</h2>
+<p>Add the optional driver dependency to the application’s <code>shard.yml</code> alongside
+CrystalClick. The qualification profile pins the following crystal-db version.</p>
+<pre><code class="language-yaml">dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: 0.13.1</code></pre>
+<p>Run <code>shards install</code> and require <code>crystal-click/db</code> in the application.
+The adapter registers <code>crystalclick</code> and <code>crystalclicks</code>. The latter
+requires verified TLS and defaults to port 9440. Configure credentials
+through the application's authorized connection configuration. Avoid logging
+connection URLs containing credentials.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/db&quot;</span>
+
+<span class="t">DB</span>.open(<span class="s">&quot;crystalclick://localhost:9000/default?max_pool_size=4&quot;</span>) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  puts db.scalar(<span class="s">&quot;SELECT count() FROM numbers(10)&quot;</span>)
+<span class="k">end</span></code></pre>
+<p>The adapter buffers unprepared SELECT results. Integers must fit Int64.
+For explicit writes, call <code>connection.as(CrystalClick::DBConnection).insert</code>
+inside <code>db.using_connection</code> and inspect the returned receipt. Use the
+Native client for streaming, typed parameters, pinned sessions and diagnostics.
+See the <a href="qualification.html">reference probes</a> for the qualified environments.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

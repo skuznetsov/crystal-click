@@ -1,0 +1,1005 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="generator" content="Crystal Docs 1.18.2">
+<meta name="crystal_docs.project_version" content="0.10.0">
+<meta name="crystal_docs.project_name" content="CrystalClick SDK">
+
+
+
+<link href="../css/style.css" rel="stylesheet" type="text/css" />
+<script type="text/javascript" src="../js/doc.js"></script>
+
+  <meta name="repository-name" content="CrystalClick SDK">
+  <title>CrystalClick::BatchFormat - CrystalClick SDK 0.10.0</title>
+  <script type="text/javascript">
+    CrystalDocs.base_path = "../";
+  </script>
+<link rel="icon" href="../../assets/mark.svg" type="image/svg+xml">
+</head>
+<body>
+
+<svg class="hidden">
+  <symbol id="octicon-link" viewBox="0 0 16 16">
+    <path fill="currentColor" fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path>
+  </symbol>
+</svg>
+<input type="checkbox" id="sidebar-btn">
+<label for="sidebar-btn" id="sidebar-btn-label">
+  <svg class="open" xmlns="http://www.w3.org/2000/svg" height="2em" width="2em" viewBox="0 0 512 512"><title>Open Sidebar</title><path fill="currentColor" d="M80 96v64h352V96H80zm0 112v64h352v-64H80zm0 112v64h352v-64H80z"></path></svg>
+  <svg class="close" xmlns="http://www.w3.org/2000/svg" width="2em" height="2em" viewBox="0 0 512 512"><title>Close Sidebar</title><path fill="currentColor" d="m118.6 73.4-45.2 45.2L210.7 256 73.4 393.4l45.2 45.2L256 301.3l137.4 137.3 45.2-45.2L301.3 256l137.3-137.4-45.2-45.2L256 210.7Z"></path></svg>
+</label>
+<div class="sidebar">
+  <div class="sidebar-header">
+    <div class="search-box">
+      <input type="search" class="search-input" placeholder="Search..." spellcheck="false" aria-label="Search">
+    </div>
+
+    <div class="project-summary">
+      <h1 class="project-name">
+        <a href="../index.html">
+          CrystalClick SDK
+        </a>
+      </h1>
+
+      <span class="project-version">
+        0.10.0
+      </span>
+    </div>
+  </div>
+
+  <div class="search-results hidden">
+    <ul class="search-list"></ul>
+  </div>
+
+  <div class="types-list">
+    <ul>
+  
+  <li class="parent open current" data-id="CrystalClick SDK/CrystalClick" data-name="crystalclick">
+      <a href="../CrystalClick.html">CrystalClick</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/AttemptRef" data-name="crystalclick::attemptref">
+      <a href="../CrystalClick/AttemptRef.html">AttemptRef</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Batch" data-name="crystalclick::batch">
+      <a href="../CrystalClick/Batch.html">Batch</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchAttempt" data-name="crystalclick::batchattempt">
+      <a href="../CrystalClick/BatchAttempt.html">BatchAttempt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchFile" data-name="crystalclick::batchfile">
+      <a href="../CrystalClick/BatchFile.html">BatchFile</a>
+      
+    </li>
+  
+  <li class=" current" data-id="CrystalClick SDK/CrystalClick/BatchFormat" data-name="crystalclick::batchformat">
+      <a href="../CrystalClick/BatchFormat.html">BatchFormat</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchPosition" data-name="crystalclick::batchposition">
+      <a href="../CrystalClick/BatchPosition.html">BatchPosition</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchReceipt" data-name="crystalclick::batchreceipt">
+      <a href="../CrystalClick/BatchReceipt.html">BatchReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchSink" data-name="crystalclick::batchsink">
+      <a href="../CrystalClick/BatchSink.html">BatchSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchSource" data-name="crystalclick::batchsource">
+      <a href="../CrystalClick/BatchSource.html">BatchSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchStatus" data-name="crystalclick::batchstatus">
+      <a href="../CrystalClick/BatchStatus.html">BatchStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BoundsError" data-name="crystalclick::boundserror">
+      <a href="../CrystalClick/BoundsError.html">BoundsError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertClosedError" data-name="crystalclick::bufferedinsertclosederror">
+      <a href="../CrystalClick/BufferedInsertClosedError.html">BufferedInsertClosedError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertDrain" data-name="crystalclick::bufferedinsertdrain">
+      <a href="../CrystalClick/BufferedInsertDrain.html">BufferedInsertDrain</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInserter" data-name="crystalclick::bufferedinserter">
+      <a href="../CrystalClick/BufferedInserter.html">BufferedInserter</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertLimitError" data-name="crystalclick::bufferedinsertlimiterror">
+      <a href="../CrystalClick/BufferedInsertLimitError.html">BufferedInsertLimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertTicket" data-name="crystalclick::bufferedinsertticket">
+      <a href="../CrystalClick/BufferedInsertTicket.html">BufferedInsertTicket</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertTimeoutError" data-name="crystalclick::bufferedinserttimeouterror">
+      <a href="../CrystalClick/BufferedInsertTimeoutError.html">BufferedInsertTimeoutError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Capture" data-name="crystalclick::capture">
+      <a href="../CrystalClick/Capture.html">Capture</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CaptureError" data-name="crystalclick::captureerror">
+      <a href="../CrystalClick/CaptureError.html">CaptureError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CaptureMode" data-name="crystalclick::capturemode">
+      <a href="../CrystalClick/CaptureMode.html">CaptureMode</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CheckoutTimeoutError" data-name="crystalclick::checkouttimeouterror">
+      <a href="../CrystalClick/CheckoutTimeoutError.html">CheckoutTimeoutError</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/Client" data-name="crystalclick::client">
+      <a href="../CrystalClick/Client.html">Client</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Client/Source" data-name="crystalclick::client::source">
+      <a href="../CrystalClick/Client/Source.html">Source</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Cloud" data-name="crystalclick::cloud">
+      <a href="../CrystalClick/Cloud.html">Cloud</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Column" data-name="crystalclick::column">
+      <a href="../CrystalClick/Column.html">Column</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ColumnType" data-name="crystalclick::columntype">
+      <a href="../CrystalClick/ColumnType.html">ColumnType</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CorruptPartError" data-name="crystalclick::corruptparterror">
+      <a href="../CrystalClick/CorruptPartError.html">CorruptPartError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBBuilder" data-name="crystalclick::dbbuilder">
+      <a href="../CrystalClick/DBBuilder.html">DBBuilder</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBConnection" data-name="crystalclick::dbconnection">
+      <a href="../CrystalClick/DBConnection.html">DBConnection</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBDriver" data-name="crystalclick::dbdriver">
+      <a href="../CrystalClick/DBDriver.html">DBDriver</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBResultLimitError" data-name="crystalclick::dbresultlimiterror">
+      <a href="../CrystalClick/DBResultLimitError.html">DBResultLimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBResultSet" data-name="crystalclick::dbresultset">
+      <a href="../CrystalClick/DBResultSet.html">DBResultSet</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBRows" data-name="crystalclick::dbrows">
+      <a href="../CrystalClick/DBRows.html">DBRows</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBStatement" data-name="crystalclick::dbstatement">
+      <a href="../CrystalClick/DBStatement.html">DBStatement</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBUnsupportedError" data-name="crystalclick::dbunsupportederror">
+      <a href="../CrystalClick/DBUnsupportedError.html">DBUnsupportedError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Diagnostic" data-name="crystalclick::diagnostic(t)">
+      <a href="../CrystalClick/Diagnostic.html">Diagnostic</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DiagnosticStatus" data-name="crystalclick::diagnosticstatus">
+      <a href="../CrystalClick/DiagnosticStatus.html">DiagnosticStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedMergeTreeTable" data-name="crystalclick::embeddedmergetreetable">
+      <a href="../CrystalClick/EmbeddedMergeTreeTable.html">EmbeddedMergeTreeTable</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedSink" data-name="crystalclick::embeddedsink">
+      <a href="../CrystalClick/EmbeddedSink.html">EmbeddedSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedSource" data-name="crystalclick::embeddedsource">
+      <a href="../CrystalClick/EmbeddedSource.html">EmbeddedSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Endpoint" data-name="crystalclick::endpoint">
+      <a href="../CrystalClick/Endpoint.html">Endpoint</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Error" data-name="crystalclick::error">
+      <a href="../CrystalClick/Error.html">Error</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ExecutionProfile" data-name="crystalclick::executionprofile">
+      <a href="../CrystalClick/ExecutionProfile.html">ExecutionProfile</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Field" data-name="crystalclick::field">
+      <a href="../CrystalClick/Field.html">Field</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/FileExport" data-name="crystalclick::fileexport">
+      <a href="../CrystalClick/FileExport.html">FileExport</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/FileSource" data-name="crystalclick::filesource">
+      <a href="../CrystalClick/FileSource.html">FileSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/History" data-name="crystalclick::history">
+      <a href="../CrystalClick/History.html">History</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HistoryEvent" data-name="crystalclick::historyevent">
+      <a href="../CrystalClick/HistoryEvent.html">HistoryEvent</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/HTTPClient" data-name="crystalclick::httpclient">
+      <a href="../CrystalClick/HTTPClient.html">HTTPClient</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPClient/Source" data-name="crystalclick::httpclient::source">
+      <a href="../CrystalClick/HTTPClient/Source.html">Source</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPError" data-name="crystalclick::httperror">
+      <a href="../CrystalClick/HTTPError.html">HTTPError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPResult" data-name="crystalclick::httpresult">
+      <a href="../CrystalClick/HTTPResult.html">HTTPResult</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertAck" data-name="crystalclick::insertack">
+      <a href="../CrystalClick/InsertAck.html">InsertAck</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertBatchReceipt" data-name="crystalclick::insertbatchreceipt">
+      <a href="../CrystalClick/InsertBatchReceipt.html">InsertBatchReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertReceipt" data-name="crystalclick::insertreceipt">
+      <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertSink" data-name="crystalclick::insertsink">
+      <a href="../CrystalClick/InsertSink.html">InsertSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertStatus" data-name="crystalclick::insertstatus">
+      <a href="../CrystalClick/InsertStatus.html">InsertStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InspectionScope" data-name="crystalclick::inspectionscope">
+      <a href="../CrystalClick/InspectionScope.html">InspectionScope</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Inspector" data-name="crystalclick::inspector">
+      <a href="../CrystalClick/Inspector.html">Inspector</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InvalidPartError" data-name="crystalclick::invalidparterror">
+      <a href="../CrystalClick/InvalidPartError.html">InvalidPartError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/IOSink" data-name="crystalclick::iosink">
+      <a href="../CrystalClick/IOSink.html">IOSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/LiveQuery" data-name="crystalclick::livequery">
+      <a href="../CrystalClick/LiveQuery.html">LiveQuery</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Mapping" data-name="crystalclick::mapping">
+      <a href="../CrystalClick/Mapping.html">Mapping</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/MappingError" data-name="crystalclick::mappingerror">
+      <a href="../CrystalClick/MappingError.html">MappingError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/MetricSample" data-name="crystalclick::metricsample">
+      <a href="../CrystalClick/MetricSample.html">MetricSample</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/Native" data-name="crystalclick::native">
+      <a href="../CrystalClick/Native.html">Native</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/AllocationBudget" data-name="crystalclick::native::allocationbudget">
+      <a href="../CrystalClick/Native/AllocationBudget.html">AllocationBudget</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Data" data-name="crystalclick::native::data">
+      <a href="../CrystalClick/Native/Data.html">Data</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/DiagnosticSettings" data-name="crystalclick::native::diagnosticsettings">
+      <a href="../CrystalClick/Native/DiagnosticSettings.html">DiagnosticSettings</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/EndOfStream" data-name="crystalclick::native::endofstream">
+      <a href="../CrystalClick/Native/EndOfStream.html">EndOfStream</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Extremes" data-name="crystalclick::native::extremes">
+      <a href="../CrystalClick/Native/Extremes.html">Extremes</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/FormatError" data-name="crystalclick::native::formaterror">
+      <a href="../CrystalClick/Native/FormatError.html">FormatError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/LimitError" data-name="crystalclick::native::limiterror">
+      <a href="../CrystalClick/Native/LimitError.html">LimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Limits" data-name="crystalclick::native::limits">
+      <a href="../CrystalClick/Native/Limits.html">Limits</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Packet" data-name="crystalclick::native::packet">
+      <a href="../CrystalClick/Native/Packet.html">Packet</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ProfileInfo" data-name="crystalclick::native::profileinfo">
+      <a href="../CrystalClick/Native/ProfileInfo.html">ProfileInfo</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Progress" data-name="crystalclick::native::progress">
+      <a href="../CrystalClick/Native/Progress.html">Progress</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Protocol" data-name="crystalclick::native::protocol">
+      <a href="../CrystalClick/Native/Protocol.html">Protocol</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ProtocolError" data-name="crystalclick::native::protocolerror">
+      <a href="../CrystalClick/Native/ProtocolError.html">ProtocolError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Reader" data-name="crystalclick::native::reader">
+      <a href="../CrystalClick/Native/Reader.html">Reader</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ServerInfo" data-name="crystalclick::native::serverinfo">
+      <a href="../CrystalClick/Native/ServerInfo.html">ServerInfo</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/TableColumns" data-name="crystalclick::native::tablecolumns">
+      <a href="../CrystalClick/Native/TableColumns.html">TableColumns</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Totals" data-name="crystalclick::native::totals">
+      <a href="../CrystalClick/Native/Totals.html">Totals</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Writer" data-name="crystalclick::native::writer">
+      <a href="../CrystalClick/Native/Writer.html">Writer</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Observation" data-name="crystalclick::observation">
+      <a href="../CrystalClick/Observation.html">Observation</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/OfflineSource" data-name="crystalclick::offlinesource">
+      <a href="../CrystalClick/OfflineSource.html">OfflineSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ParameterError" data-name="crystalclick::parametererror">
+      <a href="../CrystalClick/ParameterError.html">ParameterError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PartSource" data-name="crystalclick::partsource">
+      <a href="../CrystalClick/PartSource.html">PartSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanArtifact" data-name="crystalclick::planartifact">
+      <a href="../CrystalClick/PlanArtifact.html">PlanArtifact</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/PlanGraph" data-name="crystalclick::plangraph">
+      <a href="../CrystalClick/PlanGraph.html">PlanGraph</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanGraph/Invalid" data-name="crystalclick::plangraph::invalid">
+      <a href="../CrystalClick/PlanGraph/Invalid.html">Invalid</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanGraph/Node" data-name="crystalclick::plangraph::node">
+      <a href="../CrystalClick/PlanGraph/Node.html">Node</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PoolFullError" data-name="crystalclick::poolfullerror">
+      <a href="../CrystalClick/PoolFullError.html">PoolFullError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PoolStats" data-name="crystalclick::poolstats">
+      <a href="../CrystalClick/PoolStats.html">PoolStats</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/ProcessorProfile" data-name="crystalclick::processorprofile">
+      <a href="../CrystalClick/ProcessorProfile.html">ProcessorProfile</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ProcessorProfile/ScopedId" data-name="crystalclick::processorprofile::scopedid">
+      <a href="../CrystalClick/ProcessorProfile/ScopedId.html">ScopedId</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ProcessorSample" data-name="crystalclick::processorsample">
+      <a href="../CrystalClick/ProcessorSample.html">ProcessorSample</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryBoundary" data-name="crystalclick::queryboundary">
+      <a href="../CrystalClick/QueryBoundary.html">QueryBoundary</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryError" data-name="crystalclick::queryerror">
+      <a href="../CrystalClick/QueryError.html">QueryError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryHandle" data-name="crystalclick::queryhandle">
+      <a href="../CrystalClick/QueryHandle.html">QueryHandle</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryOutcome" data-name="crystalclick::queryoutcome">
+      <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryPhase" data-name="crystalclick::queryphase">
+      <a href="../CrystalClick/QueryPhase.html">QueryPhase</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryRequest" data-name="crystalclick::queryrequest">
+      <a href="../CrystalClick/QueryRequest.html">QueryRequest</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QuerySnapshot" data-name="crystalclick::querysnapshot">
+      <a href="../CrystalClick/QuerySnapshot.html">QuerySnapshot</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QuerySource" data-name="crystalclick::querysource">
+      <a href="../CrystalClick/QuerySource.html">QuerySource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RecordMapper" data-name="crystalclick::recordmapper(t)">
+      <a href="../CrystalClick/RecordMapper.html">RecordMapper</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Routing" data-name="crystalclick::routing">
+      <a href="../CrystalClick/Routing.html">Routing</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Row" data-name="crystalclick::row">
+      <a href="../CrystalClick/Row.html">Row</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/RowBinary" data-name="crystalclick::rowbinary">
+      <a href="../CrystalClick/RowBinary.html">RowBinary</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RowBinary/Reader" data-name="crystalclick::rowbinary::reader">
+      <a href="../CrystalClick/RowBinary/Reader.html">Reader</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RowBinary/Writer" data-name="crystalclick::rowbinary::writer">
+      <a href="../CrystalClick/RowBinary/Writer.html">Writer</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Schema" data-name="crystalclick::schema">
+      <a href="../CrystalClick/Schema.html">Schema</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ServerError" data-name="crystalclick::servererror">
+      <a href="../CrystalClick/ServerError.html">ServerError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Session" data-name="crystalclick::session">
+      <a href="../CrystalClick/Session.html">Session</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/SessionLostError" data-name="crystalclick::sessionlosterror">
+      <a href="../CrystalClick/SessionLostError.html">SessionLostError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/StopReason" data-name="crystalclick::stopreason">
+      <a href="../CrystalClick/StopReason.html">StopReason</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/Telemetry" data-name="crystalclick::telemetry">
+      <a href="../CrystalClick/Telemetry.html">Telemetry</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Kind" data-name="crystalclick::telemetry::kind">
+      <a href="../CrystalClick/Telemetry/Kind.html">Kind</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Metrics" data-name="crystalclick::telemetry::metrics">
+      <a href="../CrystalClick/Telemetry/Metrics.html">Metrics</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Scope" data-name="crystalclick::telemetry::scope">
+      <a href="../CrystalClick/Telemetry/Scope.html">Scope</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Span" data-name="crystalclick::telemetry::span">
+      <a href="../CrystalClick/Telemetry/Span.html">Span</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Status" data-name="crystalclick::telemetry::status">
+      <a href="../CrystalClick/Telemetry/Status.html">Status</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Transport" data-name="crystalclick::telemetry::transport">
+      <a href="../CrystalClick/Telemetry/Transport.html">Transport</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TLSError" data-name="crystalclick::tlserror">
+      <a href="../CrystalClick/TLSError.html">TLSError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Transfer" data-name="crystalclick::transfer">
+      <a href="../CrystalClick/Transfer.html">Transfer</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TransferError" data-name="crystalclick::transfererror">
+      <a href="../CrystalClick/TransferError.html">TransferError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TransferReport" data-name="crystalclick::transferreport">
+      <a href="../CrystalClick/TransferReport.html">TransferReport</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TypedColumn" data-name="crystalclick::typedcolumn(t)">
+      <a href="../CrystalClick/TypedColumn.html">TypedColumn</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/UnsupportedFormatError" data-name="crystalclick::unsupportedformaterror">
+      <a href="../CrystalClick/UnsupportedFormatError.html">UnsupportedFormatError</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+</ul>
+
+  </div>
+</div>
+
+
+<div class="main-content"><nav aria-label="CrystalClick"><a href="../../index.html">CrystalClick</a> / <a href="../../guides/getting-started.html">Client and formats guide</a> / <a href="../../index.html#reference">Both API references</a></nav>
+<h1 class="type-name">
+
+  <span class="kind">
+    enum
+  </span> CrystalClick::<wbr>BatchFormat
+
+</h1>
+
+
+
+
+
+  <h2>
+    <a id="overview" class="anchor" href="#overview">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Overview
+  </h2>
+
+  <p>Select a representation explicitly. No sniffing, compression or filename
+convention is applied. Native has a header per block. RowBinary has none.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  <h2>
+    <a id="defined-in" class="anchor" href="#defined-in">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Defined in:
+  </h2>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/batch_file.cr#L7" target="_blank">
+        crystal_click/batch_file.cr
+      </a>
+    
+    <br/>
+  
+
+
+
+  
+    <h2>
+      <a id="enum-members" class="anchor" href="#enum-members">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+      Enum Members
+    </h2>
+  
+  <dl>
+    
+      <dt class="entry-const" id="Native">
+        <strong>Native</strong> = <code><span class="n">0</span></code>
+      </dt>
+      
+      <dd class="entry-const-doc">
+        <p>Self-describing standalone blocks with textual field declarations.</p>
+      </dd>
+      
+    
+      <dt class="entry-const" id="RowBinary">
+        <strong>RowBinary</strong> = <code><span class="n">1</span></code>
+      </dt>
+      
+      <dd class="entry-const-doc">
+        <p>Headerless rows in the exact schema order.</p>
+      </dd>
+      
+    
+  </dl>
+
+
+
+  
+
+  
+
+  
+
+  
+  <h2>
+    <a id="instance-method-summary" class="anchor" href="#instance-method-summary">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Instance Method Summary
+  </h2>
+  <ul class="list-summary">
+    
+      <li class="entry-summary">
+        <a href="#native%3F-instance-method" class="signature"><strong>#native?</strong></a>
+        
+          <div class="summary"><p>Returns <code>true</code> if this enum value equals <code><a href="../CrystalClick/BatchFormat.html#Native">Native</a></code></p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#row_binary%3F-instance-method" class="signature"><strong>#row_binary?</strong></a>
+        
+          <div class="summary"><p>Returns <code>true</code> if this enum value equals <code><a href="../CrystalClick/BatchFormat.html#RowBinary">RowBinary</a></code></p></div>
+        
+      </li>
+    
+  </ul>
+
+
+
+  <div class="methods-inherited">
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+  </div>
+
+  
+
+  
+
+  
+
+  
+  <h2>
+    <a id="instance-method-detail" class="anchor" href="#instance-method-detail">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Instance Method Detail
+  </h2>
+  
+    <div class="entry-detail" id="native?-instance-method">
+      <div class="signature">
+        
+        def <strong>native?</strong>
+
+        <a class="method-permalink" href="#native%3F-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Returns <code>true</code> if this enum value equals <code><a href="../CrystalClick/BatchFormat.html#Native">Native</a></code></p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/batch_file.cr#L9" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="row_binary?-instance-method">
+      <div class="signature">
+        
+        def <strong>row_binary?</strong>
+
+        <a class="method-permalink" href="#row_binary%3F-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Returns <code>true</code> if this enum value equals <code><a href="../CrystalClick/BatchFormat.html#RowBinary">RowBinary</a></code></p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/batch_file.cr#L11" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+
+
+
+</div>
+
+</body>
+</html>

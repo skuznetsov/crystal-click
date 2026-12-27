@@ -1,0 +1,167 @@
+:root {
+  --ink: #191c1a;
+  --paper: #fcfcf9;
+  --text: #4b514d;
+  --rule: #dadfd9;
+  --muted: #eff1eb;
+  --gold: #ffdb50;
+  --link: #186255;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+body {margin: 0; color: var(--ink); background: var(--paper); font: 16px/1.62 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif}
+a {color: inherit; text-underline-offset: .19em}
+a:hover {color: var(--link)}
+button, input {font: inherit; color: inherit}
+button, summary {cursor: pointer}
+button {border: 0; background: transparent; padding: 0}
+:focus-visible {outline: 3px solid #449e90; outline-offset: 3px}
+.wrap {width: min(1160px, 90%); margin: auto}
+.skip {position: absolute; top: -5em; background: white; padding: .5em; z-index: 5}
+.skip:focus {top: .5em}
+header {border-bottom: 1px solid var(--rule); background: var(--paper)}
+header nav, .brand, .find, footer .wrap, .actions, .tabs, .output, dialog form {display: flex; align-items: center}
+header nav {height: 78px; gap: clamp(16px, 2.5vw, 34px); font-size: .94rem; font-weight: 560}
+header a, footer a, .actions a, .cards a, .columns a, .reading a, .menu a, .results a {text-decoration: none}
+.brand {font-size: 1.35rem; font-weight: 750; gap: 10px; letter-spacing: -.035em}
+.version {margin-right: auto; margin-left: -1em; font: 12px var(--mono); border-radius: 5px; background: var(--muted); padding: 5px 7px}
+.find {background: white; border: 1px solid var(--rule); border-radius: 8px; gap: 9px; color: var(--text); padding: 7px 10px; font-size: .85rem; font-weight: 450}
+.find:hover, .chips a:hover {border-color: var(--ink)}
+svg {fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linejoin: round; stroke-linecap: round}
+.find svg {width: 17px}
+kbd {font: 12px var(--mono); padding-left: 26px}
+h1, h2, h3 {margin: 0; line-height: 1.12; letter-spacing: -.04em}
+h1 {font-size: clamp(3.7rem, 6.65vw, 5.9rem); font-weight: 700; line-height: 1.03; letter-spacing: -.045em}
+h1 span {color: #e4b200}
+h2 {font-size: clamp(1.65rem, 2.8vw, 2.15rem); margin-bottom: 28px}
+h3 {font-size: 1.28rem; letter-spacing: -.025em}
+p {margin: .62em 0 1em}
+.hero {display: grid; grid-template-columns: 1fr 1.07fr; gap: 6%; align-items: center; padding: clamp(56px, 7vw, 98px) 0}
+.label, .output span, dialog [role=status] {font: 600 .75rem/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase}
+.label {display: flex; align-items: center; gap: 9px; margin: 0 0 21px; color: var(--text)}
+.label i {width: 10px; height: 10px; background: var(--gold); border: 1.5px solid var(--ink); transform: rotate(45deg)}
+.lead {font-size: clamp(1.08rem, 1.5vw, 1.27rem); line-height: 1.55; color: var(--text); max-width: 445px; margin: 24px 0 30px}
+.actions {gap: 16px; flex-wrap: wrap}
+.actions a {padding: 13px 21px; border: 1px solid #ccd1cb; line-height: 1.4; border-radius: 8px; font-size: .96rem; font-weight: 630}
+.actions a:hover {border-color: var(--ink); color: var(--ink); background: var(--muted)}
+.actions .primary {background: var(--gold); border-color: var(--gold)}
+.primary span {margin-left: 12px}
+.actions .primary:hover {background: #ffd021; border-color: #ffd021}
+.demo, pre {background: #1a201f; color: #e8ece8; border-radius: 12px; min-width: 0}
+.demo {box-shadow: 0 22px 42px -25px #0a181c64; position: relative; border: 1px solid #171e1b}
+.tabs {border-bottom: 1px solid #39413f; gap: 21px; padding: 0 25px; height: 55px; color: #acb9b6}
+.tabs button, .output samp {font: .84rem var(--mono)}
+.tabs button {height: 100%; border-bottom: 2px solid transparent}
+.tabs [aria-pressed=true] {color: #fff; border-color: var(--gold)}
+.demo pre {padding: 27px 26px; margin: 0; border-radius: 0; line-height: 1.78; font-size: clamp(.8rem, 1.17vw, .97rem); min-height: calc(16.02em + 54px)}
+code, pre {font-family: var(--mono)}
+pre {overflow: auto; font-size: .89rem; line-height: 1.62; padding: 23px; tab-size: 2}
+pre b, pre .k {font-weight: normal; color: #ffb499}
+pre em, pre .s {font-style: normal; color: #b8e3af}
+pre strong, pre .t {font-weight: normal; color: #ffdf7c}
+pre .c {color: #b0bebe}
+.output {border-top: 1px solid #39413f; padding: 17px 26px; gap: 20px}
+.output span {font-weight: 450; color: #a7b8b2}
+.output samp {color: #c3e8cd}
+.code-box {position: relative; min-width: 0}
+.copy {font: 12px var(--mono); color: #d2ddda; background: #2e3835; border: 1px solid #49534f; border-radius: 5px; padding: 6px 8px; position: absolute; top: 10px; right: 10px}
+.copy:hover {color: white; border-color: #adb8b5}
+.demo .code-box {position: static}
+.demo .copy {top: 13px; right: 20px}
+.paths, #reference, .reading {border-top: 1px solid var(--rule); padding: 48px 0 60px}
+.cards, .columns, .reading-list {display: grid; gap: 18px; grid-template-columns: repeat(3, minmax(0, 1fr))}
+.cards a {padding: 28px; border: 1px solid var(--rule); background: white; border-radius: 12px}
+.cards a:hover {color: var(--ink); border-color: #b1b9b4; box-shadow: 0 6px 18px -9px #2222}
+.cards svg {width: 32px; margin-bottom: 22px; display: block; stroke-width: 1.8}
+.cards h3, .reading-list a, .results a {display: flex; justify-content: space-between; align-items: baseline; gap: 12px}
+.cards h3 span, .reading-list span {font-weight: 400; color: #68736d}
+.cards p, .columns p {color: var(--text); font-size: .98rem; margin: 12px 0 0; line-height: 1.55}
+.columns, .reading-list {grid-template-columns: 1fr 1fr; gap: 0 6%}
+.chips {display: flex; flex-wrap: wrap; gap: 7px; margin-top: 18px}
+.chips a {background: var(--muted); font: .85rem var(--mono); padding: 6px 8px; border-radius: 5px; border: 1px solid transparent}
+.reading-list a {border-bottom: 1px solid var(--rule); padding: 12px 0}
+footer {border-top: 1px solid var(--rule); color: var(--text); font-size: .88rem}
+footer .wrap {gap: 22px; padding: 25px 0; flex-wrap: wrap}
+footer span {margin-right: auto}
+.guide {display: grid; grid-template-columns: 242px minmax(0, 1fr); gap: 6%; align-items: start; padding: 52px 0 80px}
+.menu {position: sticky; top: 28px; max-height: calc(100dvh - 55px); overflow: auto; padding: 3px}
+.menu nav {display: grid; margin-top: 12px}
+.menu a {font-size: .89rem; padding: 7px 12px; color: var(--text); border-radius: 6px; line-height: 1.45}
+.menu a:hover {background: var(--muted)}
+.menu [aria-current] {background: #fff1b8; color: var(--ink); font-weight: 650}
+summary {font-weight: 650}
+article {max-width: 830px; overflow-wrap: anywhere; line-height: 1.72}
+article h1 {font-size: clamp(2.15rem, 4vw, 3.3rem); line-height: 1.08; letter-spacing: -.035em}
+article h2 {font-size: 1.8rem; margin: 2em 0 .8em; padding-top: 1.15em; border-top: 1px solid var(--rule)}
+article h3 {margin: 2em 0 .6em}
+article a {color: var(--link)}
+.anchor {scroll-margin-top: 25px}
+.anchor:focus-visible {outline: 0}
+article :is(h2,h3):has(.anchor:target) {text-decoration: underline var(--gold) 3px; text-underline-offset: .18em}
+article ul, article ol {padding-left: 1.5em}
+article li {margin: .3em 0}
+article :not(pre)>code {background: var(--muted); padding: .15em .28em; font-size: .89em; border-radius: 4px}
+article pre {padding-top: 42px}
+.contents {margin: 28px 0; border-left: 3px solid var(--gold); padding: 4px 0 4px 20px}
+.links {display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 10px; font-size: .91rem}
+.table-scroll {max-width: 100%; overflow: auto; margin: 1.6em 0}
+table {border-collapse: collapse; width: 100%; font-size: .93rem}
+th, td {text-align: left; vertical-align: top; padding: 10px 14px; border: 1px solid var(--rule); min-width: 8rem}
+th {background: var(--muted)}
+dialog {border-radius: 14px; border: 1px solid var(--rule); background: white; color: var(--ink); width: min(92%, 630px); padding: 0; margin-top: 12vh; box-shadow: 0 25px 65px #0003}
+dialog::backdrop {background: #10161470}
+dialog form {border-bottom: 1px solid var(--rule); gap: 12px; padding: 12px 20px}
+dialog input {flex: 1; min-width: 0; padding: 6px 0; font-size: 1.1rem; border: none; outline: none !important}
+dialog button, .results small {color: var(--text); font-size: .82rem}
+dialog [role=status] {padding: 18px 20px 8px; color: var(--text)}
+.results {max-height: 54vh; overflow: auto; padding: 0 10px 12px}
+.results a {padding: 9px 10px; border-radius: 6px; overflow-wrap: anywhere}
+.results a:hover, .results a:focus {background: #fff3bf; color: var(--ink); outline-offset: -2px}
+.results small {flex-shrink: 0; max-width: 40%; text-align: right}
+@media (max-width: 980px) {
+  .hero {gap: 4%}
+  .demo pre {padding-left: 17px; padding-right: 17px}
+  .cards a {padding: 20px}
+  .tabs {padding: 0 16px; gap: 14px}
+  .guide {grid-template-columns: 205px minmax(0, 1fr); gap: 4%}
+}
+@media (max-width: 820px) {
+  .hero, .cards, .columns, .guide, .reading-list {grid-template-columns: minmax(0, 1fr)}
+  .wrap {max-width: 650px}
+  .hero {gap: 38px; padding: 50px 0}
+  .lead {max-width: 500px}
+  .demo pre {font-size: .88rem}
+  .columns {gap: 35px}
+  .guide {gap: 20px; padding-top: 20px}
+  .menu {position: static; max-height: none; border-bottom: 1px solid var(--rule); padding-bottom: 15px}
+  .wide, kbd {display: none}
+  .cards svg {margin-bottom: 14px}
+  h1 {font-size: clamp(3.15rem, 12vw, 4.7rem)}
+}
+@media (max-width: 550px) {
+  header nav {gap: 12px; height: 64px}
+  .brand {font-size: 1.15rem; gap: 6px}
+  .brand img {width: 28px}
+  .version {font-size: 10px; margin-left: -4px; padding: 4px}
+  .github, .actions a {font-size: .86rem}
+  .find {padding: 6px}
+  .find span {display: none}
+  .actions {gap: 10px}
+  .actions a {padding: 12px 15px}
+  .demo pre {font-size: clamp(.67rem, 2.84vw, .84rem); padding: 20px 14px; min-height: calc(16.02em + 40px)}
+  .tabs {padding: 0 12px; gap: 12px; height: 48px}
+  .tabs button, .copy, .output samp {font-size: .72rem}
+  .demo .copy {right: 10px; top: 10px}
+  .output {padding: 14px}
+  .paths, #reference, .reading {padding: 35px 0}
+  footer .wrap {gap: 10px 16px}
+  footer span {width: 100%}
+}
+@media (max-width: 370px) {
+  .version {display: none}
+  .brand {margin-right: auto}
+  .tabs {gap: 7px}
+  .tabs button {font-size: .66rem}
+  .demo .copy {padding: 5px; right: 6px}
+}

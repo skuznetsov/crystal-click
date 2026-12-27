@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SDK architecture · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html" aria-current="page">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="crystal-click-sdk-architecture" class="anchor" href="#crystal-click-sdk-architecture">  
+</a>CrystalClick SDK architecture</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#what-a-user-should-be-able-to-do">What a user should be able to do</a><a href="#dependency-direction">Dependency direction</a><a href="#existing-owners-and-boundaries">Existing owners and boundaries</a><a href="#shared-data-contract">Shared data contract</a><a href="#standalone-native-io">Standalone Native IO</a><a href="#native-select-over-tcp-and-tls">Native SELECT over TCP and TLS</a><a href="#s3-type-profile">S3 type profile</a><a href="#typed-requests-and-delivery">Typed requests and delivery</a><a href="#further-type-coverage">Further type coverage</a><a href="#client-contract">Client contract</a><a href="#delivery-order-and-falsifiers">Delivery order and falsifiers</a><a href="#verification-and-maintenance">Verification and maintenance</a></div></details>
+<p><strong>Status · S8 production hardening, 2026-12-26.</strong>
+<a href="hardening.html">S8 qualification</a> covers the five findings in
+the <a href="readiness.html">S1–S7 audit</a>, the migration to explicit buffer
+budgets and the measured limits of the tested profiles.
+<a href="platform.html">Platform qualification</a> extends those checks
+to the minimum compiler, Linux publication, retained slices and sustained load.</p>
+<p><a href="transfers.html">Batch transfers</a> connect a Native SELECT, standalone files,
+selected immutable parts, an offline catalog and embedded tables to owned
+batch consumers. Destinations include synchronous Native and HTTP INSERTs.
+The <a href="qualification.html#s7-batch-transfers">S7 matrix</a> checks both directions
+of RowBinary and distinguishes accepted prefixes from terminal success.</p>
+<p><a href="deployment.html">Deployment</a> adds bounded Native pools, explicit routing,
+pinned sessions, buffered HTTP, verified Cloud transport profiles, optional
+crystal-db and operational telemetry. The <a href="qualification.html#s6-deployment">S6 matrix</a>
+uses isolated local servers. A hosted Cloud tenant remains unqualified.</p>
+<p><a href="#writes-and-acknowledgement">Writers</a> bind ordered blocks to a server sample
+and preserve one receipt per group. The <a href="qualification.html#s5-native-insert">S5 matrix</a>
+covers TCP and TLS on two direct servers and lost acknowledgements over TCP.</p>
+<p>The <a href="observability.html#s4-native-inspector">Inspector</a> follows running
+queries by ID, requests fresh plans and pipelines and reads logged evidence
+for a specific execution. <a href="qualification.html#s4-native-inspector">S4 controls</a>
+cover two builds over TCP and TLS. Cluster, proxy and Cloud attribution
+remain unqualified.</p>
+<p><a href="#typed-requests-and-delivery">Typed requests and delivery</a>
+share the <a href="#native-select-over-tcp-and-tls">Native SELECT</a> executor and
+<a href="observability.html">local query handle</a>. The <a href="#s3-type-profile">22-type profile</a>
+also applies to <a href="#standalone-native-io">standalone Native IO</a>. The storage baseline
+is <a href="https://github.com/skuznetsov/crystal-click/tree/040ae911b829af9c66ec2db0095f7b2d3cdb34da"><code>040ae91</code></a>.
+Existing storage contracts still govern their callers.</p>
+<h2><a id="what-a-user-should-be-able-to-do" class="anchor" href="#what-a-user-should-be-able-to-do">
+  
+</a>What a user should be able to do</h2>
+<p>Start with arbitrary SQL or a Crystal record. Move one hot path to columns
+without changing parameter binding, loss rules, error handling or diagnostics.
+Feed the same batch consumer from a server, a file, an immutable part scan or
+a Crystal-owned table. Keep each source's authority and execution semantics
+visible. A SQL engine, an ORM and management of a live server's part directories
+are outside this SDK.</p>
+<p>Three choices drive the architecture.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Pressure</th><th scope="col">Decision</th><th scope="col">Counterexample that would invalidate the alternative</th></tr></thead><tbody><tr><td>Friendly records and high-rate ingestion</td><td>Map records at the edge of a columnar batch. Keep a direct column path.</td><td>A batch of numeric columns that requires a <code>BinaryValue</code> or a hash per cell defeats the direct path.</td></tr><tr><td>Reuse an advanced storage library</td><td>Share nominal types, validation and column access. Bind each physical layout explicitly.</td><td>Array sizes <code>[2,2]</code> in storage become offsets <code>[2,4]</code> in ordinary Native. Reinterpreting those words loses the second row.</td></tr><tr><td>Observe a heavy query without changing its outcome</td><td>One owner drives the request. A handle publishes local state. A separate, optional inspector reads server evidence.</td><td>A poll queued behind its own query in a one-connection pool cannot report the query while it runs.</td></tr></tbody></table></div>
+<h2><a id="dependency-direction" class="anchor" href="#dependency-direction">
+  
+</a>Dependency direction</h2>
+<p>Arrows mean “depends on”. The loaders for <code>core</code>, <code>formats</code>, <code>client</code>,
+<code>storage</code> and optional <code>db</code> are implemented. The graph also shows where
+future transport compression belongs.
+Keep the existing <code>CrystalClick</code> namespace. Use <code>CrystalClick::Client</code> as the
+network facade so consumers need no new global constants.</p>
+<pre><code class="language-text">crystal-click/db        -&gt; client + crystal-db                 optional adapter
+crystal-click/client    -&gt; execution + mapping + transports
+  execution             -&gt; request, attempt, batch, observation contracts
+  Native TCP/TLS        -&gt; packet state machine + Native format + compression
+  HTTP/HTTPS            -&gt; HTTP response state machine + selected format
+  inspector             -&gt; bounded diagnostic executor + observation contracts
+crystal-click/formats   -&gt; Native / RowBinary over IO -&gt; core
+crystal-click/storage   -&gt; existing readers and writers + batch adapters -&gt; core
+  embedded              -&gt; existing table and publication rules -&gt; storage
+core                    -&gt; schema, columns, ownership, transfers, errors</code></pre>
+<p>The executor takes transport implementations as dependencies. It never calls
+the inspector to decide success. Diagnostic requests bypass automatic
+inspection, recursion and application retries. Storage has no transport
+dependency. Formats need neither sockets nor a catalog. Add narrow requires
+before moving owners. Preserve the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click.cr">public loader</a>
+and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click.cr">umbrella require order</a> for existing users.
+Keep <code>crystal-db</code> optional and leave native library requirements explicit for
+each build profile. Prove isolation in small consumer programs, including a
+combined import in either order.</p>
+<h2><a id="existing-owners-and-boundaries" class="anchor" href="#existing-owners-and-boundaries">
+  
+</a>Existing owners and boundaries</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Baseline owner</th><th scope="col">Reuse and limit</th></tr></thead><tbody><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_data_type.cr">BinaryDataType</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_recursive_data_type_name_reader.cr">canonical parser</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_data_type_codec.cr">binary descriptors</a></td><td>Preserve nominal parameters and bounded parsing. Default Native names are textual. Binary headers require an explicit profile. An unrecognized spelling is unsupported until qualified.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_value.cr">BinaryValue</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_value_codec.cr">value codec</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_bulk_encoder.cr">bulk encoder</a></td><td>Reuse exact scalar semantics, ordered map pairs and reference values. Keep scalar envelopes, row encodings, physical role streams and Native column encodings separate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/binary_codec_budget.cr">Codec budget</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/compressed_block.cr">compressed frames</a></td><td>Share bounds and qualified checksum, LZ4 and ZSTD primitives. A storage frame reader assumes a bounded byte span. A socket adapter must handle short reads, frame boundaries, revision and packet context.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/wide_part_table/wide_part_table_batch.cr">WidePartTableBatch</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/compact_columnar_view.cr">CompactColumnarView</a></td><td>The first borrows arrays during a callback. The second retains a mark and occurrence span. Neither is the universal wire representation.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/typed_part_table.cr">TypedPartTable</a>, <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/offline_table.cr">OfflineTable</a></td><td>Adapt validated scans over explicit parts or a quiescent resolved catalog. Retain part, mark and source offset provenance. Candidate key pruning still requires a row predicate.</td></tr><tr><td><a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/embedded_merge_tree_table.cr">EmbeddedMergeTreeTable</a></td><td>Keep the existing UInt64 key and constrained String or JSON payload, locks, commit markers and exclusive Darwin or Linux/glibc publication. No general SQL or server durability claim.</td></tr></tbody></table></div>
+<h2><a id="shared-data-contract" class="anchor" href="#shared-data-contract">
+  
+</a>Shared data contract</h2>
+<p>A <code>BatchSource</code> delivers finite batches with an ordered <code>Schema</code>. A <code>BatchSink</code>
+validates a compatible schema before consuming a batch. An adapter declares
+whether the source is single-pass, which fields it can expose and what counts
+as completion. Opening a stream implicitly a second time must never repeat SQL.
+A transfer reports source failure, accepted batches and destination receipts
+separately. It cannot promise atomic movement across systems.</p>
+<ul>
+<li><strong>Schema.</strong> Preserve field ordinal, name, nominal type tree and parameters.
+A column has one logical value per row. Reject inconsistent lengths and
+schema changes midstream. Allow access by position for repeated names.
+Name lookup must report ambiguity. Bind records once using explicit aliases
+or exact names. Check missing, extra, duplicate, nullable and incompatible
+fields before exposing data. Crystal macros specialize local mappings.
+Runtime metadata validates the actual result. An empty stream with no header
+carries unknown schema. A strict schema check must report it as unavailable.</li>
+<li><strong>Columns.</strong> Specify the visible row interval and child ranges. Preserve
+fixed-width values, raw string bytes, null maps, ordered tuple fields,
+repeated map keys and dictionary scope. Check monotone offsets, overflow
+and child counts. Validate physical slots under NULL and ignore their value
+logically. Explicit conversions govern invalid text, rounding, time zones,
+Decimal scale, narrowing and duplicate-key collapse. Keep counts and
+aggregate states distinct. Versioned opaque states need their own profile.</li>
+<li><strong>Lifetimes.</strong> Each published column owns its payload or retains immutable
+backing storage. Read-only byte views can escape the callback. GC reachability
+protects the referenced allocation. Never reset a slab or return it to a
+pool while views may exist. Detach mutable caller input and copy small
+values deliberately when retaining the entire allocation would be costly.
+No retry or telemetry component acquires query payloads implicitly.</li>
+<li><strong>Limits.</strong> Charge actual schema work, nesting, elements, compressed and
+expanded bytes before allocation. Bound live batches, queue bytes, retained
+buffers and pending inserts separately. Use checked integer arithmetic.
+Released storage becomes eligible for collection. A per-query work ceiling is a separate
+option. Logical codec limits alone cannot bound process RSS.</li>
+</ul>
+<p>Compatibility is a matrix keyed by source or sink, direction, server build
+and negotiated revision where relevant, format settings, serialization,
+type tree and access mode. Publish supported cells with tests. Reject unknown
+combinations explicitly before yielding the affected block. Discard a network
+connection whose remaining framing cannot be validated. Never guess a new
+encoding from the values seen so far.</p>
+<h2><a id="standalone-native-io" class="anchor" href="#standalone-native-io">
+  
+</a>Standalone Native IO</h2>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/core.cr">core loader</a> exposes <a href="../api/CrystalClick/Batch.html">owned batches</a>.
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/formats.cr">formats loader</a> adds
+<a href="../api/CrystalClick/Native/Reader.html"><code>Native::Reader</code></a> and
+<a href="../api/CrystalClick/Native/Writer.html"><code>Native::Writer</code></a> under <code>CrystalClick</code>.
+Both accept <code>(io : IO, limits : Native::Limits = Native::Limits.new)</code>.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#standalone-native-streams">runnable example</a>.</p>
+<p><strong>Wire profile.</strong> Concatenate uncompressed standalone blocks. Each starts
+with column and row counts, then repeats a byte-length-prefixed name,
+byte-length-prefixed canonical text type and its data for each column.
+Counts and lengths use minimal VarUInt within nonnegative Int32 range.
+The three original S1 shapes below remain available. <a href="#s3-type-profile">S3</a>
+widens <code>ColumnType</code> without importing the storage descriptor graph.
+Widening requires an explicit binding and fixtures for each added type.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Type and factory</th><th scope="col">Physical representation</th><th scope="col"><code>column[row]</code></th></tr></thead><tbody><tr><td><code>UInt8</code> · <code>Column.uint8(name, values)</code></td><td>One byte per row</td><td><code>UInt8</code></td></tr><tr><td><code>Array(UInt8)</code> · <code>Column.array_uint8(name, offsets, values)</code></td><td>Nondecreasing little-endian UInt64 ends from an implicit zero, followed by flattened bytes. The final end equals the byte count. Equal ends encode empty arrays.</td><td>Detached <code>Bytes</code></td></tr><tr><td><code>Nullable(UInt8)</code> · <code>Column.nullable_uint8(name, null_map, values)</code></td><td>One flag (0 or 1) per row, then one byte per row, including a physical slot under each NULL</td><td><code>nil</code> for flag 1, otherwise <code>UInt8</code></td></tr></tbody></table></div>
+<p><strong>Ownership and streaming.</strong> <code>Batch.new(columns)</code> checks row counts.
+<code>Native::Reader.new(data : String)</code> retains the immutable input. TCP and TLS
+keep published receive intervals immutable. HTTP first validates a bounded response.
+All three share contiguous payloads through <a href="getting-started.html#keep-a-slice-without-copying-its-payload">read-only views</a>.
+Public constructors isolate mutable input. The original <code>values</code>, <code>offsets</code>,
+<code>null_map</code> and array cells return detached copies. Use
+<code>batch[ordinal]</code> for repeated names. Missing and ambiguous names raise
+<code>KeyError</code>. Keep one owner per stream. <code>read</code> and <code>each</code> consume from the
+current position. A break leaves the next block available. <code>write(batch)</code>
+appends one block. The caller manages flushing and closing.</p>
+<ul>
+<li>The first complete block fixes the ordered schema for that reader or
+writer. Until then <code>schema</code> is <code>nil</code>. Clean EOF before a new block returns
+<code>nil</code>. A zero-row block with at least one column retains its schema.
+Zero-column blocks, including a TCP terminator, are outside this profile.</li>
+<li><a href="../api/CrystalClick/Native/Limits.html">Limits</a> default to 1,024 columns,
+1,048,576 rows, 65,536 bytes per name, 16,777,216 flattened array elements
+across all columns and 64 MiB of encoded bytes including headers per block.
+<code>max_expanded_bytes</code> independently limits each decoded Native block and
+defaults to <code>max_block_bytes</code>. Raise it explicitly for compact data with
+large decoded lanes. The writer checks encoded size independently.</li>
+<li>Before allocating, the reader charges column and schema metadata, names,
+value and NULL lanes, string references and nonempty string storage, offsets,
+keys and conservative allowances for historical ownership copies and
+offset scratch space. Check the final UInt64
+offset before narrowing. Pass one <code>Native::AllocationBudget</code> through
+<code>allocation_budget:</code> to cap cumulative charges across sequential reads.
+Discard a failed budget with its reader. Charges are never refunded.
+Runtime overhead, IO, other operations and user retention still need
+separate memory headroom. See the <a href="getting-started.html#read-a-file-with-a-known-schema">file example</a>.</li>
+<li>Schema or budget rejection during writer preflight emits zero bytes.
+After a sink failure the prefix may already be visible. Retire the writer.
+A read failure publishes no part of that block and retires the reader.
+Earlier batches stay valid. Unsupported type names raise
+<code>UnsupportedFormatError</code>, malformed data raises <code>Native::FormatError</code>,
+and <code>Native::LimitError</code> is a subtype for exhausted budgets. Other IO
+failures propagate to the caller.</li>
+</ul>
+<p><strong>Excluded.</strong> No negotiation, block info, custom serialization flags, binary
+type headers, compressed frames, callback-only views or part adapters. The caller
+selects the input profile. Arbitrary bytes cannot reliably identify it.</p>
+<h2><a id="native-select-over-tcp-and-tls" class="anchor" href="#native-select-over-tcp-and-tls">
+  
+</a>Native SELECT over TCP and TLS</h2>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal-click/client.cr">client loader</a> adds Crystal sockets,
+OpenSSL and UUIDs to <code>formats</code>. The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#native-select">example</a>
+uses the public <a href="../api/CrystalClick/Client.html">Client</a> and
+<a href="../api/CrystalClick/QueryHandle.html">QueryHandle</a>. No storage or DB
+adapter import is required.</p>
+<p><strong>Endpoint.</strong> Pass named arguments for <code>host</code>, <code>port</code>, <code>database</code>, <code>user</code>,
+<code>password</code>, <code>tls</code> and an optional <code>ca_file</code>. Defaults are localhost, port
+9000 (9440 with TLS), database and user <code>default</code>, empty password and TCP.
+A password requires TLS. TLS validates the peer chain and the requested
+DNS name or IP address. A failed handshake ends the attempt without sending
+SQL or falling back to TCP. The <a href="https://crystal-lang.org/api/1.22.0/OpenSSL/SSL/Socket/Client.html">socket API</a>
+uses the supplied host for verification. A custom CA can be supplied for
+a private endpoint.</p>
+<p><strong>Exchange.</strong> The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/protocol.cr">protocol</a>
+uses 54429 for fresh ordinary connections and <a href="#typed-requests-and-delivery">54459 for parameters</a>.
+Require a server advertising at least the selected revision. Keep both
+revisions in the attempt. Encode with the client revision throughout. See the pinned <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/ProtocolDefines.h">revision gates</a>
+and <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Server/TCPHandler.cpp">TCP handler</a>.</p>
+<ul>
+<li>Exchange Hello before assigning a query ID. Send one initial Query,
+ClientInfo, string settings, Complete stage, uncompressed SQL and the
+empty external Data terminator. The API accepts trusted SQL up to 1 MiB
+beginning with SELECT. It requests <code>readonly=2</code> and <code>send_logs_level=none</code>.
+The prefix check is an API guard. Enforce privileges at the server and
+account for <a href="https://clickhouse.com/docs/operations/settings/permissions-for-queries">settings constraints</a>.</li>
+<li>Read an empty table name and BlockInfo before the column layout. Empty
+headers preserve schema. Only nonempty Data reaches the consumer. A 0/0
+block marks the data boundary. Read through EndOfStream or Exception.
+Keep ProfileInfo, Totals and Extremes separate. Reduce the five negotiated
+Progress counters. A later Exception preserves partial delivery.</li>
+<li>Enforce <code>Native::Limits</code> separately per block, a 64 KiB limit per control
+string and eight nested server errors. Invalid flags, incomplete frames,
+schema drift, unsupported columns and unexpected packets retire the
+connection. Custom serializations, Native ProfileEvents and Log packets,
+compressed frames and external tables remain unsupported. Use the
+<a href="#writes-and-acknowledgement">separate write API</a> for inserts.</li>
+</ul>
+<p><strong>Lifetime.</strong> <code>Client.open</code> closes on scope exit. <code>Client.new</code> requires
+<code>close</code>. Each lease serializes exchanges. The <a href="deployment.html#native-admission-and-routing">pool</a>
+defaults to one slot. The defaults are 5 seconds for DNS
+and connection establishment, 30 seconds per IO wait, 60 seconds per query
+from submission and 2 seconds for cleanup. All four timeout arguments take
+positive <code>Time::Span</code> values. A timer interrupts stalled IO by closing the
+raw transport. DNS, TCP address attempts and route failover share one
+monotonic dial budget bounded by the remaining query time. Dispatch also
+checks expiry synchronously. See <a href="deployment.html#native-admission-and-routing">resolver limits</a>.
+A running callback must return cooperatively.</p>
+<p>Use <code>start(sql)</code> for a handle or <code>query(sql)</code> to consume inline and obtain
+a <code>QueryOutcome</code>. The latter raises <code>QueryError</code> on a failed or stopped
+outcome and supports a nonlocal <code>break</code>. There is no retry. Reuse requires
+successful delivery through EndOfStream. Stop, break, error and uncertain
+framing all retire the socket, including a cancellation that drained cleanly.
+See <a href="observability.html#s2-local-api">local state and boundaries</a>
+and the <a href="qualification.html#native-client">server matrix</a>.</p>
+<h2><a id="s3-type-profile" class="anchor" href="#s3-type-profile">
+  
+</a>S3 type profile</h2>
+<p>The <a href="#standalone-native-io">Native reader and writer</a> and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/mapping.cr">client mappings</a>
+admit exactly 22 nominal shapes. The <a href="qualification.html#s3-type-matrix">two-way checks</a>
+use canonical textual headers, uncompressed bytes and ordinary serialization.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">ClickHouse type</th><th scope="col">Crystal representation</th><th scope="col">Physical constraints</th></tr></thead><tbody><tr><td><code>Int</code> and <code>UInt</code> at 8, 16, 32, 64 and 128 bits</td><td>Same signedness and width</td><td>Fixed little-endian slots</td></tr><tr><td><code>Float32</code>, <code>Float64</code>, <code>Bool</code></td><td>Same nominal type</td><td>Preserve float bits in blocks. Bool bytes must be 0 or 1.</td></tr><tr><td><code>String</code></td><td><code>String</code>, possibly invalid UTF-8</td><td>VarUInt byte length and exact bytes</td></tr><tr><td><code>Nullable(UInt8)</code>, <code>Nullable(UInt64)</code>, <code>Nullable(String)</code></td><td>Corresponding <code>T?</code></td><td>One flag and one physical slot per row, including NULL</td></tr><tr><td><code>Array(UInt8)</code>, <code>Array(UInt64)</code>, <code>Array(String)</code></td><td><code>Bytes</code> for UInt8, otherwise <code>Array(T)</code>. Typed access also accepts <code>Array(UInt8)</code>.</td><td>UInt64 cumulative ends then flattened values</td></tr><tr><td><code>Map(String, UInt64)</code>, <code>Map(String, String)</code></td><td><code>Array(Tuple(String, T))</code></td><td>UInt64 cumulative ends, all keys, then all values. Preserve order and duplicate keys.</td></tr></tbody></table></div>
+<p>Use the <a href="../api/CrystalClick/Batch.html">column factories</a> with arrays
+of values, for example <code>Column.uint64(&quot;id&quot;, [UInt64::MAX])</code> and
+<code>Column.map_string_uint64(&quot;counts&quot;, [[{&quot;x&quot;, 1_u64}, {&quot;x&quot;, 2_u64}]])</code>.
+The three original factories above retain their physical buffer arguments.
+Array elements and map pairs share the per-block element budget. Encoded
+bytes include empty strings' length prefixes and slots under NULL.</p>
+<h2><a id="typed-requests-and-delivery" class="anchor" href="#typed-requests-and-delivery">
+  
+</a>Typed requests and delivery</h2>
+<p>The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md#typed-requests-and-results">runnable example</a> uses a
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/query_request.cr">QueryRequest</a> with an unchanged
+SQL string and detached values. A request has no live connection or query
+ID. Use trusted SELECT text and <code>params:</code> with a Crystal named tuple.
+Parameter names are ASCII identifiers. Declare each as <code>{name:Type}</code>.
+The scanner skips SQL comments, quoted text and heredocs. Reusing a name
+requires the same type. Missing, unused, incompatible or unsupported
+bindings raise <code>ParameterError</code> before checkout. Raw SQL strings keep
+server-side parsing and supply no parameter list.</p>
+<ul>
+<li>Match the type table exactly. A nullable placeholder accepts <code>nil</code> or
+its underlying type. A byte slice can also bind a String. Float inputs
+must be finite. Identifier substitution and <code>_request_body</code> are excluded.
+Limit SQL and the sum of encoded names and values separately to 1 MiB.</li>
+<li>Replace an idle 54429 connection before dispatching a bound query.
+A 54459 connection also accepts ordinary queries with an empty parameter
+section. Reject an older Hello before dispatch. Never retry or interpolate.
+Send the quota addendum, revision-specific ClientInfo and empty interserver
+hash. Send parameters after SQL as CUSTOM fields containing quoted strings.
+Escape the inner value for its declared type before quoting the field.
+See the <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Core/Settings.cpp#L11797-L11829">server parameter writer</a>
+and <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Interpreters/ReplaceQueryParameterVisitor.cpp#L150-L190">value parser</a>.</li>
+<li>At 54459 consume one serialization flag per column, including empty
+headers. Only zero is supported. Request <code>send_profile_events=0</code>.
+A peer that still sends an unexpected packet loses its lease. Revision
+alone cannot qualify a server build.</li>
+<li><code>query(q, as: Hit)</code> and <code>start(q, as: Hit)</code> bind a Crystal <code>record</code> once
+by exact field name. Reject ambiguous, missing, extra and mistyped fields
+on the first schema, even with zero rows. Check schema drift per block.
+<code>scalar(q, as: T)</code> checks for one column and exactly one row across the
+whole stream. An empty result differs from one nullable NULL. A synchronous
+mapping failure raises <code>QueryError</code> with a <code>MappingError</code> cause.</li>
+<li><code>query_rows</code> delivers a <code>Row</code> retaining its batch. Use <code>row[ordinal]</code>,
+<code>row[name]</code> or <code>row.get(selector, T)</code>. <code>query_columns</code> and ordinary
+<code>query</code> deliver owned batches. <code>batch.column(selector, T)</code> retains the
+column and checks its nominal type. Returned nested values are detached.
+These are retaining views. Callback-scoped borrowed views remain future
+work. Each invocation executes again with fresh IDs.</li>
+</ul>
+<h2><a id="further-type-coverage" class="anchor" href="#further-type-coverage">
+  
+</a>Further type coverage</h2>
+<p>Each remaining family needs independent read, write and mapping tests.
+The following matrix includes boundary cases beyond S3. Part-reader
+coverage alone cannot qualify a wire profile.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Family</th><th scope="col">First discriminating case</th></tr></thead><tbody><tr><td>Signed and unsigned integers through 256 bits, Float32/64, BFloat16, Bool</td><td>Maximum unsigned value, signed minimum, NaN payload and invalid Bool byte. Never route exact values through Float64.</td></tr><tr><td>Decimal, Date/Date32, DateTime/DateTime64, Time/Time64</td><td>Preserve raw coefficients, scales, ticks and zone metadata across a daylight-saving transition.</td></tr><tr><td>String, FixedString, UUID, IPv4/6, Enum</td><td>Embedded zeroes, invalid UTF-8, byte order and unknown labels.</td></tr><tr><td>Nullable, Array, Tuple, Map, Nested</td><td>Empty and ragged arrays, nonzero NULL placeholders, named children and repeated keys in order.</td></tr><tr><td>LowCardinality</td><td>Dictionary changes across blocks, invalid indices and explicit materialization. Storage dictionary scope cannot be assumed on a socket.</td></tr><tr><td>JSON, Dynamic, Variant, Geo, QBit, aggregate states</td><td>Distinguish missing paths, NULLs, alternatives, dimensions and version-specific state layouts. Refuse unqualified representations.</td></tr></tbody></table></div>
+<h2><a id="client-contract" class="anchor" href="#client-contract">
+  
+</a>Client contract</h2>
+<p>The implemented subset includes <a href="#typed-requests-and-delivery">reads</a> and
+<a href="#writes-and-acknowledgement">synchronous writes</a> under the
+<a href="deployment.html">qualified deployment profiles</a>.
+The following contract also includes future transports and request options.</p>
+<p>The transport yields an ordered stream of typed events to one execution
+owner. The owner validates the schema, passes data batches to the chosen
+mapper, reduces telemetry and freezes one outcome. Only the transport
+interprets wire framing. An adapter cannot invent absent events. Capabilities
+are resolved per connection and operation, including revision, compression,
+parameter support, progress, cancellation and format profile. Fail required
+features before sending SQL whenever their absence is knowable.</p>
+<ul>
+<li><strong>Request.</strong> Freeze SQL, typed server parameters, database, settings,
+destination policy, deadlines and any external inputs. Bind values through
+the protocol. Never interpolate them. Distinguish identifiers from values.
+Mark one-shot inputs explicitly. Give every execution a fresh operation and
+every dispatch its own query ID. Share the same executor across <code>scalar</code>,
+dynamic rows, typed records, columns, raw blocks and <code>start</code>. Keep totals,
+extremes and metadata outside ordinary result rows.</li>
+<li><strong>Session.</strong> Use bounded, fiber-safe checkout, connect, read/write, overall
+and cleanup deadlines. A connection has one active exchange. Pin temporary
+tables and session settings to a lease. Reset proven state or discard on
+release. Fail a lost pinned session. Failover must preserve identity,
+database and required capabilities. Verify TLS peer and hostname by default
+for secure endpoints. Never silently downgrade or switch transports.</li>
+<li><strong>Native.</strong> Negotiate a supported revision before binding packet layouts.
+Handle Hello, Query, external data and its terminator, Data, Progress,
+ProfileInfo, ProfileEvents, Log, Totals, Extremes, Exception, Cancel and
+EndOfStream according to the negotiated profile. Demultiplex control and
+result blocks. A zero-row schema block can precede rows. A server exception
+may follow them. Return a lease only after a known clean terminal boundary.
+Unsupported packet kinds, framing violations and uncertain I/O retire it.</li>
+<li><strong>HTTP.</strong> Qualify formats independently of TCP. Inspect status, headers,
+full body and late errors. HTTP 200 alone cannot establish success.
+If a streaming format cannot distinguish a late exception from payload,
+expose an indeterminate result or require a validated buffered mode.
+Progress, session affinity and cancellation are declared capabilities.</li>
+<li><strong>Retries.</strong> The default permits connection establishment retries within
+budget before dispatch. After possible dispatch require an explicit,
+replayable policy, no exposed rows or external effects, and a new attempt.
+Never infer safety by parsing an SQL prefix. The optional <code>crystal-db</code>
+adapter must prevent its pool from replaying an ambiguous write or partial
+read and avoid double pooling. Reject unsupported transactions and prepared
+statement semantics.</li>
+<li><strong>Errors.</strong> Distinguish configuration, checkout, transport, protocol,
+server, unsupported feature, mapping, limit, deadline, consumer and
+cancellation failures. Preserve phase, attempt, safe endpoint identity,
+server code, partial delivery and write certainty. Retain causes for the
+caller. Sanitize logging and tracing. A consumer exception survives cleanup.</li>
+</ul>
+<h3><a id="writes-and-acknowledgement" class="anchor" href="#writes-and-acknowledgement">
+  
+</a>Writes and acknowledgement</h3>
+<p>S5 admits one synchronous INSERT per group with explicit <code>ack: :sync</code>.
+The <a href="../api/CrystalClick/InsertReceipt.html">write API</a> accepts <code>insert</code> for a
+<code>Batch</code>, <code>insert_columns</code> for an array of columns, <code>insert_batches</code> for
+ordered blocks and <code>insert_rows</code> for a finite array of records or named
+tuples. <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert_rows.cr">Batch.from_rows</a> builds
+owned columns from field order and exact <a href="#s3-type-profile">S3 types</a>.
+Declare nullable fields explicitly and retain duplicate map entries as pairs.
+The input array and conversion allocations belong to the caller's memory
+budget. The row helper checks the client row limit before conversion.</p>
+<p><strong>Before dispatch.</strong> Accept <code>table</code> or <code>database.table</code> and unique column
+names matching <code>[A-Za-z_][A-Za-z0-9_]*</code>. Generate one quoted column list and
+<code>VALUES</code>. Input values travel in Native blocks. There is no SQL, settings,
+<code>INSERT SELECT</code> or <code>RETURNING</code> argument. Reject an empty group, a zero-row
+batch, schema drift or a limit violation before checkout. Validate every
+block against the larger 54459 layout, including a default serialization
+flag per column. The standalone format and 54429 omit that byte.</p>
+<p><strong>Exchange.</strong> Share the SELECT lease, identity, TLS checks and watchdog.
+The <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/native/insert.cr">INSERT exchange</a> sets
+<code>async_insert=0</code> as an important setting, including on a server with
+non-waiting async inserts enabled. The SELECT entry point keeps <code>readonly=2</code>.
+After the external Data terminator accept at most one bounded <code>TableColumns</code>
+packet and require an exact zero-row Data sample. Check selected names,
+order and nominal types. Omitted columns retain server defaults. Send
+the blocks in order, a separate empty Data marker, then read to the
+terminal response. Only a successful, fully consumed exchange permits reuse.</p>
+<p>One fiber owns both directions. It services buffered and readable replies
+before sending chunks of at most 32 KiB and before the marker. It accumulates
+Progress and retains ProfileInfo. An exception interrupts the upload.
+The readiness check uses POSIX <code>poll</code>, Crystal's buffered IO state and
+OpenSSL <code>SSL_pending</code>. A partial packet or blocked write remains subject
+to the IO and query deadlines. Requalify on runtime or TLS changes.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col"><code>InsertReceipt.status</code></th><th scope="col">Evidence and limit</th></tr></thead><tbody><tr><td><code>NotSent</code></td><td>Dispatch never became possible. Includes validation, checkout and Hello failures.</td></tr><tr><td><code>Rejected</code></td><td>A server refusal before upload or a mismatched sample. No input row was sent.</td></tr><tr><td><code>Confirmed</code></td><td>Observed EndOfStream after sending the group and final marker under synchronous settings.</td></tr><tr><td><code>Unknown</code></td><td>Dispatch was possible but delivery remains uncertain. Examples include lost replies, invalid framing and server errors after upload began. Zero, some or all rows may be present.</td></tr></tbody></table></div>
+<p><code>ack</code> records the requested policy. <code>rows</code> and <code>blocks</code> count requested
+input when known. They cannot measure the applied prefix. Keep <code>error</code>,
+<code>outcome</code> and <code>attempt?</code> for the cause, local lifecycle and dispatch ID.
+Only the observed server boundary can confirm delivery. The client never
+replays an INSERT. Reconcile <code>Unknown</code> at the destination. A query ID is
+an observation key. Deduplication would need a separate token and qualified
+engine, window, settings and block construction. No extra replication,
+durability, atomicity or exactly-once promise follows from <code>Confirmed</code>.
+Server-side async modes, including a possible future <code>Buffered</code> receipt,
+remain outside S5.</p>
+<p><strong>Local buffering.</strong> <a href="../api/CrystalClick/BufferedInserter.html">Client#inserter</a>
+owns one background writer and a fixed target, policy and ordered schema.
+Each nonempty batch is indivisible. Seal a group at 100,000 rows, 16 MiB
+of Native block bytes or one second from first admission by default.
+Seal early if another block would exceed either size limit. Age governs
+group formation. Time queued behind the writer can delay dispatch. The
+byte charge includes block headers and the conservative revision flags.
+Packet envelopes, application objects and socket buffers are separate.</p>
+<ul>
+<li><code>max_pending_groups</code> defaults to four, including the open, queued and
+active groups. <code>enqueue</code> waits up to its timeout for capacity. An
+oversized batch, expired admission, closed inserter or invalid schema
+raises before that batch is accepted. A zero timeout never waits.</li>
+<li>All admissions in a group share a ticket. <code>receipt?</code> is nil while pending.
+<code>await</code> returns the same terminal receipt to every observer. A later
+failure leaves prior results intact. Keep tickets for all submitted work.</li>
+<li><code>flush</code> seals the open group and waits through that sequence only. <code>close</code>
+also stops admission and wakes blocked producers. Each returns a drain
+report with <code>timed_out?</code> and remaining groups, batches and rows. Zero
+remaining work means all covered tickets resolved, including failures.
+An expired wait leaves the writer running. Rejoin with <code>close</code> before
+closing the client. Admission and drain timeouts default to 30 seconds.
+In-memory work does not survive a process exit.</li>
+</ul>
+<h2><a id="delivery-order-and-falsifiers" class="anchor" href="#delivery-order-and-falsifiers">
+  
+</a>Delivery order and falsifiers</h2>
+<p>Each slice adds evidence for its own surface. A later row cannot certify an
+earlier row by implication. <a href="qualification.html#sdk-interoperability">S1</a>
+through <a href="hardening.html">S8</a> have executable evidence
+within the stated profiles.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Slice</th><th scope="col">Minimum useful result</th><th scope="col">Falsifier or required control</th></tr></thead><tbody><tr><td>S1 · formats</td><td>Independently loadable core and Native IO, default textual headers, ordinary UInt8, Array(UInt8) and Nullable(UInt8), owned batches</td><td><a href="qualification.html#native-block">Reference fixture</a> in both directions. Vary block boundaries, empty arrays, NULL payload and short reads. Reject truncated, oversized and decreasing offsets without partial block publication.</td></tr><tr><td>S2 · client</td><td>One TCP/TLS SELECT, the revision-specific block and control packet profiles it requires, a handle before the first row, bounded streaming, progress and cancellation</td><td>Replay interleaved packets and run a real server query. Break and issue a second query with pool size one. Verify clean reuse or replacement, late error and one terminal outcome.</td></tr><tr><td>S3 · usability</td><td>Typed parameters, records, dynamic rows, scalar and column views. Widen to exact numeric, byte String and common nested profiles by test</td><td>Same input through all paths. Preserve repeated aliases by ordinal, duplicate Map entries, nulls, precision and retained values after reuse. Refuse lossy mappings.</td></tr><tr><td>S4 · diagnosis</td><td>Independent observation by ID, fresh plans and pipelines, captured plans, execution history and processor profiles where available</td><td>Run the <a href="observability.html#acceptance-cases">observability controls</a> with missing rights, delayed logs, absent estimates, cancellation races and changed settings.</td></tr><tr><td>S5 · ingestion</td><td>Sample-bound Native insert, typed and column writers, buffered inserter</td><td>Disconnect before and after apply, fail a later group, saturate the queue and expire shutdown. Check server rows and every receipt. No hidden replay.</td></tr><tr><td>S6 · deployment</td><td>Bounded pools, routing, HTTP, Cloud profiles, optional DB adapter, metrics and tracing</td><td>Pin sessions, change replicas, inject late HTTP errors, deny telemetry and lose a response through the adapter. Test TLS failure without fallback.</td></tr><tr><td>S7 · integration</td><td>Storage and embedded batch adapters, qualified RowBinary and file transfers</td><td>Compare ordered values against independent readback on admitted schemas. Inject late source corruption and a failing sink. Preserve storage constraints, offsets, partial receipts and ownership.</td></tr><tr><td>S8 · hardening</td><td>Validate HTTP completion and decode identity, bound expanded Native buffers and DNS, reject contradictory histories</td><td>Inject late trailers, oversized retained results, a stalled resolver and conflicting timestamps. Repeat the <a href="hardening.html">public API and server checks</a>.</td></tr></tbody></table></div>
+<p>Broader type coverage, schema generation, Arrow interoperability and
+specialized ML consumers remain future extensions. Measure direct columns
+and record mapping separately on identical validated data. Pair throughput
+with first-row latency, tail latency, CPU, peak memory and allocation volume.
+Measure cold compilation separately. No performance threshold or ranking
+is inferred from existing part-reader benchmarks.</p>
+<h2><a id="verification-and-maintenance" class="anchor" href="#verification-and-maintenance">
+  
+</a>Verification and maintenance</h2>
+<p>Run the <a href="qualification.html#sdk-interoperability">SDK interoperability and loader checks</a>
+and the <a href="qualification.html#storage-guard">storage guard</a>. On Crystal
+1.22.3, S1 passed the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/spec/sdk/native_format_spec.cr">focused suite</a>
+and both transfer directions with ClickHouse local 26.9.22.1 and 26.11.1.2919.
+S2 passed <a href="qualification.html#native-client">TCP and TLS checks</a> on
+disposable servers from both builds. S3 repeated those checks, added the
+54459 parameter and cancellation paths and verified both directions of the
+<a href="qualification.html#s3-type-matrix">22-type matrix</a>. S4 repeated the
+client matrix and checked <a href="qualification.html#s4-native-inspector">diagnostics</a>
+during a slow aggregate and after log publication. S5 repeated these matrices
+and <a href="qualification.html#s5-native-insert">compared receipts with MergeTree rows and query starts</a>
+under normal operation, admission pressure and forced disconnects.
+S6 added two-server routing, verified service TLS, late HTTP errors, failed
+exporters and replay controls through the Native, HTTP and DB paths.
+S7 adds <a href="qualification.html#s7-batch-transfers">ordered readback and fault controls</a>
+for RowBinary, file publication, storage imports, embedded parts and server
+transfers. Each physical reader retains its own admission policy.
+Require correct values and expected negative failures. A self-round-trip
+alone is insufficient. Stop at the first incompatible profile, isolate the
+adapter and keep the existing loaders usable. Roll back a failed slice as
+one scoped change.</p>
+<p>Refresh the affected matrix cells when the server, revision, format settings,
+type parser, ownership or compiler changes. Record the exact build, command,
+scope, controls and residual exclusions here before promoting a slice.
+Keep <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECT_STATUS.md">project status</a> and the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md">README</a>
+aligned.</p>
+<h3><a id="primary-references" class="anchor" href="#primary-references">
+  
+</a>Primary references</h3>
+<p>The <a href="https://clickhouse.com/docs/resources/develop-contribute/native-protocol/format">Native format</a>
+and <a href="https://clickhouse.com/docs/resources/develop-contribute/native-protocol/protocol">Native protocol</a>
+define different layers. Compare the pinned
+<a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Formats/NativeReader.cpp#L156-L245">NativeReader</a>
+before changing the header profile. For INSERT see the pinned
+<a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Server/TCPHandler.cpp#L1423-L1445">server sample</a>,
+<a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Client/ClientBase.cpp#L2795-L2827">client upload</a>
+and <a href="https://github.com/ClickHouse/ClickHouse/blob/0ca8150d9b1d0886edb2e3b4ab65eebb768d0357/src/Formats/NativeWriter.cpp#L215-L226">serialization flags</a>.
+The <a href="https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http">HTTP interface</a>,
+<a href="https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts">async insert acknowledgement</a>,
+<a href="https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries">retry deduplication</a>
+and <a href="https://crystal-lang.org/reference/master/database/connection_pool.html">Crystal DB pool</a>
+constrain the transport and adapter contracts.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

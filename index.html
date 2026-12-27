@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClickHouse for Crystal · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
+</head>
+<body data-root="">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="index.html"><img width="34" height="34" src="assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="guides/releases.html">v0.10.0</a>
+<a class="wide" href="guides/getting-started.html">Guides</a>
+<a class="wide" href="index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><section class="hero">
+<div class="intro">
+<p class="label"><i></i> Crystal shard &nbsp; / &nbsp; v0.10.0</p>
+<h1>ClickHouse<br>for Crystal<span>.</span></h1>
+<p class="lead">Stream queries over Native TCP or TLS, write columnar batches, and read MergeTree parts directly from disk.</p>
+<div class="actions"><a class="primary" href="guides/getting-started.html#install-the-shard">Get started <span>→</span></a><a href="#reference">Explore the API</a></div>
+</div>
+<div class="demo">
+<div class="tabs"><button aria-pressed="true" data-example="query">query.cr</button><button aria-pressed="false" data-example="install">shard.yml</button><button aria-pressed="false" data-example="local">catalog.cr</button></div>
+<div id="query" class="sample">
+<pre><code><b>require</b> <em>"crystal-click/client"</em>
+
+<strong>CrystalClick::Client</strong>.open <b>do</b> |db|
+  count = db.scalar(
+    <em>"SELECT count() FROM numbers(10)"</em>,
+    as: <strong>UInt64</strong>
+  )
+  puts count
+<b>end</b></code></pre>
+<div class="output"><span>Output</span><samp>10</samp></div>
+</div>
+<div id="install" class="sample" hidden>
+<pre><code><strong>dependencies:</strong>
+  <strong>crystal-click:</strong>
+    github: <em>skuznetsov/crystal-click</em>
+    version: <em>0.10.0</em></code></pre>
+<div class="output"><span>Run</span><samp>shards install</samp></div>
+</div>
+<div id="local" class="sample" hidden>
+<pre><code><b>require</b> <em>"crystal-click/storage"</em>
+
+catalog = <strong>CrystalClick::OfflineCatalog</strong>.open(
+  <strong>ARGV</strong>[0]
+)
+catalog.databases.each <b>do</b> |db|
+  puts db.name
+<b>end</b></code></pre>
+<div class="output"><span>Input</span><samp>Offline Atomic data root</samp></div>
+</div>
+</div>
+</section>
+<section class="paths">
+<h2>Choose a starting point</h2>
+<div class="cards">
+<a href="guides/getting-started.html">
+<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="3"/><path d="m8 12 5 4-5 4m9 0h6"/></svg>
+<h3>Native client <span>↗</span></h3><p>Connect to a server, bind parameters, follow progress and confirm inserts.</p></a>
+<a href="guides/getting-started.html#batch-transfers">
+<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 10h25l-6-6m6 18H3l6 6M9 14v4m7-4v4m7-4v4"/></svg>
+<h3>Formats &amp; transfers <span>↗</span></h3><p>Read Native and RowBinary streams or move batches between files and tables.</p></a>
+<a href="guides/library.html">
+<svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
+<h3>MergeTree storage <span>↗</span></h3><p>Browse an offline catalog, scan selected columns and build local parts.</p></a>
+</div>
+</section>
+<section id="reference"><h2>API reference</h2>
+<div class="columns">
+<div><h3><a href="api/index.html">Client &amp; formats →</a></h3>
+<p>Queries, typed data, transport and delivery.</p>
+<div class="chips"><a href="api/CrystalClick/Client.html">Client</a><a href="api/CrystalClick/QueryHandle.html">QueryHandle</a><a href="api/CrystalClick/Inspector.html">Inspector</a><a href="api/CrystalClick/InsertReceipt.html">InsertReceipt</a><a href="api/CrystalClick/Batch.html">Batch</a><a href="api/CrystalClick/Column.html">Column</a><a href="api/CrystalClick/Native/Reader.html">Native::Reader</a><a href="api/CrystalClick/Native/Writer.html">Native::Writer</a><a href="api/CrystalClick/HTTPClient.html">HTTPClient</a><a href="api/CrystalClick/Transfer.html">Transfer</a><a href="api/CrystalClick/DBConnection.html">DBConnection</a></div></div>
+<div><h3><a href="storage/index.html">Storage →</a></h3>
+<p>Catalogs, local readers, writers and embedded tables.</p>
+<div class="chips"><a href="storage/CrystalClick/OfflineCatalog.html">OfflineCatalog</a><a href="storage/CrystalClick/OfflineTable.html">OfflineTable</a><a href="storage/CrystalClick/TypedPartTable.html">TypedPartTable</a><a href="storage/CrystalClick/WidePart.html">WidePart</a><a href="storage/CrystalClick/CompactPartTable.html">CompactPartTable</a><a href="storage/CrystalClick/WidePartWriter.html">WidePartWriter</a><a href="storage/CrystalClick/CompactPartWriter.html">CompactPartWriter</a><a href="storage/CrystalClick/EmbeddedMergeTreeTable.html">EmbeddedMergeTreeTable</a></div></div>
+</div></section>
+<section class="reading"><h2>Deployment and internals</h2><div class="reading-list"><a href="guides/storage-reference.html">Storage profiles<span>→</span></a><a href="guides/examples.html">Runnable storage examples<span>→</span></a><a href="guides/architecture.html">SDK architecture<span>→</span></a><a href="guides/observability.html">Query observability<span>→</span></a><a href="guides/qualification.html">Reference probes<span>→</span></a><a href="guides/deployment.html">Deployment profiles<span>→</span></a><a href="guides/transfers.html">Batch transfers and recovery<span>→</span></a><a href="guides/read-cost.html">Native read costs and buffer ownership<span>→</span></a><a href="guides/platform.html">Platform and sustained-load checks<span>→</span></a><a href="guides/hardening.html">S8 production hardening<span>→</span></a><a href="guides/readiness.html">S1–S7 audit baseline<span>→</span></a></div></section>
+</main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

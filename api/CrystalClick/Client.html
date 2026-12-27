@@ -1,0 +1,1639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="generator" content="Crystal Docs 1.18.2">
+<meta name="crystal_docs.project_version" content="0.10.0">
+<meta name="crystal_docs.project_name" content="CrystalClick SDK">
+
+
+
+<link href="../css/style.css" rel="stylesheet" type="text/css" />
+<script type="text/javascript" src="../js/doc.js"></script>
+
+  <meta name="repository-name" content="CrystalClick SDK">
+  <title>CrystalClick::Client - CrystalClick SDK 0.10.0</title>
+  <script type="text/javascript">
+    CrystalDocs.base_path = "../";
+  </script>
+<link rel="icon" href="../../assets/mark.svg" type="image/svg+xml">
+</head>
+<body>
+
+<svg class="hidden">
+  <symbol id="octicon-link" viewBox="0 0 16 16">
+    <path fill="currentColor" fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path>
+  </symbol>
+</svg>
+<input type="checkbox" id="sidebar-btn">
+<label for="sidebar-btn" id="sidebar-btn-label">
+  <svg class="open" xmlns="http://www.w3.org/2000/svg" height="2em" width="2em" viewBox="0 0 512 512"><title>Open Sidebar</title><path fill="currentColor" d="M80 96v64h352V96H80zm0 112v64h352v-64H80zm0 112v64h352v-64H80z"></path></svg>
+  <svg class="close" xmlns="http://www.w3.org/2000/svg" width="2em" height="2em" viewBox="0 0 512 512"><title>Close Sidebar</title><path fill="currentColor" d="m118.6 73.4-45.2 45.2L210.7 256 73.4 393.4l45.2 45.2L256 301.3l137.4 137.3 45.2-45.2L301.3 256l137.3-137.4-45.2-45.2L256 210.7Z"></path></svg>
+</label>
+<div class="sidebar">
+  <div class="sidebar-header">
+    <div class="search-box">
+      <input type="search" class="search-input" placeholder="Search..." spellcheck="false" aria-label="Search">
+    </div>
+
+    <div class="project-summary">
+      <h1 class="project-name">
+        <a href="../index.html">
+          CrystalClick SDK
+        </a>
+      </h1>
+
+      <span class="project-version">
+        0.10.0
+      </span>
+    </div>
+  </div>
+
+  <div class="search-results hidden">
+    <ul class="search-list"></ul>
+  </div>
+
+  <div class="types-list">
+    <ul>
+  
+  <li class="parent open current" data-id="CrystalClick SDK/CrystalClick" data-name="crystalclick">
+      <a href="../CrystalClick.html">CrystalClick</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/AttemptRef" data-name="crystalclick::attemptref">
+      <a href="../CrystalClick/AttemptRef.html">AttemptRef</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Batch" data-name="crystalclick::batch">
+      <a href="../CrystalClick/Batch.html">Batch</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchAttempt" data-name="crystalclick::batchattempt">
+      <a href="../CrystalClick/BatchAttempt.html">BatchAttempt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchFile" data-name="crystalclick::batchfile">
+      <a href="../CrystalClick/BatchFile.html">BatchFile</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchFormat" data-name="crystalclick::batchformat">
+      <a href="../CrystalClick/BatchFormat.html">BatchFormat</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchPosition" data-name="crystalclick::batchposition">
+      <a href="../CrystalClick/BatchPosition.html">BatchPosition</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchReceipt" data-name="crystalclick::batchreceipt">
+      <a href="../CrystalClick/BatchReceipt.html">BatchReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchSink" data-name="crystalclick::batchsink">
+      <a href="../CrystalClick/BatchSink.html">BatchSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchSource" data-name="crystalclick::batchsource">
+      <a href="../CrystalClick/BatchSource.html">BatchSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BatchStatus" data-name="crystalclick::batchstatus">
+      <a href="../CrystalClick/BatchStatus.html">BatchStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BoundsError" data-name="crystalclick::boundserror">
+      <a href="../CrystalClick/BoundsError.html">BoundsError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertClosedError" data-name="crystalclick::bufferedinsertclosederror">
+      <a href="../CrystalClick/BufferedInsertClosedError.html">BufferedInsertClosedError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertDrain" data-name="crystalclick::bufferedinsertdrain">
+      <a href="../CrystalClick/BufferedInsertDrain.html">BufferedInsertDrain</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInserter" data-name="crystalclick::bufferedinserter">
+      <a href="../CrystalClick/BufferedInserter.html">BufferedInserter</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertLimitError" data-name="crystalclick::bufferedinsertlimiterror">
+      <a href="../CrystalClick/BufferedInsertLimitError.html">BufferedInsertLimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertTicket" data-name="crystalclick::bufferedinsertticket">
+      <a href="../CrystalClick/BufferedInsertTicket.html">BufferedInsertTicket</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/BufferedInsertTimeoutError" data-name="crystalclick::bufferedinserttimeouterror">
+      <a href="../CrystalClick/BufferedInsertTimeoutError.html">BufferedInsertTimeoutError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Capture" data-name="crystalclick::capture">
+      <a href="../CrystalClick/Capture.html">Capture</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CaptureError" data-name="crystalclick::captureerror">
+      <a href="../CrystalClick/CaptureError.html">CaptureError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CaptureMode" data-name="crystalclick::capturemode">
+      <a href="../CrystalClick/CaptureMode.html">CaptureMode</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CheckoutTimeoutError" data-name="crystalclick::checkouttimeouterror">
+      <a href="../CrystalClick/CheckoutTimeoutError.html">CheckoutTimeoutError</a>
+      
+    </li>
+  
+  <li class="parent open current" data-id="CrystalClick SDK/CrystalClick/Client" data-name="crystalclick::client">
+      <a href="../CrystalClick/Client.html">Client</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Client/Source" data-name="crystalclick::client::source">
+      <a href="../CrystalClick/Client/Source.html">Source</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Cloud" data-name="crystalclick::cloud">
+      <a href="../CrystalClick/Cloud.html">Cloud</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Column" data-name="crystalclick::column">
+      <a href="../CrystalClick/Column.html">Column</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ColumnType" data-name="crystalclick::columntype">
+      <a href="../CrystalClick/ColumnType.html">ColumnType</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/CorruptPartError" data-name="crystalclick::corruptparterror">
+      <a href="../CrystalClick/CorruptPartError.html">CorruptPartError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBBuilder" data-name="crystalclick::dbbuilder">
+      <a href="../CrystalClick/DBBuilder.html">DBBuilder</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBConnection" data-name="crystalclick::dbconnection">
+      <a href="../CrystalClick/DBConnection.html">DBConnection</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBDriver" data-name="crystalclick::dbdriver">
+      <a href="../CrystalClick/DBDriver.html">DBDriver</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBResultLimitError" data-name="crystalclick::dbresultlimiterror">
+      <a href="../CrystalClick/DBResultLimitError.html">DBResultLimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBResultSet" data-name="crystalclick::dbresultset">
+      <a href="../CrystalClick/DBResultSet.html">DBResultSet</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBRows" data-name="crystalclick::dbrows">
+      <a href="../CrystalClick/DBRows.html">DBRows</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBStatement" data-name="crystalclick::dbstatement">
+      <a href="../CrystalClick/DBStatement.html">DBStatement</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DBUnsupportedError" data-name="crystalclick::dbunsupportederror">
+      <a href="../CrystalClick/DBUnsupportedError.html">DBUnsupportedError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Diagnostic" data-name="crystalclick::diagnostic(t)">
+      <a href="../CrystalClick/Diagnostic.html">Diagnostic</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/DiagnosticStatus" data-name="crystalclick::diagnosticstatus">
+      <a href="../CrystalClick/DiagnosticStatus.html">DiagnosticStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedMergeTreeTable" data-name="crystalclick::embeddedmergetreetable">
+      <a href="../CrystalClick/EmbeddedMergeTreeTable.html">EmbeddedMergeTreeTable</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedSink" data-name="crystalclick::embeddedsink">
+      <a href="../CrystalClick/EmbeddedSink.html">EmbeddedSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/EmbeddedSource" data-name="crystalclick::embeddedsource">
+      <a href="../CrystalClick/EmbeddedSource.html">EmbeddedSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Endpoint" data-name="crystalclick::endpoint">
+      <a href="../CrystalClick/Endpoint.html">Endpoint</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Error" data-name="crystalclick::error">
+      <a href="../CrystalClick/Error.html">Error</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ExecutionProfile" data-name="crystalclick::executionprofile">
+      <a href="../CrystalClick/ExecutionProfile.html">ExecutionProfile</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Field" data-name="crystalclick::field">
+      <a href="../CrystalClick/Field.html">Field</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/FileExport" data-name="crystalclick::fileexport">
+      <a href="../CrystalClick/FileExport.html">FileExport</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/FileSource" data-name="crystalclick::filesource">
+      <a href="../CrystalClick/FileSource.html">FileSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/History" data-name="crystalclick::history">
+      <a href="../CrystalClick/History.html">History</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HistoryEvent" data-name="crystalclick::historyevent">
+      <a href="../CrystalClick/HistoryEvent.html">HistoryEvent</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/HTTPClient" data-name="crystalclick::httpclient">
+      <a href="../CrystalClick/HTTPClient.html">HTTPClient</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPClient/Source" data-name="crystalclick::httpclient::source">
+      <a href="../CrystalClick/HTTPClient/Source.html">Source</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPError" data-name="crystalclick::httperror">
+      <a href="../CrystalClick/HTTPError.html">HTTPError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/HTTPResult" data-name="crystalclick::httpresult">
+      <a href="../CrystalClick/HTTPResult.html">HTTPResult</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertAck" data-name="crystalclick::insertack">
+      <a href="../CrystalClick/InsertAck.html">InsertAck</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertBatchReceipt" data-name="crystalclick::insertbatchreceipt">
+      <a href="../CrystalClick/InsertBatchReceipt.html">InsertBatchReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertReceipt" data-name="crystalclick::insertreceipt">
+      <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertSink" data-name="crystalclick::insertsink">
+      <a href="../CrystalClick/InsertSink.html">InsertSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InsertStatus" data-name="crystalclick::insertstatus">
+      <a href="../CrystalClick/InsertStatus.html">InsertStatus</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InspectionScope" data-name="crystalclick::inspectionscope">
+      <a href="../CrystalClick/InspectionScope.html">InspectionScope</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Inspector" data-name="crystalclick::inspector">
+      <a href="../CrystalClick/Inspector.html">Inspector</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/InvalidPartError" data-name="crystalclick::invalidparterror">
+      <a href="../CrystalClick/InvalidPartError.html">InvalidPartError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/IOSink" data-name="crystalclick::iosink">
+      <a href="../CrystalClick/IOSink.html">IOSink</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/LiveQuery" data-name="crystalclick::livequery">
+      <a href="../CrystalClick/LiveQuery.html">LiveQuery</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Mapping" data-name="crystalclick::mapping">
+      <a href="../CrystalClick/Mapping.html">Mapping</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/MappingError" data-name="crystalclick::mappingerror">
+      <a href="../CrystalClick/MappingError.html">MappingError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/MetricSample" data-name="crystalclick::metricsample">
+      <a href="../CrystalClick/MetricSample.html">MetricSample</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/Native" data-name="crystalclick::native">
+      <a href="../CrystalClick/Native.html">Native</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/AllocationBudget" data-name="crystalclick::native::allocationbudget">
+      <a href="../CrystalClick/Native/AllocationBudget.html">AllocationBudget</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Data" data-name="crystalclick::native::data">
+      <a href="../CrystalClick/Native/Data.html">Data</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/DiagnosticSettings" data-name="crystalclick::native::diagnosticsettings">
+      <a href="../CrystalClick/Native/DiagnosticSettings.html">DiagnosticSettings</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/EndOfStream" data-name="crystalclick::native::endofstream">
+      <a href="../CrystalClick/Native/EndOfStream.html">EndOfStream</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Extremes" data-name="crystalclick::native::extremes">
+      <a href="../CrystalClick/Native/Extremes.html">Extremes</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/FormatError" data-name="crystalclick::native::formaterror">
+      <a href="../CrystalClick/Native/FormatError.html">FormatError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/LimitError" data-name="crystalclick::native::limiterror">
+      <a href="../CrystalClick/Native/LimitError.html">LimitError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Limits" data-name="crystalclick::native::limits">
+      <a href="../CrystalClick/Native/Limits.html">Limits</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Packet" data-name="crystalclick::native::packet">
+      <a href="../CrystalClick/Native/Packet.html">Packet</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ProfileInfo" data-name="crystalclick::native::profileinfo">
+      <a href="../CrystalClick/Native/ProfileInfo.html">ProfileInfo</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Progress" data-name="crystalclick::native::progress">
+      <a href="../CrystalClick/Native/Progress.html">Progress</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Protocol" data-name="crystalclick::native::protocol">
+      <a href="../CrystalClick/Native/Protocol.html">Protocol</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ProtocolError" data-name="crystalclick::native::protocolerror">
+      <a href="../CrystalClick/Native/ProtocolError.html">ProtocolError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Reader" data-name="crystalclick::native::reader">
+      <a href="../CrystalClick/Native/Reader.html">Reader</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/ServerInfo" data-name="crystalclick::native::serverinfo">
+      <a href="../CrystalClick/Native/ServerInfo.html">ServerInfo</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/TableColumns" data-name="crystalclick::native::tablecolumns">
+      <a href="../CrystalClick/Native/TableColumns.html">TableColumns</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Totals" data-name="crystalclick::native::totals">
+      <a href="../CrystalClick/Native/Totals.html">Totals</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Native/Writer" data-name="crystalclick::native::writer">
+      <a href="../CrystalClick/Native/Writer.html">Writer</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Observation" data-name="crystalclick::observation">
+      <a href="../CrystalClick/Observation.html">Observation</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/OfflineSource" data-name="crystalclick::offlinesource">
+      <a href="../CrystalClick/OfflineSource.html">OfflineSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ParameterError" data-name="crystalclick::parametererror">
+      <a href="../CrystalClick/ParameterError.html">ParameterError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PartSource" data-name="crystalclick::partsource">
+      <a href="../CrystalClick/PartSource.html">PartSource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanArtifact" data-name="crystalclick::planartifact">
+      <a href="../CrystalClick/PlanArtifact.html">PlanArtifact</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/PlanGraph" data-name="crystalclick::plangraph">
+      <a href="../CrystalClick/PlanGraph.html">PlanGraph</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanGraph/Invalid" data-name="crystalclick::plangraph::invalid">
+      <a href="../CrystalClick/PlanGraph/Invalid.html">Invalid</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PlanGraph/Node" data-name="crystalclick::plangraph::node">
+      <a href="../CrystalClick/PlanGraph/Node.html">Node</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PoolFullError" data-name="crystalclick::poolfullerror">
+      <a href="../CrystalClick/PoolFullError.html">PoolFullError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/PoolStats" data-name="crystalclick::poolstats">
+      <a href="../CrystalClick/PoolStats.html">PoolStats</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/ProcessorProfile" data-name="crystalclick::processorprofile">
+      <a href="../CrystalClick/ProcessorProfile.html">ProcessorProfile</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ProcessorProfile/ScopedId" data-name="crystalclick::processorprofile::scopedid">
+      <a href="../CrystalClick/ProcessorProfile/ScopedId.html">ScopedId</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ProcessorSample" data-name="crystalclick::processorsample">
+      <a href="../CrystalClick/ProcessorSample.html">ProcessorSample</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryBoundary" data-name="crystalclick::queryboundary">
+      <a href="../CrystalClick/QueryBoundary.html">QueryBoundary</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryError" data-name="crystalclick::queryerror">
+      <a href="../CrystalClick/QueryError.html">QueryError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryHandle" data-name="crystalclick::queryhandle">
+      <a href="../CrystalClick/QueryHandle.html">QueryHandle</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryOutcome" data-name="crystalclick::queryoutcome">
+      <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryPhase" data-name="crystalclick::queryphase">
+      <a href="../CrystalClick/QueryPhase.html">QueryPhase</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QueryRequest" data-name="crystalclick::queryrequest">
+      <a href="../CrystalClick/QueryRequest.html">QueryRequest</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QuerySnapshot" data-name="crystalclick::querysnapshot">
+      <a href="../CrystalClick/QuerySnapshot.html">QuerySnapshot</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/QuerySource" data-name="crystalclick::querysource">
+      <a href="../CrystalClick/QuerySource.html">QuerySource</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RecordMapper" data-name="crystalclick::recordmapper(t)">
+      <a href="../CrystalClick/RecordMapper.html">RecordMapper</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Routing" data-name="crystalclick::routing">
+      <a href="../CrystalClick/Routing.html">Routing</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Row" data-name="crystalclick::row">
+      <a href="../CrystalClick/Row.html">Row</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/RowBinary" data-name="crystalclick::rowbinary">
+      <a href="../CrystalClick/RowBinary.html">RowBinary</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RowBinary/Reader" data-name="crystalclick::rowbinary::reader">
+      <a href="../CrystalClick/RowBinary/Reader.html">Reader</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/RowBinary/Writer" data-name="crystalclick::rowbinary::writer">
+      <a href="../CrystalClick/RowBinary/Writer.html">Writer</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Schema" data-name="crystalclick::schema">
+      <a href="../CrystalClick/Schema.html">Schema</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/ServerError" data-name="crystalclick::servererror">
+      <a href="../CrystalClick/ServerError.html">ServerError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Session" data-name="crystalclick::session">
+      <a href="../CrystalClick/Session.html">Session</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/SessionLostError" data-name="crystalclick::sessionlosterror">
+      <a href="../CrystalClick/SessionLostError.html">SessionLostError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/StopReason" data-name="crystalclick::stopreason">
+      <a href="../CrystalClick/StopReason.html">StopReason</a>
+      
+    </li>
+  
+  <li class="parent " data-id="CrystalClick SDK/CrystalClick/Telemetry" data-name="crystalclick::telemetry">
+      <a href="../CrystalClick/Telemetry.html">Telemetry</a>
+      
+        <ul>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Kind" data-name="crystalclick::telemetry::kind">
+      <a href="../CrystalClick/Telemetry/Kind.html">Kind</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Metrics" data-name="crystalclick::telemetry::metrics">
+      <a href="../CrystalClick/Telemetry/Metrics.html">Metrics</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Scope" data-name="crystalclick::telemetry::scope">
+      <a href="../CrystalClick/Telemetry/Scope.html">Scope</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Span" data-name="crystalclick::telemetry::span">
+      <a href="../CrystalClick/Telemetry/Span.html">Span</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Status" data-name="crystalclick::telemetry::status">
+      <a href="../CrystalClick/Telemetry/Status.html">Status</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Telemetry/Transport" data-name="crystalclick::telemetry::transport">
+      <a href="../CrystalClick/Telemetry/Transport.html">Transport</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TLSError" data-name="crystalclick::tlserror">
+      <a href="../CrystalClick/TLSError.html">TLSError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/Transfer" data-name="crystalclick::transfer">
+      <a href="../CrystalClick/Transfer.html">Transfer</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TransferError" data-name="crystalclick::transfererror">
+      <a href="../CrystalClick/TransferError.html">TransferError</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TransferReport" data-name="crystalclick::transferreport">
+      <a href="../CrystalClick/TransferReport.html">TransferReport</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/TypedColumn" data-name="crystalclick::typedcolumn(t)">
+      <a href="../CrystalClick/TypedColumn.html">TypedColumn</a>
+      
+    </li>
+  
+  <li class=" " data-id="CrystalClick SDK/CrystalClick/UnsupportedFormatError" data-name="crystalclick::unsupportedformaterror">
+      <a href="../CrystalClick/UnsupportedFormatError.html">UnsupportedFormatError</a>
+      
+    </li>
+  
+</ul>
+
+      
+    </li>
+  
+</ul>
+
+  </div>
+</div>
+
+
+<div class="main-content"><nav aria-label="CrystalClick"><a href="../../index.html">CrystalClick</a> / <a href="../../guides/getting-started.html">Client and formats guide</a> / <a href="../../index.html#reference">Both API references</a></nav>
+<h1 class="type-name">
+
+  <span class="kind">
+    class
+  </span> CrystalClick::<wbr>Client
+
+</h1>
+
+
+  <ul class="superclass-hierarchy"><li class="superclass"><a href="../CrystalClick/Client.html">CrystalClick::Client</a></li><li class="superclass">Reference</li><li class="superclass">Object</li></ul>
+
+
+
+
+  <h2>
+    <a id="overview" class="anchor" href="#overview">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Overview
+  </h2>
+
+  <p>A bounded Native TCP/TLS pool shared by fibers. Only clean EndOfStream
+exchanges return their connection. No dispatched SQL is retried.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/client&quot;</span>
+
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">Client</span>.open(pool_size: <span class="n">4</span>, checkout_timeout: <span class="n">2</span>.seconds) <span class="k">do</span> <span class="o">|</span>db<span class="o">|</span>
+  puts db.scalar(<span class="s">&quot;SELECT count() FROM numbers(10)&quot;</span>, <span class="k">as</span>: <span class="t">UInt64</span>)
+  p db.pool_stats
+<span class="k">end</span></code></pre>
+<p>Use <code><a href="../CrystalClick/Client.html#session%28%26%29-instance-method">#session</a></code> for temporary tables and settings. For a load balancer or
+Cloud service set <code>proxied: true</code> to disable node-local inspection.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  <h2>
+    <a id="defined-in" class="anchor" href="#defined-in">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Defined in:
+  </h2>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/buffered_inserter.cr#L329" target="_blank">
+        crystal_click/buffered_inserter.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L22" target="_blank">
+        crystal_click/client.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client_transfers.cr#L39" target="_blank">
+        crystal_click/client_transfers.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/diagnostics.cr#L128" target="_blank">
+        crystal_click/diagnostics.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/explain.cr#L79" target="_blank">
+        crystal_click/explain.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert.cr#L107" target="_blank">
+        crystal_click/insert.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert_rows.cr#L74" target="_blank">
+        crystal_click/insert_rows.cr
+      </a>
+    
+    <br/>
+  
+    
+      <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/session.cr#L111" target="_blank">
+        crystal_click/session.cr
+      </a>
+    
+    <br/>
+  
+
+
+
+
+
+  
+  <h2>
+    <a id="constructors" class="anchor" href="#constructors">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Constructors
+  </h2>
+  <ul class="list-summary">
+    
+      <li class="entry-summary">
+        <a href="#new%28%2A%2Chost%3AString%7CNil%3Dnil%2Cport%3AInt32%7CNil%3Dnil%2Cendpoints%3AArray%28Endpoint%29%7CNil%3Dnil%2Cpool_size%3AInt32%3D1%2Cmax_waiters%3AInt32%3D128%2Ccheckout_timeout%3ATime%3A%3ASpan%7CNil%3Dnil%2Crouting%3ARouting%3D%3Around_robin%2Cfailover%3ABool%3Dtrue%2Cproxied%3ABool%3Dfalse%2Ctelemetry%3ATelemetry%7CNil%3Dnil%2Cuser%3AString%3D%22default%22%2Cpassword%3AString%3D%22%22%2Cdatabase%3AString%3D%22default%22%2Ctls%3ABool%3Dfalse%2Cca_file%3AString%7CNil%3Dnil%2Cconnect_timeout%3ATime%3A%3ASpan%3D5.seconds%2Cio_timeout%3ATime%3A%3ASpan%3D30.seconds%2Cquery_timeout%3ATime%3A%3ASpan%3D60.seconds%2Ccleanup_timeout%3ATime%3A%3ASpan%3D2.seconds%2Climits%3ANative%3A%3ALimits%3DNative%3A%3ALimits.new%29-class-method" class="signature"><strong>.new</strong>(*, host : String | Nil = <span class="n">nil</span>, port : Int32 | Nil = <span class="n">nil</span>, endpoints : Array(Endpoint) | Nil = <span class="n">nil</span>, pool_size : Int32 = <span class="n">1</span>, max_waiters : Int32 = <span class="n">128</span>, checkout_timeout : Time::Span | Nil = <span class="n">nil</span>, routing : Routing = <span class="n">:round_robin</span>, failover : Bool = <span class="n">true</span>, proxied : Bool = <span class="n">false</span>, telemetry : Telemetry | Nil = <span class="n">nil</span>, user : String = <span class="s">&quot;default&quot;</span>, password : String = <span class="s">&quot;&quot;</span>, database : String = <span class="s">&quot;default&quot;</span>, tls : Bool = <span class="n">false</span>, ca_file : String | Nil = <span class="n">nil</span>, connect_timeout : Time::Span = <span class="n">5</span>.seconds, io_timeout : Time::Span = <span class="n">30</span>.seconds, query_timeout : Time::Span = <span class="n">60</span>.seconds, cleanup_timeout : Time::Span = <span class="n">2</span>.seconds, limits : Native::Limits = <span class="t">Native</span><span class="t">::</span><span class="t">Limits</span>.new)</a>
+        
+          <div class="summary"><p>Supply one host/port or a nonempty list of trusted, equivalent replicas.</p></div>
+        
+      </li>
+    
+  </ul>
+
+
+  
+  <h2>
+    <a id="class-method-summary" class="anchor" href="#class-method-summary">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Class Method Summary
+  </h2>
+  <ul class="list-summary">
+    
+      <li class="entry-summary">
+        <a href="#open%28%2A%2Crouting%3ARouting%3D%3Around_robin%2C%2A%2Aoptions%2C%26%29-class-method" class="signature"><strong>.open</strong>(*, routing : Routing = <span class="n">:round_robin</span>, **options, &)</a>
+        
+          <div class="summary"><p>Yields a client and always closes the pool, including on exceptions.</p></div>
+        
+      </li>
+    
+  </ul>
+
+
+  
+
+  
+  <h2>
+    <a id="instance-method-summary" class="anchor" href="#instance-method-summary">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Instance Method Summary
+  </h2>
+  <ul class="list-summary">
+    
+      <li class="entry-summary">
+        <a href="#close%3ANil-instance-method" class="signature"><strong>#close</strong> : Nil</a>
+        
+          <div class="summary"><p>Stops admission and requests cancellation of active operations, including pinned sessions.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#explain%28sql%3ASource%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%2C%2A%2Aoptions%29%3ADiagnostic%28PlanArtifact%29-instance-method" class="signature"><strong>#explain</strong>(sql : Source, *, timeout : Time::Span = <span class="n">3</span>.seconds, **options) : Diagnostic(PlanArtifact)</a>
+        
+          <div class="summary"><p>Requests a fresh plan on a separate, direct connection.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#insert%28table%3AString%2Cbatch%3ABatch%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method" class="signature"><strong>#insert</strong>(table : String, batch : Batch, *, ack : InsertAck) : InsertReceipt</a>
+        
+          <div class="summary"><p>Sends one owned batch with an explicit synchronous acknowledgement.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#insert_batches%28table%3AString%2Cbatches%3AArray%28Batch%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method" class="signature"><strong>#insert_batches</strong>(table : String, batches : Array(Batch), *, ack : InsertAck) : InsertReceipt</a>
+        
+          <div class="summary"><p>Each group is a single attempt with one final acknowledgement.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#insert_columns%28table%3AString%2Ccolumns%3AArray%28Column%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method" class="signature"><strong>#insert_columns</strong>(table : String, columns : Array(Column), *, ack : InsertAck) : InsertReceipt</a>
+        
+          <div class="summary"><p>Validates ordered columns as one batch.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#insert_rows%28table%3AString%2Crows%3AArray%28T%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceiptforallT-instance-method" class="signature"><strong>#insert_rows</strong>(table : String, rows : Array(T), *, ack : InsertAck) : InsertReceipt forall T</a>
+        
+          <div class="summary"><p>Mapping failures precede any dispatch.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#inserter%28table%3AString%2C%2A%2Cack%3AInsertAck%2Cmax_rows%3AInt32%3D100000%2Cmax_bytes%3AInt64%3D%2816_i64%2A1024%29%2A1024%2Cmax_age%3ATime%3A%3ASpan%3D1.second%2Cmax_pending_groups%3AInt32%3D4%29%3ABufferedInserter-instance-method" class="signature"><strong>#inserter</strong>(table : String, *, ack : InsertAck, max_rows : Int32 = <span class="n">100000</span>, max_bytes : Int64 = (<span class="n">16_i64</span> <span class="o">*</span> <span class="n">1024</span>) <span class="o">*</span> <span class="n">1024</span>, max_age : Time::Span = <span class="n">1</span>.second, max_pending_groups : Int32 = <span class="n">4</span>) : BufferedInserter</a>
+        
+          <div class="summary"><p>Groups pending batches by rows, encoded bytes and age.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#inspect%28io%3AIO%29%3ANil-instance-method" class="signature"><strong>#inspect</strong>(io : IO) : Nil</a>
+        
+          <div class="summary"><p>Prints the transport policy without credentials or endpoint details.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#inspector%28ref%3AAttemptRef%7CNil%3Dnil%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%29%3AInspector-instance-method" class="signature"><strong>#inspector</strong>(ref : AttemptRef | Nil = <span class="n">nil</span>, *, timeout : Time::Span = <span class="n">3</span>.seconds) : Inspector</a>
+        
+          <div class="summary"><p>A dedicated single-slot client with the same authentication and TLS.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#inspector%28ref%3AAttemptRef%7CNil%3Dnil%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%2C%26%29-instance-method" class="signature"><strong>#inspector</strong>(ref : AttemptRef | Nil = <span class="n">nil</span>, *, timeout : Time::Span = <span class="n">3</span>.seconds, &)</a>
+        
+          <div class="summary"><p>Opens a scoped observer and always closes its separate connection.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#pool_stats%3APoolStats-instance-method" class="signature"><strong>#pool_stats</strong> : PoolStats</a>
+        
+          <div class="summary"><p>Reads current occupancy and the cumulative number of route changes.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#query%28sql%3ASource%2C%26%3ABatch-%3E%29%3AQueryOutcome-instance-method" class="signature"><strong>#query</strong>(sql : Source, & : Batch -> ) : QueryOutcome</a>
+        
+          <div class="summary"><p>A nonlocal break unwinds the exchange and retires the lease.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#query%28sql%3ASource%2C%2A%2Castype%3AT.class%2C%26%3AT-%3E%29%3AQueryOutcomeforallT-instance-method" class="signature"><strong>#query</strong>(sql : Source, *, as type : <span class="t">T</span>.<span class="k">class</span>, & : T -> ) : QueryOutcome forall T</a>
+        
+          <div class="summary"><p>Maps each row to the requested type and checks even an empty result header.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#query_columns%28sql%3ASource%2C%26%3ABatch-%3E%29%3AQueryOutcome-instance-method" class="signature"><strong>#query_columns</strong>(sql : Source, & : Batch -> ) : QueryOutcome</a>
+        
+          <div class="summary"><p>Yields owned columnar batches and returns the final outcome.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#query_rows%28sql%3ASource%2C%26%3ARow-%3E%29%3AQueryOutcome-instance-method" class="signature"><strong>#query_rows</strong>(sql : Source, & : Row -> ) : QueryOutcome</a>
+        
+          <div class="summary"><p>Visits rows synchronously.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#request%28sql%3AString%2C%2A%2Cparams%3ANamedTuple%3DNamedTuple.new%29%3AQueryRequest-instance-method" class="signature"><strong>#request</strong>(sql : String, *, params : NamedTuple = <span class="t">NamedTuple</span>.new) : QueryRequest</a>
+        
+          <div class="summary"><p>Validates placeholders and builds a reusable parameterized SELECT.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#scalar%28sql%3ASource%2C%2A%2Castype%3AT.class%29%3ATforallT-instance-method" class="signature"><strong>#scalar</strong>(sql : Source, *, as type : <span class="t">T</span>.<span class="k">class</span>) : T forall T</a>
+        
+          <div class="summary"><p>Check the header even for empty results and require exactly one row across all blocks.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#session%28%26%29-instance-method" class="signature"><strong>#session</strong>(&)</a>
+        
+          <div class="summary"><p>Reserve one pool slot until the block exits.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#start%28sql%3ASource%2C%26consumer%3ABatch-%3E%29%3AQueryHandle-instance-method" class="signature"><strong>#start</strong>(sql : Source, &consumer : Batch -> ) : QueryHandle</a>
+        
+          <div class="summary"><p>Streams owned batches on a fiber.</p></div>
+        
+      </li>
+    
+      <li class="entry-summary">
+        <a href="#start%28sql%3ASource%2C%2A%2Castype%3AT.class%2C%26consumer%3AT-%3E%29%3AQueryHandleforallT-instance-method" class="signature"><strong>#start</strong>(sql : Source, *, as type : <span class="t">T</span>.<span class="k">class</span>, &consumer : T -> ) : QueryHandle forall T</a>
+        
+          <div class="summary"><p>Streams mapped records asynchronously.</p></div>
+        
+      </li>
+    
+  </ul>
+
+
+
+  <div class="methods-inherited">
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+      
+
+
+      
+
+
+      
+
+
+      
+
+
+    
+  </div>
+
+  
+  <h2>
+    <a id="constructor-detail" class="anchor" href="#constructor-detail">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Constructor Detail
+  </h2>
+  
+    <div class="entry-detail" id="new(*,host:String|Nil=nil,port:Int32|Nil=nil,endpoints:Array(Endpoint)|Nil=nil,pool_size:Int32=1,max_waiters:Int32=128,checkout_timeout:Time::Span|Nil=nil,routing:Routing=:round_robin,failover:Bool=true,proxied:Bool=false,telemetry:Telemetry|Nil=nil,user:String=&quot;default&quot;,password:String=&quot;&quot;,database:String=&quot;default&quot;,tls:Bool=false,ca_file:String|Nil=nil,connect_timeout:Time::Span=5.seconds,io_timeout:Time::Span=30.seconds,query_timeout:Time::Span=60.seconds,cleanup_timeout:Time::Span=2.seconds,limits:Native::Limits=Native::Limits.new)-class-method">
+      <div class="signature">
+        
+        def self.<strong>new</strong>(*, host : String | Nil = <span class="n">nil</span>, port : Int32 | Nil = <span class="n">nil</span>, endpoints : Array(<a href="../CrystalClick/Endpoint.html">Endpoint</a>) | Nil = <span class="n">nil</span>, pool_size : Int32 = <span class="n">1</span>, max_waiters : Int32 = <span class="n">128</span>, checkout_timeout : Time::Span | Nil = <span class="n">nil</span>, routing : <a href="../CrystalClick/Routing.html">Routing</a> = <span class="n">:round_robin</span>, failover : Bool = <span class="n">true</span>, proxied : Bool = <span class="n">false</span>, telemetry : <a href="../CrystalClick/Telemetry.html">Telemetry</a> | Nil = <span class="n">nil</span>, user : String = <span class="s">&quot;default&quot;</span>, password : String = <span class="s">&quot;&quot;</span>, database : String = <span class="s">&quot;default&quot;</span>, tls : Bool = <span class="n">false</span>, ca_file : String | Nil = <span class="n">nil</span>, connect_timeout : Time::Span = <span class="n">5</span>.seconds, io_timeout : Time::Span = <span class="n">30</span>.seconds, query_timeout : Time::Span = <span class="n">60</span>.seconds, cleanup_timeout : Time::Span = <span class="n">2</span>.seconds, limits : <a href="../CrystalClick/Native/Limits.html">Native::Limits</a> = <span class="t">Native</span><span class="t">::</span><span class="t">Limits</span>.new)
+
+        <a class="method-permalink" href="#new%28%2A%2Chost%3AString%7CNil%3Dnil%2Cport%3AInt32%7CNil%3Dnil%2Cendpoints%3AArray%28Endpoint%29%7CNil%3Dnil%2Cpool_size%3AInt32%3D1%2Cmax_waiters%3AInt32%3D128%2Ccheckout_timeout%3ATime%3A%3ASpan%7CNil%3Dnil%2Crouting%3ARouting%3D%3Around_robin%2Cfailover%3ABool%3Dtrue%2Cproxied%3ABool%3Dfalse%2Ctelemetry%3ATelemetry%7CNil%3Dnil%2Cuser%3AString%3D%22default%22%2Cpassword%3AString%3D%22%22%2Cdatabase%3AString%3D%22default%22%2Ctls%3ABool%3Dfalse%2Cca_file%3AString%7CNil%3Dnil%2Cconnect_timeout%3ATime%3A%3ASpan%3D5.seconds%2Cio_timeout%3ATime%3A%3ASpan%3D30.seconds%2Cquery_timeout%3ATime%3A%3ASpan%3D60.seconds%2Ccleanup_timeout%3ATime%3A%3ASpan%3D2.seconds%2Climits%3ANative%3A%3ALimits%3DNative%3A%3ALimits.new%29-class-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Supply one host/port or a nonempty list of trusted, equivalent replicas.
+Defaults to localhost on 9000, or 9440 with TLS. The same credentials and
+trust policy apply to every replica. Passwords require TLS.</p>
+<p><code>pool_size</code> bounds active plus idle connections. <code>max_waiters: 0</code> rejects
+contention immediately. The checkout deadline defaults to <code>query_timeout</code>,
+which also covers time spent in the queue. Round-robin advances once per
+admission. Ordered routing always starts with the first endpoint.
+<code>connect_timeout</code> bounds DNS, TCP addresses and route failover together
+within the query deadline. A stalled OS lookup occupies one of eight
+shared slots until it returns. Plain IP literals bypass DNS. Only DNS
+or TCP dial failures permit failover. TLS, Hello and dispatch errors
+are terminal. A closed client cannot be reopened.</p>
+<p><code>limits</code> bounds encoded bytes and expanded buffers independently per
+Native block. Budget separately for batches retained by the caller.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L45" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+
+
+  
+  <h2>
+    <a id="class-method-detail" class="anchor" href="#class-method-detail">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Class Method Detail
+  </h2>
+  
+    <div class="entry-detail" id="open(*,routing:Routing=:round_robin,**options,&amp;)-class-method">
+      <div class="signature">
+        
+        def self.<strong>open</strong>(*, routing : <a href="../CrystalClick/Routing.html">Routing</a> = <span class="n">:round_robin</span>, **options, &)
+
+        <a class="method-permalink" href="#open%28%2A%2Crouting%3ARouting%3D%3Around_robin%2C%2A%2Aoptions%2C%26%29-class-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Yields a client and always closes the pool, including on exceptions.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L71" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+
+
+  
+
+  
+  <h2>
+    <a id="instance-method-detail" class="anchor" href="#instance-method-detail">
+  <svg class="octicon-link" aria-hidden="true">
+    <use href="#octicon-link"/>
+  </svg>
+</a>
+    Instance Method Detail
+  </h2>
+  
+    <div class="entry-detail" id="close:Nil-instance-method">
+      <div class="signature">
+        
+        def <strong>close</strong> : Nil
+
+        <a class="method-permalink" href="#close%3ANil-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Stops admission and requests cancellation of active operations, including
+pinned sessions. Safe to call repeatedly. Await handles for final outcomes.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L178" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="explain(sql:Source,*,timeout:Time::Span=3.seconds,**options):Diagnostic(PlanArtifact)-instance-method">
+      <div class="signature">
+        
+        def <strong>explain</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, *, timeout : Time::Span = <span class="n">3</span>.seconds, **options) : <a href="../CrystalClick/Diagnostic.html">Diagnostic</a>(<a href="../CrystalClick/PlanArtifact.html">PlanArtifact</a>)
+
+        <a class="method-permalink" href="#explain%28sql%3ASource%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%2C%2A%2Aoptions%29%3ADiagnostic%28PlanArtifact%29-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Requests a fresh plan on a separate, direct connection. Use
+<code>inspector(attempt)</code> for a routed client. The artifact describes a new
+planning request, with no guarantee of matching an earlier execution.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/explain.cr#L83" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="insert(table:String,batch:Batch,*,ack:InsertAck):InsertReceipt-instance-method">
+      <div class="signature">
+        
+        def <strong>insert</strong>(table : String, batch : <a href="../CrystalClick/Batch.html">Batch</a>, *, ack : <a href="../CrystalClick/InsertAck.html">InsertAck</a>) : <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a>
+
+        <a class="method-permalink" href="#insert%28table%3AString%2Cbatch%3ABatch%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Sends one owned batch with an explicit synchronous acknowledgement.
+Always inspect the receipt. <code>Unknown</code> can mean the rows were applied.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert.cr#L115" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="insert_batches(table:String,batches:Array(Batch),*,ack:InsertAck):InsertReceipt-instance-method">
+      <div class="signature">
+        
+        def <strong>insert_batches</strong>(table : String, batches : Array(<a href="../CrystalClick/Batch.html">Batch</a>), *, ack : <a href="../CrystalClick/InsertAck.html">InsertAck</a>) : <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a>
+
+        <a class="method-permalink" href="#insert_batches%28table%3AString%2Cbatches%3AArray%28Batch%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Each group is a single attempt with one final acknowledgement. Retain
+the ordered batch references even if the caller later changes its array.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert.cr#L139" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="insert_columns(table:String,columns:Array(Column),*,ack:InsertAck):InsertReceipt-instance-method">
+      <div class="signature">
+        
+        def <strong>insert_columns</strong>(table : String, columns : Array(<a href="../CrystalClick/Column.html">Column</a>), *, ack : <a href="../CrystalClick/InsertAck.html">InsertAck</a>) : <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a>
+
+        <a class="method-permalink" href="#insert_columns%28table%3AString%2Ccolumns%3AArray%28Column%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceipt-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Validates ordered columns as one batch. Unequal lengths and unsupported
+names return <code>NotSent</code> before consuming a connection.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert.cr#L121" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="insert_rows(table:String,rows:Array(T),*,ack:InsertAck):InsertReceiptforallT-instance-method">
+      <div class="signature">
+        
+        def <strong>insert_rows</strong>(table : String, rows : Array(T), *, ack : <a href="../CrystalClick/InsertAck.html">InsertAck</a>) : <a href="../CrystalClick/InsertReceipt.html">InsertReceipt</a> forall T
+
+        <a class="method-permalink" href="#insert_rows%28table%3AString%2Crows%3AArray%28T%29%2C%2A%2Cack%3AInsertAck%29%3AInsertReceiptforallT-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Mapping failures precede any dispatch. Once insert owns the batch, its
+receipt alone describes the acknowledgement boundary.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/insert_rows.cr#L77" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="inserter(table:String,*,ack:InsertAck,max_rows:Int32=100000,max_bytes:Int64=(16_i64*1024)*1024,max_age:Time::Span=1.second,max_pending_groups:Int32=4):BufferedInserter-instance-method">
+      <div class="signature">
+        
+        def <strong>inserter</strong>(table : String, *, ack : <a href="../CrystalClick/InsertAck.html">InsertAck</a>, max_rows : Int32 = <span class="n">100000</span>, max_bytes : Int64 = (<span class="n">16_i64</span> <span class="o">*</span> <span class="n">1024</span>) <span class="o">*</span> <span class="n">1024</span>, max_age : Time::Span = <span class="n">1</span>.second, max_pending_groups : Int32 = <span class="n">4</span>) : <a href="../CrystalClick/BufferedInserter.html">BufferedInserter</a>
+
+        <a class="method-permalink" href="#inserter%28table%3AString%2C%2A%2Cack%3AInsertAck%2Cmax_rows%3AInt32%3D100000%2Cmax_bytes%3AInt64%3D%2816_i64%2A1024%29%2A1024%2Cmax_age%3ATime%3A%3ASpan%3D1.second%2Cmax_pending_groups%3AInt32%3D4%29%3ABufferedInserter-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Groups pending batches by rows, encoded bytes and age. The producer
+queue is bounded by <code>max_pending_groups</code>. Drain with <code><a href="../CrystalClick/Client.html#close%3ANil-instance-method">#close</a></code> before
+closing this client and inspect the receipt of each distinct ticket.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/buffered_inserter.cr#L333" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="inspect(io:IO):Nil-instance-method">
+      <div class="signature">
+        
+        def <strong>inspect</strong>(io : IO) : Nil
+
+        <a class="method-permalink" href="#inspect%28io%3AIO%29%3ANil-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Prints the transport policy without credentials or endpoint details.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L81" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="inspector(ref:AttemptRef|Nil=nil,*,timeout:Time::Span=3.seconds):Inspector-instance-method">
+      <div class="signature">
+        
+        def <strong>inspector</strong>(ref : <a href="../CrystalClick/AttemptRef.html">AttemptRef</a> | Nil = <span class="n">nil</span>, *, timeout : Time::Span = <span class="n">3</span>.seconds) : <a href="../CrystalClick/Inspector.html">Inspector</a>
+
+        <a class="method-permalink" href="#inspector%28ref%3AAttemptRef%7CNil%3Dnil%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%29%3AInspector-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>A dedicated single-slot client with the same authentication and TLS.
+With multiple replicas pass the original <code><a href="../CrystalClick/AttemptRef.html">AttemptRef</a></code>. Credentials,
+database and endpoint must match. A proxy cannot prove node affinity.
+Close the Inspector or use the block overload. No socket opens here.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/diagnostics.cr#L133" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="inspector(ref:AttemptRef|Nil=nil,*,timeout:Time::Span=3.seconds,&amp;)-instance-method">
+      <div class="signature">
+        
+        def <strong>inspector</strong>(ref : <a href="../CrystalClick/AttemptRef.html">AttemptRef</a> | Nil = <span class="n">nil</span>, *, timeout : Time::Span = <span class="n">3</span>.seconds, &)
+
+        <a class="method-permalink" href="#inspector%28ref%3AAttemptRef%7CNil%3Dnil%2C%2A%2Ctimeout%3ATime%3A%3ASpan%3D3.seconds%2C%26%29-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Opens a scoped observer and always closes its separate connection.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/diagnostics.cr#L152" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="pool_stats:PoolStats-instance-method">
+      <div class="signature">
+        
+        def <strong>pool_stats</strong> : <a href="../CrystalClick/PoolStats.html">PoolStats</a>
+
+        <a class="method-permalink" href="#pool_stats%3APoolStats-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Reads current occupancy and the cumulative number of route changes.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L183" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="query(sql:Source,&amp;:Batch-&gt;):QueryOutcome-instance-method">
+      <div class="signature">
+        
+        def <strong>query</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, & : <a href="../CrystalClick/Batch.html">Batch</a> -> ) : <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a>
+
+        <a class="method-permalink" href="#query%28sql%3ASource%2C%26%3ABatch-%3E%29%3AQueryOutcome-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>A nonlocal break unwinds the exchange and retires the lease.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L108" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="query(sql:Source,*,astype:T.class,&amp;:T-&gt;):QueryOutcomeforallT-instance-method">
+      <div class="signature">
+        
+        def <strong>query</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, *, as type : <span class="t">T</span>.<span class="k">class</span>, & : T -> ) : <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a> forall T
+
+        <a class="method-permalink" href="#query%28sql%3ASource%2C%2A%2Castype%3AT.class%2C%26%3AT-%3E%29%3AQueryOutcomeforallT-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Maps each row to the requested type and checks even an empty result header.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L129" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="query_columns(sql:Source,&amp;:Batch-&gt;):QueryOutcome-instance-method">
+      <div class="signature">
+        
+        def <strong>query_columns</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, & : <a href="../CrystalClick/Batch.html">Batch</a> -> ) : <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a>
+
+        <a class="method-permalink" href="#query_columns%28sql%3ASource%2C%26%3ABatch-%3E%29%3AQueryOutcome-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Yields owned columnar batches and returns the final outcome.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L115" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="query_rows(sql:Source,&amp;:Row-&gt;):QueryOutcome-instance-method">
+      <div class="signature">
+        
+        def <strong>query_rows</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, & : <a href="../CrystalClick/Row.html">Row</a> -> ) : <a href="../CrystalClick/QueryOutcome.html">QueryOutcome</a>
+
+        <a class="method-permalink" href="#query_rows%28sql%3ASource%2C%26%3ARow-%3E%29%3AQueryOutcome-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Visits rows synchronously. A later failure can follow a delivered prefix.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L120" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="request(sql:String,*,params:NamedTuple=NamedTuple.new):QueryRequest-instance-method">
+      <div class="signature">
+        
+        def <strong>request</strong>(sql : String, *, params : NamedTuple = <span class="t">NamedTuple</span>.new) : <a href="../CrystalClick/QueryRequest.html">QueryRequest</a>
+
+        <a class="method-permalink" href="#request%28sql%3AString%2C%2A%2Cparams%3ANamedTuple%3DNamedTuple.new%29%3AQueryRequest-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Validates placeholders and builds a reusable parameterized SELECT.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L89" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="scalar(sql:Source,*,astype:T.class):TforallT-instance-method">
+      <div class="signature">
+        
+        def <strong>scalar</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, *, as type : <span class="t">T</span>.<span class="k">class</span>) : T forall T
+
+        <a class="method-permalink" href="#scalar%28sql%3ASource%2C%2A%2Castype%3AT.class%29%3ATforallT-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Check the header even for empty results and require exactly one row
+across all blocks. A legitimate Nullable value can itself be nil.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L149" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="session(&amp;)-instance-method">
+      <div class="signature">
+        
+        def <strong>session</strong>(&)
+
+        <a class="method-permalink" href="#session%28%26%29-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Reserve one pool slot until the block exits. A fresh connection opens on
+first use and is discarded on exit, so session state never crosses leases.
+No asynchronous operations or background reconnects are allowed. Nested
+checkouts from the parent count against the same bound.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/session.cr#L116" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="start(sql:Source,&amp;consumer:Batch-&gt;):QueryHandle-instance-method">
+      <div class="signature">
+        
+        def <strong>start</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, &consumer : <a href="../CrystalClick/Batch.html">Batch</a> -> ) : <a href="../CrystalClick/QueryHandle.html">QueryHandle</a>
+
+        <a class="method-permalink" href="#start%28sql%3ASource%2C%26consumer%3ABatch-%3E%29%3AQueryHandle-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Streams owned batches on a fiber. Await the handle for the terminal outcome.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L94" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+    <div class="entry-detail" id="start(sql:Source,*,astype:T.class,&amp;consumer:T-&gt;):QueryHandleforallT-instance-method">
+      <div class="signature">
+        
+        def <strong>start</strong>(sql : <a href="../CrystalClick/Client/Source.html">Source</a>, *, as type : <span class="t">T</span>.<span class="k">class</span>, &consumer : T -> ) : <a href="../CrystalClick/QueryHandle.html">QueryHandle</a> forall T
+
+        <a class="method-permalink" href="#start%28sql%3ASource%2C%2A%2Castype%3AT.class%2C%26consumer%3AT-%3E%29%3AQueryHandleforallT-instance-method">#</a>
+      </div>
+      
+        <div class="doc">
+          
+          <p>Streams mapped records asynchronously. Mapping failures retire the connection.</p>
+        </div>
+      
+      <br/>
+      <div>
+        
+          [<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/src/crystal_click/client.cr#L101" target="_blank">View source</a>]
+        
+      </div>
+    </div>
+  
+
+
+
+</div>
+
+</body>
+</html>

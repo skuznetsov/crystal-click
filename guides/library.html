@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storage and data movement · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html" aria-current="page">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="storage-and-data-movement-guide" class="anchor" href="#storage-and-data-movement-guide">  
+</a>Storage and data movement guide</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#choose-an-api">Choose an API</a><a href="#inspect-an-offline-catalog">Inspect an offline catalog</a><a href="#read-columns-and-windows">Read columns and windows</a><a href="#read-standalone-parts">Read standalone parts</a><a href="#write-a-standalone-part">Write a standalone part</a><a href="#maintain-a-crystal-owned-table">Maintain a Crystal-owned table</a><a href="#formats-and-transfers">Formats and transfers</a><a href="#operational-boundaries">Operational boundaries</a><a href="#further-commands">Further commands</a></div></details>
+<p>CrystalClick can inspect local ClickHouse files, read selected MergeTree columns,
+write standalone parts, and maintain a small Crystal-owned table. Its format and
+transfer APIs also move batches between files, tables and servers. Start with
+the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/README.md">README</a> for installation and the <a href="getting-started.html">SDK guide</a>
+for network clients, query execution and server writes.</p>
+<h2><a id="choose-an-api" class="anchor" href="#choose-an-api">
+  
+</a>Choose an API</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Goal</th><th scope="col">Start here</th></tr></thead><tbody><tr><td>Inspect a local Atomic data root</td><td><code>OfflineCatalog</code> and <code>OfflineTable</code></td></tr><tr><td>Read selected columns from known part directories</td><td><code>TypedPartTable.open_selected_typed</code></td></tr><tr><td>Read a range of a simple UInt64 primary key</td><td><code>scan_uint64_pk_candidates</code> and an exact row filter</td></tr><tr><td>Create a standalone part</td><td><code>WidePartWriter</code> or <code>CompactPartWriter</code></td></tr><tr><td>Insert, merge and reopen a local table owned by Crystal</td><td><code>EmbeddedMergeTreeTable</code></td></tr><tr><td>Convert Native and RowBinary streams</td><td><code>Native::Reader</code>, <code>RowBinary::Reader</code>, or <code>Transfer</code></td></tr><tr><td>Move batches between storage, files and a server</td><td>Storage, file and client source/sink adapters</td></tr><tr><td>Execute SQL on a server</td><td><a href="getting-started.html">Native and HTTP SDK</a></td></tr></tbody></table></div>
+<p>The storage loader is <code>require &quot;crystal-click&quot;</code> or
+<code>require &quot;crystal-click/storage&quot;</code>. The latter also loads storage batch
+adapters. For file formats alone, use <code>require &quot;crystal-click/formats&quot;</code>.
+Load <code>crystal-click/client</code> for the server adapters. These loaders can be
+combined in one application.</p>
+<h2><a id="inspect-an-offline-catalog" class="anchor" href="#inspect-an-offline-catalog">
+  
+</a>Inspect an offline catalog</h2>
+<p>Use an immutable, quiescent copy of a single-disk ClickHouse Atomic data
+root containing <code>metadata/</code> and <code>store/</code>. The catalog reads local metadata
+and files. It does not execute SQL, connect to a server, or establish a
+server-consistent snapshot.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+catalog <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">OfflineCatalog</span>.open(<span class="t">ARGV</span>[<span class="n">0</span>])
+catalog.databases.each <span class="k">do</span> <span class="o">|</span>database<span class="o">|</span>
+  puts <span class="s">&quot;Database </span><span class="i">#{</span>database.name<span class="i">}</span><span class="s">&quot;</span>
+  database.tables.each <span class="k">do</span> <span class="o">|</span>table<span class="o">|</span>
+    puts <span class="s">&quot;  </span><span class="i">#{</span>table.name<span class="i">}</span><span class="s"> (</span><span class="i">#{</span>table.engine<span class="i">}</span><span class="s">)&quot;</span>
+    table.columns.each { <span class="o">|</span>column<span class="o">|</span> puts <span class="s">&quot;    </span><span class="i">#{</span>column.name<span class="i">}</span><span class="s"> </span><span class="i">#{</span>column.<span class="k">type</span><span class="i">}</span><span class="s">&quot;</span> }
+    table.projections.each { <span class="o">|</span>projection<span class="o">|</span> puts <span class="s">&quot;    projection </span><span class="i">#{</span>projection.name<span class="i">}</span><span class="s">&quot;</span> }
+    <span class="k">if</span> table.kind <span class="o">==</span> <span class="n">:table</span> <span class="o">&amp;&amp;</span> table.engine <span class="o">==</span> <span class="s">&quot;MergeTree&quot;</span>
+      table.part_candidates.each <span class="k">do</span> <span class="o">|</span>part<span class="o">|</span>
+        puts <span class="s">&quot;    </span><span class="i">#{</span>part.name<span class="i">}</span><span class="s"> partition=</span><span class="i">#{</span>part.info.partition_id<span class="i">}</span><span class="s"> rows=</span><span class="i">#{</span>part.row_count<span class="i">}</span><span class="s">&quot;</span>
+      <span class="k">end</span>
+    <span class="k">end</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>Save this as <code>catalog.cr</code> in an application with the shard installed and run
+<code>crystal run catalog.cr -- /path/to/immutable/data-root</code>. From the checkout,
+<code>crystal run examples/list_atomic_catalog.cr -- /path/to/immutable/data-root</code>
+provides a ready-made inventory.</p>
+<p>For targeted lookup, use <code>catalog[&quot;analytics&quot;][&quot;events&quot;]</code> or
+<code>catalog.database(&quot;analytics&quot;).table(&quot;events&quot;)</code>. Enumeration validates
+the entire level, so a malformed sibling can make listing fail. Targeted
+lookup can avoid enumerating unrelated table DDL.</p>
+<h3><a id="physical-candidates-and-scan-parts" class="anchor" href="#physical-candidates-and-scan-parts">
+  
+</a>Physical candidates and scan parts</h3>
+<p><code>table.part_candidates</code> lists physical directories and their <code>count.txt</code>
+row counts. <code>table.resolved_scan_parts</code> selects maximal covering parts for
+an exact <code>MergeTree</code> table. Ambiguous duplicates, partial overlaps and
+unsupported transactional metadata are rejected. Neither list establishes
+ClickHouse's server-side Active state. Detached and temporary directories
+are excluded from the scan.</p>
+<p>The synthetic <code>catalog[&quot;system&quot;][&quot;part_candidates&quot;][&quot;rows&quot;].values</code>
+returns physical candidate row counts across supported tables. Its other
+columns are <code>database</code>, <code>table</code>, <code>name</code> and <code>partition_id</code>. This is a
+bounded offline projection. It does not implement <code>system.tables</code> or
+<code>system.columns</code>.</p>
+<h2><a id="read-columns-and-windows" class="anchor" href="#read-columns-and-windows">
+  
+</a>Read columns and windows</h2>
+<p>For a small result, materialize one UInt64 column into an owned array.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">OfflineCatalog</span>.open(<span class="t">ARGV</span>[<span class="n">0</span>])[<span class="t">ARGV</span>[<span class="n">1</span>]][<span class="t">ARGV</span>[<span class="n">2</span>]]
+values <span class="o">=</span> table[<span class="t">ARGV</span>[<span class="n">3</span>]].values(max_rows: <span class="n">10_000_u64</span>)
+values.each { <span class="o">|</span>value<span class="o">|</span> puts value.<span class="k">as</span>(<span class="t">UInt64</span>) }</code></pre>
+<p>The type is selected at runtime, so elements have the
+<code>OfflineColumnValue</code> union type. Cast when the schema is known, for example
+<code>value.as(UInt64)</code>. Run it as <code>crystal run column.cr -- DATA_ROOT DATABASE TABLE COLUMN</code>.
+Materialization has hard ceilings of 100,000 rows and
+64 MiB of returned String payload. A smaller <code>max_string_bytes:</code> can tighten
+the latter. The limits do not bound all bytes read or decoded.</p>
+<p>For larger results, stream typed batches. This program expects two declared
+UInt64 columns and prints a physical row window.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">OfflineCatalog</span>.open(<span class="t">ARGV</span>[<span class="n">0</span>])[<span class="t">ARGV</span>[<span class="n">1</span>]][<span class="t">ARGV</span>[<span class="n">2</span>]]
+left, right <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">3</span>], <span class="t">ARGV</span>[<span class="n">4</span>]
+start <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">5</span>].to_u64
+limit <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">6</span>].to_i
+table.scan_typed_window([left, right], start, limit) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  a <span class="o">=</span> batch.values_for(left, <span class="t">UInt64</span>)
+  b <span class="o">=</span> batch.values_for(right, <span class="t">UInt64</span>)
+  a.each_with_index <span class="k">do</span> <span class="o">|</span>value, i<span class="o">|</span>
+    puts <span class="s">&quot;</span><span class="i">#{</span>batch.source_row_offset <span class="o">+</span> i.to_u64<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>value<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>b[i]<span class="i">}</span><span class="s">&quot;</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>Run the program as <code>crystal run window.cr -- DATA_ROOT DATABASE TABLE LEFT RIGHT 0 100</code>.
+From the checkout, run <code>crystal run examples/read_typed_window.cr -- DATA_ROOT DATABASE TABLE LEFT RIGHT 0 100</code>.
+The offset counts rows across the
+resolved part order. A window limits rows delivered, and the reader may
+decode complete intersecting marks. Physical order is not SQL <code>ORDER BY</code>.</p>
+<p>Use <code>table.scan_typed([&quot;pk&quot;, &quot;label&quot;]) { |batch| ... }</code> to read the full
+selected columns in bounded callbacks. Use <code>batch.strings_for(&quot;label&quot;)</code>
+for a String column and <code>batch.nullable_values_for(&quot;score&quot;, UInt64)</code> for
+a Nullable(UInt64) column. <code>batch.column_names</code> and
+<code>batch.column_type_for(name)</code> describe the selection. Batch slices are
+borrowed for the callback only. Copy values that must survive the callback.</p>
+<p>For supported primitive numeric columns, <code>scan_typed_parallel([&quot;metric&quot;], workers: 4)</code>
+can decode using multiple workers. The calling fiber receives ordered,
+borrowed batches. Support depends on column types, layout and build settings.
+Measure the workload before enabling parallel decoding.</p>
+<h3><a id="prune-primary-key-granules" class="anchor" href="#prune-primary-key-granules">
+  
+</a>Prune primary-key granules</h3>
+<p>For a supported ascending, single-column UInt64 key, the primary index can
+reduce work. The reader returns whole candidate granules. Apply the exact
+predicate to each row, including boundary granules.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">OfflineCatalog</span>.open(<span class="t">ARGV</span>[<span class="n">0</span>])[<span class="t">ARGV</span>[<span class="n">1</span>]][<span class="t">ARGV</span>[<span class="n">2</span>]]
+key, value <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">3</span>], <span class="t">ARGV</span>[<span class="n">4</span>]
+lower, upper <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">5</span>].to_u64, <span class="t">ARGV</span>[<span class="n">6</span>].to_u64
+raise <span class="s">&quot;unexpected primary key&quot;</span> <span class="k">unless</span> table.primary_key_column <span class="o">==</span> key
+table.scan_uint64_pk_candidates([key, value], lower_bound: lower, upper_bound: upper) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(key, <span class="t">UInt64</span>)
+  values <span class="o">=</span> batch.values_for(value, <span class="t">UInt64</span>)
+  keys.each_with_index <span class="k">do</span> <span class="o">|</span>k, i<span class="o">|</span>
+    puts <span class="s">&quot;</span><span class="i">#{</span>k<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>values[i]<span class="i">}</span><span class="s">&quot;</span> <span class="k">if</span> lower <span class="o">&lt;=</span> k <span class="o">&amp;&amp;</span> k <span class="o">&lt;=</span> upper
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>This example expects both selected columns to be UInt64. The checkout
+example also accepts an open-ended range.</p>
+<pre><code class="language-sh">crystal run examples/scan_uint64_pk_range.cr -- DATA_ROOT DATABASE TABLE pk metric --lower 100 --upper 200</code></pre>
+<p>At least one inclusive bound is required. Pruning does not guarantee a
+speedup. A scan across multiple parts need not be globally sorted. The
+selected primary index is checked against its recorded physical hash before
+callbacks. Other files do not gain full content verification from this check.</p>
+<h3><a id="projections-and-materialized-views" class="anchor" href="#projections-and-materialized-views">
+  
+</a>Projections and materialized views</h3>
+<p>A declared projection can be read explicitly with
+<code>table.scan_projection_typed(&quot;p&quot;, [&quot;pk&quot;]) { |batch| ... }</code>.
+<code>scan_projection_typed_window</code> counts rows in the child projection.
+All selected parents must have a validated child. No query optimizer chooses
+a projection or falls back to base rows. The batch keeps the parent identity
+and uses the child mark and row coordinates.</p>
+<p>Materialized-view metadata exposes the persisted target and SELECT text.
+Direct view scans are rejected. The bounded <code>materialize_view_part</code> and
+<code>transform_materialized_view_part</code> operations produce detached output for
+qualified profiles, with the latter accepting a Crystal transformation.
+They do not install an INSERT trigger or keep a view fresh. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MATERIALIZED_VIEW_TRANSFORM_FRONTIER.md">materialized-view transform profile</a>
+and <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_WINDOW_FRONTIER.md">projection window profile</a> before using
+these operations.</p>
+<h2><a id="read-standalone-parts" class="anchor" href="#read-standalone-parts">
+  
+</a>Read standalone parts</h2>
+<p>Use an explicit list of immutable Wide or Compact part directories when
+you already know which parts to read. The facade checks selected schemas
+and rejects overlapping identities. It does not resolve a server's
+active-part inventory.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+parts <span class="o">=</span> <span class="t">ARGV</span>.to_a
+reader <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">TypedPartTable</span>.open_selected_typed(parts, [<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;value&quot;</span>])
+puts <span class="s">&quot;</span><span class="i">#{</span>reader.part_count<span class="i">}</span><span class="s"> parts, </span><span class="i">#{</span>reader.total_row_count<span class="i">}</span><span class="s"> rows&quot;</span>
+reader.scan_typed <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>, <span class="t">UInt64</span>)
+  values <span class="o">=</span> batch.strings_for(<span class="s">&quot;value&quot;</span>)
+  keys.each_with_index <span class="k">do</span> <span class="o">|</span>key, i<span class="o">|</span>
+    puts <span class="s">&quot;</span><span class="i">#{</span>batch.part_name<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>key<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>values[i]<span class="i">}</span><span class="s">&quot;</span>
+  <span class="k">end</span>
+<span class="k">end</span></code></pre>
+<p>This example expects a UInt64 <code>pk</code> and String <code>value</code> in every part.
+The callback also exposes <code>mark_index</code>, <code>mark_row_offset</code>,
+<code>part_row_offset</code> and <code>source_row_offset</code>. <code>scan_typed_window</code> limits
+the delivered physical rows. Check the specific reader profile for the
+selected types, serialization, codec and mark layout. Wide and Compact
+support different combinations.</p>
+<h2><a id="write-a-standalone-part" class="anchor" href="#write-a-standalone-part">
+  
+</a>Write a standalone part</h2>
+<p>Create a fresh destination under an existing trusted parent directory,
+outside any ClickHouse server data root. Use a sorted UInt64 key and
+equal-length value buffers.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+keys <span class="o">=</span> [<span class="n">1_u64</span>, <span class="n">2_u64</span>, <span class="n">4_u64</span>]
+values <span class="o">=</span> [<span class="s">&quot;one&quot;</span>, <span class="s">&quot;two&quot;</span>, <span class="s">&quot;four&quot;</span>]
+path <span class="o">=</span> <span class="t">ARGV</span>[<span class="n">0</span>]
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartWriter</span>.write_uint64_string_pair(
+  path, <span class="s">&quot;pk&quot;</span>, keys.to_unsafe.to_slice(keys.size),
+  <span class="s">&quot;value&quot;</span>, values.to_unsafe.to_slice(values.size), rows_per_mark: <span class="n">2</span>
+)
+reader <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">TypedPartTable</span>.open_selected_typed([path], [<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;value&quot;</span>])
+reader.scan_typed <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  ids <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>, <span class="t">UInt64</span>)
+  labels <span class="o">=</span> batch.strings_for(<span class="s">&quot;value&quot;</span>)
+  ids.each_with_index { <span class="o">|</span>id, i<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>id<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>labels[i]<span class="i">}</span><span class="s">&quot;</span> }
+<span class="k">end</span></code></pre>
+<p>Choose a conventional part name such as
+<code>/tmp/new-parent/all_1_1_0</code> when the directory will be opened as a table
+part. The writer creates metadata, marks, checksums and the primary index,
+validates staged output, then publishes exclusively. It never attaches the
+part to a server. An existing destination is preserved. Save the program as <code>write_wide.cr</code> and run</p>
+<pre><code class="language-sh">root=&quot;$(mktemp -d)&quot;
+crystal run write_wide.cr -- &quot;$root/all_1_1_0&quot;</code></pre>
+<p>For multiple columns use <code>WidePartWriter.write_uint64_columns</code> with
+<code>WidePartColumn</code> owners. The Compact equivalent is
+<code>CompactPartWriter.write_uint64_columns</code> with <code>CompactPartColumn</code>.
+For example, the following writes a Compact UInt64 value column.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+keys <span class="o">=</span> [<span class="n">1_u64</span>, <span class="n">2_u64</span>, <span class="n">4_u64</span>]
+<span class="k">type</span> <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">BinaryRecursiveDataTypeNameReader</span>.parse_canonical(<span class="s">&quot;UInt64&quot;</span>).not_nil!
+values <span class="o">=</span> [<span class="n">10_u64</span>, <span class="n">20_u64</span>, <span class="n">40_u64</span>].map { <span class="o">|</span>n<span class="o">|</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">BinaryValue</span>.uint64(n) }
+granules <span class="o">=</span> <span class="o">[]</span> <span class="k">of</span> <span class="t">Array</span>(<span class="t">CrystalClick</span><span class="t">::</span><span class="t">BinaryValue</span>)
+values.each_slice(<span class="n">2</span>) { <span class="o">|</span>rows<span class="o">|</span> granules <span class="o">&lt;&lt;</span> rows.to_a }
+column <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">CompactPartColumn</span>.binary_bulk(<span class="s">&quot;metric&quot;</span>, <span class="k">type</span>, granules)
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">CompactPartWriter</span>.write_uint64_columns(
+  <span class="t">ARGV</span>[<span class="n">0</span>], <span class="s">&quot;pk&quot;</span>, keys.to_unsafe.to_slice(keys.size), [column],
+  rows_per_mark: <span class="n">2</span>
+)
+reader <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">TypedPartTable</span>.open_selected_typed([<span class="t">ARGV</span>[<span class="n">0</span>]], [<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;metric&quot;</span>])
+reader.scan_typed <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  batch.values_for(<span class="s">&quot;metric&quot;</span>, <span class="t">UInt64</span>).each { <span class="o">|</span>value<span class="o">|</span> puts value }
+<span class="k">end</span></code></pre>
+<p>Save the Compact program as <code>write_compact.cr</code> and run
+<code>crystal run write_compact.cr -- &quot;$root/all_2_2_0&quot;</code>.
+Granule boundaries must match the key's mark grid. Specialized writers
+cover selected Decimal, Enum, nested, JSON, Dynamic, Geo, QBit and aggregate
+storage profiles. Their raw carriers and schema requirements differ.
+For example, Decimal coefficients are scaled integers and
+<code>SimpleAggregateFunction</code> storage does not execute the aggregate.
+See the <a href="examples.html">runnable examples</a> and the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/SCHEMA_WIDE_PART_WRITER_FRONTIER.md">Wide writer</a> and
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/COMPACT_PART_WRITER_FRONTIER.md">Compact writer</a> profiles.</p>
+<h2><a id="maintain-a-crystal-owned-table" class="anchor" href="#maintain-a-crystal-owned-table">
+  
+</a>Maintain a Crystal-owned table</h2>
+<p>The embedded table is a separate local format built from immutable Wide
+parts. The String profile has one sorted UInt64 key, one String value and
+the <code>all</code> partition. A separate profile supports explicitly declared scalar
+JSON paths. Create the table at a new path outside server data roots.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/storage&quot;</span>
+
+table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">EmbeddedMergeTreeTable</span>.create(<span class="t">ARGV</span>[<span class="n">0</span>], <span class="s">&quot;pk&quot;</span>, <span class="s">&quot;value&quot;</span>)
+a <span class="o">=</span> [<span class="n">1_u64</span>, <span class="n">3_u64</span>]
+b <span class="o">=</span> [<span class="n">2_u64</span>, <span class="n">4_u64</span>]
+x <span class="o">=</span> [<span class="s">&quot;one&quot;</span>, <span class="s">&quot;three&quot;</span>]
+y <span class="o">=</span> [<span class="s">&quot;two&quot;</span>, <span class="s">&quot;four&quot;</span>]
+left <span class="o">=</span> table.insert(a.to_unsafe.to_slice(a.size), x.to_unsafe.to_slice(x.size))
+right <span class="o">=</span> table.insert(b.to_unsafe.to_slice(b.size), y.to_unsafe.to_slice(y.size))
+table.merge_adjacent(left, right)
+reopened <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">EmbeddedMergeTreeTable</span>.open(<span class="t">ARGV</span>[<span class="n">0</span>])
+reopened.scan_uint64_pk_candidates([<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;value&quot;</span>], lower_bound: <span class="n">2_u64</span>, upper_bound: <span class="n">3_u64</span>) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>, <span class="t">UInt64</span>)
+  values <span class="o">=</span> batch.strings_for(<span class="s">&quot;value&quot;</span>)
+  keys.each_with_index { <span class="o">|</span>key, i<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>key<span class="i">}</span><span class="s">\t</span><span class="i">#{</span>values[i]<span class="i">}</span><span class="s">&quot;</span> <span class="k">if</span> <span class="n">2_u64</span> <span class="o">&lt;=</span> key <span class="o">&amp;&amp;</span> key <span class="o">&lt;=</span> <span class="n">3_u64</span> }
+<span class="k">end</span></code></pre>
+<p>Save the program as <code>embedded.cr</code> and run
+<code>crystal run embedded.cr -- &quot;$root/table&quot;</code> after creating <code>root</code> as shown below.
+The checkout includes a self-contained create, insert, merge and scan example.</p>
+<pre><code class="language-sh">root=&quot;$(mktemp -d)&quot;
+crystal run examples/embedded_merge_tree_table.cr -- &quot;$root/table&quot;
+crystal run examples/scan_embedded_merge_tree_pk_range.cr -- &quot;$root/table&quot; --lower 2 --upper 3</code></pre>
+<p>A commit marker makes a part visible to cooperating processes. A merge
+retains covered history until <code>reclaim_obsolete!</code> is explicitly called.
+Unmarked orphans remain invisible and can reserve block numbers. Reclamation
+keeps active parts and uncovered unmarked parts.
+<code>part_paths</code> is an instantaneous inventory. Use <code>with_part_paths</code> to hold
+the shared lock while a direct reader uses those paths. Scans hold the
+shared lock through callbacks. Never reenter a table write from a scan
+callback. Reclamation is for Crystal-owned tables only.</p>
+<p>Publication requires a supported local filesystem and exclusive rename.
+Locks require cooperating processes. Commit markers give process-level
+atomicity. They do not guarantee power-loss durability, exactly-once retries,
+or ClickHouse server lifecycle state. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/EMBEDDED_MERGETREE_FRONTIER.md">embedded table profile</a>.</p>
+<h2><a id="formats-and-transfers" class="anchor" href="#formats-and-transfers">
+  
+</a>Formats and transfers</h2>
+<p>Native blocks carry field names and types. RowBinary carries only row bytes,
+so keep the exact ordered schema with the file. Both use the SDK's bounded
+type profile. RowBinary preserves byte strings, nullable values and ordered
+map entries. A truncated stream ending on a row boundary looks like clean
+EOF unless an expected row count is supplied.</p>
+<pre><code class="language-crystal"><span class="k">require</span> <span class="s">&quot;crystal-click/formats&quot;</span>
+
+batch <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Batch</span>.new([
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.uint64(<span class="s">&quot;id&quot;</span>, [<span class="n">7_u64</span>, <span class="n">8_u64</span>]),
+  <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Column</span>.nullable_string(<span class="s">&quot;tag&quot;</span>, [<span class="s">&quot;hello&quot;</span>, <span class="n">nil</span>] <span class="k">of</span> <span class="t">String</span>?),
+])
+bytes <span class="o">=</span> <span class="t">IO</span><span class="t">::</span><span class="t">Memory</span>.new
+<span class="t">CrystalClick</span><span class="t">::</span><span class="t">RowBinary</span><span class="t">::</span><span class="t">Writer</span>.new(bytes, batch.schema).write(batch)
+bytes.rewind
+source <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">FileSource</span>.new(bytes, <span class="n">:row_binary</span>, schema: batch.schema,
+  batch_rows: <span class="n">1</span>, expected_rows: <span class="n">2_u64</span>)
+output <span class="o">=</span> <span class="t">IO</span><span class="t">::</span><span class="t">Memory</span>.new
+report <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">Transfer</span>.run(source, <span class="t">CrystalClick</span><span class="t">::</span><span class="t">IOSink</span>.new(output))
+raise <span class="s">&quot;conversion failed&quot;</span> <span class="k">unless</span> report.success?
+puts <span class="s">&quot;</span><span class="i">#{</span>report.accepted_rows<span class="i">}</span><span class="s"> rows, </span><span class="i">#{</span>output.size<span class="i">}</span><span class="s"> Native bytes&quot;</span></code></pre>
+<p>Save the conversion program as <code>convert.cr</code> and run <code>crystal run convert.cr</code>.
+A source is single-use. Transfer pulls one owned batch at a time, checks
+the ordered schema and waits for the sink's receipt. <code>IOSink</code> writes to
+caller-owned IO, which must be flushed and closed by the caller.
+<code>BatchFile.write</code> stages a new file and publishes it without replacing an
+existing destination. Check <code>published?</code>, <code>error</code> and <code>cleanup_error</code>.
+Successful staging receipts alone do not establish publication.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Source or sink</th><th scope="col">Use</th></tr></thead><tbody><tr><td><code>FileSource</code> / <code>IOSink</code></td><td>Read a path or IO, write to caller-owned IO</td></tr><tr><td><code>PartSource</code></td><td>Copy selected typed part batches into owned SDK batches</td></tr><tr><td><code>OfflineSource</code></td><td>Read an offline table with explicit <code>quiescent: true</code></td></tr><tr><td><code>EmbeddedSource</code> / <code>EmbeddedSink</code></td><td>Read or publish embedded table batches</td></tr><tr><td><code>QuerySource</code> / <code>InsertSink</code></td><td>Stream a SELECT or submit synchronous INSERT batches</td></tr></tbody></table></div>
+<p>Storage transfers admit exact UInt64, String, Nullable(UInt64),
+Nullable(String), Array(UInt64) and Array(String) declarations, subject to
+the physical reader's narrower profile. The adapters copy borrowed storage
+buffers. Part size checks do not establish complete file hash verification.
+Keep input files quiescent for the entire scan.</p>
+<p>Receipts distinguish accepted IO, published parts and confirmed INSERTs.
+Failures can leave an accepted prefix or unknown effects. Inspect
+<code>report.receipts</code>, <code>source_error</code>, <code>sink_error</code> and the source coordinates
+before deciding what to do next. No transfer automatically retries, rolls
+back, or makes multiple destinations atomic. For a server INSERT with
+unknown delivery, reconcile the table before retrying. See
+<a href="getting-started.html#batch-transfers">SDK transfer recipes</a> and the
+<a href="transfers.html">transfer contract</a>.</p>
+<h2><a id="operational-boundaries" class="anchor" href="#operational-boundaries">
+  
+</a>Operational boundaries</h2>
+<ul>
+<li>Keep offline inputs immutable. File size checks and decoded framing are
+not full file hash verification or a coordinated snapshot.</li>
+<li>Qualify each part by format, type, serialization, compression and marks.
+A supported type name alone does not establish a supported physical layout.
+Wide and Compact profiles cover different subsets.</li>
+<li>Borrowed scan slices expire when the callback returns. Use owned transfer
+batches or copy what you retain. Decoding a selected mark can use more
+memory than the delivered row window suggests.</li>
+<li>Publication needs a new destination, a supported platform and a suitable
+filesystem. Standalone part publication uses no-replace rename on macOS
+or Linux with glibc. Batch file publication requires local hard links.</li>
+<li>Bound output sizes and receipt counts for your workload. File-format
+budgets are per block or batch and do not cover all process memory.</li>
+</ul>
+<h2><a id="further-commands" class="anchor" href="#further-commands">
+  
+</a>Further commands</h2>
+<pre><code class="language-sh">make help
+make example-write_w15_decimal_part
+root=&quot;$(mktemp -d)&quot;
+build/examples/write_w15_decimal_part &quot;$root/decimal&quot;
+crystal spec spec/offline_catalog_spec.cr</code></pre>
+<p>The Decimal example prints the canonical type and raw scaled integers.
+Other checkout examples cover Array(Tuple), Point, normalized JSON and
+SimpleAggregateFunction. See the <a href="examples.html">example index</a>,
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECT_STATUS.md">project status</a>, and
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/CLICKHOUSE_REFERENCE.md">ClickHouse format references</a> for the exact
+qualification boundaries.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

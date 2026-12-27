@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment profiles · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html" aria-current="page">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="s6-deployment-profiles" class="anchor" href="#s6-deployment-profiles">  
+</a>S6 deployment profiles</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#choose-a-transport">Choose a transport</a><a href="#native-admission-and-routing">Native admission and routing</a><a href="#session-lifetime-and-diagnostics">Session lifetime and diagnostics</a><a href="#http-and-https">HTTP and HTTPS</a><a href="#cloud-configuration">Cloud configuration</a><a href="#optional-crystal-db-driver">Optional crystal-db driver</a><a href="#operational-response">Operational response</a></div></details>
+<p><strong>Status · 2026-12-26.</strong> The <a href="qualification.html#s6-deployment">S6 probes</a>
+exercise two real server builds on loopback. The Cloud profile uses verified
+Native TLS and HTTPS against a local service name. Managed Cloud routing,
+service-specific permissions and production proxies need separate qualification.</p>
+<h2><a id="choose-a-transport" class="anchor" href="#choose-a-transport">
+  
+</a>Choose a transport</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Application need</th><th scope="col">Entry point</th><th scope="col">Delivery and ownership</th></tr></thead><tbody><tr><td>Long SELECT, progress, cancellation, exact types or high-volume writes</td><td><a href="../api/CrystalClick/Client.html">Client</a></td><td>Stream owned Native batches. Keep the outcome even after a delivered prefix. Close the pool.</td></tr><tr><td>Temporary state across requests</td><td><a href="../api/CrystalClick/Client.html#session(%26)-instance-method">Client#session</a></td><td>One reserved pool slot and one fresh socket for the block. Run calls on the owning fiber.</td></tr><tr><td>Node-local query analysis</td><td><a href="../api/CrystalClick/Client.html#inspector(ref:AttemptRef%7CNil=nil,*,timeout:Time::Span=3.seconds):Inspector-instance-method">Client#inspector</a></td><td>A separate bounded connection to one direct endpoint. Pass the dispatched attempt on a routed client.</td></tr><tr><td>HTTPS-only network or bounded SELECT</td><td><a href="../api/CrystalClick/HTTPClient.html">HTTPClient</a></td><td>One socket per exchange. Validate the complete response before delivery. The caller bounds concurrency.</td></tr><tr><td>Service DNS behind a load balancer</td><td><a href="../api/CrystalClick/Cloud.html">Cloud</a></td><td>Verified TLS on both transports. Native attempts identify the service endpoint. Physical coordinator identity remains unknown.</td></tr><tr><td>Existing crystal-db application</td><td><code>require &quot;crystal-click/db&quot;</code></td><td>Optional Native driver. The DB pool controls concurrency. SELECT results are buffered. Writes require explicit receipts.</td></tr></tbody></table></div>
+<p>See the <a href="getting-started.html">SDK guide</a> for runnable examples and the
+<a href="architecture.html#client-contract">client contract</a> for shared invariants.</p>
+<h2><a id="native-admission-and-routing" class="anchor" href="#native-admission-and-routing">
+  
+</a>Native admission and routing</h2>
+<p>Configure one host and port or one nonempty list of distinct, equivalent
+<a href="../api/CrystalClick/Endpoint.html">Endpoints</a>. The SDK copies the list.
+All endpoints share credentials, database, TLS policy and CA roots. Supplying
+a second address grants it access to the same requests and credentials.
+Use only trusted destinations with compatible schemas and access rules.
+The SDK does not discover replicas, verify replication or ensure read-after-write
+consistency across servers.</p>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Option</th><th scope="col">Default</th><th scope="col">Effect</th></tr></thead><tbody><tr><td><code>pool_size</code></td><td>1</td><td>Bounds occupied slots plus idle sockets. A pending connection and a pinned session each occupy one slot.</td></tr><tr><td><code>max_waiters</code></td><td>128</td><td>FIFO admission. Zero rejects contention immediately. Overflow raises <code>PoolFullError</code> through the operation result.</td></tr><tr><td><code>checkout_timeout</code></td><td><code>query_timeout</code></td><td>Queued checkout expires with <code>CheckoutTimeoutError</code>. The query deadline can win first. A stopped waiter leaves the queue without dispatch.</td></tr><tr><td><code>routing</code></td><td><code>:round_robin</code></td><td>Advance once per admission. With <code>:ordered</code>, start at the first endpoint every time.</td></tr><tr><td><code>failover</code></td><td><code>true</code></td><td>Try the next endpoint only after an eligible DNS or TCP connection error. Each configured route is visited at most once per acquisition.</td></tr><tr><td><code>proxied</code></td><td><code>false</code></td><td>Set true for a proxy or service alias. Managed <code>clickhouse.cloud</code> names require TLS and disable node-local inspection automatically.</td></tr></tbody></table></div>
+<p>The connect budget defaults to five seconds capped by the remaining query
+time. One monotonic deadline covers DNS and all TCP attempts. Divide the
+remaining time between eligible routes, then between addresses returned
+for that route. Early failures leave the unused time for later attempts.
+The dialer verifies the connected peer before handing off a socket. If a
+refused IPv6 connection returns without an error on Crystal 1.21/macOS,
+an IPv4 candidate can still be tried within that budget, before dispatch.
+Native and HTTP both check expiry again before dispatch, independently of
+the watchdog. See <a href="architecture.html#native-select-over-tcp-and-tls">Native deadlines</a>
+for overall and cleanup behavior.</p>
+<p>Both transports share eight concurrent DNS lookups per process. A waiter
+uses its existing dial budget. Literal IPs without a zone bypass the resolver.
+Blocking OS resolution runs in an isolated Crystal execution context. On a
+timeout or cancellation the owner stops waiting. The lookup retains its
+slot until the OS returns, and its late result cannot connect or dispatch.
+If all eight stall, subsequent hostname dials can expire while waiting.
+Use a runtime with execution contexts for DNS. Builds without that facility
+fail hostname resolution rather than blocking the calling scheduler. IPs
+still require a matching certificate for TLS. These timers depend on runtime
+scheduling and do not preempt user callbacks.</p>
+<p>TLS validation, Hello, authentication,
+an unsupported protocol and any failure after dispatch end the operation.
+A failure on a reused socket also ends it. No SELECT or INSERT is replayed.
+Only a successful, completely drained exchange can be reused on its route.</p>
+<p><code>pool_stats</code> reports capacity, busy slots, idle sockets, current waiters,
+cumulative failovers and closure. Inspect the operation's <code>attempt?</code> for the
+route actually used. A wait or rejected checkout has no attempt. Closing
+the pool rejects admission, releases idle sockets and requests active stops.
+Await handles and let running callbacks return. Drain buffered inserts before
+closing the client.</p>
+<h2><a id="session-lifetime-and-diagnostics" class="anchor" href="#session-lifetime-and-diagnostics">
+  
+</a>Session lifetime and diagnostics</h2>
+<p><code>session</code> reserves a slot even before its first query. First use opens a
+new connection at revision 54459, so subsequent typed parameters need no
+reconnect. The session accepts synchronous SELECTs, batch or row inserts,
+positive Int32 values for <code>:max_threads</code> and <code>:max_block_size</code>, and temporary
+tables built from validated names and a batch schema. Server permissions
+still apply. Avoid acquiring a second parent lease from a one-slot session.</p>
+<p>On exit the socket is discarded, including successful exits. If the socket
+is retired earlier, further session work fails with <code>SessionLostError</code> in
+the query outcome or receipt. Re-establish state explicitly in a new block.
+The <a href="https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/native-tools/clickhouse-client">ClickHouse client documentation</a>
+describes the effects of reconnecting on session state.</p>
+<p>Use <code>db.inspector(outcome.attempt?.not_nil!)</code> only after checking an attempt
+exists. It requires a matching user, database, TLS policy and direct configured
+endpoint. A multi-endpoint client cannot choose an Inspector without that
+reference. Diagnostic SQL has its own connection and budget. It cannot see
+session-local temporary state or reconstruct a previous plan from a fresh
+EXPLAIN. See <a href="observability.html#identity-and-lifetime">identity and lifetime</a>.</p>
+<h2><a id="http-and-https" class="anchor" href="#http-and-https">
+  
+</a>HTTP and HTTPS</h2>
+<p>The <a href="https://clickhouse.com/docs/interfaces/http">HTTP interface</a> can report
+an error after sending status 200. The SDK sends a single POST with a fresh
+query ID, <code>wait_end_of_query=1</code> and <code>Connection: close</code>. SELECT requests use
+<code>readonly=2</code> and request Native format. The body carries SQL for reads or
+one Native batch for an INSERT. The user and key go in headers. Typed HTTP
+parameters, database and generated INSERT statement can appear in the URL.
+Protect proxy and access logs. Never log authentication headers.</p>
+<ol>
+<li>Require status 200, matching query ID, no exception header and Native
+format for SELECT. Reject redirects, content encodings and ambiguous or
+incomplete framing. Require a complete Content-Length or chunked body.
+Inspect trailers at EOF even without a Trailer declaration. An exception
+code, including an invalid one, or a late identity, format, summary, tag,
+framing or encoding field invalidates the entire exchange. Unrelated
+tracing metadata is allowed.</li>
+<li>Enforce <code>max_response_bytes</code> (64 MiB by default) twice, independently
+for the encoded body and for cumulative expanded Native buffers across
+all blocks. Apply per-block <a href="architecture.html#standalone-native-io">Native limits</a>
+as well. Check <code>max_blocks</code> (4096) before decoding another block. Body
+storage and decoded batches can coexist. Account separately for IO,
+runtime overhead, concurrent requests and retained application objects.</li>
+<li>Reject a tagged exception or invalid Native stream. Check schema continuity
+across every block before yielding. Valid binary Strings can contain error
+text. A zero-byte SELECT requires a summary reporting zero result rows.</li>
+<li>Yield validated batches and return <code>HTTPResult</code> with both IDs and row
+count. A consumer exception propagates unchanged. A transport or server
+failure raises <code>HTTPError</code> with phase and available server evidence.
+An unsupported type, invalid block or allocation limit during decoding
+reports <code>:decode</code>, HTTP status 200, <code>dispatched == true</code>, the query ID
+and the original exception as <code>cause</code>. With ID export enabled the attempt
+and operation spans retain the same ID. Never log raw causes by default.</li>
+</ol>
+<p>The defaults are five seconds to connect, 30 seconds per IO wait and 60
+seconds for the network exchange. Application callbacks and decoding have
+separate costs. There is no HTTP streaming, connection reuse, session,
+capture, progress handle, cancellation, automatic redirect or retry.</p>
+<p><code>insert(table, batch, ack: :sync)</code> sets <code>async_insert=0</code>. Confirmation
+requires the correct query ID and a completely framed, empty success body.
+A local preparation or connection failure returns <code>NotSent</code>. Ambiguity
+after dispatch returns <code>Unknown</code>, including a late error trailer or loss
+of an otherwise successful response. Use <code>receipt.query_id</code> for investigation. Follow the
+<a href="architecture.html#writes-and-acknowledgement">write recovery contract</a>
+before attempting any resend.</p>
+<h2><a id="cloud-configuration" class="anchor" href="#cloud-configuration">
+  
+</a>Cloud configuration</h2>
+<p><code>Cloud.new</code> takes a bare service DNS hostname, account, database and optional
+<code>ca_file</code>. The <a href="https://clickhouse.com/docs/concepts/features/security/network-ports">standard ports</a>
+are 9440 for Native TLS and 8443 for HTTPS. Override the ports for private
+listeners. Both clients verify hostname and issuer. There is no plaintext
+fallback. Use the scoped <code>native</code> overload or close its pool explicitly.</p>
+<p>For a separately authorized service, <code>crystal run scripts/check_cloud.cr</code>
+reads <code>CLICKHOUSE_HOST</code>, <code>CLICKHOUSE_USER</code> and <code>CLICKHOUSE_PASSWORD</code> from
+the process environment. Optional overrides are <code>CLICKHOUSE_DATABASE</code>,
+<code>CLICKHOUSE_CA_FILE</code>, <code>CLICKHOUSE_NATIVE_PORT</code> and <code>CLICKHOUSE_HTTPS_PORT</code>.
+The check runs one constant SELECT per transport. Keep credentials out of
+shell history and logs. The normal integration suite supplies only isolated
+local listeners.</p>
+<h2><a id="optional-crystal-db-driver" class="anchor" href="#optional-crystal-db-driver">
+  
+</a>Optional crystal-db driver</h2>
+<p>Install crystal-db in the application and load <code>crystal-click/db</code> explicitly.
+<code>crystalclick://</code> uses Native TCP on 9000 and <code>crystalclicks://</code> uses verified
+TLS on 9440. A nonempty password requires TLS. Use a simple identifier for
+the database. Keep credential-bearing connection URIs private.</p>
+<p>The <a href="https://crystal-lang.org/reference/master/database/connection_pool.html">DB pool</a>
+defaults here to four slots, zero retries and one single-slot Native client
+per DB connection. The driver rejects retry overrides, prepared statements,
+bound arguments, SQL exec and transactions. SELECT is unprepared and must
+succeed completely before a result set becomes visible. The bounds are
+100,000 rows, 1,000,000 cells and 64 MiB of logical column payload. Integer
+values must fit Int64. Arrays and maps require the Native client.</p>
+<p>Use <code>db.using_connection</code> and call <code>connection.as(CrystalClick::DBConnection).insert</code>
+to receive the original delivery receipt. A lost acknowledgement remains
+<code>Unknown</code>. The adapter never converts that uncertainty to a retry signal.</p>
+<h2><a id="operational-response" class="anchor" href="#operational-response">
+  
+</a>Operational response</h2>
+<div class="table-scroll" tabindex="0"><table><thead><tr><th scope="col">Signal</th><th scope="col">Interpretation and response</th></tr></thead><tbody><tr><td>Rising queue depth, rejections or timeouts</td><td>Compare <code>pool_stats</code> with callback time, pinned sessions and the queue budget. Check service capacity before increasing concurrency.</td></tr><tr><td>Long first-batch time with low pool wait</td><td>Compare acquisition and dispatch timing with Native progress. Inspect a direct coordinator if authorized.</td></tr><tr><td><code>insert_count(:native, :unknown)</code> or <code>insert_count(:http, :unknown)</code> increases</td><td>Retain the affected receipts. Reconcile application keys against the destination before retrying.</td></tr><tr><td><code>export_dropped</code> or <code>export_errors</code> increases</td><td>Inspect exporter capacity and failures. Local counters remain available. Close the caller-owned telemetry object after clients finish.</td></tr></tbody></table></div>
+<p>See <a href="observability.html#operational-visibility-and-privacy">operational visibility and privacy</a>
+for measurement scope. Repeat the <a href="qualification.html#s6-deployment">deployment matrix</a>
+after changes to topology, TLS roots, server, HTTP framing, scheduler, driver
+or compiler. Revert the slice as a unit if an earlier delivery or loader
+contract regresses.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>

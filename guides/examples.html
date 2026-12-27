@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runnable storage examples · CrystalClick</title>
+<meta name="description" content="CrystalClick 0.10.0 documentation. Connect Crystal to ClickHouse, stream Native batches, convert binary formats and work with MergeTree storage.">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/site.js" defer></script>
+</head>
+<body data-root="../">
+<a class="skip" href="#main">Skip to content</a>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="../index.html"><img width="34" height="34" src="../assets/mark.svg" alt="">CrystalClick</a>
+<a class="version" href="../guides/releases.html">v0.10.0</a>
+<a class="wide" href="../guides/getting-started.html">Guides</a>
+<a class="wide" href="../index.html#reference">API</a>
+<button class="find" aria-label="Search documentation" aria-haspopup="dialog" hidden>
+<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+<a class="github" href="https://github.com/skuznetsov/crystal-click">GitHub <span aria-hidden="true">↗</span></a>
+</nav></header>
+<main class="wrap" id="main"><div class="guide"><details class="menu" open><summary>Documentation</summary><nav><a href="getting-started.html">Client quickstart</a><a href="library.html">Storage and data movement</a><a href="storage-reference.html">Storage profiles</a><a href="examples.html" aria-current="page">Runnable storage examples</a><a href="releases.html">Release notes</a><a href="architecture.html">SDK architecture</a><a href="observability.html">Query observability</a><a href="qualification.html">Reference probes</a><a href="deployment.html">Deployment profiles</a><a href="transfers.html">Batch transfers and recovery</a><a href="read-cost.html">Native read costs and buffer ownership</a><a href="platform.html">Platform and sustained-load checks</a><a href="hardening.html">S8 production hardening</a><a href="readiness.html">S1–S7 audit baseline</a><a href="../api/index.html">Client API ↗</a><a href="../storage/index.html">Storage API ↗</a></nav></details><article>
+<h1><a id="embedded-table-and-offline-reader-examples" class="anchor" href="#embedded-table-and-offline-reader-examples">  
+</a>Embedded table and offline reader examples</h1><details class="contents" open><summary>On this page</summary><div class="links"><a href="#write-and-read-a-standalone-typed-wide-part">Write and read a standalone typed Wide part</a><a href="#write-a-complete-normalized-jsonobject-part">Write a complete normalized JSON/Object part</a><a href="#read-only-click-house-data-root-examples">Read-only ClickHouse data-root examples</a><a href="#read-a-normalized-arrayjson-part">Read a normalized Array(JSON) part</a></div></details>
+<p>Create, insert into, merge, reopen, and scan a bounded Crystal-owned table:</p>
+<pre><code class="language-sh">crystal run examples/embedded_merge_tree_table.cr -- /tmp/my-new-crystal-click-table</code></pre>
+<p>Choose a destination outside any ClickHouse server data root; the destination
+must not exist. The example leaves the table on disk for inspection. This is
+not a ClickHouse server data root or a mutable
+<code>OfflineCatalog</code> table. The experimental table currently supports only one
+sorted <code>UInt64</code> key, one <code>String</code> value, and the <code>all</code> partition. The example
+inserts two interleaved parts and logically merges them; the scan returns each
+row once in key order because only the merged part remains active. A table
+scan over multiple active parts does not generally promise global key order.
+A published part becomes visible only after its commit
+marker appears. Merge retains old physical parts and markers but selects the
+new covering part for reads; orphans are not read. On a Crystal-owned table,
+call <code>table.reclaim_obsolete!</code> explicitly to remove covered history and stale
+writer stages. It keeps active parts and uncovered unmarked parts, which still
+reserve block numbers or merge levels. This operation must not be used on a
+ClickHouse server data root. <code>part_paths</code> is an instantaneous inventory, not a
+file-lifetime lease once reclamation is possible; use <code>with_part_paths</code> when
+passing paths to a direct reader, or use <code>scan_typed</code>, which pins its scan
+through callbacks. Those callbacks must not reenter a table write. Commit
+markers provide process-level atomicity, not power-loss durability,
+exactly-once retries, or a server <code>Active</code> state.</p>
+<p>For a bounded inclusive range on that table's <code>UInt64</code> key:</p>
+<pre><code class="language-sh">crystal run examples/scan_embedded_merge_tree_pk_range.cr -- /tmp/my-new-crystal-click-table --lower 2 --upper 4</code></pre>
+<p>Either bound may be omitted. The typed candidate API returns whole physical
+granules with <code>UInt64</code> keys and <code>String</code> values, not only rows that match the
+range. The example applies the exact residual predicate before printing;
+callers must do likewise. It prunes by the primary index of each active part,
+so output across multiple active parts is not necessarily globally sorted.
+The scan holds the table's shared lock through callbacks, preventing explicit
+GC by cooperating processes from deleting its parts during iteration. It
+checks each active <code>primary.idx</code> against its recorded physical-file hash
+before callbacks. This detects an isolated index change while <code>checksums.txt</code>
+remains intact; it does not verify other part files or defend against a
+coordinated rewrite of both files. Callers must still use immutable,
+writer-produced parts. No speedup is promised.</p>
+<h2><a id="write-and-read-a-standalone-typed-wide-part" class="anchor" href="#write-and-read-a-standalone-typed-wide-part">
+  
+</a>Write and read a standalone typed Wide part</h2>
+<p>This example writes a <code>UInt64</code> key and a <code>Decimal32(2)</code> payload, then reads the
+raw scaled integers back through the typed reader:</p>
+<pre><code class="language-sh">crystal run examples/write_w15_decimal_part.cr -- /tmp/my-new-decimal-part</code></pre>
+<p>Choose a destination that does not exist and is outside any ClickHouse data
+root. The writer does not insert into a table or attach the part to a server.
+<code>Decimal32(2)</code> is stored as signed <code>Int32</code> values scaled by 100; its part
+metadata uses ClickHouse's canonical <code>Decimal(9, 2)</code> spelling. The paired W15
+writer also has named Bool and Enum8/16 entry points, each with a BASIC
+Nullable form. Enum entry points require an explicit label/code declaration;
+ordinary signed-integer writes do not infer an Enum or Decimal type. The
+separate <code>write_uint64_json_typed_paths</code> API now writes explicitly declared
+scalar String/numeric JSON paths with caller-normalized defaults. It does not
+preserve path presence or accept dynamic/shared JSON data; see the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/JSON_TYPED_PATH_FRONTIER.md">JSON typed-path frontier</a>.</p>
+<p>Write and lazily read exact scalar <code>Point</code> values:</p>
+<pre><code class="language-sh">crystal run examples/write_point_part.cr -- /tmp/my-new-point-part</code></pre>
+<p>The example writes one sorted UInt64 key and one exact Point payload, then
+prints each coordinate's IEEE bits by mark, including negative zero, NaN and
+infinity. It preserves the <code>Point</code> declaration rather than exposing an unnamed
+Tuple. Choose a new standalone destination outside a live server data root.
+The bounded profile is Wide/LZ4, Default serialization and plain adaptive marks;
+Geo arrays, Nullable Point and general Geometry are not admitted by this API.
+Lazy delivery has eager structural validation of all selected mark boundaries
+before the first callback; it is not a promise of zero selected preflight I/O.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/GEO_TYPES_FRONTIER.md">Geo frontier</a> for exact qualification.</p>
+<p>Write and read a standalone <code>SimpleAggregateFunction(sum, UInt64)</code> part:</p>
+<pre><code class="language-sh">crystal run examples/write_simple_aggregate_part.cr -- /tmp/my-simple-aggregate-table/all_1_1_0</code></pre>
+<p>Create the parent directory first and choose a new destination outside any
+ClickHouse server data root. This example writes raw UInt64 storage values
+and preserves the exact function declaration; it does not execute <code>sum</code>,
+merge aggregate values or attach the part to a server. The paired APIs admit
+nine explicit unary, non-parametric UInt64 functions and their outer Nullable
+forms. Other carriers/functions remain closed. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/SIMPLE_AGGREGATE_FRONTIER.md">SimpleAggregateFunction frontier</a>.</p>
+<p>Write and read a ragged <code>Array</code> of recursively named Tuple elements:</p>
+<pre><code class="language-sh">crystal run examples/write_array_tuple_part.cr -- /tmp/my-new-array-tuple-part</code></pre>
+<p>This example includes an empty outer row, a nested <code>Nullable(String)</code> leaf,
+and distinct logical NULL/empty-String values. The writer takes outer row
+sizes separately from flattened leaf buffers. It creates a standalone
+Wide/LZ4/String-v1/plain-mark part with one sorted UInt64 key and one payload;
+it does not insert into a server table. Total outer rows and flat elements
+are each capped at 65,536 for staged readback. Use a new destination outside
+any ClickHouse data root. See the paired profile and exclusions in the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/ARRAY_TUPLE_COMPOSITION_FRONTIER.md">Array(Tuple) frontier</a>.</p>
+<h2><a id="write-a-complete-normalized-jsonobject-part" class="anchor" href="#write-a-complete-normalized-jsonobject-part">
+  
+</a>Write a complete normalized JSON/Object part</h2>
+<pre><code class="language-sh">crystal run examples/write_object_document_part.cr -- /tmp/my-new-object-part</code></pre>
+<p>The destination must not exist. This standalone writer creates the key and
+JSON data, marks, primary index, checksums and all pre-ATTACH sidecars itself;
+it does not borrow a stock-generated part or insert into a server data root.
+The writer example reads the result through <code>ObjectDocumentFileReader</code>.
+The separately qualified catalog and typed-table readers are shown below.</p>
+<p>This profile is a hashed Wide part with a sorted UInt64 key, explicit typed
+UInt64/String JSON fields and explicit Dynamic path/type rosters. The same
+writer also admits the W132 paired integer widths, Float32/64 and Bool fields
+and W133 bare Date/Date32 fields;
+this example deliberately keeps its original fields. Object V3,
+Dynamic V3, one-bucket shared MAP, LZ4 and plain adaptive marks are required.
+The example includes a Dynamic type spill, a shared path, an absent path and
+a short final granule. Capacities are declared in <code>ObjectDocumentSchema</code>;
+path/type roster inference is not implemented. Publication is process-atomic
+and exclusive on macOS, not a power-loss durability or server-lifecycle
+guarantee. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/JSON_GENERAL_STORAGE_FRONTIER.md">general JSON frontier</a>
+for the exact qualified surface and stock runtime.</p>
+<h2><a id="read-only-click-house-data-root-examples" class="anchor" href="#read-only-click-house-data-root-examples">
+  
+</a>Read-only ClickHouse data-root examples</h2>
+<p>These examples read local files under a ClickHouse data root (<code>metadata/</code> and
+<code>store/</code>). They do not connect to a server, execute SQL, or provide a
+server-consistent snapshot. Use an immutable, quiescent local copy.</p>
+<p>List databases, tables, materialized views, DDL columns, named projection
+declarations, and physical part candidates:</p>
+<pre><code class="language-sh">crystal run examples/list_atomic_catalog.cr -- /var/lib/clickhouse</code></pre>
+<p>The example uses <code>catalog.databases</code> and each database's <code>tables</code> collection.
+An <code>OfflineDatabase</code> retains its catalog context, so callers may keep the
+database object after the original catalog variable goes out of scope. Each
+enumeration validates its full level and fails if any sibling DDL is malformed;
+use <code>catalog.database(name)</code> or <code>database.table(name)</code> for targeted access.
+Targeted bracket aliases also work: <code>catalog[&quot;lab&quot;][&quot;events&quot;]</code> returns an
+<code>OfflineTable</code>.</p>
+<p><code>OfflineTable#kind</code> distinguishes <code>:table</code> from <code>:materialized_view</code>;
+<code>#metadata_ddl</code> returns the bounded persisted ATTACH text, and <code>#projections</code>
+returns named, opaque projection definitions. These accessors return metadata,
+not executed SELECT results. The explicit <code>scan_projection_typed</code> API can read
+physical projection subparts only when every resolved parent has a validated
+child; it does not choose projections automatically or fall back to base rows.
+For a declared projection <code>p</code> with a physical <code>pk UInt64</code> column, read a bounded
+child-row window through the same admission:</p>
+<pre><code class="language-crystal">table.scan_projection_typed_window(<span class="s">&quot;p&quot;</span>, [<span class="s">&quot;pk&quot;</span>], <span class="n">0_u64</span>, <span class="n">64</span>) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  batch.values_for(<span class="s">&quot;pk&quot;</span>, <span class="t">UInt64</span>).each { <span class="o">|</span>key<span class="o">|</span> puts key }
+<span class="k">end</span></code></pre>
+<p>Offsets count concatenated child rows, not parent/base rows. Batch identity
+retains the parent; mark and local row offsets belong to its child. Values are
+borrowed inside the callback; copy them if retaining them. EOF yields no
+callbacks, past EOF raises, and even an EOF window preflights every selected
+parent's child. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/PROJECTION_WINDOW_FRONTIER.md">W229 frontier</a>
+for the finite qualified profiles and quiescent-copy requirement.</p>
+<p>The separate <code>materialize_view_part</code> API writes a detached part for the exact
+same-database <code>TO ... SELECT k, v FROM ...</code> identity-MV profile with <code>k UInt64</code>
+and <code>v String</code>. It provides no INSERT trigger or view-freshness guarantee. See
+the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/EMBEDDED_MERGETREE_FRONTIER.md">W87/W88 boundaries</a>.
+An MV's <code>engine</code> is <code>MaterializedView</code>, even when its DDL declares an inner
+<code>MergeTree</code> target; its direct part and row scans are rejected. If the MV has
+no explicit column list, <code>#columns</code> is empty rather than inferred from SELECT.</p>
+<p>Read all <code>rows</code> values from the synthetic offline <code>system.part_candidates</code> projection:</p>
+<pre><code class="language-sh">crystal run examples/read_offline_part_candidate_rows.cr -- /var/lib/clickhouse</code></pre>
+<p><code>catalog[&quot;system&quot;][&quot;part_candidates&quot;][&quot;rows&quot;].values</code> selects the <code>rows</code> column and
+returns an owned, bounded collection of all physical part-candidate counts.
+These are not ClickHouse server Active parts. The projection rejects
+overlapping candidates and malformed metadata instead of returning a partial
+collection. <code>system.tables</code> and <code>system.columns</code> are not implemented. In ClickHouse itself,
+<code>system.tables</code> calls its row estimate <code>total_rows</code>; <code>rows</code> is a column of
+<code>system.parts</code>.</p>
+<p>Read one physical table column into an owned array:</p>
+<pre><code class="language-sh">crystal run examples/read_offline_column_values.cr -- /var/lib/clickhouse lab events left</code></pre>
+<p><code>catalog[&quot;lab&quot;][&quot;events&quot;][&quot;left&quot;].values</code> reads all values for a supported
+stored column after selection. The result is bounded to 100,000 rows and
+64 MiB of returned non-NULL String content; this does not bound total bytes
+read, including nested bytes under NULL rows. Larger reads should use
+<code>scan_typed</code>. Since the column type is selected at runtime, elements have the
+<code>CrystalClick::OfflineColumnValue</code> union type; callers can cast an expected
+<code>UInt64</code> value with <code>value.as(UInt64)</code>. Pass <code>max_rows:</code> or
+<code>max_string_bytes:</code> to <code>.values</code> to request a smaller budget; values above
+the hard ceilings are rejected.
+Values follow the offline resolved-part and mark order, not SQL <code>ORDER BY</code>.
+Computed <code>ALIAS</code> columns are not materialized. Whole normalized JSON columns
+have the separately bounded Object path below, not arbitrary JSON admission.</p>
+<p>Read normalized whole-JSON documents from an offline Atomic catalog:</p>
+<pre><code class="language-sh">crystal run examples/read_object_catalog.cr -- /var/lib/clickhouse lab events payload</code></pre>
+<pre><code class="language-crystal">document <span class="o">=</span> catalog[<span class="s">&quot;lab&quot;</span>][<span class="s">&quot;events&quot;</span>][<span class="s">&quot;payload&quot;</span>].values.first.<span class="k">as</span>(<span class="t">CrystalClick</span><span class="t">::</span><span class="t">ObjectDocument</span>)
+document.paths.each { <span class="o">|</span>path<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>path<span class="i">}</span><span class="s">: </span><span class="i">#{</span>document.value_for(path).<span class="k">type</span>.name<span class="i">}</span><span class="s">&quot;</span> }</code></pre>
+<p>The result owns immutable flattened path/value documents, including typed,
+Dynamic and shared-MAP values. W129 originally qualified UInt64/String;
+W132 also qualifies declared integer widths, Float32/64 and Bool through this API;
+W133 adds bare Date/Date32 with nominal identity and lossless raw day codes.
+The profile remains normalized hashed Wide Object V3/Dynamic V3, one shared MAP bucket, LZ4 and
+plain adaptive marks. Ordinary String versions 0/1 are supported; selected
+compressed marks and other JSON layouts are rejected. The example requests
+1,000 rows, 16 MiB of String payload and 100,000 recursive cells. The Object
+materializer additionally applies a 64 MiB aggregate logical accounting limit,
+covering retained owners and accounted reader workspace across parts. This
+is neither an RSS limit nor a pre-decode transient-memory ceiling: a complete
+decoded mark is measured and admitted before any of its documents are retained.
+Use a quiescent input directory; no concurrent snapshot or server Active-state
+claim is made. Mixed Object/scalar typed delivery has the separate W130
+contract below; neither path admits arbitrary JSON. See the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/JSON_GENERAL_STORAGE_FRONTIER.md">general JSON frontier</a>.</p>
+<p>Read a physical row window and inspect whole UInt64-PK candidate granules:</p>
+<pre><code class="language-sh">crystal run examples/read_object_table.cr -- \
+  /var/lib/clickhouse lab events pk payload 0 100 10 20</code></pre>
+<pre><code class="language-crystal">table <span class="o">=</span> catalog[<span class="s">&quot;lab&quot;</span>][<span class="s">&quot;events&quot;</span>]
+table.scan_typed([<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;payload&quot;</span>]) <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>)
+  documents <span class="o">=</span> batch.object_documents_for(<span class="s">&quot;payload&quot;</span>)
+  keys.each_with_index { <span class="o">|</span>key, index<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>key<span class="i">}</span><span class="s">: </span><span class="i">#{</span>documents[index].paths<span class="i">}</span><span class="s">&quot;</span> }
+  <span class="n">nil</span>
+<span class="k">end</span></code></pre>
+<p>W130 routes selected literal normalized Object roots through full typed scans,
+physical-row windows and explicit whole candidate granules. Multiple selected
+Object roots remain separately bound and ordered. The example prints raw leaf
+type/hex values and labels candidate rows <code>keep</code> or <code>reject</code> using the exact
+application residual; a PK candidate is not an exact matching row.</p>
+<p>The current Object profile admits W132's declared integer widths, Float32/64,
+Bool and String plus W133 bare Date/Date32, hashed Wide Object V3/Dynamic V3,
+one-bucket MAP, Default serialization metadata, LZ4,
+ordinary String 0/1 and plain adaptive marks. BASIC/COMPACT discriminators do
+not mean Compact parts. Whole-Object projection reads remain rejected.
+Batch slices are callback-scoped; immutable document handles can be retained.
+The shared 64 MiB current-mark logical owner budget is measured after the
+complete selected Object mark is decoded. It does not bound decoder workspace,
+pre-decode transients, RSS, or caller retention. <code>.values</code> retains its separate
+aggregate cross-part materialization limits. Use an immutable local copy;
+no Active-state or snapshot guarantee follows.</p>
+<h2><a id="read-a-normalized-arrayjson-part" class="anchor" href="#read-a-normalized-arrayjson-part">
+  
+</a>Read a normalized Array(JSON) part</h2>
+<pre><code class="language-sh">crystal run examples/read_array_json_w185.cr -- /path/to/all_1_1_0 a</code></pre>
+<p>This example expects a <code>pk UInt64</code> key and the exact column type
+<code>Array(JSON(max_dynamic_types=0, max_dynamic_paths=0, t UInt8))</code>. It prints
+physical parent rows and one document array per parent, including empty arrays.
+It is not a universal Array(JSON) schema detector; construct the expected
+<code>ObjectDocumentSchema</code> explicitly for other supported inner schemas.</p>
+<pre><code class="language-crystal">table <span class="o">=</span> <span class="t">CrystalClick</span><span class="t">::</span><span class="t">WidePartTable</span>.open_selected_typed([part], [<span class="s">&quot;pk&quot;</span>, <span class="s">&quot;a&quot;</span>])
+table.scan_typed <span class="k">do</span> <span class="o">|</span>batch<span class="o">|</span>
+  keys <span class="o">=</span> batch.values_for(<span class="s">&quot;pk&quot;</span>)
+  rows <span class="o">=</span> batch.array_object_documents_for(<span class="s">&quot;a&quot;</span>)
+  keys.each_with_index { <span class="o">|</span>key, index<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>key<span class="i">}</span><span class="s">: </span><span class="i">#{</span>rows[index].size<span class="i">}</span><span class="s"> documents&quot;</span> }
+  <span class="n">nil</span>
+<span class="k">end</span></code></pre>
+<p>The batch slice is callback-scoped; its child arrays own their document handles.
+This path admits normalized hashed Wide/LZ4 Object V3 with one shared MAP bucket,
+BASIC child Dynamic mode and plain adaptive marks. Parent-size schedules are
+checked completely, even for a small selected window; logical budgets do not
+promise a peak-RSS cap or unbounded lazy reads. Generic persisted JSON wrappers,
+ArrayJSON projection reads, Compact parts and compressed marks remain outside
+this slice. Writer entry point: <code>WidePartWriter.write_uint64_array_object_pair</code>.
+See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/JSON_RECURSIVE_STORAGE_FRONTIER.md">recursive storage frontier</a>.</p>
+<p>Admitted recursively named, nonempty <code>Tuple</code> columns use
+<code>read_offline_column_values.cr</code>, not the Object-specific example above.
+Their scalar and Nullable-scalar terminal surface is described in the
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/NESTED_TUPLE_FRONTIER.md">nested Tuple frontier</a>. Additional field
+orders/arities return <code>WideTupleRow</code> values:</p>
+<pre><code class="language-crystal">row <span class="o">=</span> catalog[<span class="s">&quot;lab&quot;</span>][<span class="s">&quot;events&quot;</span>][<span class="s">&quot;payload&quot;</span>].values.first.<span class="k">as</span>(<span class="t">CrystalClick</span><span class="t">::</span><span class="t">WideTupleRow</span>)
+row.fields.each { <span class="o">|</span>field<span class="o">|</span> puts <span class="s">&quot;</span><span class="i">#{</span>field.name<span class="i">}</span><span class="s">: </span><span class="i">#{</span>row[field.name].inspect<span class="i">}</span><span class="s">&quot;</span> }</code></pre>
+<p>The exact legacy spelling <code>Tuple(a UInt64, b String)</code> still returns native Crystal
+<code>Tuple(UInt64, String)</code> values. Other admitted shapes use the nominal row,
+not a union of every possible Crystal Tuple arity. <code>max_tuple_cells:</code> can
+tighten the 1,000,000-cell hard ceiling; numeric and empty String cells count,
+and the cumulative String budget includes every String leaf. Named row access
+copies only the requested String bytes. Retaining one row can retain its
+entire owned decoded mark; it is not a detached row allocation or an RSS bound.
+A tighter catalog String limit is checked while accumulating returned rows,
+after the current mark has been decoded; it is not a transient-memory ceiling.
+Typed streaming uses <code>batch.tuple_rows_for(&quot;payload&quot;)</code> for these non-exact
+profiles. Its slice is callback-scoped, but a copied row handle safely retains
+owned backing. Use an immutable source: all selected Tuple child schedules
+are checked before callbacks, while payload checks remain lazy per mark.
+Unnamed/empty Tuples, Nullable containers, arbitrary recursive containers,
+and Compact/Sparse/unknown metadata profiles are not admitted by this API.</p>
+<p>One outer <code>Array</code> around that admitted named Tuple tree returns
+<code>WideArrayTupleRow</code> handles. Index an outer row to access its <code>WideTupleRow</code>
+elements; typed batches expose <code>array_tuple_rows_for(&quot;payload&quot;)</code>. Catalog
+<code>max_tuple_cells:</code> counts flattened elements times Tuple leaves, not outer
+rows times leaves. The three exact legacy Array(Tuple) spellings retain
+their existing specialized return types. Retaining an element or outer row
+can retain its decoded mark. Lazy direct mark iteration retains the selected
+schedule and one current decoded mark; it is not a no-payload-I/O or RSS
+ceiling. Inner Array/Map/LowCardinality/Variant/Dynamic/JSON composition
+remains outside this profile.</p>
+<p>One BASIC <code>Map(K, Tuple(...))</code> wrapper around the same named Tuple tree,
+in the qualified two-column Wide/LZ4 profile with one sorted UInt64 primary key,
+returns <code>WideMapTupleRow</code> handles. Keys use admitted non-Nullable scalar leaf
+descriptors; entries are ordered and duplicate keys are not collapsed:</p>
+<pre><code class="language-crystal">row <span class="o">=</span> catalog[<span class="s">&quot;lab&quot;</span>][<span class="s">&quot;events&quot;</span>][<span class="s">&quot;payload&quot;</span>].values.first.<span class="k">as</span>(<span class="t">CrystalClick</span><span class="t">::</span><span class="t">WideMapTupleRow</span>)
+row.each <span class="k">do</span> <span class="o">|</span>key, value<span class="o">|</span>
+  puts <span class="s">&quot;</span><span class="i">#{</span>key.inspect<span class="i">}</span><span class="s">: </span><span class="i">#{</span>value.fields.map { <span class="o">|</span>field<span class="o">|</span> value[field.name] <span class="i">}</span><span class="s">.inspect}&quot;</span>
+<span class="k">end</span></code></pre>
+<p>Typed batches expose <code>map_tuple_rows_for(&quot;payload&quot;)</code>; direct part reads use
+<code>read_map_tuple_mark_range</code> or <code>each_map_tuple_mark_range</code>. The paired writer
+is <code>WidePartWriter.write_uint64_map_tuple_part</code>: pass outer PK rows, a
+per-row entry-count vector, a key leaf named <code>keys</code>, and Tuple leaves in schema
+order. Empty Maps still occupy outer rows. Catalog cell limits count flattened
+entries times value leaves, and String limits include key bytes and value bytes
+hidden beneath NULL. Row handles retain their decoded backing; this is not an
+RSS bound. WITH_BUCKETS, Nullable keys/containers and other inner containers
+remain rejected. See the <a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/docs/MAP_TUPLE_COMPOSITION_FRONTIER.md">Map(Tuple) frontier</a>
+for the exact physical profile and qualification scope.</p>
+<p>Read a bounded physical-row window from two <code>UInt64</code> columns without
+materializing the complete table:</p>
+<pre><code class="language-sh">crystal run examples/read_typed_window.cr -- /var/lib/clickhouse lab events left right 8190 5</code></pre>
+<p><code>scan_typed_window</code> also supports the existing typed <code>String</code>, nullable, and
+numeric column readers; this example uses <code>UInt64</code> accessors for compact
+output. <code>START_ROW</code> is zero-based in resolved part/mark order, not SQL order.
+The window is at most 4,096 rows, and its callbacks expose borrowed slices
+that must be copied if retained. The current implementation still decodes
+whole intersecting marks, so this is a bounded <em>result</em> API, not row-level
+lazy decoding or a performance claim. It requires the same immutable,
+quiescent copy and overlapping-part rejection as other offline scans.</p>
+<p>Browse a local catalog and page through physical MergeTree rows with the
+optional <code>crystal_tui</code> example. Keep <code>crystal_tui</code> checked out separately and
+point <code>CRYSTAL_PATH</code> at its <code>src</code> directory; the core shard has no TUI
+dependency:</p>
+<pre><code class="language-sh">CRYSTAL_PATH=&quot;/path/to/crystal_tui/src:$(crystal env CRYSTAL_PATH)&quot; \
+  crystal run examples/offline_tui/main.cr -- /path/to/immutable/clickhouse-data-root</code></pre>
+<p>Choose a database with Enter to load its table names, then choose a table with
+Enter. Tab switches focus between the tree and the page; PageDown/PageUp move
+by one bounded physical window, and <code>q</code> or Ctrl+C quits. From the page pane,
+<code>/</code> opens a filter input: enter <code>column=value</code> to compare one selected direct
+<code>String</code> or <code>UInt64</code> column, press Enter to apply, or Escape to cancel.
+<code>String</code> values preserve accepted characters after the first <code>=</code>, including
+spaces and more <code>=</code> characters; <code>UInt64</code> values use unsigned decimal. Press
+<code>c</code> in the page pane to clear the filter. While editing, <code>q</code> is text, not the
+quit command, and Tab keeps the input focused. The interactive expression is
+limited to 512 bytes and rejects terminal controls and a defined set of
+invisible Unicode formatting characters; it does not normalize lookalike
+characters. The pane shows at most 256 owned rows from up to 16 directly
+supported typed columns. Omitted columns are reported, not silently decoded.
+<code>Date</code>, <code>Date32</code>, and their Nullable forms display their lossless raw
+epoch-day codes, not formatted calendar dates. <code>DateTime</code> and
+<code>Nullable(DateTime)</code> display raw epoch-second codes. <code>DateTime64(p)</code> and
+<code>Nullable(DateTime64(p))</code> display raw ticks with an explicit <code>[p=N]</code>
+precision label on non-NULL cells, because the column header shows only the
+name. Nullable cells display <code>NULL</code> separately from raw zero. The viewer
+also displays <code>Bool</code> as <code>true</code>/<code>false</code>, <code>Enum8/16</code> as signed backing codes,
+and <code>Decimal32/64/128/256</code> as signed raw scaled integers with an <code>[s=N]</code> scale label;
+their BASIC Nullable forms keep <code>NULL</code> distinct from zero. It does not resolve
+Enum labels or convert Decimal values to text with a decimal point. The viewer
+performs no timezone or calendar conversion; none of these semantic types is
+an equality-filter type.
+It displays <code>UUID</code>, <code>IPv4</code>, and <code>IPv6</code> values as text; their BASIC Nullable
+forms show <code>NULL</code> separately from zero-valued entries. Address and UUID
+columns are not equality-filter types in this example.
+Non-NULL Strings are quoted and escaped; only their first 256 source bytes are
+retained for display. Longer values carry a <code>[truncated]</code> prefix. Equality
+uses raw typed values, not truncated display text. <code>LowCardinality(String)</code>
+cells use the same bounded escaped preview, but the example does not offer
+equality filtering for that declared type. Each filtered page examines one
+bounded <em>physical</em> window, so it may show no matching rows even though
+later windows have matches. PageDown still advances through those windows. Row
+offsets follow the resolved physical part order; these candidates are <strong>not</strong>
+ClickHouse server Active parts. The example does not provide global sorting,
+match counts, primary-key pruning for this equality filter, or a snapshot of a
+live server. Keep the data root
+immutable while browsing: a newly added part may remain invisible because the
+inventory was captured when the table was opened. It still decodes whole
+intersecting marks and reopens reader metadata on page requests, so no speedup
+or memory-use claim is implied.</p>
+<p>The opt-in headless UI check needs the same <code>CRYSTAL_PATH</code>:</p>
+<pre><code class="language-sh">CRYSTAL_PATH=&quot;/path/to/crystal_tui/src:$(crystal env CRYSTAL_PATH)&quot; \
+  crystal spec examples/offline_tui/spec/browser_spec.cr</code></pre>
+<p>On this macOS toolchain, Crystal's default LLD linker cannot parse the
+installed Xcode TAPI SDK files. If that affects your setup, put
+<code>--link-flags='-fuse-ld=ld'</code> before the source path, for example:</p>
+<pre><code class="language-sh">crystal run --link-flags='-fuse-ld=ld' examples/list_atomic_catalog.cr -- /var/lib/clickhouse</code></pre>
+<p>For exact <code>MergeTree</code> tables, the listed part directories are physical
+candidates only. Their server <code>Active</code> state is unknown. Other engines show
+DDL columns but do not expose part inventory through this reader.</p>
+<p>Scan one table for an inclusive key range:</p>
+<pre><code class="language-sh">crystal run examples/scan_uint64_pk_range.cr -- /var/lib/clickhouse lab events pk value --lower 100 --upper 200</code></pre>
+<p>Bounds are optional individually and inclusive; supply at least one. For
+example, a lower-only scan is:</p>
+<pre><code class="language-sh">crystal run examples/scan_uint64_pk_range.cr -- /var/lib/clickhouse lab events pk value --lower 100</code></pre>
+<p>The selected key and value columns must both be exact <code>UInt64</code> columns, and
+the key must be the table's one supported ascending <code>UInt64</code> <code>ORDER BY</code> key.
+The reader selects whole candidate granules from adaptive Wide parts
+(<code>.mrk2</code>/<code>.cmrk2</code>) or admitted plain adaptive Compact parts (<code>.mrk3</code>/<code>.mrk4</code>
+with an explicit zero-row EOF record); the example applies the exact inclusive row predicate
+before printing each row. Candidate pruning is not a SQL result or proof that
+the files represent the server's current table.</p>
+<p>The reader is read-only and supports only its bounded Atomic metadata and
+physical-part subset. It does not handle arbitrary SQL, composite or
+descending keys, legacy fixed-granularity Wide marks, compressed Compact marks, or
+secondary/remote storage. The primary-index path relies on immutable
+ClickHouse-produced parts; it does not verify content hashes.</p>
+</article></div></main>
+<footer><div class="wrap"><span>CrystalClick · v0.10.0</span>
+<a href="../guides/releases.html">Release notes</a>
+<a href="https://github.com/skuznetsov/crystal-click/issues">Issues</a>
+<a href="https://github.com/skuznetsov/crystal-click/blob/v0.10.0/LICENSE">Apache 2.0</a></div></footer>
+<dialog aria-label="Search documentation">
+<form method="dialog"><input type="search" autocomplete="off" aria-label="Search docs" placeholder="Find a guide, type or method…" autofocus><button>Close</button></form>
+<div role="status"></div><div class="results"></div>
+</dialog>
+</body>
+</html>
