@@ -396,6 +396,9 @@ For repeated reads of one direct numeric column in an immutable offline
 part, [reuse a checked WidePart](docs/mergetree-wide-reuse.md) within a
 block. The reader keeps the marks and a read-only mapping, checks the
 source before each range and verifies every compressed frame it reads.
+The [ClickHouse 27.1 comparison](docs/mergetree-wide-warm.md) measures
+both a new C++ reader with a verified MarkCache hit and repeated calls
+on the same C++ reader. The ranking depends on which state survives.
 
 The [nested-column benchmark](docs/mergetree-benchmark.md) compares CrystalClick
 with ClickHouse’s C++ `readRows` on the same Compact parts. It includes raw

@@ -112,3 +112,14 @@ For the [UInt64 crossover](../mergetree-wide-reuse.md#complete-batches),
 time both APIs from entry through cleanup in the same warm process.
 Retain and verify every output after timing. Report setup from a new
 process separately, since it changes the estimated crossover.
+
+## Repeated Wide reads against ClickHouse
+
+For the [27.1 comparison](../mergetree-wide-warm.md), keep an attached
+part and reuse unique, preallocated output. Require one initial MarkCache
+miss and a hit without mark-file loads on every subsequent fresh reader.
+Separate repeated seeks on the same reader. Record mark events, file reads
+and decoded blocks for both. Compare the complete typed bytes after each
+timed read and isolate the effect of running RowBinary writers between
+scans. Keep preparation separate and also sum it with read per observation.
+Repeat on identical copies of each generator's parts on both native hosts.

@@ -48,6 +48,8 @@ class SiteTests(unittest.TestCase):
             "wide-reuse.csv", "wide-reuse-batches.csv", "wide-reuse.json.gz",
             "mergetree_wide_reuse.cr", "mergetree_wide_reuse_batches.cr", "benchmark_wide_reuse.py",
             "benchmark_wide_reuse_batches.py", "report_wide_reuse.py",
+            "wide-warm.csv", "wide-warm.json.gz", "wide_warm_build.py",
+            "benchmark_wide_warm.py", "report_wide_warm.py",
             "benchmark_wide_match_copy.py", "benchmark_wide_server_cache.py", "wide_lz4_compare.py",
             "profile_compact_lz4_sequences.py",
             "WidePhases.h", "wide-phases.csv", "wide-phases.json.gz",

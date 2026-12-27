@@ -11,6 +11,8 @@ API in the [complete batch test](#complete-batches).
 [Raw samples](../benchmarks/mergetree_types/wide-reuse.json.gz) ·
 [Reproduce](#reproduce)
 
+For C++ timings, see [WidePart and ClickHouse 27.1 with warm marks](mergetree-wide-warm.md).
+
 ## Use the reader
 
 This example reads the first mark of a direct UInt64 column named

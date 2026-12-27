@@ -47,6 +47,14 @@
   setup measurements on lifetime, guard, compiler, data or host changes.
   Replay with `python3 -B scripts/report_wide_reuse.py --check --check-source`.
 
+- [Warm MarkCache and reader reuse](docs/mergetree-wide-warm.md) have
+  different costs. A fresh 27.1 reader records a hit. Repeating mark zero
+  on one reader recorded no further lookup or file read and skipped
+  decompression on the single-frame inputs. Keep both controls and
+  direct byte checks. Recheck on lifetime, data, compiler, cache, harness
+  or host changes with `python3 -B scripts/report_wide_warm.py --check
+  --check-source --check-original` and new paired runs.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
