@@ -141,14 +141,14 @@ outside the timers, but their different memory footprints can affect cache
 and allocator behavior. Repeat runs in rotated order and measure physical
 file sizes independently of the uncompressed payload.
 
-## Comparing LZ4 density
+## Previous LZ4 density comparison at `bb876ba`
 
 Measure the four initial directories together and the merged directory
 separately. Sum the file lengths, including marks, indexes and metadata.
 Keep the checked directory digests and ordered RowBinary hashes. A smaller
 String payload alone cannot establish a smaller part.
 
-The UInt64/String writer and merge sink use the same bounded LZ4 paths.
+At `bb876ba` the UInt64/String writer and merge sink used the same bounded LZ4 paths.
 Irregular keys reuse equal high bytes from the preceding word. Positive
 fixed strides retain literal frames. Length probes compare aligned words
 and pairs, while text probes can select a five-byte match. The encoder
@@ -188,3 +188,85 @@ throughput during the merge in eleven cases with two readers. ChEMBL on
 M2 Max was the exception. These comparisons use medians of twelve paired
 rounds per case after warmup. Recompute after changing fixtures, codecs,
 builds, host load, reader counts or timed intervals.
+
+## T64 and LZ4 on the same four projections
+
+The UInt64/String writer and merge sink now transpose keys and lengths
+independently, per mark. For 64 rows through 4 MiB of aligned words, the
+encoder considers the ClickHouse UInt64 byte variant of T64 and its
+two-codec T64 followed by LZ4 representation. It keeps T64 alone if the
+second stage cannot recover its framing costs. A candidate must beat
+the literal bound. Smaller and oversized marks retain the previous LZ4
+policy. String contents still use LZ4. Old LZ4 parts remain readable.
+Readers predating this change cannot decode the new T64 frames.
+
+The decoder checks the outer size, the nested block sizes, the UInt64
+cookie, the number of planes, the recovered extrema and the unused rows
+in the last matrix. The mark reader charges the intermediate as decoded
+work. Reusable workspaces count both buffers. The merge cursor accepts
+T64 only on the key and length lanes. It still checks the frame hash,
+mark range, ordered keys, String lengths and stream totals. The optimized
+LZ4 copies use initialized history and the existing disjoint output margin.
+These paths do not implement signed T64 or the bit variant.
+
+Run the codec oracles and the mixed-mark reader checks from the repo root.
+
+```bash
+crystal spec spec/wide_t64_compatibility_spec.cr spec/wide_t64_spec.cr \
+  spec/lz4_fast_decode_spec.cr spec/wide_lz4_numeric_packing_spec.cr \
+  spec/wide_merge_cursor_spec.cr spec/wide_merge_sink_spec.cr
+```
+
+The baseline is `bb876ba`. The native reference uses the pinned ClickHouse
+revision above with its own codec choices. Sum the four input directories
+and compare the single merged output separately. All counts below are
+physical bytes, including the metadata. For each checked part the official
+ClickHouse 27.1.1.2425 executable ran `CHECK TABLE` and exported ordered
+RowBinary for comparison with the fixture. The comparison includes the
+sparse ChEMBL input described above.
+
+| Dataset | Previous inputs | SDK inputs | CH inputs | Previous output | SDK output | CH output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MTA | 489,228 | 316,362 | 543,158 | 488,308 | 308,351 | 316,836 |
+| MusicBrainz | 1,613,330 | 1,072,059 | 1,786,510 | 1,674,747 | 1,044,475 | 1,085,267 |
+| GEOROC | 3,083,702 | 2,971,550 | 3,446,127 | 3,113,487 | 2,996,363 | 3,357,945 |
+| ChEMBL | 1,482,661 | 1,440,084 | 1,630,307 | 1,468,533 | 1,428,722 | 1,581,530 |
+
+On the merged parts, SDK String payload streams match the previous SDK
+byte for byte. The MTA key stream shrank from 201,252 to 69,813 bytes and
+MusicBrainz from 547,801 to 39,193. The SDK used T64 alone on some GEOROC
+length frames. Size differences also reflect frame boundaries, codecs and
+metadata. They cannot be extrapolated to other schemas or larger parts.
+
+The four-dataset medians below use the SDK time divided by the native
+ClickHouse time within each paired round. Take the median of 12 ratios
+per case after warmup, then the median of those four case medians per
+host. Larger values mean the SDK took longer. The first three columns
+use no background readers. The fourth uses two key readers.
+
+| Host | Checked scan | Write four | Merge | Merge with readers |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86-64 EPYC | 5.06× | 3.73× | 2.28× | 2.32× |
+| Linux ARM64 Graviton5 | 4.67× | 3.20× | 2.22× | 2.16× |
+| macOS ARM64 M2 Max | 7.66× | 3.59× | 2.78× | 2.91× |
+
+ClickHouse led all 12 cases for each of the first three intervals. The
+two key readers had higher combined throughput in the SDK in 11 of 12
+cases during the merge. This dropped to 7 of 12 when ClickHouse read
+copies of the SDK parts. The two-reader window depends on merge duration.
+The shared Graviton5 job reached its 320 MiB cgroup limit with swap disabled
+and no OOM kills. The SDK scan includes catalog checks and typed String
+materialization. The native scan checks column views.
+
+Relative to the previous SDK, median paired time decreased by 4.2% for
+the checked scan, 0.7% for write and 3.2% for merge across the 12 cases.
+A 7.6% longer ChEMBL scan on EPYC and a 2.7% longer MTA merge on EPYC
+were among the regressions. Small differences can reflect host noise.
+
+A separate in-memory M2 Max probe used the checked output frames and
+12 balanced rounds. Process CPU time for String payload decompression
+improved by factors of 1.06 to 1.24 versus the previous SDK. Expanding
+eight rows at once beat scalar T64 on seven of eight numeric streams.
+Every numeric stream still cost more CPU time to decode than the previous
+LZ4 representation. These measurements exclude hashing and I/O. Rerun
+the comparison after changing the data, code, builds or timing boundaries.

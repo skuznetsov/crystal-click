@@ -1409,7 +1409,7 @@ module CrystalClick
       actual
     end
 
-    # Returns the visible nested ZSTD output size after validating every header
+    # Returns the visible nested codec output size after validating every header
     # that controls the Multiple decoder's pre-checksum workspace allocation.
     # :nodoc:
     def self.multiple_nested_size(
@@ -1421,6 +1421,10 @@ module CrystalClick
       payload_size = (frame.compressed_size - CompressedBlock::HEADER_SIZE).to_i
       if payload_size < 4
         raise CorruptPartError.new("Multiple payload header is truncated")
+      end
+      payload = data[payload_offset, payload_size]
+      if CompressedBlock.t64_chain?(payload)
+        return CompressedBlock.t64_nested_size(payload, frame.decompressed_size, limits.max_frame_decompressed_bytes)
       end
       method_count = data[payload_offset].to_i
       if method_count > CompressedBlock::MAX_MULTIPLE_METHODS || payload_size < 1 + method_count
@@ -1470,7 +1474,7 @@ module CrystalClick
         return false if bytes.size - offset < CompressedBlock::FRAME_HEADER_SIZE
         method = bytes[offset + CompressedBlock::CHECKSUM_SIZE]
         unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
-               method == CompressedBlock::METHOD_MULTIPLE
+               method == CompressedBlock::METHOD_MULTIPLE || method == CompressedBlock::METHOD_T64
           return false
         end
         # A divisible-size candidate already has one preflighted token per

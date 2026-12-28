@@ -30,7 +30,7 @@ module CrystalClick
     )
       valid_method = method == CompressedBlock::METHOD_LZ4 ||
                      method == CompressedBlock::METHOD_ZSTD ||
-                     method == CompressedBlock::METHOD_MULTIPLE
+                     method == CompressedBlock::METHOD_MULTIPLE || method == CompressedBlock::METHOD_T64
       method_word = valid_method ? method.to_u16 : (method.to_u16 | 0x0100_u16)
       word = method_word.to_u64 << PACKED_METHOD_SHIFT
 

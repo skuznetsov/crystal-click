@@ -7,6 +7,7 @@ module CrystalClick
     METHOD_ZSTD          = 0x90_u8
     METHOD_MULTIPLE      = 0x91_u8
     METHOD_DELTA         = 0x92_u8
+    METHOD_T64           = 0x93_u8
     MAX_MULTIPLE_METHODS =       2
     DEFAULT_MAX_FRAME    = 64_i64 * 1024 * 1024
 
@@ -25,6 +26,7 @@ module CrystalClick
     class DecodeWorkspace
       def initialize(@padded_lz4 : Bool = false)
         @buffer = Bytes.new(0)
+        @t64_stage = Bytes.empty
       end
 
       def buffer_for(size : Int) : Bytes
@@ -43,7 +45,22 @@ module CrystalClick
       # Bytes retained by this workspace's backing buffer. Callers that cache
       # workspaces use this to enforce a payload-retention bound.
       def buffer_capacity : Int
-        @buffer.size
+        @buffer.size.to_i64 + @t64_stage.size
+      end
+
+      # This intermediate never escapes. The final output can safely
+      # outgrow it and remains the only buffer borrowed by the caller.
+      def decode_t64_chain(payload : Bytes, stage_size : Int32, expected : Int32, limit : Int64) : Bytes
+        raise CorruptPartError.new("T64 output over limit") if expected > limit
+        T64.check_nested_size!(stage_size.to_i64, expected.to_i64, limit)
+        @t64_stage = Bytes.new(stage_size) if @t64_stage.size < stage_size
+        stage = LZ4.decode_into(payload, @t64_stage, stage_size)
+        raise UnsupportedFormatError.new("expected nested T64 block") unless stage[0] == METHOD_T64
+        unless IO::ByteFormat::LittleEndian.decode(UInt32, stage[1, 4]) == stage_size &&
+               IO::ByteFormat::LittleEndian.decode(UInt32, stage[5, 4]) == expected
+          raise CorruptPartError.new("T64 nested header size mismatch")
+        end
+        T64.decode(stage[HEADER_SIZE..], expected, self, limit)
       end
 
       def decode_lz4(payload : Bytes, expected_size : Int32) : Bytes
@@ -70,7 +87,7 @@ module CrystalClick
       compressed_size = u32(data, header_offset + CHECKSUM_SIZE + 1).to_i64
       decompressed_size = u32(data, header_offset + CHECKSUM_SIZE + 5).to_i64
       raise CorruptPartError.new("compressed frame size is invalid") if compressed_size < HEADER_SIZE || compressed_size > max_compressed_size
-      raise CorruptPartError.new("decompressed frame size is invalid") if decompressed_size <= 0 || decompressed_size > max_decompressed_size
+      raise CorruptPartError.new("decompressed frame size is invalid") if decompressed_size <= 0 || decompressed_size > max_decompressed_size || decompressed_size > Int32::MAX
 
       remaining = data.size.to_i64 - offset - CHECKSUM_SIZE
       raise CorruptPartError.new("compressed frame is truncated") if compressed_size > remaining
@@ -80,6 +97,8 @@ module CrystalClick
       output = case method
                when METHOD_LZ4
                  LZ4.decode(payload, decompressed_size.to_i)
+               when METHOD_T64
+                 T64.decode(payload, decompressed_size.to_i, DecodeWorkspace.new, max_decompressed_size)
                when METHOD_ZSTD
                  ZSTD.decode(payload, decompressed_size.to_i, max_decompressed_size)
                when METHOD_MULTIPLE
@@ -147,7 +166,7 @@ module CrystalClick
       compressed_size = u32(data, header_offset + CHECKSUM_SIZE + 1).to_i64
       decompressed_size = u32(data, header_offset + CHECKSUM_SIZE + 5).to_i64
       raise CorruptPartError.new("compressed frame size is invalid") if compressed_size < HEADER_SIZE || compressed_size > max_compressed_size
-      raise CorruptPartError.new("decompressed frame size is invalid") if decompressed_size <= 0 || decompressed_size > max_decompressed_size
+      raise CorruptPartError.new("decompressed frame size is invalid") if decompressed_size <= 0 || decompressed_size > max_decompressed_size || decompressed_size > Int32::MAX
 
       if target = destination
         if disjoint_padded && method != METHOD_LZ4
@@ -172,6 +191,10 @@ module CrystalClick
       frame_end = offset + CHECKSUM_SIZE + compressed_size
       payload_size = compressed_size - HEADER_SIZE
       payload = data[header_offset + FRAME_HEADER_SIZE, payload_size.to_i]
+      if workspace && (method == METHOD_T64 || (method == METHOD_MULTIPLE && t64_chain?(payload))) &&
+         LZ4.overlapping_buffers?(data, workspace.buffer_for(0))
+        raise BoundsError.new("T64 frame overlaps decode workspace")
+      end
       output = case method
                when METHOD_LZ4
                  if target = destination
@@ -189,6 +212,9 @@ module CrystalClick
                  else
                    ZSTD.decode_into(payload, workspace.not_nil!.buffer_for(decompressed_size.to_i), decompressed_size.to_i, max_decompressed_size)
                  end
+               when METHOD_T64
+                 raise UnsupportedFormatError.new("direct T64 decoding requires a workspace") if destination
+                 T64.decode(payload, decompressed_size.to_i, workspace.not_nil!, max_decompressed_size)
                when METHOD_MULTIPLE
                  if destination
                    raise UnsupportedFormatError.new("direct compressed frame decoding requires LZ4 or ZSTD")
@@ -274,7 +300,26 @@ module CrystalClick
         (bytes[offset + 3].to_u32 << 24)
     end
 
+    # Preflight shared by the budgeted mark reader and the decoder. The
+    # intermediate is exactly a header plus an integral number of planes.
+    def self.t64_chain?(input : Bytes) : Bool
+      input.size >= 3 && input[0] == 2 && input[1] == METHOD_T64 && input[2] == METHOD_LZ4
+    end
+
+    def self.t64_nested_size(input : Bytes, expected : Int64, limit : Int64) : Int64
+      raise UnsupportedFormatError.new("expected T64 and LZ4") unless t64_chain?(input)
+      raise CorruptPartError.new("truncated nested LZ4 header") if input.size <= 3 + HEADER_SIZE
+      raise UnsupportedFormatError.new("expected nested LZ4 block") unless input[3] == METHOD_LZ4
+      raise CorruptPartError.new("nested LZ4 size mismatch") unless u32(input, 4) == input.size - 3
+      size = u32(input, 8).to_i64
+      T64.check_nested_size!(size, expected, limit)
+      size
+    end
+
     private def self.decode_multiple(input : Bytes, expected_size : Int, max_size : Int64) : Bytes
+      if t64_chain?(input)
+        return decode_multiple_into(input, expected_size, max_size, DecodeWorkspace.new)
+      end
       raise CorruptPartError.new("Multiple payload is empty") if input.empty?
 
       method_count = input[0].to_i
@@ -292,6 +337,10 @@ module CrystalClick
     end
 
     private def self.decode_multiple_into(input : Bytes, expected_size : Int, max_size : Int64, workspace : DecodeWorkspace) : Bytes
+      if t64_chain?(input)
+        staged = t64_nested_size(input, expected_size.to_i64, max_size)
+        return workspace.decode_t64_chain(input[3 + HEADER_SIZE..], staged.to_i, expected_size.to_i, max_size)
+      end
       raise CorruptPartError.new("Multiple payload is empty") if input.empty?
 
       method_count = input[0].to_i

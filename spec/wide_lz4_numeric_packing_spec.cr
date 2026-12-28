@@ -200,7 +200,7 @@ describe CrystalClick::WidePartWriter do
 end
 
 describe "Wide UInt64/String physical packing" do
-  it "packs size and record lanes, keeps the key scan literal and seeks across a short tail" do
+  it "packs keys and lengths and seeks across the short LZ4 tail" do
     parent = File.tempname("crystal-click-wide-records")
     Dir.mkdir(parent)
     keys = Slice(UInt64).new(16_391) { |i| i.to_u64 }
@@ -215,7 +215,17 @@ describe "Wide UInt64/String physical packing" do
       part.read_string_mark_range("v", 0, 1).should eq(values[0, 8192].to_a)
       File.size(File.join(path, "#{CrystalClick::StreamName.hash("v.size")}.bin")).should be < 2048
       File.size(File.join(path, "#{CrystalClick::StreamName.hash("v")}.bin")).should be < keys.size * 5
-      File.size(File.join(path, "#{CrystalClick::StreamName.hash("pk")}.bin")).should be > keys.size * 8
+      data = File.read(File.join(path, "#{CrystalClick::StreamName.hash("pk")}.bin")).to_slice
+      data.size.should be < keys.size
+      offset = 0_i64
+      {0x91_u8, 0x91_u8, 0x82_u8}.each do |method|
+        data[offset.to_i + 16].should eq(method)
+        offset = CrystalClick::CompressedBlock.decode_frame(data, offset).end_offset
+      end
+      offset.should eq(data.size)
+      key_reader = CrystalClick::WidePart.open_typed(path, "pk")
+      key_reader.read_uint64_mark_range("pk", 1, 2).should eq(keys[8192..].to_a)
+      key_reader.read_uint64_mark_range("pk", 0, 1).should eq(keys[0, 8192].to_a)
     ensure
       FileUtils.rm_rf(parent)
     end

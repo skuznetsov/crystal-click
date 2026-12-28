@@ -226,7 +226,7 @@ module CrystalClick
           raise CorruptPartError.new("decompressed frame size is invalid")
         end
         unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
-               method == CompressedBlock::METHOD_MULTIPLE
+               method == CompressedBlock::METHOD_MULTIPLE || method == CompressedBlock::METHOD_T64
           raise UnsupportedFormatError.new("unsupported ClickHouse compression method")
         end
 
@@ -424,7 +424,7 @@ module CrystalClick
         end
 
         unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
-               method == CompressedBlock::METHOD_MULTIPLE
+               method == CompressedBlock::METHOD_MULTIPLE || method == CompressedBlock::METHOD_T64
           raise UnsupportedFormatError.new("unsupported ClickHouse compression method")
         end
 

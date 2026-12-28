@@ -27,6 +27,14 @@ module CrystalClick
           frame
         end
 
+        def check_source!(raw : Bytes) : Nil
+          raise ArgumentError.new("LZ4 input overlaps frame scratch") if LZ4.overlapping_buffers?(raw, @storage)
+          if table = @positions
+            storage = table.to_unsafe.to_slice(table.size).to_unsafe_bytes
+            raise ArgumentError.new("LZ4 input overlaps position scratch") if LZ4.overlapping_buffers?(raw, storage)
+          end
+        end
+
         def reset_positions(raw : Bytes = Bytes.empty) : Array(Int32)
           table = @positions ||= Array(Int32).new(1 << LZ4_HASH_BITS, -1)
           # A borrowed table can itself be the source of a byte slice.
@@ -62,16 +70,52 @@ module CrystalClick
         encode_matches(raw, workspace, sizes: true, short_words: false)
       end
 
+      # T64 applies to the two UInt64 lanes of the String pair only.
+      # The nested blocks have nine-byte headers and no CityHash prefix.
+      # Keep T64 alone if LZ4 cannot recover its additional framing.
+      def self.encode_wide_words(raw : Bytes, workspace : LZ4Workspace, *, keys : Bool) : Bytes
+        raise ArgumentError.new("unaligned UInt64 stream") unless raw.size % 8 == 0
+        workspace.check_source!(raw)
+        if 512 <= raw.size <= LZ4_MAX_RAW_BYTES
+          packed = T64.encode(raw)
+          nested = Bytes.new(CompressedBlock::HEADER_SIZE + packed.size)
+          nested[0] = CompressedBlock::METHOD_T64
+          write_uint32_le(nested, 1, nested.size.to_u32)
+          write_uint32_le(nested, 5, raw.size.to_u32)
+          packed.copy_to(nested[CompressedBlock::HEADER_SIZE..])
+          compressed = encode_matches(nested, workspace, sizes: false, short_words: true, planes: true)
+          block = compressed[CompressedBlock::CHECKSUM_SIZE..]
+          chain = 3 + block.size < packed.size
+          payload_size = chain ? 3 + block.size : packed.size
+          if payload_size < literal_payload_size(raw.size)
+            frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + payload_size)
+            payload = frame[CompressedBlock::FRAME_HEADER_SIZE..]
+            if chain
+              payload[0] = 2_u8
+              payload[1] = CompressedBlock::METHOD_T64
+              payload[2] = CompressedBlock::METHOD_LZ4
+              block.copy_to(payload[3..])
+              method = CompressedBlock::METHOD_MULTIPLE
+            else
+              packed.copy_to(payload)
+              method = CompressedBlock::METHOD_T64
+            end
+            return finish_frame(frame, payload_size, raw.size, method)
+          end
+        end
+        keys ? encode_lz4_key_frame(raw, workspace) : encode_lz4_size_frame(raw, workspace)
+      end
+
       # All matches are proved against the input. A weak match cannot
       # increase the output beyond the literal frame.
-      private def self.encode_matches(raw : Bytes, workspace : LZ4Workspace?, sizes : Bool, short_words : Bool) : Bytes
+      private def self.encode_matches(raw : Bytes, workspace : LZ4Workspace?, sizes : Bool, short_words : Bool, planes : Bool = false) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
-        if raw.size < LZ4_MIN_RAW_BYTES || raw.size > LZ4_MAX_RAW_BYTES
+        if raw.size < (planes ? 128 : LZ4_MIN_RAW_BYTES) || raw.size > LZ4_MAX_RAW_BYTES
           return encode_lz4_frame(raw, workspace)
         end
 
         positions = workspace ? workspace.reset_positions(raw) : Array(Int32).new(1 << LZ4_HASH_BITS, -1)
-        unless sizes
+        unless sizes || planes
           return encode_lz4_frame(raw, workspace) unless sampled_match_stream?(raw, positions, short_words)
           positions.fill(-1)
         end
@@ -432,11 +476,15 @@ module CrystalClick
       end
 
       private def self.finish_lz4_frame(frame : Bytes, payload_size : Int32, raw_size : Int32) : Bytes
+        finish_frame(frame, payload_size, raw_size, CompressedBlock::METHOD_LZ4)
+      end
+
+      private def self.finish_frame(frame : Bytes, payload_size : Int32, raw_size : Int32, method : UInt8) : Bytes
         compressed_size = CompressedBlock::HEADER_SIZE + payload_size
         raise ArgumentError.new("compressed frame exceeds reader limit") if compressed_size > WidePart::MAX_FRAME_COMPRESSED_BYTES
 
         header = CompressedBlock::CHECKSUM_SIZE
-        frame[header] = CompressedBlock::METHOD_LZ4
+        frame[header] = method
         write_uint32_le(frame, header + 1, compressed_size.to_u32)
         write_uint32_le(frame, header + 5, raw_size.to_u32)
         checksum = CityHashV1.hash128(frame[header, compressed_size])

@@ -859,8 +859,8 @@ module CrystalClick
       value_end = @mark_readers[2].following.not_nil!.offset
 
       expected_key_bytes = checked_mul(mark_rows, sizeof(UInt64).to_u64).to_i
-      @key_raw = read_lz4_frame(0, key_mark.offset, key_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
-      @size_raw = read_lz4_frame(1, size_mark.offset, size_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
+      @key_raw = read_wide_frame(0, key_mark.offset, key_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
+      @size_raw = read_wide_frame(1, size_mark.offset, size_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
 
       @value_offset = 0_i32
       string_bytes = checked_string_bytes(mark_rows)
@@ -870,7 +870,7 @@ module CrystalClick
                      end
                      Bytes.empty
                    else
-                     read_lz4_frame(2, value_mark.offset, value_end, string_bytes.to_i, MAX_VALUE_COMPRESSED_BYTES)
+                     read_wide_frame(2, value_mark.offset, value_end, string_bytes.to_i, MAX_VALUE_COMPRESSED_BYTES)
                    end
       unless @value_raw.size.to_u64 == string_bytes
         raise CorruptPartError.new("Wide merge String frame length disagrees with its size stream")
@@ -915,7 +915,7 @@ module CrystalClick
       string_bytes
     end
 
-    private def read_lz4_frame(lane : Int, start : UInt64, finish : UInt64, expected_bytes : Int32, max_compressed_bytes : Int) : Bytes
+    private def read_wide_frame(lane : Int, start : UInt64, finish : UInt64, expected_bytes : Int32, max_compressed_bytes : Int) : Bytes
       if finish <= start || finish - start > max_compressed_bytes.to_u64 || finish > Int64::MAX.to_u64
         raise CorruptPartError.new("Wide merge frame range is empty, reversed, or over its bound")
       end
@@ -933,8 +933,12 @@ module CrystalClick
       {% end %}
       io.read_fully(bytes)
 
-      if bytes.size < CompressedBlock::FRAME_HEADER_SIZE || bytes[CompressedBlock::CHECKSUM_SIZE] != CompressedBlock::METHOD_LZ4
-        raise CorruptPartError.new("Wide merge data lane does not contain an LZ4 frame")
+      raise CorruptPartError.new("truncated Wide merge frame") if bytes.size < CompressedBlock::FRAME_HEADER_SIZE
+      method = bytes[CompressedBlock::CHECKSUM_SIZE]
+      unless method == CompressedBlock::METHOD_LZ4 ||
+             (lane < 2 && (method == CompressedBlock::METHOD_T64 ||
+             (method == CompressedBlock::METHOD_MULTIPLE && CompressedBlock.t64_chain?(bytes[CompressedBlock::FRAME_HEADER_SIZE..]))))
+        raise CorruptPartError.new("unsupported Wide merge lane codec")
       end
       compressed_size = read_u32(bytes, CompressedBlock::CHECKSUM_SIZE + 1).to_u64
       unless compressed_size >= CompressedBlock::HEADER_SIZE.to_u64 &&
@@ -952,10 +956,17 @@ module CrystalClick
       end
       output = borrow_literal_payload(bytes, expected_bytes) if lane == 2
       unless output
-        padded = expected_bytes + LZ4::PADDING_SIZE
-        target = @decoded[lane].buffer_for(padded)[0, padded]
-        frame = CompressedBlock.decode_frame_into_disjoint_padded_destination(
-          bytes, 0_i64, target, max_compressed_bytes.to_i64, expected_bytes.to_i64)
+        frame = if method == CompressedBlock::METHOD_LZ4
+                  padded = expected_bytes + LZ4::PADDING_SIZE
+                  target = @decoded[lane].buffer_for(padded)[0, padded]
+                  CompressedBlock.decode_frame_into_disjoint_padded_destination(
+                    bytes, 0_i64, target, max_compressed_bytes.to_i64, expected_bytes.to_i64)
+                else
+                  # The exact outer length was checked above. A full-width
+                  # intermediate can include one partial matrix and headers.
+                  CompressedBlock.decode_frame_into(bytes, 0_i64, @decoded[lane],
+                    max_compressed_bytes.to_i64, MAX_KEY_FRAME_BYTES.to_i64 + 26)
+                end
         raise CorruptPartError.new("Wide merge compressed frame did not consume its mark range") unless frame.end_offset == bytes.size.to_i64
         output = frame.output
       end

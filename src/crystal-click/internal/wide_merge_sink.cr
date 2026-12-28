@@ -284,7 +284,7 @@ module CrystalClick
       size_mark_offset = @size_data_size
       value_mark_offset = @value_data_size
 
-      key_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_key_frame(key_raw, @frame_workspace)
+      key_frame = PartWriterInfrastructure::StreamEncoding.encode_wide_words(key_raw, @frame_workspace, keys: true)
       next_key_data_size = checked_add(@key_data_size, key_frame.size.to_u64, "key data file")
       key_data_file.write(key_frame)
       @key_data_hash.update(key_frame)
@@ -292,7 +292,7 @@ module CrystalClick
       @key_data_size = next_key_data_size
       @key_raw_size = checked_add(@key_raw_size, row_bytes.to_u64, "key raw size")
 
-      size_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_size_frame(size_raw, @frame_workspace)
+      size_frame = PartWriterInfrastructure::StreamEncoding.encode_wide_words(size_raw, @frame_workspace, keys: false)
       next_size_data_size = checked_add(@size_data_size, size_frame.size.to_u64, "String size data file")
       size_data_file.write(size_frame)
       @size_data_hash.update(size_frame)

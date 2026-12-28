@@ -63,7 +63,7 @@ module CrystalClick
 
             unless rows == 0
               frame = if workspace = key_workspace
-                        StreamEncoding.encode_lz4_key_frame(raw, workspace)
+                        StreamEncoding.encode_wide_words(raw, workspace, keys: true)
                       elsif encode_matches
                         StreamEncoding.encode_lz4_match_frame(raw)
                       else
@@ -198,7 +198,7 @@ module CrystalClick
               StreamEncoding.write_uint64_le(value_mark_bytes, mark.outer_rows.to_u64)
 
               unless rows == 0
-                size_frame = workspace ? StreamEncoding.encode_lz4_size_frame(sizes_raw, workspace) : StreamEncoding.encode_lz4_frame(sizes_raw)
+                size_frame = workspace ? StreamEncoding.encode_wide_words(sizes_raw, workspace, keys: false) : StreamEncoding.encode_lz4_frame(sizes_raw)
                 raise ArgumentError.new("String size stream exceeds reader limit") if size_data_size > MAX_DATA_FILE_BYTES.to_u64 - size_frame.size.to_u64
                 size_data_file.write(size_frame)
                 size_data_hash.update(size_frame)

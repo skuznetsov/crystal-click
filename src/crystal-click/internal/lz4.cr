@@ -123,7 +123,24 @@ module CrystalClick
                 produced = (output_cursor - output_pointer).to_i32!
                 raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
                 match_length = match_nibble.to_i32 &+ 4
-                if distance == 1
+                if distance >= 16
+                  # History includes the entire 16-byte source. The fast
+                  # output margin also bounds this speculative store when
+                  # the logical match is shorter than 16 bytes.
+                  source = output_cursor - distance
+                  source.copy_to(output_cursor, 16)
+                  (source + 16).copy_to(output_cursor + 16, 8) if match_nibble > 12
+                elsif distance >= 8
+                  # Each eight byte load is initialized before its store:
+                  # the distance is at least one copy width. The last store
+                  # may extend by seven bytes within the fast output margin.
+                  source = output_cursor - distance
+                  source.copy_to(output_cursor, 8)
+                  if match_nibble > 4
+                    (source + 8).copy_to(output_cursor + 8, 8)
+                    (source + 16).copy_to(output_cursor + 16, 8) if match_nibble > 12
+                  end
+                elsif distance == 1
                   # A single byte repeats for the whole match. The 32-byte
                   # margin covers all 18 possible bytes. Only match_length
                   # bytes become history for the next token.

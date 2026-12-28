@@ -17046,7 +17046,7 @@ module CrystalClick
       remaining = data.size.to_i64 - frame_offset - CompressedBlock::CHECKSUM_SIZE
       raise CorruptPartError.new("compressed frame is truncated") if compressed_size > remaining
       unless method == CompressedBlock::METHOD_LZ4 || method == CompressedBlock::METHOD_ZSTD ||
-             method == CompressedBlock::METHOD_MULTIPLE
+             method == CompressedBlock::METHOD_MULTIPLE || method == CompressedBlock::METHOD_T64
         raise UnsupportedFormatError.new("unsupported ClickHouse compression method")
       end
 
