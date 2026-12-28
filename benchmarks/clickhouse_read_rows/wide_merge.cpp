@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <base/clickhouseGetEnv.h>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -123,7 +124,7 @@ Options parseOptions(int argc, char ** argv)
     options.rounds = parseSize(argv[6], "rounds");
     if (options.shape == "fixture-parts")
     {
-        const char * source = std::getenv("WIDE_MERGE_PARTS");
+        const char * source = clickhouseGetEnv("WIDE_MERGE_PARTS");
         if (!source || !*source || !fs::is_directory(fs::symlink_status(source)))
             fail("fixture-parts requires WIDE_MERGE_PARTS to name a local directory");
         options.source_parts = source;
@@ -173,7 +174,7 @@ UInt64 decodeLittleEndian(std::string_view bytes)
 /// the checks while loading, so a changed file cannot bypass the bounds.
 void loadFixture(Options & options)
 {
-    const char * path = std::getenv("WIDE_MERGE_FIXTURE");
+    const char * path = clickhouseGetEnv("WIDE_MERGE_FIXTURE");
     if (!path || !*path)
         fail("fixture shape requires WIDE_MERGE_FIXTURE to name a local binary file");
     if (!fs::is_regular_file(path))
@@ -233,6 +234,41 @@ void loadFixture(Options & options)
             options.fixture.reserve(rows);
         }
     }
+
+    const char * repeat = clickhouseGetEnv("WIDE_MERGE_REPEAT");
+    if (!repeat)
+        return;
+    const size_t copies = parseSize(repeat, "fixture repeat");
+    if (!copies || copies > 512 || options.rows_per_part > 1000000 / copies || rows > 4000000 / copies)
+        fail("invalid fixture repeat");
+    if (copies == 1)
+        return;
+
+    UInt64 maximum = 0;
+    for (const auto & row : options.fixture)
+        maximum = std::max(maximum, row.key);
+    if (maximum > (std::numeric_limits<UInt64>::max() - (copies - 1)) / copies)
+        fail("fixture key overflow");
+    const UInt64 stride = maximum + 1;
+    std::vector<FixtureRow> expanded;
+    expanded.reserve(rows * copies);
+    for (size_t part = 0; part < options.parts; ++part)
+    {
+        const size_t start = part * options.rows_per_part;
+        size_t bytes = 0;
+        for (size_t i = 0; i < options.rows_per_part; ++i)
+            bytes += options.fixture[start + i].payload.size();
+        if (bytes > (240ULL << 20) / copies)
+            fail("fixture part exceeds expansion limit");
+        for (size_t copy = 0; copy < copies; ++copy)
+            for (size_t i = 0; i < options.rows_per_part; ++i)
+            {
+                const auto & original = options.fixture[start + i];
+                expanded.push_back({original.key + copy * stride, original.payload});
+            }
+    }
+    options.fixture = std::move(expanded);
+    options.rows_per_part *= copies;
 }
 
 std::string tableUuid(size_t index)
@@ -701,6 +737,7 @@ struct RoundResult
     size_t rows = 0;
     std::vector<ReaderResult> readers;
     UInt64 merge_ns = 0;
+    UInt64 scan_ns = 0;
     size_t visible_parts = 0;
     UInt64 reader_overlap_ns = 0;
     size_t max_concurrent_readers = 0;
@@ -838,7 +875,9 @@ RoundResult runRound(const Options & options, size_t round)
     result.output_bytes = output_part->getBytesOnDisk();
 
     const auto expected = expectedRows(options);
+    const auto scan_start = monotonicNanoseconds();
     verifyMergedPart(output_part, snapshot, storage_settings, context, expected, options);
+    result.scan_ns = monotonicNanoseconds() - scan_start;
 
     for (auto & reader : result.readers)
     {
@@ -864,6 +903,7 @@ void printResult(const RoundResult & result)
 {
     std::cout << "{\"insert_ns\":" << result.insert_ns
               << ",\"merge_ns\":" << result.merge_ns
+              << ",\"scan_ns\":" << result.scan_ns
               << ",\"input_bytes\":" << result.input_bytes
               << ",\"output_bytes\":" << result.output_bytes
               << ",\"rows\":" << result.rows

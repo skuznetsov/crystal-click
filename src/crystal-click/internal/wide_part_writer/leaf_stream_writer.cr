@@ -124,6 +124,10 @@ module CrystalClick
         pack : Bool = false,
       ) : Array(ChecksumRecord) forall T
         workspace = StreamEncoding::LZ4Workspace.new if pack
+        # Own just the largest mark seen in this column. The encoder,
+        # file writes and both hashers consume each slice synchronously.
+        sizes_buffer = Bytes.empty
+        string_buffer = Bytes.empty
         if schedule && schedule.not_nil!.leaf_count != values.size
           raise ArgumentError.new("Tuple String stream differs from its mark schedule")
         end
@@ -155,7 +159,9 @@ module CrystalClick
                     schedule, mark_index, start_row, values.size, rows_per_mark
                   )
               rows = mark.leaf_count
-              sizes_raw = Bytes.new(rows * 8)
+              size_bytes = rows * sizeof(UInt64)
+              sizes_buffer = Bytes.new(size_bytes) if sizes_buffer.size < size_bytes
+              sizes_raw = sizes_buffer[0, size_bytes]
               string_raw_size = 0_i64
               rows.times do |row|
                 value_size = typed_string_value(values[mark.leaf_start + row]).bytesize.to_i64
@@ -163,11 +169,12 @@ module CrystalClick
                   raise ArgumentError.new("String payload granule exceeds decompressed frame limit")
                 end
                 string_raw_size += value_size
-                StreamEncoding.write_uint64_le(sizes_raw, row * 8, value_size.to_u64)
+                IO::ByteFormat::LittleEndian.encode(value_size.to_u64, sizes_raw[row * 8, 8])
               end
               raise ArgumentError.new("String payload exceeds reader limit") if string_raw_size.to_u64 > MAX_DATA_FILE_BYTES.to_u64 - total_raw_size
 
-              string_raw = Bytes.new(string_raw_size.to_i)
+              string_buffer = Bytes.new(string_raw_size.to_i) if string_buffer.size < string_raw_size
+              string_raw = string_buffer[0, string_raw_size.to_i]
               string_offset = 0
               rows.times do |row|
                 value = typed_string_value(values[mark.leaf_start + row])
@@ -178,6 +185,7 @@ module CrystalClick
                 end
               end
 
+              raise ArgumentError.new("String payload size changed during packing") unless string_offset == string_raw.size
               StreamEncoding.write_uint64_le(size_mark_bytes, size_data_size)
               StreamEncoding.write_uint64_le(size_mark_bytes, 0_u64)
               StreamEncoding.write_uint64_le(size_mark_bytes, mark.outer_rows.to_u64)

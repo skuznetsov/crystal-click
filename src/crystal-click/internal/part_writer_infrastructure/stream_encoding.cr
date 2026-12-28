@@ -45,7 +45,7 @@ module CrystalClick
         write_literal_frame(raw, frame)
       end
 
-      # Bounded bytewise LZ4 for selected Wide numeric granules. A distributed
+      # Bounded LZ4 for Wide numeric and String granules. A distributed
       # sample rejects streams without a long match (including sequential keys
       # and high-entropy values) before the full scan. The destination is
       # capped at the legacy literal frame size, so a weak match cannot grow it.
@@ -70,13 +70,21 @@ module CrystalClick
         position = 0
 
         while position <= match_start_limit
-          hash = hash4(raw, position)
+          hash = hash8(raw, position)
           reference = positions[hash]
           positions[hash] = position
 
           if reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
              same8?(raw, reference, position)
             match_length = extend_match(raw, reference, position, match_limit)
+            # Sparse probes can land inside a match. Extend only across
+            # equal bytes in the pending literals. The distance and end of
+            # the proven match stay fixed, including for overlapping copies.
+            while position > anchor && reference > 0 && raw[position - 1] == raw[reference - 1]
+              reference -= 1
+              position -= 1
+              match_length += 1
+            end
             required = sequence_size(position - anchor, match_length - 4)
             if required > frame.size - cursor
               return write_literal_frame(raw, frame)
@@ -88,7 +96,10 @@ module CrystalClick
             next
           end
 
-          position += 1
+          # Probe residues 0..4 modulo eight on a run of misses. These
+          # five residues intersect every shift of themselves, so even
+          # an odd match distance cannot hide a long repetition.
+          position += (position & 7) < 4 ? 1 : 4
         end
 
         final_literals = raw.size - anchor
@@ -123,9 +134,17 @@ module CrystalClick
         encode_lz4_match_frame(raw, workspace)
       end
 
+      # A checked slice followed by a fixed-size copy permits unaligned
+      # loads without a typed pointer into the input.
       @[AlwaysInline]
       private def self.word_at(raw : Bytes, offset : Int32) : UInt64
-        IO::ByteFormat::LittleEndian.decode(UInt64, raw[offset, 8])
+        value = 0_u64
+        raw[offset, 8].to_unsafe.copy_to(pointerof(value).as(UInt8*), 8)
+        {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
+          value
+        {% else %}
+          value.byte_swap
+        {% end %}
       end
 
       private def self.sampled_records?(raw : Bytes, distance : Int32, shift : Int32) : Bool
@@ -190,7 +209,7 @@ module CrystalClick
       end
 
       private def self.sampled_match?(raw : Bytes, position : Int32, positions : Array(Int32)) : Bool
-        hash = hash4(raw, position)
+        hash = hash8(raw, position)
         reference = positions[hash]
         positions[hash] = position
         reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
@@ -198,15 +217,14 @@ module CrystalClick
       end
 
       @[AlwaysInline]
-      private def self.hash4(raw : Bytes, position : Int32) : Int32
-        value = IO::ByteFormat::LittleEndian.decode(UInt32, raw[position, 4])
-        ((value &* 2_654_435_761_u32) >> (32 - LZ4_HASH_BITS)).to_i
+      private def self.hash8(raw : Bytes, position : Int32) : Int32
+        value = word_at(raw, position)
+        ((value &* 11_400_714_785_074_694_791_u64) >> (64 - LZ4_HASH_BITS)).to_i
       end
 
       @[AlwaysInline]
       private def self.same8?(raw : Bytes, left : Int32, right : Int32) : Bool
-        IO::ByteFormat::SystemEndian.decode(UInt64, raw[left, LZ4_MIN_MATCH]) ==
-          IO::ByteFormat::SystemEndian.decode(UInt64, raw[right, LZ4_MIN_MATCH])
+        word_at(raw, left) == word_at(raw, right)
       end
 
       # The first eight bytes already matched. Compare the next word before
@@ -216,8 +234,8 @@ module CrystalClick
       private def self.extend_match(raw : Bytes, reference : Int32, position : Int32, limit : Int32) : Int32
         length = LZ4_MIN_MATCH
         while position + length + 8 <= limit
-          left = IO::ByteFormat::LittleEndian.decode(UInt64, raw[reference + length, 8])
-          right = IO::ByteFormat::LittleEndian.decode(UInt64, raw[position + length, 8])
+          left = word_at(raw, reference + length)
+          right = word_at(raw, position + length)
           return length + (left ^ right).trailing_zeros_count // 8 if left != right
           length += 8
           while position + length + 256 <= limit &&

@@ -188,6 +188,23 @@ module MergeProbe
   def run(root, shape, parts, n, readers, rounds)
     raise "invalid geometry" unless 2 <= parts <= 16 && 1 <= n <= 1_000_000 && 0 <= readers <= 16 && rounds > 0
     fixture = shape == "fixture" ? load_fixture(parts, n) : nil
+    if fixture && (repeat = ENV["WIDE_MERGE_REPEAT"]?)
+      copies = repeat.to_i
+      raise "invalid fixture repeat" unless 1 <= copies <= 512 && n <= 1_000_000 // copies && parts * n <= 4_000_000 // copies
+      if copies > 1
+        # Preserve the original part order and ties within each copy. A
+        # disjoint key range per copy keeps the same interleaving at scale.
+        maximum = fixture.max_of { |keys, _| keys.last }
+        raise "fixture key overflow" if maximum > (UInt64::MAX - (copies - 1).to_u64) // copies.to_u64
+        stride = maximum + 1
+        fixture = fixture.map do |keys, values|
+          raise "fixture part exceeds expansion limit" if values.sum(0_i64, &.bytesize.to_i64) > (240_i64 << 20) // copies
+          {Slice(UInt64).new(n * copies) { |i| keys[i % n] + (i // n).to_u64 * stride },
+           Slice(String).new(n * copies) { |i| values[i % n] }}
+        end
+        n *= copies
+      end
+    end
     Dir.mkdir(root)
     expected = [] of Tuple(UInt64, UInt64, UInt64)
     parts.times do |p|
@@ -222,6 +239,7 @@ module MergeProbe
       outputs = reopened.part_paths
       raise "wrong active output" unless outputs.size == 1 && File.basename(outputs.first) == "all_1_#{parts}_1"
       count = 0
+      scan_start = now
       reopened.scan_typed(["pk", "v"]) do |batch|
         values = batch.strings_for("v")
         batch.values_for("pk", UInt64).each_with_index do |actual, i|
@@ -240,7 +258,8 @@ module MergeProbe
         end
       end
       raise "wrong merged row count" unless count == expected.size
-      puts({insert_ns: insert_ns, merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
+      scan_ns = now - scan_start
+      puts({insert_ns: insert_ns, scan_ns: scan_ns, merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
             input_bytes: input_bytes, output_bytes: bytes(outputs), readers: workers}.to_json)
       STDOUT.flush
       FileUtils.rm_r(path) unless ENV["MERGE_KEEP"]? == "1"

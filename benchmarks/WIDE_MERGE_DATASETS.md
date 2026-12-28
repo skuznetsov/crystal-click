@@ -84,6 +84,14 @@ mark, including a short last granule where needed.
   check every ordered key and String outside the clock. The verifier attaches
   separate retained copies, runs `CHECK TABLE` and compares natural row order
   with a stable sort of each original RowBinary projection.
+* Both probes now report `scan_ns` for a full scan of the merged key and
+  value columns after the merge and after stopping the concurrent readers.
+  The interval includes comparison against every expected key and payload.
+  The SDK opens its table before the interval, then calls `scan_typed` with
+  catalog validation and typed String materialization. C++ selects the part
+  before the interval, then constructs its reader and checks column views
+  through `getDataAt`. This is a checked end-to-end scan with different API
+  costs. It does not isolate decompression or measure a retained reader.
 * Two retained readers repeatedly scan the first source part's entire key
   column. They check every key on every scan. Report the sum of worker rates
   over their own idle windows of at least 20 ms. During the merge count only
@@ -101,3 +109,34 @@ pairs. On identical SDK inputs without readers, the median paired C++/SDK
 merge-time ratios were 0.462 for MTA, 0.422 for MusicBrainz, 0.412 for GEOROC
 and 0.396 for ChEMBL. Reader rankings depended on the producer. Recheck when
 changing the data, source revision, build, layout, reader count or host.
+
+## Scaling a fixture in the two probes
+
+Set `WIDE_MERGE_REPEAT` only for direct probe invocations. Pass the original
+row count per part. Both probes repeat each sorted run, adding one more
+`max_key + 1` to the key range for every copy. Each copy preserves ties,
+part boundaries and payloads. They reject key overflow, more than 512
+copies, more than one million rows per part, more than four million rows
+total or more than 240 MiB of expanded String payload per part. The
+original size checks still apply before expansion. On Linux the C++ probe
+uses ClickHouse's environment accessor because the bundled musl disables
+ordinary `getenv`.
+
+For example, after the build above, use a fresh path for each process.
+
+```bash
+for engine in runs/merge "$cpp"; do
+  root=$(mktemp -d runs/work/scaled-XXXXXXXX)
+  WIDE_MERGE_FIXTURE="$PWD/runs/data/georoc_references.bin" WIDE_MERGE_REPEAT=90 \
+    "$engine" "$root/output" fixture 4 5878 0 1
+done
+```
+
+An input containing UInt64::MAX, such as the pinned ChEMBL projection,
+needs a separate order-preserving dense key remap before expansion.
+Keep the original fixture for the unscaled comparison. Report repeated
+data separately from unique source rows. The SDK reuses immutable String
+objects during setup and C++ copies their contents. Both setup steps are
+outside the timers, but their different memory footprints can affect cache
+and allocator behavior. Repeat runs in rotated order and measure physical
+file sizes independently of the uncompressed payload.
