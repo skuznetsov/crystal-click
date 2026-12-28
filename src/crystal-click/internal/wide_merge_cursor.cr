@@ -18,6 +18,45 @@ module CrystalClick
     getter mark_row_offset : UInt64
     getter mark_rows : Int32
 
+    # An advisory sliding window over the String lane. Only the ordinary
+    # read below supplies bytes to the validators. A refused hint disables
+    # further advice for this cursor, without changing its file position.
+    private struct ReadAhead
+      CHUNK  = 256_u64 * 1024
+      WINDOW = 8_u64 * 1024 * 1024
+
+      @next_offset = 0_u64
+      @limit : UInt64
+
+      def initialize(size : UInt64)
+        @limit = 4 * WINDOW <= size <= Int64::MAX.to_u64 ? size : 0_u64
+      end
+
+      def through(frame_end : UInt64, & : Int64, Int64 -> Int32) : Nil
+        return if @next_offset >= @limit
+        # Frame ranges have already been bounded by Int64::MAX.
+        target = {frame_end + WINDOW, @limit}.min
+        target -= target % CHUNK if target < @limit
+        while @next_offset < target
+          length = {CHUNK, target - @next_offset}.min
+          if (yield @next_offset.to_i64, length.to_i64) != 0
+            @limit = 0_u64
+            return
+          end
+          @next_offset += length
+        end
+      end
+    end
+
+    {% if flag?(:linux) && flag?(:gnu) && (flag?(:x86_64) || flag?(:aarch64)) %}
+      private lib LibMergeAdvice
+        POSIX_FADV_WILLNEED = 3
+        fun posix_fadvise(fd : Int32, offset : Int64, len : Int64, advice : Int32) : Int32
+      end
+
+      @read_ahead = ReadAhead.new(0_u64)
+    {% end %}
+
     private struct Mark
       getter offset : UInt64
       getter decompressed_offset : UInt64
@@ -147,6 +186,9 @@ module CrystalClick
       if @layout.mark_count > Int32::MAX.to_u64
         raise CorruptPartError.new("Wide merge cursor mark index exceeds Int32 range")
       end
+      {% if flag?(:linux) && flag?(:gnu) && (flag?(:x86_64) || flag?(:aarch64)) %}
+        @read_ahead = ReadAhead.new(@layout.data_entries[2].physical_size)
+      {% end %}
       @rows = @layout.rows
       @key = 0_u64
       @value = Bytes.empty
@@ -551,6 +593,13 @@ module CrystalClick
       bytes = @compressed[0, length]
       io = @data_files[lane]
       raise CorruptPartError.new("Wide merge data is not contiguous") unless start == @data_sizes[lane]
+      {% if flag?(:linux) && flag?(:gnu) && (flag?(:x86_64) || flag?(:aarch64)) %}
+        if lane == 2
+          @read_ahead.through(finish) do |offset, count|
+            LibMergeAdvice.posix_fadvise(io.fd, offset, count, LibMergeAdvice::POSIX_FADV_WILLNEED)
+          end
+        end
+      {% end %}
       io.read_fully(bytes)
 
       if bytes.size < CompressedBlock::FRAME_HEADER_SIZE || bytes[CompressedBlock::CHECKSUM_SIZE] != CompressedBlock::METHOD_LZ4

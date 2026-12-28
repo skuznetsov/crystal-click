@@ -196,3 +196,74 @@ describe CrystalClick::WideMergeCursor do
     end
   end
 end
+
+class CrystalClick::WideMergeCursor
+  def self.read_ahead_for_spec(size)
+    ReadAhead.new(size)
+  end
+end
+
+describe CrystalClick::WideMergeCursor do
+  it "bounds sequential advice, clips the last request and stops on refusal" do
+    size = 32_u64 * 1024 * 1024 + 37
+    ahead = CrystalClick::WideMergeCursor.read_ahead_for_spec(size)
+    pos = 0_i64
+    (1..33).each do |mb|
+      finish = {mb.to_u64 * 1024 * 1024, size}.min
+      ahead.through(finish) do |offset, length|
+        offset.should eq(pos)
+        (1..262144).should contain(length)
+        pos += length
+        0
+      end
+      pos.should be <= {size, finish + 8_u64 * 1024 * 1024}.min.to_i64
+      pos.should be >= finish.to_i64
+    end
+    pos.should eq(size.to_i64)
+    ahead.through(size) { raise "redundant advice" }
+
+    refused = CrystalClick::WideMergeCursor.read_ahead_for_spec(size)
+    calls = 0
+    3.times do |i|
+      refused.through(i.to_u64 + 1) { calls += 1; 22 }
+    end
+    calls.should eq(1)
+    {0_u64, 1024_u64, UInt64::MAX}.each do |bytes|
+      CrystalClick::WideMergeCursor.read_ahead_for_spec(bytes).through(1_u64) { raise "unexpected advice" }
+    end
+  end
+end
+
+describe CrystalClick::WideMergeCursor do
+  it "detects late corruption past the read-ahead window on a large String lane" do
+    parent = File.tempname("wide-merge-ahead-corrupt")
+    Dir.mkdir(parent)
+    begin
+      # Each mark exceeds the match encoder's limit, so even repetitive
+      # content produces a physical lane above the advice threshold.
+      payload = Bytes.new(7 * 1024 * 1024, 0x61_u8)
+      CrystalClick::WideMergeSink.open(parent, "pk", "v", 1) do |sink|
+        5.times { |i| sink.append(i.to_u64, payload) }
+      end
+      lane = File.join(parent, CrystalClick::StreamName.hash("v") + ".bin")
+      File.size(lane).should be > 32 * 1024 * 1024
+      cursor = CrystalClick::WideMergeCursor.new(parent, "pk", "v")
+      begin
+        File.open(lane, "r+b") do |io|
+          io.seek(-1, IO::Seek::End)
+          io.write_byte(0x62_u8)
+        end
+        3.times do
+          cursor.value.should eq(payload)
+          cursor.advance
+        end
+        expect_raises(CrystalClick::CorruptPartError, /compressed frame checksum/) { cursor.advance }
+        cursor.done?.should be_false
+      ensure
+        cursor.close
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end

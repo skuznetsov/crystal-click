@@ -64,6 +64,12 @@ or a scan batch after its block.
   Both passes check order, frame boundaries and checksums, raw and physical
   stream hashes, index keys, mark grids, cardinality and final sentinels.
   On large data, the second pass costs another input and output read.
+- On Linux with glibc on x86-64 and ARM64, cursors request up to 8 MiB
+  of read-ahead past the current String frame in 256 KiB chunks. This
+  applies to physical String streams of at least 32 MiB. A refused hint
+  disables advice for that cursor. No byte is accepted from a hint.
+  Each frame still requires a bounded read and all stream checks. Other
+  platforms use the same read path without the hints.
 - Working buffers scale with fan-in and granule size. The runtime,
   filesystem cache, independent readers and other merges need their own
   capacity. The library does not enforce a process-wide RAM quota. Reserve
@@ -307,6 +313,35 @@ readback used a later scan-dispatch adjustment for tables containing
 both small and large parts. The evidence records each build separately.
 A new run with the current tree uses the same build for all three
 phases.
+
+### Follow-up with Linux read-ahead
+
+A separate run on 2026-12-28 UTC used the same four original inputs
+(151,295,508,384 compressed bytes) on the same 465 GiB disk for both
+engines. The SDK source digest from `benchmark_wide_merge.tree_digest`
+starts with `a7ae2f004c31427d`. ClickHouse 27.1.1.2425 ran first after
+instance start. Before the SDK run, none of the 36,937,384 pages in the
+12 input data files were resident in the host file cache. Both runs used
+CPUs 24–27, an 8,000,000,000-byte cgroup and no swap, with zero OOM events.
+
+| Operation | Elapsed seconds | Output stream bytes |
+|:---|---:|---:|
+| ClickHouse native FINAL | 1,346.852 | 150,410,295,511 |
+| SDK merge including staged replay | 597.496 | 151,295,508,301 |
+| SDK reopen and check every row | 141.593 | — |
+
+Both outputs passed the independent ClickHouse RowBinary readback of
+18,360,000 rows and EOF, plus `CHECK TABLE`. This is one fixed-order
+comparison with no concurrent readers. The native time divided by the SDK
+time was 2.25. The earlier capacity measurement used different SDK code.
+It cannot isolate the effect of read-ahead.
+
+A separate 1,318,479,608-byte control used the same source with only the
+advice call disabled. In off/on/on/off order the four merges took 5.254,
+2.001, 2.007 and 5.233 seconds, respectively. All 14 files of each output
+matched byte for byte. This smaller input fits in the memory budget.
+On the short three-host workload above, the new SDK still took longer
+than the native merger in all 45 primary cases by median.
 
 ## Reproduce
 
