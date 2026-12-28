@@ -2,6 +2,20 @@ require "./spec_helper"
 require "../src/crystal-click/internal/wide_merge_sink"
 
 describe CrystalClick::WideMergeSink do
+  it "rejects a dangling output link before creating any streams" do
+    stage = File.tempname("crystal-click-wide-merge-dangling")
+    Dir.mkdir(stage)
+    begin
+      File.symlink("absent", File.join(stage, "count.txt"))
+      expect_raises(ArgumentError, /output already exists/) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) { fail "unexpected writer callback" }
+      end
+      Dir.children(stage).should eq(["count.txt"])
+    ensure
+      FileUtils.rm_rf(stage)
+    end
+  end
+
   it "streams a reader-compatible String part with binary and all-empty marks" do
     parent = File.tempname("crystal-click-wide-merge-sink")
     Dir.mkdir(parent)

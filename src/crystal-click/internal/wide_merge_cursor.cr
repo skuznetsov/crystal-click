@@ -282,8 +282,9 @@ module CrystalClick
       validate_column_name(key_name)
       validate_column_name(value_name)
       raise ArgumentError.new("Wide merge key and value names must differ") if key_name == value_name
-      raise CorruptPartError.new("Wide merge part directory must not be a symbolic link") if File.symlink?(path)
-      raise CorruptPartError.new("Wide merge part path is not a directory") unless Dir.exists?(path)
+      directory = File.info?(path, follow_symlinks: false)
+      raise CorruptPartError.new("Wide merge part directory must not be a symbolic link") if directory.try(&.type.symlink?)
+      raise CorruptPartError.new("Wide merge part path is not a directory") unless directory.try(&.directory?)
 
       key_base = StreamName.hash(key_name)
       size_base = StreamName.hash("#{value_name}.size")
@@ -299,22 +300,25 @@ module CrystalClick
         raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout")
       end
 
-      checksum_info = File.info(File.join(path, "checksums.txt"), follow_symlinks: false)
+      checksum_path = File.join(path, "checksums.txt")
+      checksum_info = File.info(checksum_path, follow_symlinks: false)
       raise CorruptPartError.new("Wide merge checksums must be a regular file") unless checksum_info.type.file?
       if checksum_info.size > EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
         raise CorruptPartError.new("Wide merge checksum metadata exceeds the embedded limit")
       end
-      checksums = PartChecksums.open(path)
+      checksums = PartChecksums.parse(read_observed_metadata(checksum_path, checksum_info))
       unless checksums.entries.keys.sort == expected_checksums.sort
         raise CorruptPartError.new("Wide merge checksum inventory does not match UInt64/String layout")
       end
-      expected_checksums.each { |name| checksums.validate_selected_entries(path, name) }
+      # Metadata, marks and index are checked at their individual reads.
+      # The three data lanes are not opened during catalog inspection.
+      data_names.each { |name| checksums.validate_selected_entries(path, name) }
 
-      count_info = File.info(File.join(path, "count.txt"), follow_symlinks: false)
-      unless count_info.type.file? && count_info.size >= 1 && count_info.size <= 20
+      count_size = checksums.entries["count.txt"].physical_size
+      unless 1_u64 <= count_size <= 20_u64
         raise CorruptPartError.new("Wide merge count.txt size is invalid")
       end
-      count_bytes = read_metadata(path, "count.txt", count_info.size.to_i)
+      count_bytes = read_metadata(path, "count.txt", count_size.to_i)
       rows = parse_count(count_bytes)
       raise CorruptPartError.new("Wide merge part must contain at least one row") if rows == 0_u64
 
@@ -391,9 +395,55 @@ module CrystalClick
       info = File.info(file_path, follow_symlinks: false)
       raise CorruptPartError.new("Wide merge metadata must be a regular file") unless info.type.file?
       raise CorruptPartError.new("Wide merge metadata size differs") unless info.size == expected_size
-      text = File.read(file_path)
-      raise CorruptPartError.new("Wide merge metadata changed size while reading") unless text.bytesize == expected_size
-      text
+      String.new(read_observed_metadata(file_path, info))
+    end
+
+    # Read the whole small file, with one extra byte to detect growth.
+    # Never allocate from an unchecked size or follow a replacement symlink.
+    private def self.read_observed_metadata(file_path : String, observed : File::Info) : Bytes
+      unless observed.file? && 0 <= observed.size <= EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
+        raise CorruptPartError.new("Wide merge metadata is not a bounded regular file")
+      end
+      expected = observed.size.to_i
+      {% if flag?(:unix) %}
+        flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
+        fd = LibC.open(file_path, flags)
+        raise CorruptPartError.new("cannot open Wide merge metadata") if fd < 0
+        file = MMapDataSource::ScopedDescriptor.new(fd)
+        begin
+          opened = file.info
+          unless opened.file? && opened.size == expected && opened.same_file?(observed)
+            raise CorruptPartError.new("Wide merge metadata changed before opening")
+          end
+          bytes = Bytes.new(expected + 1)
+          used = 0
+          while used < bytes.size
+            remaining = bytes[used..]
+            n = LibC.read(fd, remaining.to_unsafe, remaining.size)
+            break if n == 0
+            if n < 0
+              next if Errno.value == Errno::EINTR
+              raise CorruptPartError.new("cannot read Wide merge metadata")
+            end
+            used += n.to_i
+          end
+          raise CorruptPartError.new("Wide merge metadata changed size while reading") unless used == expected
+          bytes[0, used]
+        ensure
+          file.close
+        end
+      {% else %}
+        File.open(file_path, "rb") do |file|
+          opened = file.info
+          unless opened.file? && opened.size == expected && opened.same_file?(observed)
+            raise CorruptPartError.new("Wide merge metadata changed before opening")
+          end
+          bytes = Bytes.new(expected)
+          file.read_fully(bytes)
+          raise CorruptPartError.new("Wide merge metadata changed size while reading") if file.read_byte
+          bytes
+        end
+      {% end %}
     end
 
     private def self.parse_count(bytes : String) : UInt64
@@ -419,6 +469,17 @@ module CrystalClick
       nil
     end
 
+    # Keep the small-file fast path local to this inspection. A fresh
+    # streaming cursor still reopens and hashes each file independently.
+    private def self.inspection_stream(path : String, expected : UInt64) : File | IO::Memory
+      info = File.info(path, follow_symlinks: false)
+      unless info.file? && info.size.to_u64 == expected
+        raise CorruptPartError.new("Wide merge mark or index type or size differs")
+      end
+      return File.open(path, "rb") if expected > 4096
+      IO::Memory.new(read_observed_metadata(path, info))
+    end
+
     private def self.validate_mark_grid(
       path : String,
       mark_names : Array(String),
@@ -428,18 +489,19 @@ module CrystalClick
       mark_count : UInt64,
     ) : Nil
       mark_paths = mark_names.map { |name| File.join(path, name) }
-      ios = [] of File
+      ios = [] of (File | IO::Memory)
       hashers = Array(CityHashV1::FileHasher).new(3) { CityHashV1::FileHasher.new }
       total_rows = 0_u64
       previous_offsets = [0_u64, 0_u64, 0_u64]
       data_sizes = data_entries.map(&.physical_size)
 
       begin
-        mark_paths.each { |mark_path| ios << File.open(mark_path, "rb") }
+        mark_paths.each_with_index { |file, lane| ios << inspection_stream(file, mark_entries[lane].physical_size) }
+        bytes = Bytes.new(WidePart::MARK_SIZE)
+        marks = Array(Mark).new(3)
         mark_count.times do |ordinal|
-          marks = Array(Mark).new(3)
+          marks.clear
           3.times do |lane|
-            bytes = Bytes.new(WidePart::MARK_SIZE)
             ios[lane].read_fully(bytes)
             hashers[lane].update(bytes)
             marks << Mark.new(read_u64(bytes, 0), read_u64(bytes, 8), read_u64(bytes, 16))
@@ -473,7 +535,6 @@ module CrystalClick
         end
 
         3.times do |lane|
-          bytes = Bytes.new(WidePart::MARK_SIZE)
           ios[lane].read_fully(bytes)
           hashers[lane].update(bytes)
           sentinel = Mark.new(read_u64(bytes, 0), read_u64(bytes, 8), read_u64(bytes, 16))
@@ -508,11 +569,12 @@ module CrystalClick
 
     private def self.validate_primary_index(path : String, mark_count : UInt64, entry : PartChecksums::Entry) : Nil
       hasher = CityHashV1::FileHasher.new
-      io = File.open(File.join(path, "primary.idx"), "rb")
+      index_path = File.join(path, "primary.idx")
+      io = inspection_stream(index_path, entry.physical_size)
       previous : UInt64? = nil
       begin
+        bytes = Bytes.new(sizeof(UInt64))
         (mark_count + 1_u64).times do
-          bytes = Bytes.new(sizeof(UInt64))
           io.read_fully(bytes)
           hasher.update(bytes)
           key = read_u64(bytes, 0)
@@ -522,7 +584,7 @@ module CrystalClick
           previous = key
         end
         raise CorruptPartError.new("Wide merge primary index hash does not match checksums.txt") unless hasher.finish == entry.file_hash
-        raise CorruptPartError.new("Wide merge primary index changed size while inspecting") unless File.size(io.path).to_u64 == entry.physical_size
+        raise CorruptPartError.new("Wide merge primary index changed size while inspecting") unless File.size(index_path).to_u64 == entry.physical_size
       ensure
         io.close unless io.closed?
       end

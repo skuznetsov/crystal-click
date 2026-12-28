@@ -82,6 +82,12 @@ or a scan batch after its block.
   original catalog validator. Unselected parts keep their usual checks.
   No validation result is reused between snapshots or across the two
   independent reads of the source rows.
+- During each inspection, small metadata files and mark or index files
+  up to 4 KiB are read into bounded buffers. On Unix the cursor opens
+  these files without following a final symlink, compares the open
+  descriptor with the observed file identity and size, and checks for
+  truncation or growth. Larger mark and index files stay streaming.
+  The catalog checks entry type and symlink status in one lookup.
 - On Linux with glibc on x86-64 and ARM64, cursors request up to 8 MiB
   of read-ahead past the current String frame in 256 KiB chunks. This
   applies to physical String streams of at least 32 MiB. A refused hint
@@ -96,7 +102,9 @@ or a scan batch after its block.
   single-merge workload under an external hard limit.
 - The shared `writer.lock` pins files for scans and streaming merges.
   A short lock on the immutable manifest protects inventory, stage
-  reservation and the marker transition. An overlapping winner invalidates
+  reservation and the marker transition. A successful rename consumes
+  the stage. Only an interrupted merge reacquires the lock for stage
+  cleanup. An overlapping winner invalidates
   the loser's active interval. A failed rename cannot replace an existing
   directory. A process killed before marker creation can leave an invisible
   stage or a reserved orphan. After marker creation readers see the new

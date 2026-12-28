@@ -141,7 +141,7 @@ module CrystalClick
       names = output_names(key_name, value_name)
       names.each do |name|
         path = File.join(stage, name)
-        if File.exists?(path) || File.symlink?(path)
+        if File.info?(path, follow_symlinks: false)
           raise ArgumentError.new("Wide merge sink output already exists: #{name}")
         end
       end
@@ -442,7 +442,7 @@ module CrystalClick
     end
 
     private def self.validate_inputs(stage : String, key_name : String, value_name : String, rows_per_mark : Int32) : Nil
-      raise ArgumentError.new("stage must be a non-symlink directory") unless Dir.exists?(stage) && !File.symlink?(stage)
+      raise ArgumentError.new("stage must be a non-symlink directory") unless File.info?(stage, follow_symlinks: false).try(&.directory?)
       validate_column_name(key_name)
       validate_column_name(value_name)
       raise ArgumentError.new("column names must be distinct") if key_name == value_name

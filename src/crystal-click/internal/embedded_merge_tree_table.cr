@@ -442,9 +442,8 @@ module CrystalClick
       @value_type = @json_paths.empty? ? "String" : json_value_type(@json_paths)
     end
 
-    private def reject_symlink!(path : String, label : String) : Nil
-      raise CorruptPartError.new("#{label} must not be a symbolic link") if File.symlink?(path)
-      nil
+    private def reject_symlink!(path : String, label : String) : File::Info?
+      self.class.reject_symlink!(path, label)
     end
 
     private def json_value_type(paths : Array(Tuple(String, String))) : String
@@ -452,12 +451,8 @@ module CrystalClick
     end
 
     private def validate_layout! : Nil
-      reject_symlink!(@root, "table root")
-      raise InvalidPartError.new("embedded table root is not a directory") unless Dir.exists?(@root)
+      raise InvalidPartError.new("embedded table root is not a directory") unless reject_symlink!(@root, "table root").try(&.directory?)
 
-      manifest_path = File.join(@root, MANIFEST_FILE)
-      reject_symlink!(manifest_path, "manifest")
-      raise UnsupportedFormatError.new("embedded table manifest is missing") unless File.file?(manifest_path)
       manifest = self.class.read_manifest(@root)
       unless manifest.key_name == @key_name && manifest.value_name == @value_name &&
              manifest.value_type == @value_type && manifest.json_paths == @json_paths
@@ -468,11 +463,9 @@ module CrystalClick
       committed = committed_path
       lock = File.join(@root, LOCK_FILE)
       [parts, committed].each do |path|
-        reject_symlink!(path, "table directory")
-        raise UnsupportedFormatError.new("required embedded table directory is missing") unless Dir.exists?(path)
+        raise UnsupportedFormatError.new("required embedded table directory is missing") unless reject_symlink!(path, "table directory").try(&.directory?)
       end
-      reject_symlink!(lock, "writer lock")
-      raise UnsupportedFormatError.new("writer lock file is missing or not regular") unless File.file?(lock)
+      raise UnsupportedFormatError.new("writer lock file is missing or not regular") unless reject_symlink!(lock, "writer lock").try(&.file?)
 
       expected_root_entries = [MANIFEST_FILE, "parts", "committed", LOCK_FILE].sort
       unless Dir.children(@root).sort == expected_root_entries
@@ -495,8 +488,7 @@ module CrystalClick
       parts_children.each do |name|
         path = File.join(parts_path, name)
         if name.starts_with?(WRITER_STAGE_PREFIX)
-          reject_symlink!(path, "writer staging entry")
-          raise CorruptPartError.new("writer staging entry is not a directory") unless Dir.exists?(path)
+          raise CorruptPartError.new("writer staging entry is not a directory") unless reject_symlink!(path, "writer staging entry").try(&.directory?)
           orphan_names << name
           next
         end
@@ -514,8 +506,7 @@ module CrystalClick
         info = parse_part_name(name)
         validate_part_name!(name, info, "commit marker")
         marker_path = File.join(committed_path, name)
-        reject_symlink!(marker_path, "commit marker")
-        raise CorruptPartError.new("commit marker is not a directory") unless Dir.exists?(marker_path)
+        raise CorruptPartError.new("commit marker is not a directory") unless reject_symlink!(marker_path, "commit marker").try(&.directory?)
         raise CorruptPartError.new("commit marker must be empty") unless Dir.children(marker_path).empty?
         raise CorruptPartError.new("duplicate commit marker") unless marked_names.add?(name)
         marked_parts << PhysicalPart.new(name, File.join(parts_path, name), info)
@@ -553,8 +544,7 @@ module CrystalClick
         next if !marked_names.includes?(part.name) &&
                 active_infos.any? { |info| contains_or_equals?(info, part.info) } &&
                 (File.symlink?(part.path) || !Dir.exists?(part.path))
-        reject_symlink!(part.path, "part")
-        raise CorruptPartError.new("physical part entry is not a directory") unless Dir.exists?(part.path)
+        raise CorruptPartError.new("physical part entry is not a directory") unless reject_symlink!(part.path, "part").try(&.directory?)
       end
       physical.each { |part| orphan_names << part.name unless marked_names.includes?(part.name) }
       committed.sort_by! { |part| {part.info.min_block, part.info.max_block, part.info.name} }
@@ -573,8 +563,7 @@ module CrystalClick
     end
 
     private def validate_part!(part : PhysicalPart) : Nil
-      reject_symlink!(part.path, "part")
-      raise CorruptPartError.new("physical part entry is not a directory") unless Dir.exists?(part.path)
+      raise CorruptPartError.new("physical part entry is not a directory") unless reject_symlink!(part.path, "part").try(&.directory?)
 
       unless @json_paths.empty?
         validate_json_part_contents!(part)
@@ -1106,11 +1095,9 @@ module CrystalClick
     end
 
     private def validate_lock_path! : Nil
-      reject_symlink!(@root, "table root")
-      raise InvalidPartError.new("embedded table root is not a directory") unless Dir.exists?(@root)
+      raise InvalidPartError.new("embedded table root is not a directory") unless reject_symlink!(@root, "table root").try(&.directory?)
       lock = File.join(@root, LOCK_FILE)
-      reject_symlink!(lock, "writer lock")
-      raise UnsupportedFormatError.new("writer lock file is missing or not regular") unless File.file?(lock)
+      raise UnsupportedFormatError.new("writer lock file is missing or not regular") unless reject_symlink!(lock, "writer lock").try(&.file?)
       nil
     end
 
@@ -1124,10 +1111,10 @@ module CrystalClick
 
     protected def self.read_manifest(root : String) : Schema
       path = File.join(root, MANIFEST_FILE)
-      reject_symlink!(path, "manifest")
-      raise UnsupportedFormatError.new("embedded table manifest is missing or not regular") unless File.file?(path)
+      info = reject_symlink!(path, "manifest")
+      raise UnsupportedFormatError.new("embedded table manifest is missing or not regular") unless info && info.file?
       begin
-        size = File.size(path)
+        size = info.size
         raise UnsupportedFormatError.new("embedded table manifest exceeds metadata limit") if size > MAX_MANIFEST_BYTES
         text = File.read(path)
         raise CorruptPartError.new("manifest changed size while being read") unless text.bytesize.to_i64 == size
@@ -1252,9 +1239,11 @@ module CrystalClick
       nil
     end
 
-    private def self.reject_symlink!(path : String, label : String) : Nil
-      raise CorruptPartError.new("#{label} must not be a symbolic link") if File.symlink?(path)
-      nil
+    # Check the type of the same entry that passed the no-follow check.
+    protected def self.reject_symlink!(path : String, label : String) : File::Info?
+      info = File.info?(path, follow_symlinks: false)
+      raise CorruptPartError.new("#{label} must not be a symbolic link") if info.try(&.type.symlink?)
+      info
     end
 
     private def parse_part_name(name : String) : MergeTreePartInfo

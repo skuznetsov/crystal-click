@@ -266,4 +266,100 @@ describe CrystalClick::WideMergeCursor do
       FileUtils.rm_rf(parent)
     end
   end
+
+  it "checks the entire mark grid and index on both sides of the small-file limit" do
+    parent = File.tempname("crystal-click-wide-merge-index")
+    Dir.mkdir(parent)
+    begin
+      {169, 170, 511, 512}.each do |n|
+        part = File.join(parent, n.to_s)
+        Dir.mkdir(part)
+        CrystalClick::WideMergeSink.open(part, "pk", "payload", 1) do |sink|
+          n.times { |i| sink.append(i.to_u64, Bytes.empty) }
+        end
+        CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload").should eq(n.to_u64)
+        {"primary.idx", "#{CrystalClick::StreamName.hash("pk")}.mrk2"}.each do |name|
+          file = File.join(part, name)
+          bytes = writable_file_bytes(file)
+          bytes[-1] ^= 1_u8
+          File.write(file, bytes)
+          expect_raises(CrystalClick::CorruptPartError) do
+            CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload")
+          end
+          bytes[-1] ^= 1_u8
+          File.write(file, bytes)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects replaced, truncated, extended and same-size corrupt metadata on a fresh inspection" do
+    parent = File.tempname("crystal-click-wide-merge-metadata")
+    Dir.mkdir(parent)
+    begin
+      part = write_cursor_test_part(parent, "all_1_5_1")
+      {"count.txt", "serialization.json", "checksums.txt", "columns.txt", "columns_substreams.txt",
+       "default_compression_codec.txt", "metadata_version.txt", "primary.idx",
+       "#{CrystalClick::StreamName.hash("pk")}.mrk2"}.each do |name|
+        file = File.join(part, name)
+        saved = File.join(parent, "saved")
+        original = File.read(file)
+        CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload").should eq(5_u64)
+        File.rename(file, saved)
+        File.symlink(saved, file)
+        expect_raises(CrystalClick::CorruptPartError) do
+          CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload")
+        end
+        File.delete(file)
+        File.rename(saved, file)
+        {original.byte_slice(0, original.bytesize - 1), original + "0", "7" + original.byte_slice(1)}.each do |changed|
+          File.write(file, changed)
+          expect_raises(CrystalClick::Error) do
+            CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload")
+          end
+        end
+        File.write(file, original)
+      end
+      File.write(File.join(part, "checksums.txt"), "a" * (CrystalClick::EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES + 1).to_i)
+      expect_raises(CrystalClick::CorruptPartError, /embedded limit/) do
+        CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload")
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
 end
+
+{% if flag?(:unix) %}
+  class CrystalClick::WideMergeCursor
+    def self.read_observed_metadata_for_spec(file : String, info : File::Info)
+      read_observed_metadata(file, info)
+    end
+  end
+
+  describe CrystalClick::WideMergeCursor do
+    it "rejects a different inode with identical contents between inspection and opening" do
+      parent = File.tempname("crystal-click-wide-merge-replace")
+      Dir.mkdir(parent)
+      begin
+        file = File.join(parent, "count.txt")
+        File.write(file, "5")
+        observed = File.info(file, follow_symlinks: false)
+        File.rename(file, file + ".old")
+        File.write(file, "5")
+        expect_raises(CrystalClick::CorruptPartError, /changed/) do
+          CrystalClick::WideMergeCursor.read_observed_metadata_for_spec(file, observed)
+        end
+        File.delete(file)
+        File.symlink(file + ".old", file)
+        expect_raises(CrystalClick::CorruptPartError) do
+          CrystalClick::WideMergeCursor.read_observed_metadata_for_spec(file, observed)
+        end
+      ensure
+        FileUtils.rm_rf(parent)
+      end
+    end
+  end
+{% end %}

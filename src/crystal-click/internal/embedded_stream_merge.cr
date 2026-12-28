@@ -19,6 +19,7 @@ module CrystalClick
           preflight_new_part!(count, markers)
           {runs, PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)}
         end
+        published = false
         begin
           paths = selected.map(&.path)
           WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) do |sink|
@@ -41,10 +42,16 @@ module CrystalClick
               end
             end
             raise BoundsError.new("embedded merge level is exhausted") if level >= MergeTreePartInfo::MAX_LEVEL
-            publish_stream(stage, canonical_part_name(first, last, level + 1_u32))
+            name = publish_stream(stage, canonical_part_name(first, last, level + 1_u32))
+            published = true
+            name
           end
         ensure
-          with_catalog_lock(LibC::FlockOp::EX) { FileUtils.rm_r(stage) if Dir.exists?(stage) }
+          # Publication consumed the stage by exclusive rename. Only an
+          # interrupted merge can still own a directory to clean up.
+          unless published
+            with_catalog_lock(LibC::FlockOp::EX) { FileUtils.rm_r(stage) if Dir.exists?(stage) }
+          end
         end
       end
     end
@@ -98,7 +105,9 @@ module CrystalClick
       unless 1 <= rows_per_mark <= WidePartWriter::MAX_ROWS_PER_MARK
         raise ArgumentError.new("rows_per_mark is outside the writer limit")
       end
-      validate_layout!
+      # Both callers validate the layout in the locked inventory, before
+      # allocating a stage or yielding to a writer.
+      nil
     end
 
     # Both catalog snapshots must validate every active part. For selected
@@ -228,8 +237,7 @@ module CrystalClick
     private def with_catalog_lock(operation : LibC::FlockOp, &)
       {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
         path = File.join(@root, MANIFEST_FILE)
-        reject_symlink!(path, "manifest")
-        raise UnsupportedFormatError.new("embedded table manifest is missing") unless File.file?(path)
+        raise UnsupportedFormatError.new("embedded table manifest is missing") unless reject_symlink!(path, "manifest").try(&.file?)
         File.open(path, "r") do |file|
           raise IO::Error.from_errno("cannot lock embedded inventory") unless LibC.flock(file.fd, operation) == 0
           yield
