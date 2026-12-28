@@ -102,6 +102,17 @@ private def four_cycle_oracle(inputs)
   rows.sort!.map { |key, _, _, value| {key, value} }
 end
 
+# Generate each payload independently so the large test does not retain a
+# second copy of the String column. The header and final byte identify the row.
+private def cap_payload_for_spec(source : Int32, row : Int32) : Bytes
+  return Bytes.empty if (source + row) % 7 == 0
+  size = 49_152 + ((row * 13 + source * 5) % 9) * 2_048
+  bytes = Bytes.new(size, ((source * 53 + row * 17) % 251).to_u8)
+  IO::ByteFormat::LittleEndian.encode((source.to_u64 << 32) | row.to_u64, bytes[0, 8])
+  bytes[-1] = ((source * 19 + row * 3) % 256).to_u8
+  bytes
+end
+
 describe CrystalClick::EmbeddedMergeTreeTable do
   it "revalidates the fourth source metadata after stage readback and before publication" do
     {:rewrite, :symlink}.each do |mutation|
@@ -331,6 +342,22 @@ describe CrystalClick::EmbeddedMergeTreeTable do
         end
       end
     end
+    # Copy two whole marks into one output mark. The next candidate
+    # starts earlier but loses its endpoint tie to the first source.
+    # Check the published order independently of the replay traversal.
+    with_merge_table do |table, root|
+      names = [
+        table.insert(Slice[4_u64, 8_u64], Slice["first", ""], rows_per_mark: 2),
+        table.insert(Slice[0_u64, 1_u64, 7_u64], Slice["", "a", "e"], rows_per_mark: 1),
+        table.insert(Slice[3_u64, 4_u64], Slice["b", "later"], rows_per_mark: 2),
+        table.insert(Slice[5_u64, 9_u64], Slice["c", "d"], rows_per_mark: 2),
+      ]
+      table.merge_parts(names, rows_per_mark: 6)
+      merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root)).should eq([
+        {0_u64, ""}, {1_u64, "a"}, {3_u64, "b"}, {4_u64, "first"},
+        {4_u64, "later"}, {5_u64, "c"}, {7_u64, "e"}, {8_u64, ""}, {9_u64, "d"},
+      ])
+    end
   end
 
   it "rejects identical checksummed granules with an internal key inversion" do
@@ -502,6 +529,110 @@ describe CrystalClick::EmbeddedMergeTreeTable do
 end
 
 describe CrystalClick::EmbeddedMergeTreeTable do
+  it "merges interleaved variable Strings across the 16 MiB mark cap" do
+    with_merge_table do |table, root|
+      counts = [120, 121, 122, 123]
+      names = Array.new(4) do |source|
+        table.insert_stream(rows_per_mark: [37, 53, 67, 83][source]) do |sink|
+          counts[source].times do |row|
+            sink.append((row * 2 + source // 2).to_u64, cap_payload_for_spec(source, row))
+          end
+        end
+      end
+      name = table.merge_parts(names, rows_per_mark: 512)
+      cursor = CrystalClick::WideMergeCursor.new(File.join(root, "parts", name), "pk", "v")
+      begin
+        first_mark_rows = cursor.mark_rows
+        first_mark_rows.should be < 512
+        first_mark_rows.should be < counts.sum
+        first_mark_bytes = 0
+        byte_split_seen = false
+        count = 0
+        123.times do |row|
+          4.times do |source|
+            next if row >= counts[source]
+            cursor.done?.should be_false
+            cursor.key.should eq((row * 2 + source // 2).to_u64)
+            expected = cap_payload_for_spec(source, row)
+            (cursor.value == expected).should be_true
+            if cursor.mark_index == 0
+              first_mark_bytes += cursor.value.size
+            elsif cursor.mark_index == 1 && cursor.mark_row_offset == 0
+              # This mark ended because the next value would exceed the
+              # byte cap, even though the requested row count was not met.
+              (first_mark_bytes + cursor.value.size).should be > CrystalClick::WideMergeSink::MAX_STRING_GRANULE_BYTES
+              byte_split_seen = true
+            end
+            cursor.advance
+            count += 1
+          end
+        end
+        count.should eq(counts.sum)
+        cursor.done?.should be_true
+        byte_split_seen.should be_true
+        first_mark_bytes.should be <= CrystalClick::WideMergeSink::MAX_STRING_GRANULE_BYTES
+      ensure
+        cursor.close
+      end
+    end
+  end
+
+  it "rejects a checksummed value-only change in the final four-way staged granule" do
+    with_merge_table do |table, root|
+      expected = [] of Tuple(UInt64, String)
+      4.times do |source|
+        table.insert_stream(rows_per_mark: [127, 193, 257, 509][source]) do |sink|
+          2051.times do |row|
+            value = row % 11 == 0 ? "" : "#{source}\0#{row}:é!"
+            sink.append((row * 2 + source // 2).to_u64, value.to_slice)
+          end
+        end
+      end
+      2051.times do |row|
+        4.times do |source|
+          value = row % 11 == 0 ? "" : "#{source}\0#{row}:é!"
+          expected << {(row * 2 + source // 2).to_u64, value}
+        end
+      end
+      expected.last[1].ends_with?("!").should be_true
+      # The penultimate group still has all four sources live. The final
+      # row also exercises the general merge after the other sources end.
+      {nil, expected.size - 5, expected.size - 1}.each do |mutated_index|
+        stage = "#{root}-late-#{mutated_index || "valid"}"
+        Dir.mkdir(stage)
+        CrystalClick::WideMergeSink.open(stage, "pk", "v", 61) do |sink|
+          expected.each_with_index do |(key, value), index|
+            if index == mutated_index
+              bytes = value.to_slice.dup
+              bytes[-1] = '?'.ord.to_u8
+              sink.append(key, bytes)
+            else
+              sink.append(key, value.to_slice)
+            end
+          end
+        end
+        # Reading to EOF validates the stage's own checksums before comparing
+        # it against the independently read sources.
+        cursor = CrystalClick::WideMergeCursor.new(stage, "pk", "v")
+        begin
+          count = 0
+          until cursor.done?
+            cursor.advance
+            count += 1
+          end
+          count.should eq(expected.size)
+        ensure
+          cursor.close
+        end
+        if mutated_index
+          expect_raises(CrystalClick::CorruptPartError, /staged merge differs/) { table.verify_stream_for_spec(stage) }
+        else
+          table.verify_stream_for_spec(stage)
+        end
+      end
+    end
+  end
+
   it "keeps the original tie order when each of four sources exhausts first" do
     4.times do |short|
       with_merge_table do |table, root|

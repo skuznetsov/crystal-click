@@ -64,19 +64,28 @@ or a scan batch after its block.
   The cursor verifies the expected size and both stream hashes on either
   path. A borrowed payload expires on advance. Each sink reuses one
   encoded frame and one match table across its lanes. The sorted
-  [merge](../src/crystal-click/internal/embedded_stream_merge.cr) uses
-  a two-level tournament for four inputs. The earlier source wins ties
-  within each pair and between pairs. Only the winner's pair needs an
-  update. Each pass takes fresh windows over the remaining decoded
-  keys, String lengths and payloads in each current granule. The winner
-  checks the next key for order and advances its local offsets. As soon
-  as one window ends, all four cursors account for exactly the rows and
-  payload bytes consumed. The normal cursor checks order across marks,
-  the primary index, stream hashes and EOF. No window is used after a
-  refill. Granules and String lengths can differ across inputs. After
-  the first source ends, or for any other initial fan-in, a heap of
-  source ordinals drains each winning run until a competing head
-  precedes it.
+  [merge](../src/crystal-click/internal/embedded_stream_merge.cr) can
+  write a prefix of whole granules directly for four inputs. A granule
+  must fit the remaining row and byte limits. Its last key must precede all
+  other heads or win a tie by source ordinal. The cursor checks every
+  adjacent key before the sink copies the key, length and payload lanes.
+  The sink checks the boundary with the preceding output as well.
+- At the first overlap or split, a two-level tournament merges the four
+  current input windows. Earlier sources win ties within and between
+  pairs. Only the winning pair needs an update. Each pass borrows fresh
+  windows over the remaining keys, String lengths and payloads. The winner
+  checks the next key for order and advances its local offsets. The first
+  input or output boundary ends the batch. All cursors account for the
+  exact rows and bytes consumed. The next batch borrows fresh windows.
+  Normal cursor transitions check order across marks, the primary index,
+  stream hashes and EOF. On the first exhausted source the tournament
+  gives way to a heap of source ordinals, which also handles other fan-ins.
+- During four-way emission the batch writes into unused space in the
+  current output mark. It checks each key and commits row and byte counts
+  together. If a String needs more space, the sink commits the prefix
+  before the ordinary append grows the buffer or starts a new mark at
+  the 16 MiB limit. A new batch borrows fresh slices after any resize or
+  flush. The on-disk format and the output mark policy are unchanged.
 - The [streaming sink](../src/crystal-click/internal/wide_merge_sink.cr)
   derives the three physical stream names once. It needs a readable,
   writable and searchable staging directory. On Linux x86-64 and ARM64
@@ -96,11 +105,15 @@ or a scan batch after its block.
   bytes exactly. Lengths matter even when the concatenated bytes agree.
   Both cursors advance through the ordinary mark and EOF checks. At the
   first overlap or split boundary, the stable merge resumes from the
-  current heads and checks each remaining row directly against the staged
-  lanes. Neither pass retains a result-sized buffer or reuses a digest
-  from the other pass. Both check order, frame boundaries and checksums,
-  raw and physical stream hashes, index keys, mark grids, cardinality and
-  final sentinels. The second pass still reads all input and output data.
+  current heads. With four live inputs a separate comparison batch checks
+  each key, length and payload directly against the staged lanes before
+  advancing the staged cursor. Its boundaries follow the reopened stage,
+  even when the inputs have different mark grids. The heap checks rows
+  individually. Both passes share winner selection. Neither retains a
+  result-sized buffer or reuses a digest from the other pass. Both check
+  order, frame boundaries and checksums, raw and physical stream hashes,
+  index keys, mark grids, cardinality and final sentinels. The second pass
+  still reads all input and output data.
 - Before staging and again before publication, the catalog validates all
   active parts. Selected sources use the streaming cursor's layout checks
   for the exact file set, schema, checksums, mark grid and primary index.

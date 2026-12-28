@@ -471,10 +471,10 @@ module CrystalClick
 
     # The last key is only a candidate bound until every adjacent pair
     # has been checked. On a tie the earlier input owns the whole run.
-    protected def compare_leading_mark?(output, inputs : Array(WideMergeCursor), first : Int32) : Bool
-      return false if @done || @mark_row_offset != 0 || output.done?
+    protected def consume_leading_mark?(output, inputs : Array(WideMergeCursor), first : Int32) : Bool
+      return false if @done || @mark_row_offset != 0
       raise IO::Error.new("Wide merge cursor is closed") if @closed
-      return false if @mark_rows > output.mark_rows - output.mark_row_offset.to_i
+      return false unless output.fits_mark?(@mark_rows, @value_raw.size)
       last = self.class.read_u64(@key_raw, (@mark_rows - 1) * sizeof(UInt64))
       inputs.each_with_index do |other, i|
         next if first == i || other.done?
@@ -487,7 +487,7 @@ module CrystalClick
         raise CorruptPartError.new("Wide merge source keys decrease") if key < previous
         previous = key
       end
-      output.compare_window(@mark_rows, @key_raw, @size_raw, @value_raw)
+      output.consume_mark(@mark_rows, @key_raw, @size_raw, @value_raw)
       advance_window(@mark_rows, @value_raw.size)
       true
     end

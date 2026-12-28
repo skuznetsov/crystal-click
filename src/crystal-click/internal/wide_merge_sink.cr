@@ -191,7 +191,7 @@ module CrystalClick
       key_name : String,
       value_name : String,
       rows_per_mark : Int32,
-      &block : WideMergeSink -> T
+      &block : self -> T
     ) : T forall T
       directory = stage.is_a?(String) ? Stage.new(stage) : stage
       bases = validate_inputs(key_name, value_name, rows_per_mark)

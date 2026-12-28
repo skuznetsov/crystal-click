@@ -23,8 +23,8 @@ module CrystalClick
         published = false
         begin
           paths = selected.map(&.path)
-          WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) do |sink|
-            merge_sorted(paths, schema) { |key, value| sink.append(key, value) }
+          MergeSink.open(stage, @key_name, @value_name, rows_per_mark) do |sink|
+            merge_sorted(paths, schema, sink)
           end
           {% if flag?(:crystal_click_test_failpoints) %}
             TestFailpoint.hit("merge_staged")
@@ -61,10 +61,87 @@ module CrystalClick
     private def verify_stream(stage, paths, schema : WideMergeCursor::Schema = WideMergeCursor::Schema.new(@key_name, @value_name)) : Nil
       output = StagedComparison.new(stage, schema)
       begin
-        merge_sorted(paths, schema, output) { |key, value| output.consume(key, value) }
+        merge_sorted(paths, schema, output)
         raise CorruptPartError.new("staged merge has trailing rows") unless output.done?
       ensure
         output.close
+      end
+    end
+
+    # A batch borrows only the unused tails of the sink's current mark.
+    # Nothing can resize or flush the mark until the batch is committed.
+    private class MergeSink < WideMergeSink
+      struct Batch
+        getter offset = 0
+        getter bytes = 0
+        getter last : UInt64
+
+        def initialize(@keys : Bytes, @sizes : Bytes, @values : Bytes, @last : UInt64)
+        end
+
+        @[AlwaysInline]
+        def push?(key : UInt64, value : Bytes) : Bool
+          return false if value.size > @values.size - @bytes
+          raise ArgumentError.new("primary keys must be nondecreasing") if key < @last
+          IO::ByteFormat::LittleEndian.encode(key, @keys[@offset, sizeof(UInt64)])
+          IO::ByteFormat::LittleEndian.encode(value.size.to_u64, @sizes[@offset, sizeof(UInt64)])
+          value.copy_to(@values[@bytes, value.size]) unless value.empty?
+          @bytes += value.size
+          @offset += sizeof(UInt64)
+          @last = key
+          true
+        end
+
+        @[AlwaysInline]
+        def full? : Bool
+          @offset == @keys.size
+        end
+      end
+
+      def batch : Batch
+        ensure_writable!
+        offset = @rows_in_mark * sizeof(UInt64)
+        Batch.new(@key_raw[offset..], @size_raw[offset..], @value_raw[@value_bytes_in_mark..], @last_key || 0_u64)
+      end
+
+      def commit(batch : Batch) : Nil
+        commit(batch.offset // sizeof(UInt64), batch.bytes, batch.last) unless batch.offset == 0
+      end
+
+      def fits_mark?(rows : Int32, bytes : Int32) : Bool
+        rows <= @rows_per_mark - @rows_in_mark && bytes <= MAX_STRING_GRANULE_BYTES - @value_bytes_in_mark
+      end
+
+      # A whole winning mark has already passed the adjacent-key checks.
+      # Copy its three lanes directly, including when joining a partial mark.
+      def consume_mark(rows : Int32, keys : Bytes, sizes : Bytes, values : Bytes) : Nil
+        ensure_writable!
+        if previous = @last_key
+          raise ArgumentError.new("primary keys must be nondecreasing") if WideMergeCursor.read_u64(keys, 0) < previous
+        end
+        offset = @rows_in_mark * sizeof(UInt64)
+        keys.copy_to(@key_raw[offset, keys.size])
+        sizes.copy_to(@size_raw[offset, sizes.size])
+        unless values.empty?
+          ensure_value_capacity(@value_bytes_in_mark + values.size)
+          values.copy_to(@value_raw[@value_bytes_in_mark, values.size])
+        end
+        commit(rows, values.size, WideMergeCursor.read_u64(keys, keys.size - sizeof(UInt64)))
+      end
+
+      private def commit(count : Int32, bytes : Int32, last : UInt64) : Nil
+        raise ArgumentError.new("row count exceeds UInt64") if count.to_u64 > UInt64::MAX - @rows
+        @first_key_in_mark ||= WideMergeCursor.read_u64(@key_raw, 0)
+        @last_key = last
+        @rows += count.to_u64
+        @rows_in_mark += count
+        @value_bytes_in_mark += bytes
+        flush_mark if @rows_in_mark == @rows_per_mark
+      end
+
+      @[AlwaysInline]
+      def consume(key : UInt64, value : Bytes) : Nil
+        append(key, value)
       end
     end
 
@@ -72,24 +149,52 @@ module CrystalClick
     # no staged String slice needs to survive between calls. Use the same
     # mark transitions, frame validation and final hashes as a row cursor.
     private class StagedComparison < WideMergeCursor
-      # Only consume a prefix of whole winning marks. The first input
-      # wins ties. A partial overlap or a different staged mark boundary
-      # hands both streams to the normal stable merge at the exact heads.
-      def compare_prefix(inputs : Array(MergeSourceCursor)) : Nil
-        loop do
-          first = nil
-          inputs.each_with_index do |input, i|
-            next if input.done?
-            first = i if first.nil? || input.key < inputs[first].key
-          end
-          break unless first && inputs[first].compare_leading_mark?(self, inputs, first)
+      # Compare in place, independently of the encoder. Length equality
+      # is required even if adjacent rows have identical concatenated bytes.
+      struct Batch
+        getter offset = 0
+        getter bytes = 0
+
+        def initialize(@keys : Bytes, @sizes : Bytes, @values : Bytes, @previous : UInt64)
         end
+
+        @[AlwaysInline]
+        def push?(key : UInt64, value : Bytes) : Bool
+          if key < @previous || WideMergeCursor.read_u64(@keys, @offset) != key ||
+             WideMergeCursor.read_u64(@sizes, @offset) != value.size.to_u64 ||
+             @values[@bytes, value.size] != value
+            raise CorruptPartError.new("staged merge differs from the input rows")
+          end
+          @previous = key
+          @offset += sizeof(UInt64)
+          @bytes += value.size
+          true
+        end
+
+        @[AlwaysInline]
+        def full? : Bool
+          @offset == @keys.size
+        end
+      end
+
+      def batch : Batch
+        raise CorruptPartError.new("staged merge differs from the input rows") if @done
+        offset = @mark_row_offset.to_i * sizeof(UInt64)
+        Batch.new(@key_raw[offset..], @size_raw[offset..], @value_raw[@value_offset..], @key)
+      end
+
+      def commit(batch : Batch) : Nil
+        advance_window(batch.offset // sizeof(UInt64), batch.bytes)
+      end
+
+      def fits_mark?(rows : Int32, bytes : Int32) : Bool
+        !@done && rows <= @mark_rows - @mark_row_offset.to_i && bytes <= @value_raw.size - @value_offset
       end
 
       # Equal lengths distinguish different String boundaries even when
       # concatenated bytes match. The identical key lane inherits the
       # checked ordering. Both cursors already checked their first key.
-      def compare_window(rows : Int32, keys : Bytes, sizes : Bytes, values : Bytes) : Nil
+      def consume_mark(rows : Int32, keys : Bytes, sizes : Bytes, values : Bytes) : Nil
         offset = @mark_row_offset.to_i * sizeof(UInt64)
         unless @key_raw[offset, keys.size] == keys && @size_raw[offset, sizes.size] == sizes &&
                values.size <= @value_raw.size - @value_offset && @value_raw[@value_offset, values.size] == values
@@ -197,6 +302,20 @@ module CrystalClick
     # A window borrows the three already decoded lanes. It never reads ahead,
     # stores a row across a refill or treats any UInt64 key as a sentinel.
     private class MergeSourceCursor < WideMergeCursor
+      # Only consume a prefix of whole winning marks. The first input
+      # wins ties. A partial overlap or an output mark boundary
+      # hands both streams to the normal stable merge at the exact heads.
+      def self.consume_prefix(inputs : Array(MergeSourceCursor), output) : Nil
+        loop do
+          first = nil
+          inputs.each_with_index do |input, i|
+            next if input.done?
+            first = i if first.nil? || input.key < inputs[first].key
+          end
+          break unless first && inputs[first].consume_leading_mark?(output, inputs, first)
+        end
+      end
+
       struct Window
         getter key : UInt64
         getter offset = 0
@@ -238,12 +357,13 @@ module CrystalClick
     end
 
     # Each pass constructs fresh windows. Advance only the winning pair and
-    # break ties in original source order. On the first exhausted granule
-    # commit all four positions before building another set of windows.
-    private def merge_four(cursors : Array(MergeSourceCursor), & : UInt64, Bytes ->) : Nil
+    # break ties in original source order. Stop at the first input or
+    # output boundary and commit all positions before borrowing again.
+    private def merge_four(cursors : Array(MergeSourceCursor), output) : Nil
       first, second, third, fourth = cursors
       until first.done? || second.done? || third.done? || fourth.done?
         a, b, c, d = first.window, second.window, third.window, fourth.window
+        batch = output.batch
         left = Math.min(a.key, b.key)
         right = Math.min(c.key, d.key)
         loop do
@@ -258,8 +378,17 @@ module CrystalClick
             exhausted = c.empty? || d.empty?
             right = Math.min(c.key, d.key)
           end
-          yield key, value
-          break if exhausted
+          unless batch.push?(key, value)
+            # The value lane needs to grow or the 16 MiB mark must end.
+            # Commit the prefix before append can replace its buffer.
+            output.commit(batch)
+            output.consume(key, value)
+            break
+          end
+          if exhausted || batch.full?
+            output.commit(batch)
+            break
+          end
         end
         first.consume(a)
         second.consume(b)
@@ -270,13 +399,15 @@ module CrystalClick
 
     # Drain a sorted run until its head crosses the smaller of the heap
     # root's children. Disjoint runs need only one heap repair per part.
-    private def merge_sorted(paths : Array(String), schema : WideMergeCursor::Schema, output : StagedComparison? = nil, & : UInt64, Bytes ->) : Nil
+    private def merge_sorted(paths : Array(String), schema : WideMergeCursor::Schema, output) : Nil
       cursors = [] of MergeSourceCursor
       begin
         paths.each { |path| cursors << MergeSourceCursor.new(path, schema) }
-        output.try &.compare_prefix(cursors)
+        if cursors.size == 4 || output.is_a?(StagedComparison)
+          MergeSourceCursor.consume_prefix(cursors, output)
+        end
         if cursors.size == 4
-          merge_four(cursors) { |key, value| yield key, value }
+          merge_four(cursors, output)
         end
         heap = (0...cursors.size).reject { |i| cursors[i].done? }
         (heap.size // 2 - 1).downto(0) { |i| sift_down(heap, cursors, i) }
@@ -289,7 +420,7 @@ module CrystalClick
           challenger = child ? heap[child] : nil
           threshold = challenger ? cursors[challenger].key : 0_u64
           loop do
-            yield cursor.key, cursor.value
+            output.consume(cursor.key, cursor.value)
             cursor.advance
             if cursor.done?
               last = heap.pop
