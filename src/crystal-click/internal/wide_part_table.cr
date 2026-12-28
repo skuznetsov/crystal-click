@@ -339,26 +339,20 @@ module CrystalClick
       @entries.each_with_index do |part, index|
         key, value = part.readers
         part_row = 0_u64
-        value.reader.each_sized_string_mark(value.name, MAX_MARK_MATERIALIZED_BYTES) do |strings, mark|
+        value.reader.each_packed_string_mark(value.name, MAX_MARK_MATERIALIZED_BYTES) do |strings, mark|
           rows = part.mark_row_counts[mark]
           raise CorruptPartError.new("selected String mark row count changed") unless strings.size.to_u64 == rows
           keys = key.reader.read_numeric_mark_range(key.name, mark, 1, UInt64)
           raise CorruptPartError.new("selected numeric mark row count changed") unless keys.size.to_u64 == rows
-          # Recheck actual retained bytes before exposing any slice of this mark.
-          charge = 0_u64
-          strings.each do |string|
-            bytes = string.bytesize.to_u64
-            raise CorruptPartError.new("selected String mark exceeds aggregate materialization limit") if bytes > MAX_MARK_MATERIALIZED_BYTES.to_u64 - charge
-            charge += bytes
-          end
+          # All offsets, the complete payload and both row counts have been
+          # checked even when the callback never requests a String.
           offset = 0
           while offset < keys.size
             count = Math.min(batch_rows.to_i, keys.size - offset)
-            numeric = {key.name => keys.to_unsafe.to_slice(keys.size)[offset, count].as(WidePartNumericSlice)}
-            text = {value.name => strings.to_unsafe.to_slice(strings.size)[offset, count]}
-            yield WidePartTableBatch.new(index, part.name, part.path, mark, offset.to_u64,
-              part_row + offset, source + part_row + offset, @columns, part.column_types,
-              numeric, text, {} of String => WidePartNullableSlice, count.to_u64)
+            numeric = keys.to_unsafe.to_slice(keys.size)[offset, count]
+            yield WidePartTableBatch.packed_string_pair(index, part.name, part.path, mark,
+              offset, part_row + offset, source + part_row + offset, @columns, part.column_types,
+              numeric, strings)
             offset += count
           end
           part_row += rows

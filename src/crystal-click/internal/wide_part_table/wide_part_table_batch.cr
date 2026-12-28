@@ -5,7 +5,7 @@ module CrystalClick
   # Column slices alias per-mark arrays and are valid only until the callback
   # returns; callers that need to retain values must copy them.
   struct WidePartTableBatch
-    private struct CompactPairValues(T)
+    private struct PairValues(T)
       getter key_column_index : Int32
       getter key_values : Slice(UInt64)
       getter view_column_index : Int32
@@ -20,8 +20,10 @@ module CrystalClick
       end
     end
 
-    private alias CompactNullablePairValues = CompactPairValues(CompactArrayNullableUInt64View)
-    private alias CompactEventPairValues = CompactPairValues(CompactArrayTupleUInt64StringView)
+    private alias CompactNullablePairValues = PairValues(CompactArrayNullableUInt64View)
+    private alias CompactEventPairValues = PairValues(CompactArrayTupleUInt64StringView)
+
+    private alias PackedStringPairValues = PairValues(WidePart::PackedStringMark::Window)
 
     getter part_index : Int32
     getter part_name : String
@@ -36,7 +38,7 @@ module CrystalClick
 
     @column_names : Array(String)
     @column_types : Array(String)
-    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64)) | CompactNullablePairValues | CompactEventPairValues
+    @column_values : Array(WidePartNumericSlice) | Array(Slice(UInt64)) | CompactNullablePairValues | CompactEventPairValues | PackedStringPairValues
     @batch_sidecar : WidePartTableBatchSidecar? = nil
     @direct_value_window : {Int32, Int32}? = nil
     @compact_array_nullable_uint64_views : Hash(String, CompactArrayNullableUInt64View)? = nil
@@ -279,6 +281,29 @@ module CrystalClick
     end
 
     # :nodoc:
+    def self.packed_string_pair(
+      part_index : Int32,
+      part_name : String,
+      part_path : String,
+      mark_index : Int32,
+      mark_offset : Int32,
+      part_row_offset : UInt64,
+      source_row_offset : UInt64,
+      column_names : Array(String),
+      column_types : Array(String),
+      keys : Slice(UInt64),
+      strings : WidePart::PackedStringMark,
+    ) : WidePartTableBatch
+      unless column_names.size == 2 && column_types.size == 2 && column_types[0] == "UInt64" && column_types[1] == "String"
+        raise CorruptPartError.new("packed String batch declarations differ")
+      end
+      window = WidePart::PackedStringMark::Window.new(strings, mark_offset, keys.size)
+      pair = PackedStringPairValues.new(0, keys, 1, window)
+      new(part_index, part_name, part_path, mark_index, mark_offset.to_u64, part_row_offset,
+        source_row_offset, column_names, column_types, pair, keys.size.to_u64)
+    end
+
+    # :nodoc:
     # Internal exact-carrier constructor for the Compact MRK4 nullable pair.
     # The key slice is borrowed; the view owns its nullable mark. Neither needs
     # a sidecar.
@@ -373,7 +398,7 @@ module CrystalClick
       @source_row_offset : UInt64,
       @column_names : Array(String),
       @column_types : Array(String),
-      @column_values : CompactNullablePairValues | CompactEventPairValues,
+      @column_values : CompactNullablePairValues | CompactEventPairValues | PackedStringPairValues,
       @row_count : UInt64,
     )
     end
@@ -395,7 +420,7 @@ module CrystalClick
                 stored_values[index]
               when Array(Slice(UInt64))
                 stored_values[index].as(WidePartNumericSlice)
-              when CompactNullablePairValues, CompactEventPairValues
+              when CompactNullablePairValues, CompactEventPairValues, PackedStringPairValues
                 if stored_values.key_column_index == index
                   stored_values.key_values.as(WidePartNumericSlice)
                 else
@@ -1211,7 +1236,12 @@ module CrystalClick
     def strings_for(column : String) : Slice(String)
       index = column_index(column)
       raise UnsupportedFormatError.new("String accessor requires an exact String column") unless @column_types[index] == "String"
-      batch_sidecar.string_values[column]? || raise(UnsupportedFormatError.new("String column was not materialized in this batch"))
+      if values = @batch_sidecar.try(&.string_values[column]?)
+        return values
+      end
+      pair = @column_values
+      return pair.view.strings if pair.is_a?(PackedStringPairValues) && pair.view_column_index == index
+      raise UnsupportedFormatError.new("String column was not materialized in this batch")
     end
 
     def dynamic_strings_for(column : String) : Slice(String)

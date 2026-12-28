@@ -350,3 +350,72 @@ Run the focused regression checks with
 The on-disk format is unchanged. The previous reader can consume these
 parts. Rerun timings after changing the source, snapshot, build options,
 host constraints or scan contract.
+
+## Packed String marks with the existing typed API
+
+The baseline for this comparison is `4fb468a`. The direct
+`UInt64, String` scan now holds one private payload and an array of
+exclusive Int32 byte ends per split String mark. Empty values repeat the
+previous end. Lengths are UInt64 on disk. The decoder checks the 64 MiB
+range bound before narrowing, verifies the exact payload size and
+checks both row counts before the mark's first callback. These checks
+also run when a consumer skips the String accessor. The existing frame,
+lookahead, inventory and optional checksum checks remain in force.
+
+The first `strings_for` call materializes the requested batch as ordinary
+Crystal Strings. Batch copies share publication of the same array.
+The returned `Slice(String)` remains callback-scoped. Retained individual
+Strings have their own storage. Full consumers still pay for constructing
+a String per nonempty value. A range read returning an array materializes
+the entire requested range. Single-stream String decoding is unchanged.
+
+Use the same projections, merge and scan boundaries as above. The primary
+comparison takes 12 balanced rounds after warmup, with no background
+readers. Every timed scan checks every key and payload. The SDK includes
+a fresh locked inventory and typed access. ClickHouse 27.1 starts with an
+attached part and constructs a reader for `readRows`. Each engine reads
+its own merged part. In the additional shared-input control, ClickHouse
+merges the SDK inputs and reads its own output. Two key readers in the
+second workload run only during the merge. They stop before the scan.
+
+Full scan p50 in milliseconds, shown as baseline / packed / ClickHouse.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 6.299 / 5.749 / 1.566 | 3.925 / 3.287 / 1.062 | 5.842 / 5.074 / 1.018 |
+| MusicBrainz | 12.003 / 11.196 / 2.527 | 7.719 / 7.125 / 2.272 | 10.631 / 10.093 / 1.988 |
+| GEOROC | 13.949 / 12.251 / 6.404 | 9.496 / 8.580 / 4.009 | 10.674 / 9.451 / 3.298 |
+| ChEMBL | 6.863 / 6.669 / 2.769 | 4.259 / 4.001 / 1.354 | 4.643 / 4.566 / 1.587 |
+
+For each case, take the median of paired packed / reference times.
+Summarize a host by the median of its four case ratios. Scan time fell
+8.5% on EPYC, 6.9% on Graviton5 and 7.9% on M2 Max. The packed reader
+led the baseline in all 12 cases and 121 of 144 rounds. It still took
+3.06, 2.97 and 3.90 times as long as ClickHouse respectively. ClickHouse
+led every case, including the shared-input control. These are different
+API costs on small, warm, two-column projections.
+
+The nearest-rank p95 is the maximum of 12 observations. It increased on
+M2 Max for GEOROC (11.277 to 12.416 ms) and ChEMBL (5.552 to 5.591 ms).
+After merges with two readers, the updated SDK led the baseline in 11 of
+12 cases. EPYC ChEMBL took 1.3% longer by paired median, with six wins
+out of 12. The Graviton5 job reached its 320 MiB cgroup limit with swap
+disabled for the job and zero OOM events. The hosts were shared.
+
+A separate M2 Max Release diagnostic sampled the change in
+`GC.stats.total_bytes` around each scan. It used one discarded pair and
+12 alternating pairs per projection. Each fresh process first verified
+both columns, then scanned both again consuming only keys. Compare the
+same scan position across builds. Full-scan median allocated bytes fell
+4.41% on MTA, 4.74% on MusicBrainz, 0.61% on GEOROC and 0.71% on
+ChEMBL. Skipping `strings_for` saved 44.0% to 50.0% against the
+corresponding baseline. These are cumulative managed allocations,
+including scan setup. They do not measure peak memory.
+
+Recheck decoding and callback behavior with
+`crystal spec spec/wide_string_offsets_spec.cr spec/wide_packed_strings_spec.cr spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr`.
+Both SDKs produced identical part trees, matched to the official
+27.1.1.2425 checks of retained parts and ordered RowBinary results.
+Rolling back the reader requires no data migration. Refresh the comparison
+after a change to the source, build settings, fixtures, resource limits
+or scan contract.

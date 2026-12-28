@@ -2,6 +2,7 @@ require "json"
 require "./wide_part/variant_discriminator_decoder"
 require "./wide_part/low_cardinality_binary_codec"
 require "./wide_part/string_scan_frames"
+require "./wide_part/packed_string_mark"
 
 module CrystalClick
   class WidePart
@@ -10215,7 +10216,8 @@ module CrystalClick
       raise UnsupportedFormatError.new("String accessor requires an exact String column") unless @column_type == "String"
       return read_single_stream_string_mark_range(column, first_mark, mark_count) if @single_stream_string
 
-      read_sized_string_range(column, first_mark, mark_count, MAX_STRING_RANGE_BYTES, nil)
+      packed = read_packed_string_range(column, first_mark, mark_count, MAX_STRING_RANGE_BYTES, nil)
+      packed.materialize(0, packed.size)
     end
 
     # :nodoc:
@@ -10224,30 +10226,30 @@ module CrystalClick
     end
 
     # :nodoc:
-    # The size vector is private to one mark. Its validated total is both
-    # the preflight charge and the exact size required of the raw stream.
     def each_sized_string_mark(column : String, max_bytes : Int, & : Array(String), Int32 -> Nil) : Nil
+      each_packed_string_mark(column, max_bytes) do |packed, index|
+        yield packed.materialize(0, packed.size), index
+      end
+    end
+
+    # :nodoc:
+    def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
       ensure_column(column)
       raise UnsupportedFormatError.new("expected a sized String column") unless sized_string?
       frames = StringScanFrames.new
       mark_count.times do |index|
-        yield read_sized_string_range(column, index, 1, max_bytes, frames), index
+        yield read_packed_string_range(column, index, 1, max_bytes, frames), index
       end
     end
 
-    private def read_sized_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?) : Array(String)
-      string_stream = @streams[column]
-      sizes, total_bytes = read_string_sizes(column, first_mark, mark_count)
-      raise CorruptPartError.new("selected String mark exceeds aggregate materialization limit") if total_bytes > max_bytes
-      raw_start, raw_end, raw_rows = checked_stream_mark_range(string_stream, first_mark, mark_count)
-      raise CorruptPartError.new("selected String substream marks changed") unless raw_rows == sizes.size.to_u64
-      raw_bytes = read_mark_range_bytes(string_stream, raw_start, raw_end, total_bytes.to_i, 1, frames)
-      values = Array(String).new(sizes.size)
-      StringPayloadDecoder.each(sizes, raw_bytes, "String") do |string_value, _index|
-        values << string_value
-        nil
+    private def read_packed_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?) : PackedStringMark
+      lengths = read_string_length_bytes("#{column}.size", first_mark, mark_count)
+      PackedStringMark.read(lengths, max_bytes) do |total|
+        stream = @streams[column]
+        raw_start, raw_end, raw_rows = checked_stream_mark_range(stream, first_mark, mark_count)
+        raise CorruptPartError.new("selected String substream marks changed") unless raw_rows == (lengths.size // 8).to_u64
+        read_mark_range_bytes(stream, raw_start, raw_end, total, 1, frames)
       end
-      values
     end
 
     private def read_single_stream_string_mark_range(column : String, first_mark : Int, mark_count : Int) : Array(String)
@@ -14859,11 +14861,15 @@ module CrystalClick
       read_string_sizes_from_stream("#{column}%2Eb.size", first_mark, mark_count)
     end
 
-    private def read_string_sizes_from_stream(stream_name : String, first_mark : Int, mark_count : Int) : {Array(UInt64), UInt64}
+    private def read_string_length_bytes(stream_name : String, first_mark : Int, mark_count : Int) : Bytes
       size_stream = @streams[stream_name]
       size_start, size_end, rows = checked_stream_mark_range(size_stream, first_mark, mark_count)
-      encoded_sizes = read_mark_range_bytes(size_stream, size_start, size_end, checked_byte_count(rows, 8), 8)
-      sizes = Array(UInt64).new(rows.to_i)
+      read_mark_range_bytes(size_stream, size_start, size_end, checked_byte_count(rows, 8), 8)
+    end
+
+    private def read_string_sizes_from_stream(stream_name : String, first_mark : Int, mark_count : Int) : {Array(UInt64), UInt64}
+      encoded_sizes = read_string_length_bytes(stream_name, first_mark, mark_count)
+      sizes = Array(UInt64).new(encoded_sizes.size // 8)
       total_bytes = 0_u64
       offset = 0
       while offset < encoded_sizes.size
