@@ -75,7 +75,7 @@ module CrystalClick
       # Only consume a prefix of whole winning marks. The first input
       # wins ties. A partial overlap or a different staged mark boundary
       # hands both streams to the normal stable merge at the exact heads.
-      def compare_prefix(inputs : Array(WideMergeCursor)) : Nil
+      def compare_prefix(inputs : Array(MergeSourceCursor)) : Nil
         loop do
           first = nil
           inputs.each_with_index do |input, i|
@@ -193,34 +193,90 @@ module CrystalClick
       active[start, names.size]
     end
 
+    # Local positions are valid only until a source needs another granule.
+    # A window borrows the three already decoded lanes. It never reads ahead,
+    # stores a row across a refill or treats any UInt64 key as a sentinel.
+    private class MergeSourceCursor < WideMergeCursor
+      struct Window
+        getter key : UInt64
+        getter offset = 0
+        getter bytes = 0
+
+        def initialize(@keys : Bytes, @sizes : Bytes, @values : Bytes, @key : UInt64)
+        end
+
+        @[AlwaysInline]
+        def shift : Bytes
+          length = WideMergeCursor.read_u64(@sizes, @offset).to_i
+          value = @values[@bytes, length]
+          @bytes += length
+          @offset += sizeof(UInt64)
+          if @offset < @keys.size
+            key = WideMergeCursor.read_u64(@keys, @offset)
+            raise CorruptPartError.new("Wide merge source keys decrease") if key < @key
+            @key = key
+          end
+          value
+        end
+
+        @[AlwaysInline]
+        def empty? : Bool
+          @offset == @keys.size
+        end
+      end
+
+      def window : Window
+        offset = @mark_row_offset.to_i * sizeof(UInt64)
+        Window.new(@key_raw[offset..], @size_raw[offset..], @value_raw[@value_offset..], @key)
+      end
+
+      def consume(window : Window) : Nil
+        # Rejoin the normal cursor at the last consumed row, including
+        # cross-mark order, index, hash and EOF checks on every transition.
+        advance_window(window.offset // sizeof(UInt64), window.bytes) unless window.offset == 0
+      end
+    end
+
+    # Each pass constructs fresh windows. Advance only the winning pair and
+    # break ties in original source order. On the first exhausted granule
+    # commit all four positions before building another set of windows.
+    private def merge_four(cursors : Array(MergeSourceCursor), & : UInt64, Bytes ->) : Nil
+      first, second, third, fourth = cursors
+      until first.done? || second.done? || third.done? || fourth.done?
+        a, b, c, d = first.window, second.window, third.window, fourth.window
+        left = Math.min(a.key, b.key)
+        right = Math.min(c.key, d.key)
+        loop do
+          if left <= right
+            key = left
+            value = a.key <= b.key ? a.shift : b.shift
+            exhausted = a.empty? || b.empty?
+            left = Math.min(a.key, b.key)
+          else
+            key = right
+            value = c.key <= d.key ? c.shift : d.shift
+            exhausted = c.empty? || d.empty?
+            right = Math.min(c.key, d.key)
+          end
+          yield key, value
+          break if exhausted
+        end
+        first.consume(a)
+        second.consume(b)
+        third.consume(c)
+        fourth.consume(d)
+      end
+    end
+
     # Drain a sorted run until its head crosses the smaller of the heap
     # root's children. Disjoint runs need only one heap repair per part.
     private def merge_sorted(paths : Array(String), schema : WideMergeCursor::Schema, output : StagedComparison? = nil, & : UInt64, Bytes ->) : Nil
-      cursors = [] of WideMergeCursor
+      cursors = [] of MergeSourceCursor
       begin
-        paths.each { |path| cursors << WideMergeCursor.new(path, schema) }
+        paths.each { |path| cursors << MergeSourceCursor.new(path, schema) }
         output.try &.compare_prefix(cursors)
-        # With four live runs only the winning pair changes. Left wins
-        # every tie, both within each pair and at the root, preserving the
-        # original block order. On the first EOF let the general heap drain
-        # the remaining cursors without reserving any key as a sentinel.
-        if cursors.size == 4 && cursors.none?(&.done?)
-          a, b, c, d = cursors
-          left = a.key <= b.key ? a : b
-          right = c.key <= d.key ? c : d
-          loop do
-            if left.key <= right.key
-              yield left.key, left.value
-              left.advance
-              break if left.done?
-              left = a.key <= b.key ? a : b
-            else
-              yield right.key, right.value
-              right.advance
-              break if right.done?
-              right = c.key <= d.key ? c : d
-            end
-          end
+        if cursors.size == 4
+          merge_four(cursors) { |key, value| yield key, value }
         end
         heap = (0...cursors.size).reject { |i| cursors[i].done? }
         (heap.size // 2 - 1).downto(0) { |i| sift_down(heap, cursors, i) }

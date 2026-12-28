@@ -67,9 +67,16 @@ or a scan batch after its block.
   [merge](../src/crystal-click/internal/embedded_stream_merge.cr) uses
   a two-level tournament for four inputs. The earlier source wins ties
   within each pair and between pairs. Only the winner's pair needs an
-  update. After the first source ends, or for any other initial fan-in,
-  a heap of source ordinals drains each winning run until a competing
-  head precedes it.
+  update. Each pass takes fresh windows over the remaining decoded
+  keys, String lengths and payloads in each current granule. The winner
+  checks the next key for order and advances its local offsets. As soon
+  as one window ends, all four cursors account for exactly the rows and
+  payload bytes consumed. The normal cursor checks order across marks,
+  the primary index, stream hashes and EOF. No window is used after a
+  refill. Granules and String lengths can differ across inputs. After
+  the first source ends, or for any other initial fan-in, a heap of
+  source ordinals drains each winning run until a competing head
+  precedes it.
 - The [streaming sink](../src/crystal-click/internal/wide_merge_sink.cr)
   derives the three physical stream names once. It needs a readable,
   writable and searchable staging directory. On Linux x86-64 and ARM64

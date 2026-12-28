@@ -72,6 +72,36 @@ private def merge_rows(table)
   rows
 end
 
+# Mostly interleaved runs, with ties within a cycle, across two cycles, and
+# after a source-order permutation. Each input remains individually sorted.
+private def four_cycle_inputs
+  Array.new(4) do |source|
+    rows = [] of Tuple(UInt64, String)
+    (83 - source * 2).times do |cycle|
+      offsets = case cycle % 8
+                when 1 then [0, 0, 8, 8]
+                when 2 then [0, 4, 8, 32]
+                when 4 then [8, 0, 12, 4]
+                when 5 then [0, 4, 4, 12]
+                else        [0, 4, 8, 12]
+                end
+      key = (cycle * 32 + offsets[source]).to_u64
+      value = cycle % 19 == 0 ? "" : "#{source}\0é:#{cycle}"
+      rows << {key, value}
+      rows << {key, "duplicate\0#{source}"} if cycle == 5 && source == 1
+    end
+    rows
+  end
+end
+
+private def four_cycle_oracle(inputs)
+  rows = [] of Tuple(UInt64, Int32, Int32, String)
+  inputs.each_with_index do |input, source|
+    input.each_with_index { |(key, value), row| rows << {key, source, row, value} }
+  end
+  rows.sort!.map { |key, _, _, value| {key, value} }
+end
+
 describe CrystalClick::EmbeddedMergeTreeTable do
   it "revalidates the fourth source metadata after stage readback and before publication" do
     {:rewrite, :symlink}.each do |mutation|
@@ -492,6 +522,92 @@ describe CrystalClick::EmbeddedMergeTreeTable do
         merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root)).should eq(
           oracle.sort!.map { |k, _, _, v| {k, v} })
       end
+    end
+  end
+
+  it "preserves source order through four-way cycles, interruptions and split marks" do
+    inputs = four_cycle_inputs
+    expected = four_cycle_oracle(inputs)
+    {5, 17, 256}.each do |output_mark|
+      with_merge_table do |table, root|
+        names = inputs.map_with_index do |rows, source|
+          table.insert_stream(rows_per_mark: [7, 11, 13, 17][source]) do |sink|
+            rows.each { |key, value| sink.append(key, value.to_slice) }
+          end
+        end
+        table.merge_parts(names, rows_per_mark: output_mark).should eq("all_1_4_1")
+        merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root)).should eq(expected)
+      end
+    end
+  end
+
+  it "compares four-way staged ties and String boundaries across independent mark grids" do
+    inputs = four_cycle_inputs
+    expected = four_cycle_oracle(inputs)
+    tie = expected.index { |row| row[0] == 32_u64 }.not_nil!
+    expected[tie + 1][0].should eq(32_u64)
+    first, second = expected[tie][1], expected[tie + 1][1]
+    first.bytesize.should eq(second.bytesize)
+
+    swapped = expected.dup
+    swapped[tie] = {32_u64, second}
+    swapped[tie + 1] = {32_u64, first}
+    shifted = expected.dup
+    shifted[tie] = {32_u64, String.new(first.to_slice[0, first.bytesize - 1])}
+    shifted[tie + 1] = {32_u64, String.new(first.to_slice[first.bytesize - 1, 1]) + second}
+    shifted.map(&.[1]).join.should eq(expected.map(&.[1]).join)
+    shifted.map { |row| row[1].bytesize }.should_not eq(expected.map { |row| row[1].bytesize })
+
+    with_merge_table do |table, root|
+      inputs.each_with_index do |rows, source|
+        table.insert_stream(rows_per_mark: [7, 11, 13, 17][source]) do |sink|
+          rows.each { |key, value| sink.append(key, value.to_slice) }
+        end
+      end
+      # Each stage is a valid, closed Wide part. Mark boundaries land before,
+      # inside and after the tie, including a stage with a single mark.
+      {1, 7, 17, 31, 512}.each do |mark_rows|
+        [expected, swapped, shifted].each_with_index do |rows, variant|
+          stage = "#{root}-four-#{mark_rows}-#{variant}"
+          Dir.mkdir(stage)
+          CrystalClick::WideMergeSink.open(stage, "pk", "v", mark_rows) do |sink|
+            rows.each { |key, value| sink.append(key, value.to_slice) }
+          end
+          if variant == 0
+            table.verify_stream_for_spec(stage)
+          else
+            expect_raises(CrystalClick::CorruptPartError, /staged merge differs/) do
+              table.verify_stream_for_spec(stage)
+            end
+          end
+        end
+      end
+      merge_rows(table).size.should eq(expected.size)
+    end
+  end
+
+  it "rejects an internal source inversion without publishing a four-way merge" do
+    with_merge_table do |table, root|
+      names = Array.new(4) { |i| "all_#{i + 1}_#{i + 1}_0" }
+      keys = [[0_u64, 8_u64, 4_u64, 12_u64], [1_u64, 9_u64, 10_u64, 13_u64],
+              [2_u64, 10_u64, 11_u64, 14_u64], [3_u64, 11_u64, 12_u64, 15_u64]]
+      names.each_with_index do |name, source|
+        part = File.join(root, "parts", name)
+        Dir.mkdir(part)
+        CrystalClick::WideMergeSink.open(part, "pk", "v", 4) do |sink|
+          keys[source].each do |key|
+            if source == 0
+              sink.append_unordered_for_spec(key)
+            else
+              sink.append(key, "x".to_slice)
+            end
+          end
+        end
+        Dir.mkdir(File.join(root, "committed", name))
+      end
+      expect_raises(CrystalClick::CorruptPartError, /keys decrease/) { table.merge_parts(names) }
+      Dir.children(File.join(root, "parts")).sort.should eq(names)
+      Dir.children(File.join(root, "committed")).sort.should eq(names)
     end
   end
 end
