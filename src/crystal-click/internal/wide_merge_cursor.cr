@@ -299,7 +299,9 @@ module CrystalClick
         raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout")
       end
 
-      if File.size(File.join(path, "checksums.txt")) > EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
+      checksum_info = File.info(File.join(path, "checksums.txt"), follow_symlinks: false)
+      raise CorruptPartError.new("Wide merge checksums must be a regular file") unless checksum_info.type.file?
+      if checksum_info.size > EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
         raise CorruptPartError.new("Wide merge checksum metadata exceeds the embedded limit")
       end
       checksums = PartChecksums.open(path)
@@ -389,7 +391,9 @@ module CrystalClick
       info = File.info(file_path, follow_symlinks: false)
       raise CorruptPartError.new("Wide merge metadata must be a regular file") unless info.type.file?
       raise CorruptPartError.new("Wide merge metadata size differs") unless info.size == expected_size
-      File.read(file_path)
+      text = File.read(file_path)
+      raise CorruptPartError.new("Wide merge metadata changed size while reading") unless text.bytesize == expected_size
+      text
     end
 
     private def self.parse_count(bytes : String) : UInt64

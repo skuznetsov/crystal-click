@@ -64,6 +64,14 @@ or a scan batch after its block.
   Both passes check order, frame boundaries and checksums, raw and physical
   stream hashes, index keys, mark grids, cardinality and final sentinels.
   On large data, the second pass costs another input and output read.
+- Before staging and again before publication, the catalog validates all
+  active parts. Selected sources use the streaming cursor's layout checks
+  for the exact file set, schema, checksums, mark grid and primary index.
+  A 32-character column name can alias a hashed stream name. Those schemas
+  and paths beyond the general reader's length limit go through the
+  original catalog validator. Unselected parts keep their usual checks.
+  No validation result is reused between snapshots or across the two
+  independent reads of the source rows.
 - On Linux with glibc on x86-64 and ARM64, cursors request up to 8 MiB
   of read-ahead past the current String frame in 256 KiB chunks. This
   applies to physical String streams of at least 32 MiB. A refused hint

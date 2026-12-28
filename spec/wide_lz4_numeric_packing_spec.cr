@@ -135,6 +135,25 @@ describe CrystalClick::WidePartWriter do
     end
   end
 
+  it "keeps the first unequal byte after short, long and unaligned LZ4 matches" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    {8, 16, 272, 528}.each do |prefix|
+      8.times do |lane|
+        # Overlapping matches at distance one. Shift the source as well as
+        # the mismatch so a native word load cannot assume alignment.
+        raw = Bytes.new(8200, 0xab_u8)[lane, 8192]
+        raw[1 + prefix + lane] ^= 0x80_u8
+        raw[-6 - lane] ^= 1_u8
+        frame = encoding.encode_lz4_match_frame(raw, workspace)
+        frame.size.should be < 128
+        CrystalClick::CompressedBlock.decode_all(frame).should eq(raw)
+        payload = frame[CrystalClick::CompressedBlock::FRAME_HEADER_SIZE..]
+        wide_packing_final_literal_count(payload).should be >= 5
+      end
+    end
+  end
+
   it "leaves at least five final literals when a match starts near block end" do
     raw = Bytes.new(8_192)
     state = 0x243f_6a88_85a3_08d3_u64

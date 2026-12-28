@@ -14,7 +14,7 @@ module CrystalClick
         # This shared lock excludes inserts and reclamation. Other merges
         # may run, so reserve the stage and recheck the interval at commit.
         selected, stage = with_catalog_lock(LibC::FlockOp::EX) do
-          active, _, _, count, markers, _ = inventory_unlocked
+          active, _, _, count, markers, _ = inventory_unlocked(merge_sources: sources)
           runs = select_runs(active, sources)
           preflight_new_part!(count, markers)
           {runs, PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)}
@@ -29,7 +29,7 @@ module CrystalClick
           {% end %}
           verify_stream(stage, paths)
           with_catalog_lock(LibC::FlockOp::EX) do
-            active, _, physical, count, markers, _ = inventory_unlocked
+            active, _, physical, count, markers, _ = inventory_unlocked(merge_sources: sources)
             runs = select_runs(active, sources)
             preflight_new_part!(count - 1, markers) # The stage already occupies a slot.
             first = runs.first.info.min_block
@@ -99,6 +99,26 @@ module CrystalClick
         raise ArgumentError.new("rows_per_mark is outside the writer limit")
       end
       validate_layout!
+    end
+
+    # Both catalog snapshots must validate every active part. For selected
+    # UInt64/String sources the cursor already requires the exact embedded
+    # file set, schema, raw mark grid and monotone index, including hashes.
+    # The general reader also probes literal names. A 32-character column
+    # could alias a hashed stream, even on a case-insensitive filesystem.
+    private def validate_merge_source!(part : PhysicalPart) : Nil
+      if @key_name.bytesize == 32 || @value_name.bytesize == 32 ||
+         part.path.bytesize > WidePartTable::MAX_PART_PATH_BYTES
+        return validate_part!(part)
+      end
+      begin
+        WideMergeCursor.inspect_part(part.path, @key_name, @value_name)
+      rescue ex : Error
+        # Preserve the catalog's existing diagnostics on invalid inputs.
+        validate_part!(part)
+        raise ex
+      end
+      nil
     end
 
     private def publish_stream(stage : String, name : String) : String

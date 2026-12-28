@@ -76,18 +76,7 @@ module CrystalClick
 
           if reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
              same8?(raw, reference, position)
-            match_length = LZ4_MIN_MATCH
-            # Long equal ranges are common in periodic columns. Compare
-            # complete slices first, then locate the exact end bytewise.
-            while position + match_length + 256 <= match_limit &&
-                  raw[reference + match_length, 256] == raw[position + match_length, 256]
-              match_length += 256
-            end
-            while position + match_length < match_limit &&
-                  raw[reference + match_length] == raw[position + match_length]
-              match_length += 1
-            end
-
+            match_length = extend_match(raw, reference, position, match_limit)
             required = sequence_size(position - anchor, match_length - 4)
             if required > frame.size - cursor
               return write_literal_frame(raw, frame)
@@ -140,7 +129,30 @@ module CrystalClick
 
       @[AlwaysInline]
       private def self.same8?(raw : Bytes, left : Int32, right : Int32) : Bool
-        raw[left, LZ4_MIN_MATCH] == raw[right, LZ4_MIN_MATCH]
+        IO::ByteFormat::SystemEndian.decode(UInt64, raw[left, LZ4_MIN_MATCH]) ==
+          IO::ByteFormat::SystemEndian.decode(UInt64, raw[right, LZ4_MIN_MATCH])
+      end
+
+      # The first eight bytes already matched. Compare the next word before
+      # probing long periodic ranges. Little endian puts the first differing
+      # byte at the low end of the XOR, including on unaligned input slices.
+      @[AlwaysInline]
+      private def self.extend_match(raw : Bytes, reference : Int32, position : Int32, limit : Int32) : Int32
+        length = LZ4_MIN_MATCH
+        while position + length + 8 <= limit
+          left = IO::ByteFormat::LittleEndian.decode(UInt64, raw[reference + length, 8])
+          right = IO::ByteFormat::LittleEndian.decode(UInt64, raw[position + length, 8])
+          return length + (left ^ right).trailing_zeros_count // 8 if left != right
+          length += 8
+          while position + length + 256 <= limit &&
+                raw[reference + length, 256] == raw[position + length, 256]
+            length += 256
+          end
+        end
+        while position + length < limit && raw[reference + length] == raw[position + length]
+          length += 1
+        end
+        length
       end
 
       private def self.sequence_size(literal_length : Int32, match_code : Int32) : Int32

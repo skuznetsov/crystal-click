@@ -29,6 +29,57 @@ private def merge_rows(table)
 end
 
 describe CrystalClick::EmbeddedMergeTreeTable do
+  it "refuses a plain column name that aliases another hashed stream before publication" do
+    parent = File.tempname("embedded-stream-alias")
+    Dir.mkdir(parent)
+    begin
+      key = "pk"
+      # The generic Wide reader resolves both literal and hashed names.
+      value = CrystalClick::StreamName.hash(key)
+      value.should match(/\A[a-f]/)
+      root = File.join(parent, "table")
+      table = CrystalClick::EmbeddedMergeTreeTable.create(root, key, value)
+      names = ["all_1_1_0", "all_2_2_0"]
+      names.each do |name|
+        path = File.join(root, "parts", name)
+        Dir.mkdir(path)
+        CrystalClick::WideMergeSink.open(path, key, value, 1) { |sink| sink.append(1_u64, "x".to_slice) }
+        Dir.mkdir(File.join(root, "committed", name))
+      end
+      expect_raises(CrystalClick::CorruptPartError, /ambiguous/) { table.merge_parts(names) }
+      Dir.children(File.join(root, "parts")).sort.should eq(names)
+      Dir.children(File.join(root, "committed")).sort.should eq(names)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects malformed selected and unrelated active parts without changing visibility" do
+    with_merge_table do |table, root|
+      names = Array.new(3) { |i| table.insert(Slice[i.to_u64], Slice["value"]) }
+      selected = names.first(2)
+      {names.first, names.last}.each do |name|
+        part = File.join(root, "parts", name)
+        {"checksums.txt", "primary.idx", "columns.txt", CrystalClick::StreamName.hash("v") + ".mrk2"}.each do |entry|
+          path = File.join(part, entry)
+          original = File.join(File.dirname(root), "original")
+          File.rename(path, original)
+          File.symlink(original, path)
+          begin
+            expect_raises(CrystalClick::CorruptPartError) { table.merge_parts(selected) }
+            Dir.children(File.join(root, "parts")).sort.should eq(names)
+            Dir.children(File.join(root, "committed")).sort.should eq(names)
+          ensure
+            File.delete(path)
+            File.rename(original, path)
+          end
+        end
+      end
+      table.merge_parts(selected).should eq("all_1_2_1")
+      merge_rows(table).map(&.[0]).should eq([0_u64, 1_u64, 2_u64])
+    end
+  end
+
   it "rejects a valid staged part with reordered ties, a missing row or a trailing row" do
     with_merge_table do |table, root|
       table.insert(Slice[2_u64], Slice["a\0"])
