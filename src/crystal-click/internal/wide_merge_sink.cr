@@ -12,21 +12,78 @@ module CrystalClick
 
     getter rows : UInt64
 
+    private RELATIVE_IO = {{ (flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64))) || (flag?(:darwin) && flag?(:aarch64)) }}
+    {% if RELATIVE_IO %}
+      private lib DirectoryIO
+        fun openat(fd : LibC::Int, name : LibC::Char*, flags : LibC::Int, ...) : LibC::Int
+      end
+    {% end %}
+
+    # :nodoc:
+    # Carry the identity of this particular stage through verification,
+    # publication and error cleanup. Never cache file contents here.
+    struct Stage
+      getter path : String
+      @identity : File::Info
+
+      def initialize(path : String)
+        @path = File.expand_path(path)
+        info = File.info?(path, follow_symlinks: false)
+        raise ArgumentError.new("stage must be a non-symlink directory") unless info && info.directory?
+        @identity = info
+        if @path != path && !current?
+          raise ArgumentError.new("Wide merge stage path resolves to a different directory")
+        end
+      end
+
+      def current? : Bool
+        info = File.info?(@path, follow_symlinks: false)
+        !!(info && info.directory? && info.same_file?(@identity))
+      end
+
+      # An empty directory proves absence for the entire preflight. On a
+      # nonempty stage retain the individual no-follow checks, including
+      # filesystem-specific aliases. Unix creation is independently exclusive.
+      def with_directory(&)
+        {% if RELATIVE_IO %}
+          handle = Crystal::System::Dir.open(@path)
+          begin
+            fd = LibC.dirfd(handle)
+            unless fd >= 0 && Crystal::System::Dir.info(handle, @path).same_file?(@identity)
+              raise ArgumentError.new("Wide merge stage changed while opening")
+            end
+            empty = true
+            while name = Crystal::System::Dir.next(handle, @path)
+              next if name == "." || name == ".."
+              empty = false
+              break
+            end
+            yield fd, empty
+          ensure
+            Crystal::System::Dir.close(handle, @path)
+          end
+        {% else %}
+          yield -1, false
+        {% end %}
+      end
+    end
+
     @stage : String
+    @stage_fd : Int32
     @key_name : String
     @value_name : String
     @key_base : String
     @size_base : String
     @value_base : String
     @rows_per_mark : Int32
-    @key_data_file : File?
-    @key_marks_file : File?
-    @size_data_file : File?
-    @size_marks_file : File?
-    @value_data_file : File?
-    @value_marks_file : File?
-    @primary_index_file : File?
-    @files : Array(File)
+    @key_data_file : IO::FileDescriptor?
+    @key_marks_file : IO::FileDescriptor?
+    @size_data_file : IO::FileDescriptor?
+    @size_marks_file : IO::FileDescriptor?
+    @value_data_file : IO::FileDescriptor?
+    @value_marks_file : IO::FileDescriptor?
+    @primary_index_file : IO::FileDescriptor?
+    @files : Array(IO::FileDescriptor)
 
     @key_data_hash : CityHashV1::FileHasher
     @key_raw_hash : CityHashV1::FileHasher
@@ -64,15 +121,14 @@ module CrystalClick
 
     private def initialize(
       @stage : String,
+      @stage_fd : Int32,
+      bases : Tuple(String, String, String),
       @key_name : String,
       @value_name : String,
       @rows_per_mark : Int32,
     )
-      @key_base = StreamName.hash(key_name)
-      @size_base = StreamName.hash("#{value_name}.size")
-      @value_base = StreamName.hash(value_name)
-
-      @files = [] of File
+      @key_base, @size_base, @value_base = bases
+      @files = Array(IO::FileDescriptor).new(7)
       @key_data_file = nil
       @key_marks_file = nil
       @size_data_file = nil
@@ -131,34 +187,41 @@ module CrystalClick
     # every opened file on both success and failure. The block's return value
     # is returned after the part files have been finalized.
     def self.open(
-      stage : String,
+      stage : String | Stage,
       key_name : String,
       value_name : String,
       rows_per_mark : Int32,
       &block : WideMergeSink -> T
     ) : T forall T
-      validate_inputs(stage, key_name, value_name, rows_per_mark)
-      names = output_names(key_name, value_name)
-      names.each do |name|
-        path = File.join(stage, name)
-        if File.info?(path, follow_symlinks: false)
-          raise ArgumentError.new("Wide merge sink output already exists: #{name}")
+      directory = stage.is_a?(String) ? Stage.new(stage) : stage
+      bases = validate_inputs(key_name, value_name, rows_per_mark)
+      directory.with_directory do |fd, empty|
+        unless empty
+          output_names(*bases).each do |name|
+            if File.info?(File.join(directory.path, name), follow_symlinks: false)
+              raise ArgumentError.new("Wide merge sink output already exists: #{name}")
+            end
+          end
         end
-      end
 
-      sink = new(File.expand_path(stage), key_name, value_name, rows_per_mark)
-      completed = false
-      begin
-        result = yield sink
-        sink.finish
-        completed = true
-        result
-      ensure
-        if completed
-          sink.close
-        else
-          sink.close_suppressing_errors
+        sink = new(directory.path, fd, bases, key_name, value_name, rows_per_mark)
+        completed = false
+        begin
+          result = yield sink
+          {% unless RELATIVE_IO %}
+            raise ArgumentError.new("Wide merge stage changed during write") unless directory.current?
+          {% end %}
+          sink.finish
+          completed = true
+        ensure
+          if completed
+            sink.close
+          else
+            sink.close_suppressing_errors
+          end
         end
+        raise ArgumentError.new("Wide merge stage changed during write") unless directory.current?
+        result
       end
     end
 
@@ -279,7 +342,7 @@ module CrystalClick
       nil
     end
 
-    private def write_mark(file : File, hash : CityHashV1::FileHasher, compressed_offset : UInt64, decompressed_offset : UInt64, rows : UInt64) : Nil
+    private def write_mark(file : IO::FileDescriptor, hash : CityHashV1::FileHasher, compressed_offset : UInt64, decompressed_offset : UInt64, rows : UInt64) : Nil
       PartWriterInfrastructure::StreamEncoding.write_uint64_le(@mark_scratch, 0, compressed_offset)
       PartWriterInfrastructure::StreamEncoding.write_uint64_le(@mark_scratch, 8, decompressed_offset)
       PartWriterInfrastructure::StreamEncoding.write_uint64_le(@mark_scratch, 16, rows)
@@ -334,7 +397,7 @@ module CrystalClick
         "columns substreams version: 1\n2 columns:\n1 substreams for column `#{@key_name}`:\n\t#{@key_name}\n" +
         "2 substreams for column `#{@value_name}`:\n\t#{@value_name}.size\n\t#{@value_name}\n",
       )
-      PartWriterInfrastructure::PartChecksumsWriter.write(@stage, records)
+      write_plain_file("checksums.txt", PartWriterInfrastructure::PartChecksumsWriter.encode(records))
       nil
     end
 
@@ -344,8 +407,15 @@ module CrystalClick
       PartWriterInfrastructure::ChecksumRecord.new(name, bytes.size.to_u64, CityHashV1.file_hash(bytes), false)
     end
 
-    private def write_plain_file(name : String, content : String) : Nil
-      File.write(File.join(@stage, name), content)
+    private def write_plain_file(name : String, content : String | Bytes) : Nil
+      file = create_output(name)
+      begin
+        # Each metadata file is a single complete, bounded payload.
+        file.sync = true
+        file.write(content.to_slice)
+      ensure
+        file.close
+      end
       nil
     end
 
@@ -371,37 +441,61 @@ module CrystalClick
       entries * mark_size
     end
 
-    private def open_tracked(name : String) : File
-      file = File.open(File.join(@stage, name), "wb")
+    # Only schema-derived basenames reach this method. A collision after
+    # preflight must never truncate an existing file or follow a link.
+    private def create_output(name : String) : IO::FileDescriptor
+      {% if flag?(:unix) %}
+        flags = LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::O_NOFOLLOW | LibC::O_CLOEXEC
+        mode = File::DEFAULT_CREATE_PERMISSIONS.value.to_i32
+        {% if RELATIVE_IO %}
+          fd = DirectoryIO.openat(@stage_fd, name, flags, mode)
+        {% else %}
+          fd = LibC.open(File.join(@stage, name), flags, mode)
+        {% end %}
+        if fd < 0
+          if Errno.value == Errno::EEXIST
+            raise ArgumentError.new("Wide merge sink output already exists: #{name}")
+          end
+          raise IO::Error.from_errno("cannot create Wide merge output #{name}")
+        end
+        # A newly created regular file already has a blocking descriptor.
+        IO::FileDescriptor.new(handle: fd, blocking: true)
+      {% else %}
+        File.open(File.join(@stage, name), "wb")
+      {% end %}
+    end
+
+    private def open_tracked(name : String) : IO::FileDescriptor
+      file = create_output(name)
       @files << file
       file
     end
 
-    private def key_data_file : File
+    private def key_data_file : IO::FileDescriptor
       @key_data_file || raise "key data file is not open"
     end
 
-    private def key_marks_file : File
+    private def key_marks_file : IO::FileDescriptor
       @key_marks_file || raise "key marks file is not open"
     end
 
-    private def size_data_file : File
+    private def size_data_file : IO::FileDescriptor
       @size_data_file || raise "String size data file is not open"
     end
 
-    private def size_marks_file : File
+    private def size_marks_file : IO::FileDescriptor
       @size_marks_file || raise "String size marks file is not open"
     end
 
-    private def value_data_file : File
+    private def value_data_file : IO::FileDescriptor
       @value_data_file || raise "String data file is not open"
     end
 
-    private def value_marks_file : File
+    private def value_marks_file : IO::FileDescriptor
       @value_marks_file || raise "String marks file is not open"
     end
 
-    private def primary_index_file : File
+    private def primary_index_file : IO::FileDescriptor
       @primary_index_file || raise "primary index file is not open"
     end
 
@@ -441,8 +535,7 @@ module CrystalClick
       left + right
     end
 
-    private def self.validate_inputs(stage : String, key_name : String, value_name : String, rows_per_mark : Int32) : Nil
-      raise ArgumentError.new("stage must be a non-symlink directory") unless File.info?(stage, follow_symlinks: false).try(&.directory?)
+    private def self.validate_inputs(key_name : String, value_name : String, rows_per_mark : Int32) : Tuple(String, String, String)
       validate_column_name(key_name)
       validate_column_name(value_name)
       raise ArgumentError.new("column names must be distinct") if key_name == value_name
@@ -451,9 +544,11 @@ module CrystalClick
         raise ArgumentError.new("rows_per_mark exceeds 65536")
       end
 
-      bases = [StreamName.hash(key_name), StreamName.hash("#{value_name}.size"), StreamName.hash(value_name)]
-      raise ArgumentError.new("physical stream names must be distinct") unless bases.uniq.size == bases.size
-      nil
+      key = StreamName.hash(key_name)
+      size = StreamName.hash("#{value_name}.size")
+      value = StreamName.hash(value_name)
+      raise ArgumentError.new("physical stream names must be distinct") if key == size || key == value || size == value
+      {key, size, value}
     end
 
     private def self.validate_column_name(name : String) : Nil
@@ -463,10 +558,7 @@ module CrystalClick
       nil
     end
 
-    private def self.output_names(key_name : String, value_name : String) : Array(String)
-      key_base = StreamName.hash(key_name)
-      size_base = StreamName.hash("#{value_name}.size")
-      value_base = StreamName.hash(value_name)
+    private def self.output_names(key_base : String, size_base : String, value_base : String) : Array(String)
       [
         "#{key_base}.bin", "#{key_base}.mrk2",
         "#{size_base}.bin", "#{size_base}.mrk2",

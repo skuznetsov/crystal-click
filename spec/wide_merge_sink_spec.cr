@@ -2,6 +2,100 @@ require "./spec_helper"
 require "../src/crystal-click/internal/wide_merge_sink"
 
 describe CrystalClick::WideMergeSink do
+  it "rejects the last output before touching streams and permits unrelated entries" do
+    stage = File.tempname("crystal-click-wide-merge-last-output")
+    Dir.mkdir(stage)
+    begin
+      expect_raises(ArgumentError, /stage/) do
+        CrystalClick::WideMergeSink.open(File.join(stage, "missing", ".."), "pk", "payload", 1) { fail "invalid stage" }
+      end
+      File.write(File.join(stage, "checksums.txt"), "existing checksum")
+      File.write(File.join(stage, "unrelated"), "keep")
+      expect_raises(ArgumentError, /output already exists/) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) { fail "unexpected writer callback" }
+      end
+      Dir.children(stage).sort.should eq(["checksums.txt", "unrelated"])
+      File.read(File.join(stage, "checksums.txt")).should eq("existing checksum")
+      File.delete(File.join(stage, "checksums.txt"))
+      CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) do |sink|
+        sink.append(1_u64, "value".to_slice)
+      end
+      File.read(File.join(stage, "unrelated")).should eq("keep")
+      File.read(File.join(stage, "count.txt")).should eq("1")
+    ensure
+      FileUtils.rm_rf(stage)
+    end
+  end
+
+  it "preserves metadata created during the callback" do
+    stage = File.tempname("crystal-click-wide-merge-metadata-race")
+    Dir.mkdir(stage)
+    begin
+      count = File.join(stage, "count.txt")
+      expect_raises(ArgumentError, /output already exists/) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) do |sink|
+          sink.append(1_u64, "value".to_slice)
+          File.write(count, "sentinel")
+        end
+      end
+      File.read(count).should eq("sentinel")
+    ensure
+      FileUtils.rm_rf(stage)
+    end
+  end
+
+  it "preserves checksum symlinks created during the callback" do
+    parent = File.tempname("crystal-click-wide-merge-link-race")
+    Dir.mkdir(parent)
+    begin
+      [false, true].each do |target_exists|
+        stage = File.join(parent, target_exists.to_s)
+        Dir.mkdir(stage)
+        target = File.join(parent, "target-#{target_exists}")
+        File.write(target, "victim") if target_exists
+        checksum = File.join(stage, "checksums.txt")
+        expect_raises(ArgumentError, /output already exists/) do
+          CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) do |sink|
+            sink.append(1_u64, "value".to_slice)
+            File.symlink(target, checksum)
+          end
+        end
+        File.symlink?(checksum).should be_true
+        File.readlink(checksum).should eq(target)
+        if target_exists
+          File.read(target).should eq("victim")
+        else
+          File.exists?(target).should be_false
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects a stage directory replaced during the callback" do
+    parent = File.tempname("crystal-click-wide-merge-stage-race")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "stage")
+    replacement = File.join(parent, "replacement")
+    Dir.mkdir(stage)
+    Dir.mkdir(replacement)
+    File.write(File.join(replacement, "unrelated"), "keep")
+    begin
+      expect_raises(ArgumentError, /stage/) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) do |sink|
+          sink.append(1_u64, "value".to_slice)
+          File.rename(stage, File.join(parent, "original"))
+          File.rename(replacement, stage)
+        end
+      end
+      Dir.children(stage).should eq(["unrelated"])
+      File.read(File.join(stage, "unrelated")).should eq("keep")
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
   it "rejects a dangling output link before creating any streams" do
     stage = File.tempname("crystal-click-wide-merge-dangling")
     Dir.mkdir(stage)

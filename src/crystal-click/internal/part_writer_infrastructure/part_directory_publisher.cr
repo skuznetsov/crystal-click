@@ -37,16 +37,16 @@ module CrystalClick
       def self.create_stage(parent : String) : String
         8.times do
           candidate = File.tempname(".crystal-click-wide-writer-", nil, dir: parent)
-          next if File.exists?(candidate) || File.symlink?(candidate)
+          # mkdir is the exclusive reservation, including for a dangling link.
           begin
             Dir.mkdir(candidate)
-            {% if flag?(:crystal_click_test_failpoints) %}
-              TestFailpoint.hit("writer_stage_created")
-            {% end %}
-            return candidate
-          rescue ex : File::Error
-            raise ex unless Errno.value == Errno::EEXIST
+          rescue File::AlreadyExistsError
+            next
           end
+          {% if flag?(:crystal_click_test_failpoints) %}
+            TestFailpoint.hit("writer_stage_created")
+          {% end %}
+          return candidate
         end
         raise IO::Error.new("cannot allocate a unique Wide-part staging directory")
       end

@@ -70,6 +70,17 @@ or a scan batch after its block.
   update. After the first source ends, or for any other initial fan-in,
   a heap of source ordinals drains each winning run until a competing
   head precedes it.
+- The [streaming sink](../src/crystal-click/internal/wide_merge_sink.cr)
+  derives the three physical stream names once. It needs a readable,
+  writable and searchable staging directory. On Linux x86-64 and ARM64
+  and macOS ARM64 it opens that directory once and checks its identity.
+  An empty directory rules out all 14 initial name collisions. A nonempty
+  one still gets each no-follow lookup before any output is created.
+  All seven streams and seven metadata files use exclusive, no-follow
+  creation relative to the opened directory, including `checksums.txt`.
+  A late collision fails the write without truncating the colliding file.
+  The sink closes the directory and streams on both success and failure.
+  A caller using the sink directly still owns partial files after an error.
 - Before publication a second pass reopens every input and the closed
   stage. It compares a prefix of whole input granules when each fits in
   the remaining staged mark and its last key wins against every other
@@ -133,8 +144,11 @@ or a scan batch after its block.
   A short lock on the immutable manifest protects inventory, stage
   reservation and the marker transition. A successful rename consumes
   the stage. Only an interrupted merge reacquires the lock for stage
-  cleanup. An overlapping winner invalidates
-  the loser's active interval. A failed rename cannot replace an existing
+  cleanup. The streaming table checks that the stage name still refers to
+  the original directory before publication or error cleanup. A detected
+  replacement is left alone. The identity test and rename are separate
+  system calls. An overlapping winner invalidates the loser's active
+  interval. A failed rename cannot replace an existing
   directory. A process killed before marker creation can leave an invisible
   stage or a reserved orphan. After marker creation readers see the new
   generation. A pinned reader can finish on the older files. A snapshot of

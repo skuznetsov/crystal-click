@@ -12,6 +12,7 @@ end
 # final catalog snapshot. This avoids relying on thread scheduling or sleeps.
 private class CatalogMutationTable < CrystalClick::EmbeddedMergeTreeTable
   getter injected = false
+  getter replacement : String?
 
   def initialize(root : String, @mutation : Symbol)
     super(root, "pk", "v")
@@ -19,6 +20,13 @@ private class CatalogMutationTable < CrystalClick::EmbeddedMergeTreeTable
 
   private def verify_stream(stage, paths, schema : CrystalClick::WideMergeCursor::Schema) : Nil
     super(stage, paths, schema)
+    if @mutation == :stage
+      File.rename(stage, File.join(File.dirname(File.dirname(File.dirname(stage))), "checked-stage"))
+      Dir.mkdir(stage)
+      File.write(File.join(stage, "unrelated"), "keep")
+      @replacement = stage
+      return
+    end
     path = File.join(paths.last, "count.txt")
     raise "unexpected fourth source count" unless File.read(path) == "2"
     case @mutation
@@ -91,6 +99,20 @@ describe CrystalClick::EmbeddedMergeTreeTable do
         table.part_paths.map { |part| File.basename(part) }.should eq(names)
         merge_rows(table).should eq(original_rows)
       end
+    end
+  end
+
+  it "neither publishes nor removes a different directory substituted after stage readback" do
+    with_merge_table do |table, root|
+      names = Array.new(4) { |i| table.insert(Slice[i.to_u64], Slice["row#{i}"]) }
+      original = merge_rows(table)
+      instrumented = CatalogMutationTable.new(root, :stage)
+      expect_raises(CrystalClick::CorruptPartError, /stage/) { instrumented.merge_parts(names) }
+      replacement = instrumented.replacement.not_nil!
+      Dir.children(replacement).should eq(["unrelated"])
+      File.read(File.join(replacement, "unrelated")).should eq("keep")
+      Dir.children(File.join(root, "committed")).sort.should eq(names)
+      merge_rows(table).should eq(original)
     end
   end
 

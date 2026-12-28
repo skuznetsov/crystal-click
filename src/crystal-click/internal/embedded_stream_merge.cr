@@ -18,7 +18,7 @@ module CrystalClick
           active, _, _, count, markers, _ = inventory_unlocked(merge_sources: {names: sources, schema: schema})
           runs = select_runs(active, sources)
           preflight_new_part!(count, markers)
-          {runs, PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)}
+          {runs, WideMergeSink::Stage.new(PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path))}
         end
         published = false
         begin
@@ -29,7 +29,7 @@ module CrystalClick
           {% if flag?(:crystal_click_test_failpoints) %}
             TestFailpoint.hit("merge_staged")
           {% end %}
-          verify_stream(stage, paths, schema)
+          verify_stream(stage.path, paths, schema)
           with_catalog_lock(LibC::FlockOp::EX) do
             active, _, physical, count, markers, _ = inventory_unlocked(merge_sources: {names: sources, schema: schema})
             runs = select_runs(active, sources)
@@ -51,7 +51,7 @@ module CrystalClick
           # Publication consumed the stage by exclusive rename. Only an
           # interrupted merge can still own a directory to clean up.
           unless published
-            with_catalog_lock(LibC::FlockOp::EX) { FileUtils.rm_r(stage) if Dir.exists?(stage) }
+            with_catalog_lock(LibC::FlockOp::EX) { FileUtils.rm_r(stage.path) if stage.current? }
           end
         end
       end
@@ -127,10 +127,10 @@ module CrystalClick
         preflight_new_part!(count, markers)
         last = physical.reduce(0_i64) { |n, part| {n, part.info.max_block}.max }
         raise BoundsError.new("embedded part block number is exhausted") if last == Int64::MAX
-        stage = PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)
+        stage = WideMergeSink::Stage.new(PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path))
         begin
           WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) { |sink| yield sink }
-          cursor = WideMergeCursor.new(stage, @key_name, @value_name)
+          cursor = WideMergeCursor.new(stage.path, @key_name, @value_name)
           begin
             until cursor.done?
               cursor.advance
@@ -140,7 +140,7 @@ module CrystalClick
           end
           publish_stream(stage, canonical_part_name(last + 1, last + 1, 0_u32))
         ensure
-          FileUtils.rm_r(stage) if Dir.exists?(stage)
+          FileUtils.rm_r(stage.path) if stage.current?
         end
       end
     end
@@ -175,8 +175,9 @@ module CrystalClick
       nil
     end
 
-    private def publish_stream(stage : String, name : String) : String
-      PartWriterInfrastructure::PartDirectoryPublisher.publish_exclusively(stage, File.join(parts_path, name))
+    private def publish_stream(stage : WideMergeSink::Stage, name : String) : String
+      raise CorruptPartError.new("Wide merge stage changed before publication") unless stage.current?
+      PartWriterInfrastructure::PartDirectoryPublisher.publish_exclusively(stage.path, File.join(parts_path, name))
       Dir.mkdir(File.join(committed_path, name))
       {% if flag?(:crystal_click_test_failpoints) %}
         TestFailpoint.hit("marker_created")
