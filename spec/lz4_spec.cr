@@ -60,6 +60,66 @@ module LZ4SpecFixture
 end
 
 describe CrystalClick::LZ4 do
+  it "expands long disjoint matches from initialized history across the bulk threshold" do
+    seed = Bytes.new(1311) { |i| ((i * 7 + i // 251) % 256).to_u8 }
+    {1, 7, 8, 9, 15, 16, 17, 513, 1024, 1311}.each do |distance|
+      {1023, 1024, 1025, 2049, 65_537}.each do |length|
+        encoded = LZ4SpecFixture.match_block(seed, distance, length)
+        expected = LZ4SpecFixture.expected_match(seed, distance, length)
+        storage = Bytes.new(expected.size + 9, 0xa5_u8)
+        actual = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 7], expected.size)
+        actual.should eq(expected)
+        storage[0].should eq(0xa5_u8)
+        storage[-1].should eq(0xa5_u8)
+        expect_raises(CrystalClick::CorruptPartError) do
+          CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 6], expected.size - 1)
+        end
+        storage[-1].should eq(0xa5_u8)
+      end
+    end
+  end
+
+  it "checks both distances and literals of adjacent 15-byte matches at the fast margins" do
+    seed = Bytes.new(64) { |i| (i * 3 + 1).to_u8 }
+    prefix = LZ4SpecFixture.match_block(seed, 64, 4)
+    history = LZ4SpecFixture.expected_match(seed, 64, 4)
+    # The pair occupies eight input bytes. Nine final literals give exactly
+    # 18 bytes of input at the first token. Shorter tails force the fallback.
+    {8, 9, 10}.each do |n|
+      tail = Bytes.new(n, 0xcc_u8)
+      suffix = Bytes[(n << 4).to_u8] + tail
+      {1, 15, 16, 17, 31, 32, 33, 64, 68, 69}.each do |distance|
+        {distance, 1, 16, 32, 85}.each do |second|
+          encoded = prefix + Bytes[0x1b, 0x52, distance.to_u8, 0, 0x1b, 0xef, second.to_u8, 0] + suffix
+          first = LZ4SpecFixture.expected_match(history + Bytes[0x52], distance, 15)
+          expected = LZ4SpecFixture.expected_match(first + Bytes[0xef], second, 15) + tail
+          storage = Bytes.new(expected.size + 9, 0xaa_u8)
+          actual = CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, expected.size + 7], expected.size)
+          actual.should eq(expected)
+          storage[0].should eq(0xaa_u8)
+          storage[-1].should eq(0xaa_u8)
+        end
+      end
+      # Matching offsets alone are insufficient when the token changes.
+      different = prefix + Bytes[0x1b, 0x52, 16, 0, 0x1a, 0xef, 16, 0] + suffix
+      first = LZ4SpecFixture.expected_match(history + Bytes[0x52], 16, 15)
+      expected = LZ4SpecFixture.expected_match(first + Bytes[0xef], 16, 14) + tail
+      CrystalClick::LZ4.decode_into_disjoint_padded(different, Bytes.new(expected.size + 7), expected.size).should eq(expected)
+
+      # An invalid second offset may differ only in its high byte.
+      {0, 86, 272, 65_535}.each do |second|
+        encoded = prefix + Bytes[0x1b, 0x52, 16, 0, 0x1b, 0xef, (second & 255).to_u8, (second >> 8).to_u8] + suffix
+        size = history.size + 32 + n
+        storage = Bytes.new(size + 9, 0xaa_u8)
+        expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+          CrystalClick::LZ4.decode_into_disjoint_padded(encoded, storage[1, size + 7], size)
+        end
+        storage[0].should eq(0xaa_u8)
+        storage[-1].should eq(0xaa_u8)
+      end
+    end
+  end
+
   it "resumes the disjoint fast loop after a checked extension and overwrites speculative literals" do
     tail = Bytes.new(40) { |i| (0x80 + i).to_u8 }
     encoded = Bytes[0x40, 0x31, 0x42, 0x53, 0x64, 0x04, 0x00,

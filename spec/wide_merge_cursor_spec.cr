@@ -17,6 +17,82 @@ private def write_cursor_test_part(parent : String, name : String) : String
   )
 end
 
+class CrystalClick::WideMergeSink
+  # Change the length lane before encoding, so the frame and file checksums
+  # still cover exactly the bytes the reader sees.
+  def set_length_for_spec(row : Int32, size : UInt64) : Nil
+    IO::ByteFormat::LittleEndian.encode(size, @size_raw[row * sizeof(UInt64), sizeof(UInt64)])
+  end
+end
+
+describe CrystalClick::WideMergeCursor do
+  it "checks the uniform length product and a single different final length" do
+    parent = File.tempname("wide-merge-uniform-length")
+    Dir.mkdir(parent)
+    begin
+      limit = CrystalClick::WideMergeCursor::MAX_VALUE_FRAME_BYTES.to_u64
+      # A product of two huge equal lengths can wrap to zero. A product
+      # just beyond the mark cap fits UInt64 and must still be rejected.
+      [1_u64 << 63, limit // 2 + 1].each_with_index do |size, i|
+        part = File.join(parent, "invalid-#{i}")
+        Dir.mkdir(part)
+        CrystalClick::WideMergeSink.open(part, "pk", "v", 3) do |sink|
+          2.times do |row|
+            sink.append(row.to_u64, Bytes.empty)
+            sink.set_length_for_spec(row, size)
+          end
+        end
+        expect_raises(CrystalClick::CorruptPartError, /String granule exceeds 16 MiB/) do
+          CrystalClick::WideMergeCursor.new(part, "pk", "v").close
+        end
+      end
+
+      part = File.join(parent, "variable")
+      Dir.mkdir(part)
+      CrystalClick::WideMergeSink.open(part, "pk", "v", 8192) do |sink|
+        8191.times { |row| sink.append(row.to_u64, "abc".to_slice) }
+        sink.append(8191_u64, "defg".to_slice)
+      end
+      cursor = CrystalClick::WideMergeCursor.new(part, "pk", "v")
+      begin
+        8191.times { cursor.advance }
+        cursor.value.should eq("defg".to_slice)
+        cursor.advance
+        cursor.done?.should be_true
+      ensure
+        cursor.close
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects wrapped and over-limit String totals before reading the value frame" do
+    parent = File.tempname("wide-merge-length")
+    Dir.mkdir(parent)
+    begin
+      limit = CrystalClick::WideMergeCursor::MAX_VALUE_FRAME_BYTES.to_u64
+      # MAX + 1 wraps to zero. The payload is empty, so a wrapping sum
+      # alone would admit the malformed mark. Also test two legal lengths
+      # whose sum exceeds the cap without overflowing.
+      [{UInt64::MAX, 1_u64}, {1_u64 << 63, 1_u64 << 63}, {limit // 2, limit // 2 + 1}].each_with_index do |sizes, i|
+        part = File.join(parent, "stage-#{i}")
+        Dir.mkdir(part)
+        CrystalClick::WideMergeSink.open(part, "pk", "v", 8192) do |sink|
+          8191.times { |row| sink.append(row.to_u64, Bytes.empty) }
+          sink.set_length_for_spec(1, sizes[0])
+          sink.set_length_for_spec(8190, sizes[1])
+        end
+        expect_raises(CrystalClick::CorruptPartError, /String granule exceeds 16 MiB/) do
+          CrystalClick::WideMergeCursor.new(part, "pk", "v").close
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end
+
 describe CrystalClick::WideMergeCursor do
   it "reads writer-produced UInt64/String marks including an all-empty String mark" do
     parent = File.tempname("crystal-click-wide-merge-cursor")

@@ -863,14 +863,7 @@ module CrystalClick
       @size_raw = read_lz4_frame(1, size_mark.offset, size_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
 
       @value_offset = 0_i32
-      string_bytes = 0_u64
-      mark_rows.to_i.times do |row|
-        size = self.class.read_u64(@size_raw, row * sizeof(UInt64))
-        if size > MAX_VALUE_FRAME_BYTES.to_u64 - string_bytes
-          raise CorruptPartError.new("Wide merge String granule exceeds 16 MiB")
-        end
-        string_bytes += size
-      end
+      string_bytes = checked_string_bytes(mark_rows)
       @value_raw = if string_bytes == 0_u64
                      unless value_mark.offset == value_end
                        raise CorruptPartError.new("empty Wide merge String granule has a physical frame")
@@ -896,6 +889,30 @@ module CrystalClick
       @loaded_rows += mark_rows
       @mark_count_seen += 1_u64
       nil
+    end
+
+    # The decoded size lane contains exactly one UInt64 per row. Comparing
+    # it with itself shifted by one word checks every adjacent pair, even
+    # the last one. Only a uniform lane can use a single bounded product.
+    private def checked_string_bytes(mark_rows : UInt64) : UInt64
+      width = sizeof(UInt64)
+      if @size_raw[width..] == @size_raw[0, @size_raw.size - width]
+        size = self.class.read_u64(@size_raw, 0)
+        if size > MAX_VALUE_FRAME_BYTES.to_u64 // mark_rows
+          raise CorruptPartError.new("Wide merge String granule exceeds 16 MiB")
+        end
+        return size * mark_rows
+      end
+
+      string_bytes = 0_u64
+      mark_rows.to_i.times do |row|
+        size = self.class.read_u64(@size_raw, row * sizeof(UInt64))
+        if size > MAX_VALUE_FRAME_BYTES.to_u64 - string_bytes
+          raise CorruptPartError.new("Wide merge String granule exceeds 16 MiB")
+        end
+        string_bytes += size
+      end
+      string_bytes
     end
 
     private def read_lz4_frame(lane : Int, start : UInt64, finish : UInt64, expected_bytes : Int32, max_compressed_bytes : Int) : Bytes

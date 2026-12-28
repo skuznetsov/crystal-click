@@ -70,6 +70,17 @@ or a scan batch after its block.
   other heads or win a tie by source ordinal. The cursor checks every
   adjacent key before the sink copies the key, length and payload lanes.
   The sink checks the boundary with the preceding output as well.
+- On both passes the [cursor](../src/crystal-click/internal/wide_merge_cursor.cr)
+  tests whether all decoded String lengths match by comparing the lane
+  with itself shifted by one word. If they match, it bounds the common
+  length by the 16 MiB limit divided by the row count before multiplying.
+  Other marks use checked addition.
+  In a disjoint padded buffer, the [LZ4 decoder](../src/crystal-click/internal/lz4.cr)
+  can expand two one-literal, 15-byte matches together when both tokens
+  and offsets agree and the source lies in initialized history. It handles
+  distance 16 separately and uses the ordinary loop for other distances
+  below 32. Long overlapping matches expand by doubling the initialized
+  prefix. Both passes still decode and check their own frames.
 - At the first overlap or split, a two-level tournament merges the four
   current input windows. Earlier sources win ties within and between
   pairs. Only the winning pair needs an update. Each pass borrows fresh

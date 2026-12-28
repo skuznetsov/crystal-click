@@ -137,8 +137,29 @@ module CrystalClick
                 # existing margins. The literal itself counts as history
                 # for distance one, and short distances can overlap.
                 distance = (input_cursor + 2).value.to_i | ((input_cursor + 3).value.to_i << 8)
+                # Two identical token/offset pairs consume eight input and
+                # 32 output bytes, within the fast margins. At distance 16
+                # both matches repeat the same 15 history bytes. At 32 or
+                # more the entire source precedes this pair. Copy complete
+                # records, then replace their independent literal bytes.
+                history = (output_cursor - output_pointer).to_i32!
+                if (distance == 16 || distance >= 32) && distance <= history &&
+                   input_cursor[4] == token && input_cursor[6] == input_cursor[2] && input_cursor[7] == input_cursor[3]
+                  source = output_cursor - distance
+                  if distance == 16
+                    source.copy_to(output_cursor, 16)
+                    source.copy_to(output_cursor + 16, 16)
+                  else
+                    source.copy_to(output_cursor, 32)
+                  end
+                  output_cursor[0] = input_cursor[1]
+                  output_cursor[16] = input_cursor[5]
+                  input_cursor += 8
+                  output_cursor += 32
+                  next
+                end
                 output_cursor.value = (input_cursor + 1).value
-                produced = (output_cursor - output_pointer).to_i32! &+ 1
+                produced = history &+ 1
                 raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
                 copy_match_disjoint(output, produced, distance, 15)
                 input_cursor += 4
@@ -267,8 +288,11 @@ module CrystalClick
         match_length += 4
         ensure_output(output_index, match_length, expected_size)
         {% if T == DisjointPaddedOutput %}
-          # Keep the short-token loop small. Only extended matches use wide copies.
-          if match_length >= 19 && distance >= 16
+          # For long matches, grow the initialized prefix geometrically
+          # instead of chaining thousands of dependent word copies.
+          if match_length >= 1024
+            copy_match_exact(output, output_index, distance, match_length)
+          elsif match_length >= 19 && distance >= 16
             copy_match_wide(output, output_index, distance, match_length)
           else
             copy_match_disjoint(output, output_index, distance, match_length)
