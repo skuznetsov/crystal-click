@@ -131,9 +131,9 @@ module CrystalClick
     @key_raw : Bytes
     @size_raw : Bytes
     @value_raw : Bytes
-    # The key, length and value lanes remain live together. Compressed
-    # bytes are needed only until the current frame has been hashed.
-    @decoded = Array(CompressedBlock::DecodeWorkspace).new(3) { CompressedBlock::DecodeWorkspace.new(padded_lz4: true) }
+    # The last lane may borrow literal bytes directly from @compressed
+    # until the next granule. The earlier lanes always have separate storage.
+    @decoded = Array(CompressedBlock::DecodeWorkspace).new(3) { CompressedBlock::DecodeWorkspace.new }
     @compressed = Bytes.empty
     @value_offset : Int32
     @previous_key : UInt64
@@ -507,12 +507,9 @@ module CrystalClick
       size_end = @mark_readers[1].following.not_nil!.offset
       value_end = @mark_readers[2].following.not_nil!.offset
 
-      @key_raw = read_lz4_frame(0, key_mark.offset, key_end, MAX_KEY_FRAME_BYTES, MAX_KEY_COMPRESSED_BYTES)
-      @size_raw = read_lz4_frame(1, size_mark.offset, size_end, MAX_KEY_FRAME_BYTES, MAX_KEY_COMPRESSED_BYTES)
-      expected_key_bytes = checked_mul(mark_rows, sizeof(UInt64).to_u64)
-      unless @key_raw.size.to_u64 == expected_key_bytes && @size_raw.size.to_u64 == expected_key_bytes
-        raise CorruptPartError.new("Wide merge key or size frame length disagrees with mark rows")
-      end
+      expected_key_bytes = checked_mul(mark_rows, sizeof(UInt64).to_u64).to_i
+      @key_raw = read_lz4_frame(0, key_mark.offset, key_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
+      @size_raw = read_lz4_frame(1, size_mark.offset, size_end, expected_key_bytes, MAX_KEY_COMPRESSED_BYTES)
 
       @value_offset = 0_i32
       string_bytes = 0_u64
@@ -529,7 +526,7 @@ module CrystalClick
                      end
                      Bytes.empty
                    else
-                     read_lz4_frame(2, value_mark.offset, value_end, MAX_VALUE_FRAME_BYTES, MAX_VALUE_COMPRESSED_BYTES)
+                     read_lz4_frame(2, value_mark.offset, value_end, string_bytes.to_i, MAX_VALUE_COMPRESSED_BYTES)
                    end
       unless @value_raw.size.to_u64 == string_bytes
         raise CorruptPartError.new("Wide merge String frame length disagrees with its size stream")
@@ -544,7 +541,7 @@ module CrystalClick
       nil
     end
 
-    private def read_lz4_frame(lane : Int, start : UInt64, finish : UInt64, max_raw_bytes : Int, max_compressed_bytes : Int) : Bytes
+    private def read_lz4_frame(lane : Int, start : UInt64, finish : UInt64, expected_bytes : Int32, max_compressed_bytes : Int) : Bytes
       if finish <= start || finish - start > max_compressed_bytes.to_u64 || finish > Int64::MAX.to_u64
         raise CorruptPartError.new("Wide merge frame range is empty, reversed, or over its bound")
       end
@@ -567,15 +564,47 @@ module CrystalClick
       actual_checksum = CityHashV1.hash128(bytes[CompressedBlock::CHECKSUM_SIZE, compressed_size.to_i])
       raise CorruptPartError.new("Wide merge compressed frame checksum does not match") unless actual_checksum == expected_checksum
 
-      frame = CompressedBlock.decode_frame_into(bytes, 0_i64, @decoded[lane], max_compressed_bytes.to_i64, max_raw_bytes.to_i64)
-      raise CorruptPartError.new("Wide merge compressed frame did not consume its mark range") unless frame.end_offset == bytes.size.to_i64
+      # Expected lengths were bounded by the mark grid and the checked
+      # String length sum before any allocation or literal borrowing.
+      unless read_u32(bytes, CompressedBlock::CHECKSUM_SIZE + 5) == expected_bytes
+        raise CorruptPartError.new("Wide merge frame length disagrees with its mark")
+      end
+      output = borrow_literal_payload(bytes, expected_bytes) if lane == 2
+      unless output
+        padded = expected_bytes + LZ4::PADDING_SIZE
+        target = @decoded[lane].buffer_for(padded)[0, padded]
+        frame = CompressedBlock.decode_frame_into_disjoint_padded_destination(
+          bytes, 0_i64, target, max_compressed_bytes.to_i64, expected_bytes.to_i64)
+        raise CorruptPartError.new("Wide merge compressed frame did not consume its mark range") unless frame.end_offset == bytes.size.to_i64
+        output = frame.output
+      end
       @data_hashers[lane].update(bytes)
       @data_sizes[lane] = checked_add(@data_sizes[lane], bytes.size.to_u64)
-      @raw_hashers[lane].update(frame.output)
-      @raw_sizes[lane] = checked_add(@raw_sizes[lane], frame.output.size.to_u64)
-      frame.output
+      @raw_hashers[lane].update(output)
+      @raw_sizes[lane] = checked_add(@raw_sizes[lane], output.size.to_u64)
+      output
     rescue ex : IO::Error
       raise CorruptPartError.new(ex.message || "cannot read Wide merge data frame")
+    end
+
+    # Recognize only a complete, canonical final literal sequence. Derive
+    # the prefix from the bounded output size, never from an untrusted run
+    # of extension bytes. Anything else goes through the full LZ4 decoder.
+    private def borrow_literal_payload(frame : Bytes, size : Int32) : Bytes?
+      cursor = CompressedBlock::FRAME_HEADER_SIZE
+      extensions = size < 15 ? 0 : (size - 15) // 255 + 1
+      return nil unless frame.size == cursor + 1 + extensions + size
+      return nil unless frame[cursor] == ({size, 15}.min << 4)
+      cursor += 1
+      if extensions > 0
+        (extensions - 1).times do
+          return nil unless frame[cursor] == 255
+          cursor += 1
+        end
+        return nil unless frame[cursor] == (size - 15) % 255
+        cursor += 1
+      end
+      frame[cursor, size]
     end
 
     private def read_primary_key : UInt64

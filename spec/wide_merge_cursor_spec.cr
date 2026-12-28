@@ -140,3 +140,59 @@ describe CrystalClick::WideMergeCursor do
     end
   end
 end
+
+class CrystalClick::WideMergeCursor
+  def value_is_borrowed_for_spec? : Bool
+    CrystalClick::LZ4.overlapping_buffers?(@compressed, @value_raw)
+  end
+
+  def literal_payload_for_spec(frame : Bytes, size : Int32) : Bytes?
+    borrow_literal_payload(frame, size)
+  end
+end
+
+describe CrystalClick::WideMergeCursor do
+  it "borrows only exact final literals and switches back to owned storage for matches" do
+    parent = File.tempname("crystal-click-merge-literal")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "part")
+    Dir.mkdir(stage)
+    random = Random.new(662)
+    values = [1, 14, 15, 16, 269, 270, 271, 525, 4095, 8192].map do |size|
+      bytes = Bytes.new(size)
+      random.random_bytes(bytes)
+      bytes
+    end
+    values << Bytes.new(65_536, 0x21_u8) << Bytes.empty << Bytes[0xfe_u8]
+    begin
+      CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1) do |sink|
+        values.each_with_index { |value, i| sink.append(i.to_u64, value) }
+      end
+      cursor = CrystalClick::WideMergeCursor.new(stage, "pk", "payload")
+      begin
+        values.each_with_index do |value, i|
+          cursor.value.should eq(value)
+          cursor.value_is_borrowed_for_spec?.should eq(!value.empty? && value.size != 65_536)
+          unless value.empty?
+            frame = CrystalClick::PartWriterInfrastructure::StreamEncoding.encode_lz4_frame(value)
+            cursor.literal_payload_for_spec(frame, value.size).should eq(value)
+            cursor.literal_payload_for_spec(frame[0, frame.size - 1], value.size).should be_nil
+            cursor.literal_payload_for_spec(frame, value.size + 1).should be_nil
+            # Each byte of the token and length extension is significant.
+            (CrystalClick::CompressedBlock::FRAME_HEADER_SIZE...frame.size - value.size).each do |pos|
+              frame[pos] ^= 1_u8
+              cursor.literal_payload_for_spec(frame, value.size).should be_nil
+              frame[pos] ^= 1_u8
+            end
+          end
+          cursor.advance
+        end
+        cursor.done?.should be_true
+      ensure
+        cursor.close
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end

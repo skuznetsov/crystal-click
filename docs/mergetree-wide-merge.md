@@ -47,9 +47,13 @@ or a scan batch after its block.
   when the next row would cross the byte cap. Byte counts, row totals and
   offsets use 64-bit arithmetic. A part can have at most `Int32::MAX` data
   marks. Filesystem and table inventory limits still apply.
-- Each cursor retains one compressed scratch buffer and separate reusable
-  key, length and payload decode buffers. Reuse is private to the cursor.
-  A borrowed payload expires on advance. The sorted
+- Each cursor owns one compressed scratch buffer. Key and length frames
+  decode into separate buffers. For the last lane, a checked LZ4 frame
+  containing only a canonical final literal sequence can supply the
+  payload directly. Other frames decode into a separate payload buffer.
+  The cursor verifies the expected size and both stream hashes on either
+  path. A borrowed payload expires on advance. Each sink reuses one
+  encoded frame and one match table across its lanes. The sorted
   [merge](../src/crystal-click/internal/embedded_stream_merge.cr) uses
   a heap of source ordinals. It drains the winning source until a competing
   head precedes it. The second pass reopens the sources and compares each
@@ -85,6 +89,9 @@ or a scan batch after its block.
   existing reader, including legacy values over 16 MiB.
 
 ## One merger with concurrent readers
+
+The following measurements and capacity test cover the initial streaming
+implementation at `a959bc5`, before the subsequent buffer reuse changes.
 
 CrystalClick improved over its previous pair merge in all nine cases.
 ClickHouse 27.1 completed merges faster in all 45 matched cases.
