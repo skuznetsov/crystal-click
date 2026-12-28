@@ -20376,21 +20376,30 @@ module CrystalClick
       end
 
       mark_count = checked_mark_count(keys.size, rows_per_mark)
-      key_part = WidePart.open(stage, key_name)
-      value_part = WidePart.open(stage, value_name)
+      # Both entry points emit direct UInt64 columns. Share the admission
+      # snapshot, but still check each frame and compare every decoded byte.
+      readers = WidePart.open_primitive_numeric_columns(stage, [key_name, value_name], verify_data_checksums: true)
+      unless readers && readers.all? { |reader| reader.column_type == "UInt64" }
+        raise CorruptPartError.new("staged UInt64 column type does not match")
+      end
+      key_part, value_part = readers
       raise CorruptPartError.new("staged key row count does not match") unless key_part.row_count == keys.size.to_u64
       raise CorruptPartError.new("staged value row count does not match") unless value_part.row_count == values.size.to_u64
       expected_mark_rows = Array(UInt64).new(mark_count)
+      scratch = Slice(UInt64).new({keys.size, rows_per_mark}.min)
       start = 0
       while start < keys.size
         rows = {rows_per_mark, keys.size - start}.min
+        mark_index = expected_mark_rows.size
         expected_mark_rows << rows.to_u64
-        expected_keys = key_part.read_uint64_mark_range(key_name, expected_mark_rows.size - 1, 1)
-        expected_values = value_part.read_uint64_mark_range(value_name, expected_mark_rows.size - 1, 1)
-        rows.times do |offset|
-          unless expected_keys[offset] == keys[start + offset] && expected_values[offset] == values[start + offset]
-            raise CorruptPartError.new("staged UInt64 stream readback differs from input")
-          end
+        decoded = scratch[0, rows]
+        key_part.read_numeric_mark_range_into(key_name, mark_index, 1, decoded)
+        unless decoded.to_unsafe_bytes == keys[start, rows].to_unsafe_bytes
+          raise CorruptPartError.new("staged UInt64 key readback differs from input")
+        end
+        value_part.read_numeric_mark_range_into(value_name, mark_index, 1, decoded)
+        unless decoded.to_unsafe_bytes == values[start, rows].to_unsafe_bytes
+          raise CorruptPartError.new("staged UInt64 value readback differs from input")
         end
         start += rows
       end
@@ -25701,6 +25710,11 @@ module CrystalClick
       type_name : String,
       rows_per_mark : Int32,
     ) : Nil forall T
+      {% if T == UInt64 %}
+        if type_name == "UInt64"
+          return validate_staged_part(stage, key_name, value_name, keys, values, rows_per_mark)
+        end
+      {% end %}
       {% if T == UInt16 || T == Int32 || T == UInt32 || T == Int64 %}
         if temporal_plan = SimpleAggregateTemporalStoragePlan.for_type_name(type_name)
           temporal_plan.validate_payload!(values, false)
