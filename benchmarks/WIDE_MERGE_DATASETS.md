@@ -140,3 +140,51 @@ objects during setup and C++ copies their contents. Both setup steps are
 outside the timers, but their different memory footprints can affect cache
 and allocator behavior. Repeat runs in rotated order and measure physical
 file sizes independently of the uncompressed payload.
+
+## Comparing LZ4 density
+
+Measure the four initial directories together and the merged directory
+separately. Sum the file lengths, including marks, indexes and metadata.
+Keep the checked directory digests and ordered RowBinary hashes. A smaller
+String payload alone cannot establish a smaller part.
+
+The UInt64/String writer and merge sink use the same bounded LZ4 paths.
+Irregular keys reuse equal high bytes from the preceding word. Positive
+fixed strides retain literal frames. Length probes compare aligned words
+and pairs, while text probes can select a five-byte match. The encoder
+checks the bytes of every match and falls back to the literal bound. Each
+writer can reuse a 64 KiB position table. The decoder, checksum and staged
+publication checks are unchanged.
+
+The original projections produced the following physical byte counts with
+the density encoder, the preceding SDK at `1a0fd69` and the pinned native
+build above. The inventories matched on Linux x86-64, Linux ARM64 and macOS
+ARM64. Inputs are sums over four parts, outputs are one part each.
+
+| Dataset | SDK inputs | CH inputs | Previous SDK output | SDK output | CH output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTA | 489,228 | 543,158 | 737,975 | 488,308 | 316,836 |
+| MusicBrainz | 1,613,330 | 1,786,510 | 2,428,367 | 1,674,747 | 1,085,267 |
+| GEOROC | 3,083,702 | 3,446,127 | 3,930,078 | 3,113,487 | 3,357,945 |
+| ChEMBL | 1,482,661 | 1,630,307 | 1,942,487 | 1,468,533 | 1,581,530 |
+
+Inspect the codec byte in every compressed frame, including the nested
+codec list for multi-codec blocks. All input streams used plain LZ4.
+ClickHouse stored the first ChEMBL input as a sparse String column with
+25 nonempty values, 2,023 defaults and a 42-byte offsets stream. Only
+the stored lengths can be compared directly. Check all row positions
+with the RowBinary oracle. On these outputs ClickHouse used T64
+with LZ4 for keys and most String lengths. Some GEOROC length frames used
+T64 alone. Both engines used LZ4 on the String payload with different
+frame boundaries. The SDK wrote smaller payload streams on all four
+projections. Numeric streams accounted for the much larger MTA and
+MusicBrainz outputs relative to ClickHouse.
+
+The smaller SDK parts cost time. Without background readers, the density
+encoder increased median write and merge times on all twelve host/dataset
+pairs versus the previous SDK. ClickHouse also finished all twelve checked
+scan, write and merge cases faster. The SDK had higher combined key
+throughput during the merge in eleven cases with two readers. ChEMBL on
+M2 Max was the exception. These comparisons use medians of twelve paired
+rounds per case after warmup. Recompute after changing fixtures, codecs,
+builds, host load, reader counts or timed intervals.

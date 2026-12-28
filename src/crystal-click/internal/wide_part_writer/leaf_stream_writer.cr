@@ -12,6 +12,7 @@ module CrystalClick
         frame_bytes : Int = 4096,
         transport_budget : CompressedStreamBudget? = nil,
         encode_matches : Bool = false,
+        pack_keys : Bool = false,
       ) : Array(ChecksumRecord)
         if current = schedule
           expected_count = if axis == TupleLeafMarkSchedule::Axis::Outer
@@ -35,6 +36,7 @@ module CrystalClick
         start_row = 0
         mark_index = 0
 
+        key_workspace = StreamEncoding::LZ4Workspace.new if pack_keys
         File.open(data_path, "wb") do |data_file|
           while mark = TupleLeafMarkSchedule.scheduled_mark(
                   schedule, mark_index, start_row, values.size, rows_per_mark, axis
@@ -42,7 +44,7 @@ module CrystalClick
             rows = mark.leaf_count
             raw = Bytes.new(rows * 8)
             {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
-              if encode_matches
+              if encode_matches || pack_keys
                 values[mark.leaf_start, rows].to_unsafe_bytes.copy_to(raw)
               else
                 rows.times do |row|
@@ -60,7 +62,9 @@ module CrystalClick
             StreamEncoding.write_uint64_le(mark_bytes, mark.outer_rows.to_u64)
 
             unless rows == 0
-              frame = if encode_matches
+              frame = if workspace = key_workspace
+                        StreamEncoding.encode_lz4_key_frame(raw, workspace)
+                      elsif encode_matches
                         StreamEncoding.encode_lz4_match_frame(raw)
                       else
                         StreamEncoding.encode_lz4_frame(raw)
@@ -194,7 +198,7 @@ module CrystalClick
               StreamEncoding.write_uint64_le(value_mark_bytes, mark.outer_rows.to_u64)
 
               unless rows == 0
-                size_frame = workspace ? StreamEncoding.encode_lz4_match_frame(sizes_raw, workspace) : StreamEncoding.encode_lz4_frame(sizes_raw)
+                size_frame = workspace ? StreamEncoding.encode_lz4_size_frame(sizes_raw, workspace) : StreamEncoding.encode_lz4_frame(sizes_raw)
                 raise ArgumentError.new("String size stream exceeds reader limit") if size_data_size > MAX_DATA_FILE_BYTES.to_u64 - size_frame.size.to_u64
                 size_data_file.write(size_frame)
                 size_data_hash.update(size_frame)

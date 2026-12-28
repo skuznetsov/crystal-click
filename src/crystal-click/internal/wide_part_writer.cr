@@ -433,7 +433,7 @@ module CrystalClick
       stage = create_stage(parent)
       begin
         records = [] of ChecksumRecord
-        records.concat(write_uint64_stream(stage, key_name, keys, rows_per_mark))
+        records.concat(LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true))
         records.concat(LeafStreamWriter.write_string_streams(stage, value_name, values, rows_per_mark, pack: true))
         records << write_primary_index(stage, keys, rows_per_mark)
         records << write_checksummed_file(stage, "count.txt", keys.size.to_s)

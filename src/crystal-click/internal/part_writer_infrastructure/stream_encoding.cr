@@ -9,7 +9,8 @@ module CrystalClick
       private LZ4_LAST_LITERALS =      5
       private LZ4_MFLIMIT       =     12
       private LZ4_MAX_DISTANCE  = 65_535
-      private LZ4_HASH_BITS     =     13
+      private LZ4_HASH_BITS     =     14
+      private LZ4_SIZE_MASK     = (1 << (LZ4_HASH_BITS - 1)) - 1
       private LZ4_SAMPLE_COUNT  = 4 * 1024
       private LZ4_SAMPLE_STEP   = 16
 
@@ -26,8 +27,12 @@ module CrystalClick
           frame
         end
 
-        def reset_positions : Array(Int32)
+        def reset_positions(raw : Bytes = Bytes.empty) : Array(Int32)
           table = @positions ||= Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+          # A borrowed table can itself be the source of a byte slice.
+          # Reject it before clearing the table or recording any probes.
+          storage = table.to_unsafe.to_slice(table.size).to_unsafe_bytes
+          raise ArgumentError.new("LZ4 input overlaps position scratch") if LZ4.overlapping_buffers?(raw, storage)
           table.fill(-1)
           table
         end
@@ -45,19 +50,31 @@ module CrystalClick
         write_literal_frame(raw, frame)
       end
 
-      # Bounded LZ4 for Wide numeric and String granules. A distributed
-      # sample rejects streams without a long match (including sequential keys
-      # and high-entropy values) before the full scan. The destination is
-      # capped at the legacy literal frame size, so a weak match cannot grow it.
+      # The numeric path retains the long-match sample for high-entropy
+      # data and sequential words. A String may have repeated short words
+      # without any equal eight-byte sequences.
       def self.encode_lz4_match_frame(raw : Bytes, workspace : LZ4Workspace? = nil) : Bytes
+        encode_matches(raw, workspace, sizes: false, short_words: false)
+      end
+
+      def self.encode_lz4_size_frame(raw : Bytes, workspace : LZ4Workspace) : Bytes
+        raise ArgumentError.new("unaligned String size stream") unless raw.size % 8 == 0
+        encode_matches(raw, workspace, sizes: true, short_words: false)
+      end
+
+      # All matches are proved against the input. A weak match cannot
+      # increase the output beyond the literal frame.
+      private def self.encode_matches(raw : Bytes, workspace : LZ4Workspace?, sizes : Bool, short_words : Bool) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
         if raw.size < LZ4_MIN_RAW_BYTES || raw.size > LZ4_MAX_RAW_BYTES
           return encode_lz4_frame(raw, workspace)
         end
 
-        positions = workspace ? workspace.reset_positions : Array(Int32).new(1 << LZ4_HASH_BITS, -1)
-        return encode_lz4_frame(raw, workspace) unless sampled_long_match?(raw, positions)
-        positions.fill(-1)
+        positions = workspace ? workspace.reset_positions(raw) : Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+        unless sizes
+          return encode_lz4_frame(raw, workspace) unless sampled_match_stream?(raw, positions, short_words)
+          positions.fill(-1)
+        end
 
         literal_size = literal_payload_size(raw.size)
         size = CompressedBlock::FRAME_HEADER_SIZE + literal_size
@@ -70,14 +87,33 @@ module CrystalClick
         position = 0
 
         while position <= match_start_limit
-          hash = hash8(raw, position)
-          reference = positions[hash]
-          positions[hash] = position
+          if sizes
+            # The two halves of the same bounded table index single
+            # lengths and consecutive pairs. Prefer a proven pair over
+            # the most recent isolated length. Keep all probes aligned.
+            hash = hash8(raw, position) & LZ4_SIZE_MASK
+            reference = positions[hash]
+            positions[hash] = position
+            if position + 16 <= match_limit
+              pair_hash = (hash ^ (hash8(raw, position + 8) >> 1)) + LZ4_SIZE_MASK + 1
+              pair = positions[pair_hash]
+              positions[pair_hash] = position
+              if pair >= 0 && position - pair <= LZ4_MAX_DISTANCE &&
+                 same8?(raw, pair, position) && same8?(raw, pair + 8, position + 8)
+                reference = pair
+              end
+            end
+          else
+            hash = short_words ? hash5(raw, position) : hash8(raw, position)
+            reference = positions[hash]
+            positions[hash] = position
+          end
 
           if reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
-             same8?(raw, reference, position)
-            match_length = extend_match(raw, reference, position, match_limit)
-            # Sparse probes can land inside a match. Extend only across
+             (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
+            match_length = extend_match(raw, reference, position, match_limit, short_words ? 5 : LZ4_MIN_MATCH)
+            match_length &= ~7 if sizes
+            # Probes can land inside a match. Extend only across
             # equal bytes in the pending literals. The distance and end of
             # the proven match stay fixed, including for overlapping copies.
             while position > anchor && reference > 0 && raw[position - 1] == raw[reference - 1]
@@ -93,13 +129,23 @@ module CrystalClick
             cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
             anchor = position + match_length
             position = anchor
+            # The last two bytes of the match can prefix the next word.
+            if short_words && position <= match_start_limit
+              positions[hash5(raw, position - 2)] = position - 2
+            end
             next
           end
 
-          # Probe residues 0..4 modulo eight on a run of misses. These
-          # five residues intersect every shift of themselves, so even
-          # an odd match distance cannot hide a long repetition.
-          position += (position & 7) < 4 ? 1 : 4
+          # Length streams advance one UInt64. Text probes every byte.
+          # Numeric misses still probe residues 0..4 modulo eight, which
+          # intersect every shift of themselves, including odd distances.
+          position += if sizes
+                        8
+                      elsif short_words || (position & 7) < 4
+                        1
+                      else
+                        4
+                      end
         end
 
         final_literals = raw.size - anchor
@@ -131,7 +177,57 @@ module CrystalClick
             distance += 16
           end
         end
-        encode_lz4_match_frame(raw, workspace)
+        encode_matches(raw, workspace, sizes: false, short_words: true)
+      end
+
+      # Consecutive UInt64 keys often share the high four to seven bytes.
+      # Each sequence repeats only those bytes at distance eight. Keep the
+      # existing literal scan path on positive fixed-stride key ranges.
+      def self.encode_lz4_key_frame(raw : Bytes, workspace : LZ4Workspace) : Bytes
+        raise ArgumentError.new("unaligned key stream") unless raw.size % 8 == 0
+        unless LZ4_MIN_RAW_BYTES <= raw.size <= LZ4_MAX_RAW_BYTES
+          return encode_lz4_frame(raw, workspace)
+        end
+        first = word_at(raw, 0)
+        stride = word_at(raw, 8) &- first
+        if stride != 0
+          offset = 16
+          while offset < raw.size && word_at(raw, offset) &- word_at(raw, offset - 8) == stride
+            offset += 8
+          end
+          return encode_lz4_frame(raw, workspace) if offset == raw.size
+        end
+
+        literal_size = literal_payload_size(raw.size)
+        frame = workspace.frame(raw, CompressedBlock::FRAME_HEADER_SIZE + literal_size)
+        cursor = CompressedBlock::FRAME_HEADER_SIZE
+        anchor = 0
+        position = 8
+        # A final whole word stays literal. A match consumes at least
+        # four bytes and starts at least twelve bytes before the end.
+        while position <= raw.size - 16
+          diff = word_at(raw, position) ^ word_at(raw, position - 8)
+          if diff <= UInt32::MAX
+            if anchor == position && 0 < diff <= 255
+              return write_literal_frame(raw, frame) if frame.size - cursor < 4
+              token = 0x0008_0013 | (raw[position].to_i << 8)
+              IO::ByteFormat::LittleEndian.encode(token, frame[cursor, 4])
+              cursor += 4
+            else
+              shared = diff.leading_zeros_count.to_i // 8
+              start = position + 8 - shared
+              required = sequence_size(start - anchor, shared - 4)
+              return write_literal_frame(raw, frame) if required > frame.size - cursor
+              cursor = write_match_sequence(frame, cursor, raw, anchor, start, start - 8, shared)
+            end
+            anchor = position + 8
+          end
+          position += 8
+        end
+        remaining = raw.size - anchor
+        return write_literal_frame(raw, frame) if final_literal_size(remaining) >= frame.size - cursor
+        cursor = write_final_literals(frame, cursor, raw, anchor, remaining)
+        finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
       end
 
       # A checked slice followed by a fixed-size copy permits unaligned
@@ -196,24 +292,35 @@ module CrystalClick
         finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
       end
 
-      private def self.sampled_long_match?(raw : Bytes, positions : Array(Int32)) : Bool
+      private def self.sampled_match_stream?(raw : Bytes, positions : Array(Int32), short_words : Bool) : Bool
         last = raw.size - LZ4_LAST_LITERALS - LZ4_MIN_MATCH
         step = {LZ4_SAMPLE_STEP, (raw.size // LZ4_SAMPLE_COUNT + 3) // 4 * 4}.max
         position = 0
         while position <= last
-          return true if sampled_match?(raw, position, positions)
-          return true if position + 4 <= last && sampled_match?(raw, position + 4, positions)
+          return true if sampled_match?(raw, position, positions, short_words)
+          return true if position + 4 <= last && sampled_match?(raw, position + 4, positions, short_words)
           position += step
         end
         false
       end
 
-      private def self.sampled_match?(raw : Bytes, position : Int32, positions : Array(Int32)) : Bool
-        hash = hash8(raw, position)
+      private def self.sampled_match?(raw : Bytes, position : Int32, positions : Array(Int32), short_words : Bool) : Bool
+        hash = short_words ? hash5(raw, position) : hash8(raw, position)
         reference = positions[hash]
         positions[hash] = position
         reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
-          same8?(raw, reference, position)
+          (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
+      end
+
+      @[AlwaysInline]
+      private def self.hash5(raw : Bytes, position : Int32) : Int32
+        value = word_at(raw, position) << 24
+        ((value &* 11_400_714_785_074_694_791_u64) >> (64 - LZ4_HASH_BITS)).to_i
+      end
+
+      @[AlwaysInline]
+      private def self.same5?(raw : Bytes, left : Int32, right : Int32) : Bool
+        ((word_at(raw, left) ^ word_at(raw, right)) << 24) == 0
       end
 
       @[AlwaysInline]
@@ -231,8 +338,7 @@ module CrystalClick
       # probing long periodic ranges. Little endian puts the first differing
       # byte at the low end of the XOR, including on unaligned input slices.
       @[AlwaysInline]
-      private def self.extend_match(raw : Bytes, reference : Int32, position : Int32, limit : Int32) : Int32
-        length = LZ4_MIN_MATCH
+      private def self.extend_match(raw : Bytes, reference : Int32, position : Int32, limit : Int32, length : Int32) : Int32
         while position + length + 8 <= limit
           left = word_at(raw, reference + length)
           right = word_at(raw, position + length)
