@@ -604,8 +604,9 @@ module CrystalClick
       end
       children.each do |name|
         child = File.join(part.path, name)
-        reject_symlink!(child, "part entry")
-        raise CorruptPartError.new("part entry is not a regular file") unless File.file?(child)
+        info = File.info?(child, follow_symlinks: false)
+        raise CorruptPartError.new("part entry must not be a symbolic link") if info.try(&.type.symlink?)
+        raise CorruptPartError.new("part entry is not a regular file") unless info && info.type.file?
       end
       unless read_part_metadata(part.path, "columns.txt") == expected_columns
         raise UnsupportedFormatError.new("committed part schema does not match the embedded table")

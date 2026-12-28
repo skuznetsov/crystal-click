@@ -70,11 +70,12 @@ module CrystalClick
         raise CorruptPartError.new("selected checksum entry is missing") unless entry
 
         file_path = File.join(part_path, name)
-        raise CorruptPartError.new("selected checksum file must not be a symbolic link") if File.symlink?(file_path)
-        raise CorruptPartError.new("selected checksum file is missing") unless File.file?(file_path)
-
-        actual_size = File.size(file_path)
-        raise CorruptPartError.new("selected checksum file size does not match") unless actual_size.to_u64 == entry.not_nil!.physical_size
+        # Type and length must describe the same directory entry. Never
+        # follow a symlink while validating the selected stream.
+        info = File.info?(file_path, follow_symlinks: false)
+        raise CorruptPartError.new("selected checksum file must not be a symbolic link") if info.try(&.type.symlink?)
+        raise CorruptPartError.new("selected checksum file is missing") unless info && info.type.file?
+        raise CorruptPartError.new("selected checksum file size does not match") unless info.size.to_u64 == entry.physical_size
       rescue ex : IO::Error
         raise CorruptPartError.new(ex.message || "cannot read selected checksum file")
       end

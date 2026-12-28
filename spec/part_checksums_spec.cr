@@ -282,3 +282,21 @@ describe CrystalClick::PartChecksums do
     end
   end
 end
+
+describe CrystalClick::PartChecksums do
+  it "rejects a selected symlink even when it resolves to the original file" do
+    part_checksum_with_fixture_copy do |path|
+      checksums = CrystalClick::PartChecksums.open(path)
+      data = Dir.glob(File.join(path, "*.bin")).first
+      name = File.basename(data)
+      File.rename(data, data + ".original")
+      File.symlink(data + ".original", data)
+      expect_raises(CrystalClick::CorruptPartError, /symbolic link/) do
+        checksums.validate_selected_entries(path, name)
+      end
+      File.delete(data)
+      Dir.mkdir(data)
+      expect_raises(CrystalClick::CorruptPartError) { checksums.validate_selected_entries(path, name) }
+    end
+  end
+end
