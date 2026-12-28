@@ -89,18 +89,95 @@ module CrystalClick
       end
     end
 
+    # Only a single cursor construction can own these four small streams.
+    # The grid inspection and row cursor read the same descriptor separately.
+    # Neither files nor validation results cross cursor boundaries.
+    private class PendingMetadata
+      LIMIT = 4096
+
+      {% if flag?(:unix) %}
+        record Held, path : String, observed : File::Info, file : MMapDataSource::ScopedDescriptor, bytes : Bytes
+
+        @files = Array(Held).new(4)
+
+        def retain(path, observed, file, bytes) : Nil
+          @files << Held.new(path, observed, file, bytes)
+        end
+
+        def self.read_descriptor(fd : Int32, expected : Int32) : Bytes
+          bytes = Bytes.new(expected + 1)
+          used = 0
+          while used < bytes.size
+            remaining = bytes[used..]
+            n = LibC.pread(fd, remaining.to_unsafe, remaining.size, LibC::OffT.new(used))
+            break if n == 0
+            if n < 0
+              next if Errno.value == Errno::EINTR
+              raise CorruptPartError.new("cannot read Wide merge metadata")
+            end
+            used += n.to_i
+          end
+          raise CorruptPartError.new("Wide merge metadata changed size while reading") unless used == expected
+          bytes[0, used]
+        end
+
+        def close : Nil
+          # Close every descriptor even if an earlier close failed.
+          failure = nil
+          while held = @files.pop?
+            begin
+              held.file.close
+            rescue ex : IO::Error
+              failure ||= ex
+            end
+          end
+          raise failure if failure
+        end
+      {% else %}
+        def close : Nil
+        end
+      {% end %}
+
+      def buffered?(size : UInt64) : Bool
+        {% if flag?(:unix) %}
+          size <= LIMIT
+        {% else %}
+          false
+        {% end %}
+      end
+
+      # Bind each lane at its original read point, after the data files
+      # have opened. A pathname or timestamp alone cannot prove freshness.
+      def open(path : String, size : UInt64) : IO
+        {% if flag?(:unix) %}
+          if buffered?(size)
+            held = @files.find { |entry| entry.path == path } || raise CorruptPartError.new("Wide merge metadata was not retained")
+            current = File.info(path, follow_symlinks: false)
+            unless current.file? && current.size == held.observed.size && current.same_file?(held.observed)
+              raise CorruptPartError.new("Wide merge metadata replaced after inspection")
+            end
+            bytes = self.class.read_descriptor(held.file.fd, held.bytes.size)
+            raise CorruptPartError.new("Wide merge metadata changed after inspection") unless bytes == held.bytes
+            return IO::Memory.new(bytes)
+          end
+        {% end %}
+        File.open(path, "rb")
+      end
+    end
+
     private class MarkReader
       getter current : Mark
       getter following : Mark?
       getter index : UInt64
 
-      @io : File
+      @io : IO
       @hasher : CityHashV1::FileHasher
       @read_count : UInt64
       @data_size : UInt64
 
       def initialize(
-        path : String,
+        @path : String,
+        @io : IO,
         @index : UInt64,
         @mark_count : UInt64,
         @entry : PartChecksums::Entry,
@@ -109,7 +186,6 @@ module CrystalClick
         @hasher = CityHashV1::FileHasher.new
         @read_count = 0_u64
         @current = Mark.new(0_u64, 0_u64, 0_u64)
-        @io = File.open(path, "rb")
         begin
           @current = read_mark
           @following = read_mark
@@ -136,7 +212,7 @@ module CrystalClick
         unless @read_count == @mark_count + 1_u64 && @hasher.finish == @entry.file_hash
           raise CorruptPartError.new("Wide merge mark hash or record count does not match checksums.txt")
         end
-        unless File.size(@io.path).to_u64 == @entry.physical_size
+        unless File.size(@path).to_u64 == @entry.physical_size
           raise CorruptPartError.new("Wide merge mark file changed size while reading")
         end
         nil
@@ -161,7 +237,7 @@ module CrystalClick
     @layout : Layout
     @data_files : Array(File)
     @mark_readers : Array(MarkReader)
-    @primary_index : File?
+    @primary_index : IO?
     @primary_hasher : CityHashV1::FileHasher
     @data_hashers : Array(CityHashV1::FileHasher)
     @raw_hashers : Array(CityHashV1::FileHasher)
@@ -181,7 +257,8 @@ module CrystalClick
     @closed : Bool
 
     def initialize(path : String, key_name : String, value_name : String)
-      @layout = self.class.validated_layout(path, key_name, value_name)
+      pending = PendingMetadata.new
+      @layout = self.class.validated_layout(path, key_name, value_name, pending)
       if @layout.mark_count > Int32::MAX.to_u64
         raise CorruptPartError.new("Wide merge cursor mark index exceeds Int32 range")
       end
@@ -212,20 +289,30 @@ module CrystalClick
       @closed = false
 
       begin
-        @layout.data_names.each { |name| @data_files << File.open(File.join(@layout.path, name), "rb") }
+        open_data_files
         @layout.mark_names.each_with_index do |name, index|
+          mark_path = File.join(@layout.path, name)
           @mark_readers << MarkReader.new(
-            File.join(@layout.path, name), 0_u64, @layout.mark_count,
+            mark_path, pending.open(mark_path, @layout.mark_entries[index].physical_size), 0_u64, @layout.mark_count,
             @layout.mark_entries[index], @layout.data_entries[index].physical_size
           )
         end
-        @primary_index = File.open(File.join(@layout.path, "primary.idx"), "rb")
-        load_granule
+        unless pending.buffered?(@layout.index_entry.physical_size)
+          @primary_index = File.open(File.join(@layout.path, "primary.idx"), "rb")
+        end
+        load_granule(pending)
+        pending.close
         expose_current_row
       rescue ex
         close
         raise ex
       end
+    ensure
+      pending.try &.close
+    end
+
+    private def open_data_files : Nil
+      @layout.data_names.each { |name| @data_files << File.open(File.join(@layout.path, name), "rb") }
     end
 
     def done? : Bool
@@ -313,7 +400,7 @@ module CrystalClick
       validated_layout(path, key_name, value_name).rows
     end
 
-    def self.validated_layout(path : String, key_name : String, value_name : String) : Layout
+    def self.validated_layout(path : String, key_name : String, value_name : String, pending : PendingMetadata? = nil) : Layout
       validate_column_name(key_name)
       validate_column_name(value_name)
       raise ArgumentError.new("Wide merge key and value names must differ") if key_name == value_name
@@ -411,8 +498,8 @@ module CrystalClick
         raise CorruptPartError.new("Wide merge primary.idx must be a raw one-key-per-mark index")
       end
 
-      validate_mark_grid(path, mark_names, data_entries, mark_entries, rows, mark_count)
-      validate_primary_index(path, mark_count, index_entry)
+      validate_mark_grid(path, mark_names, data_entries, mark_entries, rows, mark_count, pending)
+      validate_primary_index(path, mark_count, index_entry, pending)
       Layout.new(path, rows, mark_count, data_names, mark_names, data_entries, mark_entries, index_entry)
     rescue ex : IO::Error
       raise CorruptPartError.new(ex.message || "cannot inspect Wide merge part")
@@ -435,7 +522,7 @@ module CrystalClick
 
     # Read the whole small file, with one extra byte to detect growth.
     # Never allocate from an unchecked size or follow a replacement symlink.
-    private def self.read_observed_metadata(file_path : String, observed : File::Info) : Bytes
+    private def self.read_observed_metadata(file_path : String, observed : File::Info, pending : PendingMetadata? = nil) : Bytes
       unless observed.file? && 0 <= observed.size <= EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
         raise CorruptPartError.new("Wide merge metadata is not a bounded regular file")
       end
@@ -445,27 +532,20 @@ module CrystalClick
         fd = LibC.open(file_path, flags)
         raise CorruptPartError.new("cannot open Wide merge metadata") if fd < 0
         file = MMapDataSource::ScopedDescriptor.new(fd)
+        retained = false
         begin
           opened = file.info
           unless opened.file? && opened.size == expected && opened.same_file?(observed)
             raise CorruptPartError.new("Wide merge metadata changed before opening")
           end
-          bytes = Bytes.new(expected + 1)
-          used = 0
-          while used < bytes.size
-            remaining = bytes[used..]
-            n = LibC.read(fd, remaining.to_unsafe, remaining.size)
-            break if n == 0
-            if n < 0
-              next if Errno.value == Errno::EINTR
-              raise CorruptPartError.new("cannot read Wide merge metadata")
-            end
-            used += n.to_i
+          bytes = PendingMetadata.read_descriptor(fd, expected)
+          if pending
+            pending.retain(file_path, observed, file, bytes)
+            retained = true
           end
-          raise CorruptPartError.new("Wide merge metadata changed size while reading") unless used == expected
-          bytes[0, used]
+          bytes
         ensure
-          file.close
+          file.close unless retained
         end
       {% else %}
         File.open(file_path, "rb") do |file|
@@ -504,15 +584,13 @@ module CrystalClick
       nil
     end
 
-    # Keep the small-file fast path local to this inspection. A fresh
-    # streaming cursor still reopens and hashes each file independently.
-    private def self.inspection_stream(path : String, expected : UInt64) : File | IO::Memory
+    private def self.inspection_stream(path : String, expected : UInt64, pending : PendingMetadata?) : File | IO::Memory
       info = File.info(path, follow_symlinks: false)
       unless info.file? && info.size.to_u64 == expected
         raise CorruptPartError.new("Wide merge mark or index type or size differs")
       end
-      return File.open(path, "rb") if expected > 4096
-      IO::Memory.new(read_observed_metadata(path, info))
+      return File.open(path, "rb") if expected > PendingMetadata::LIMIT
+      IO::Memory.new(read_observed_metadata(path, info, pending))
     end
 
     private def self.validate_mark_grid(
@@ -522,6 +600,7 @@ module CrystalClick
       mark_entries : Array(PartChecksums::Entry),
       rows : UInt64,
       mark_count : UInt64,
+      pending : PendingMetadata?,
     ) : Nil
       mark_paths = mark_names.map { |name| File.join(path, name) }
       ios = [] of (File | IO::Memory)
@@ -531,7 +610,7 @@ module CrystalClick
       data_sizes = data_entries.map(&.physical_size)
 
       begin
-        mark_paths.each_with_index { |file, lane| ios << inspection_stream(file, mark_entries[lane].physical_size) }
+        mark_paths.each_with_index { |file, lane| ios << inspection_stream(file, mark_entries[lane].physical_size, pending) }
         bytes = Bytes.new(WidePart::MARK_SIZE)
         marks = Array(Mark).new(3)
         mark_count.times do |ordinal|
@@ -602,10 +681,10 @@ module CrystalClick
       raise CorruptPartError.new(ex.message || "cannot validate Wide merge mark grid")
     end
 
-    private def self.validate_primary_index(path : String, mark_count : UInt64, entry : PartChecksums::Entry) : Nil
+    private def self.validate_primary_index(path : String, mark_count : UInt64, entry : PartChecksums::Entry, pending : PendingMetadata?) : Nil
       hasher = CityHashV1::FileHasher.new
       index_path = File.join(path, "primary.idx")
-      io = inspection_stream(index_path, entry.physical_size)
+      io = inspection_stream(index_path, entry.physical_size, pending)
       previous : UInt64? = nil
       begin
         bytes = Bytes.new(sizeof(UInt64))
@@ -637,7 +716,7 @@ module CrystalClick
       IO::ByteFormat::LittleEndian.decode(UInt32, bytes[offset, sizeof(UInt32)])
     end
 
-    private def load_granule : Nil
+    private def load_granule(pending : PendingMetadata? = nil) : Nil
       raise CorruptPartError.new("Wide merge cursor loaded too many granules") if @mark_count_seen >= @layout.mark_count
       key_mark = @mark_readers[0].current
       size_mark = @mark_readers[1].current
@@ -681,6 +760,11 @@ module CrystalClick
       end
 
       first_key = self.class.read_u64(@key_raw, 0)
+      # As with a buffered File, fetch index bytes only at the first
+      # indexed key, after decoding the data lanes of the first granule.
+      if pending && !@primary_index
+        @primary_index = pending.open(File.join(@layout.path, "primary.idx"), @layout.index_entry.physical_size)
+      end
       indexed_key = read_primary_key
       raise CorruptPartError.new("Wide merge primary index mark key disagrees with data") unless indexed_key == first_key
       @mark_rows = mark_rows.to_i
@@ -792,8 +876,8 @@ module CrystalClick
       sentinel_key = read_primary_key
       raise CorruptPartError.new("Wide merge primary index final key disagrees with data") unless sentinel_key == @key
       index_entry = @layout.index_entry
-      index_io = @primary_index || raise(CorruptPartError.new("Wide merge primary index is closed"))
-      unless @primary_hasher.finish == index_entry.file_hash && File.size(index_io.path).to_u64 == index_entry.physical_size
+      raise CorruptPartError.new("Wide merge primary index is closed") unless @primary_index
+      unless @primary_hasher.finish == index_entry.file_hash && File.size(File.join(@layout.path, "primary.idx")).to_u64 == index_entry.physical_size
         raise CorruptPartError.new("Wide merge primary index hash or size does not match checksums.txt")
       end
 

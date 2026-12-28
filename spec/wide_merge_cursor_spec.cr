@@ -363,3 +363,227 @@ end
     end
   end
 {% end %}
+
+describe CrystalClick::WideMergeCursor do
+  it "checks late mark and index changes when the streaming cursor reaches EOF" do
+    parent = File.tempname("crystal-click-wide-merge-stream-metadata")
+    Dir.mkdir(parent)
+    begin
+      # Both targets lie beyond the initial File read buffer, even if the
+      # runtime buffers the first mark and index reads during initialization.
+      marks = 5000
+      CrystalClick::WideMergeSink.open(parent, "pk", "payload", 1) do |sink|
+        marks.times { |i| sink.append(i.to_u64, Bytes.empty) }
+      end
+      mark_name = "#{CrystalClick::StreamName.hash("pk")}.mrk2"
+      targets = [
+        # The non-sentinel decompressed offset is covered by the mark hash.
+        {mark_name, (marks - 1) * CrystalClick::WidePart::MARK_SIZE + 8, /mark hash or record count/},
+        {"primary.idx", marks * sizeof(UInt64), /primary index final key/},
+      ]
+
+      targets.each do |name, offset, error|
+        path = File.join(parent, name)
+        original_size = File.size(path)
+        offset.should be > IO::DEFAULT_BUFFER_SIZE
+        cursor = CrystalClick::WideMergeCursor.new(parent, "pk", "payload")
+        begin
+          File.open(path, "r+b") do |io|
+            io.seek(offset, IO::Seek::Set)
+            byte = io.read_byte.not_nil!
+            io.seek(offset, IO::Seek::Set)
+            io.write_byte(byte ^ 1_u8)
+          end
+          File.size(path).should eq(original_size)
+          (marks - 1).times { cursor.advance }
+          cursor.mark_index.should eq(marks - 1)
+          cursor.key.should eq((marks - 1).to_u64)
+          expect_raises(CrystalClick::CorruptPartError, error) { cursor.advance }
+          cursor.done?.should be_false
+        ensure
+          cursor.close
+          # Restore the same inode before testing the next lane.
+          File.open(path, "r+b") do |io|
+            io.seek(offset, IO::Seek::Set)
+            byte = io.read_byte.not_nil!
+            io.seek(offset, IO::Seek::Set)
+            io.write_byte(byte ^ 1_u8)
+          end
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end
+
+{% if flag?(:unix) %}
+  describe CrystalClick::WideMergeCursor do
+    it "observes same-path replacements across independent inspections and cursors" do
+      parent = File.tempname("crystal-click-wide-merge-churn")
+      Dir.mkdir(parent)
+      begin
+        part = write_cursor_test_part(parent, "all_1_5_1")
+        files = [
+          {"count.txt", 0},
+          {"serialization.json", 0},
+          {"checksums.txt", -1},
+          {"#{CrystalClick::StreamName.hash("pk")}.mrk2", 8},
+          {"primary.idx", 0},
+        ]
+        replacement = File.join(parent, "replacement")
+        files.each do |name, offset|
+          path = File.join(part, name)
+          original = writable_file_bytes(path)
+          changed = original.dup
+          changed[offset] ^= 1_u8
+          2.times do
+            CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload").should eq(5_u64)
+            before = File.info(path, follow_symlinks: false)
+            File.write(replacement, changed)
+            File.rename(replacement, path)
+            File.info(path, follow_symlinks: false).same_file?(before).should be_false
+            File.size(path).should eq(original.size)
+            expect_raises(CrystalClick::Error) do
+              CrystalClick::WideMergeCursor.inspect_part(part, "pk", "payload")
+            end
+            expect_raises(CrystalClick::Error) do
+              CrystalClick::WideMergeCursor.new(part, "pk", "payload").close
+            end
+            File.write(replacement, original)
+            File.rename(replacement, path)
+            cursor = CrystalClick::WideMergeCursor.new(part, "pk", "payload")
+            begin
+              5.times { cursor.advance }
+              cursor.done?.should be_true
+            ensure
+              cursor.close
+            end
+          end
+        end
+      ensure
+        FileUtils.rm_rf(parent)
+      end
+    end
+  end
+{% end %}
+
+{% if flag?(:unix) %}
+  class CrystalClick::WideMergeCursor
+    # Mutate deterministically between layout inspection and cursor binding.
+    def self.bind_metadata_for_spec(path : String, &)
+      pending = PendingMetadata.new
+      size = File.size(path).to_u64
+      begin
+        inspection_stream(path, size, pending).close
+        yield
+        pending.open(path, size)
+      ensure
+        pending.close
+      end
+    end
+  end
+
+  describe CrystalClick::WideMergeCursor do
+    it "rechecks size, identity and bytes before binding a small inspected stream" do
+      dir = File.tempname("wide-merge-rebind")
+      Dir.mkdir(dir)
+      begin
+        path = File.join(dir, "primary.idx")
+        original = "a" * 4096
+        File.write(path, original)
+        io = CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) { }
+        begin
+          io.should be_a(IO::Memory)
+          io.gets_to_end.should eq(original)
+        ensure
+          io.close
+        end
+        expect_raises(CrystalClick::CorruptPartError, /changed after inspection/) do
+          CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) { File.write(path, "b" * 4096) }
+        end
+        File.write(path, original)
+        expect_raises(CrystalClick::CorruptPartError, /replaced after inspection/) do
+          CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) do
+            File.rename(path, path + ".old")
+            File.write(path, original)
+          end
+        end
+        expect_raises(CrystalClick::CorruptPartError, /replaced after inspection/) do
+          CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) { File.write(path, original + "x") }
+        end
+        large = CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) { }
+        begin
+          large.should be_a(File)
+          large.gets_to_end.should eq(original + "x")
+        ensure
+          large.close
+        end
+        File.write(path, original)
+        expect_raises(CrystalClick::CorruptPartError, /replaced after inspection/) do
+          CrystalClick::WideMergeCursor.bind_metadata_for_spec(path) do
+            File.delete(path)
+            File.symlink(path + ".old", path)
+          end
+        end
+      ensure
+        FileUtils.rm_rf(dir)
+      end
+    end
+  end
+{% end %}
+
+{% if flag?(:unix) %}
+  private class CursorChangingIndexDuringDataOpen < CrystalClick::WideMergeCursor
+    private def open_data_files : Nil
+      super
+      index = File.join(@layout.path, "primary.idx")
+      File.open(index, "r+b") { |file| file.write_byte(0xff_u8) }
+    end
+  end
+
+  describe CrystalClick::WideMergeCursor do
+    it "rejects index changes while opening the data lanes" do
+      parent = File.tempname("wide-merge-open-change")
+      Dir.mkdir(parent)
+      begin
+        part = write_cursor_test_part(parent, "all_1_5_1")
+        expect_raises(CrystalClick::CorruptPartError, /changed after inspection/) do
+          CursorChangingIndexDuringDataOpen.new(part, "pk", "payload").close
+        end
+      ensure
+        FileUtils.rm_rf(parent)
+      end
+    end
+  end
+{% end %}
+
+{% if flag?(:unix) %}
+  private class CursorChangingDataDuringOpen < CrystalClick::WideMergeCursor
+    private def open_data_files : Nil
+      super
+      key = File.join(@layout.path, "#{CrystalClick::StreamName.hash("pk")}.bin")
+      File.open(key, "r+b") do |file|
+        first = file.read_byte.not_nil!
+        file.rewind
+        file.write_byte(first ^ 1_u8)
+      end
+    end
+  end
+
+  describe CrystalClick::WideMergeCursor do
+    it "does not snapshot data before all lanes have opened" do
+      parent = File.tempname("wide-merge-data-change")
+      Dir.mkdir(parent)
+      begin
+        part = File.join(parent, "all_1_1_0")
+        CrystalClick::WidePartWriter.write_uint64_string_pair(part, "pk", Slice[1_u64], "payload", Slice["one"])
+        expect_raises(CrystalClick::CorruptPartError) do
+          CursorChangingDataDuringOpen.new(part, "pk", "payload").close
+        end
+      ensure
+        FileUtils.rm_rf(parent)
+      end
+    end
+  end
+{% end %}

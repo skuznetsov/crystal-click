@@ -91,12 +91,19 @@ or a scan batch after its block.
   original catalog validator. Unselected parts keep their usual checks.
   No validation result is reused between snapshots or across the two
   independent reads of the source rows.
-- During each inspection, small metadata files and mark or index files
-  up to 4 KiB are read into bounded buffers. On Unix the cursor opens
-  these files without following a final symlink, compares the open
-  descriptor with the observed file identity and size, and checks for
-  truncation or growth. Larger mark and index files stay streaming.
-  The catalog checks entry type and symlink status in one lookup.
+- On Unix, each cursor holds at most four checked descriptors for mark
+  files and the primary index during construction. The limit is 4 KiB
+  per file. The initial read uses a no-follow open, verifies the regular
+  file's identity and size and reads one byte past the expected length
+  to detect growth. After opening the data lanes, the cursor checks each
+  path again without following symlinks and rereads the same descriptor
+  from offset zero at the point of use. The bytes must match exactly.
+  The cursor consumes the second copy with the usual hash and sentinel
+  checks. Construction releases the descriptors on success and failure.
+  Larger files stay streaming. Standalone catalog inspections keep no
+  descriptors. Parts must still be immutable while in use.
+  Data lanes keep their ordinary streaming reads. The first index key
+  is fetched after decoding the first granule's data lanes.
 - On Linux with glibc on x86-64 and ARM64, cursors request up to 8 MiB
   of read-ahead past the current String frame in 256 KiB chunks. This
   applies to physical String streams of at least 32 MiB. A refused hint
