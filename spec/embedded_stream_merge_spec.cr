@@ -1,0 +1,180 @@
+require "./spec_helper"
+
+# Exercise the publication check with a separately written, internally
+# consistent part. A bad checksum alone would not exercise row comparison.
+class CrystalClick::EmbeddedMergeTreeTable
+  def verify_stream_for_spec(stage : String) : Nil
+    with_part_paths { |paths| verify_stream(stage, paths) }
+  end
+end
+
+private def with_merge_table(&)
+  parent = File.tempname("embedded-stream-merge")
+  Dir.mkdir(parent)
+  begin
+    root = File.join(parent, "table")
+    yield CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v"), root
+  ensure
+    FileUtils.rm_rf(parent)
+  end
+end
+
+private def merge_rows(table)
+  rows = [] of Tuple(UInt64, String)
+  table.scan_typed(["pk", "v"], batch_rows: 2) do |batch|
+    values = batch.strings_for("v")
+    batch.values_for("pk", UInt64).each_with_index { |key, i| rows << {key, values[i]} }
+  end
+  rows
+end
+
+describe CrystalClick::EmbeddedMergeTreeTable do
+  it "rejects a valid staged part with reordered ties, a missing row or a trailing row" do
+    with_merge_table do |table, root|
+      table.insert(Slice[2_u64], Slice["a\0"])
+      table.insert(Slice[2_u64], Slice["b\0"])
+      matching = ["a\0", "b\0"]
+      [matching, matching.reverse, matching.first(1), matching + ["c"]].each_with_index do |values, i|
+        stage = "#{root}-staged-#{i}"
+        Dir.mkdir(stage)
+        CrystalClick::WideMergeSink.open(stage, "pk", "v", 1) do |sink|
+          values.each { |value| sink.append(2_u64, value.to_slice) }
+        end
+        if values == matching
+          table.verify_stream_for_spec(stage)
+        else
+          expect_raises(CrystalClick::CorruptPartError, /staged merge/) do
+            table.verify_stream_for_spec(stage)
+          end
+        end
+      end
+      merge_rows(table).should eq([{2_u64, "a\0"}, {2_u64, "b\0"}])
+    end
+  end
+
+  it "stably merges several adjacent runs including equal keys and binary or empty String marks" do
+    with_merge_table do |table, root|
+      names = [] of String
+      expected = [] of Tuple(UInt64, String)
+      5.times do |p|
+        keys = Slice[0_u64, p.to_u64, 5_u64, 5_u64, UInt64::MAX]
+        vals = Slice["", "#{p}\0", "a#{p}", "b#{p}", "é"]
+        keys.each_with_index { |k, i| expected << {k, vals[i]} }
+        names << table.insert(keys, vals, rows_per_mark: p + 1)
+      end
+      # The open borrow pins the old sources even after publication.
+      table.with_part_paths do |pinned|
+        table.merge_parts(names, rows_per_mark: 3).should eq("all_1_5_1")
+        pinned.map { |path| File.basename(path) }.should eq(names)
+        pinned.all? { |path| Dir.exists?(path) }.should be_true
+        table.part_paths.map { |path| File.basename(path) }.should eq(["all_1_5_1"])
+      end
+      expected = expected.each_with_index.to_a.sort_by { |row, i| {row[0], i} }.map(&.[0])
+      merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root)).should eq(expected)
+      table.reclaim_obsolete!
+      Dir.children(File.join(root, "parts")).should eq(["all_1_5_1"])
+    end
+  end
+
+  it "rejects ambiguous, unsupported and stale inputs before visibility" do
+    with_merge_table do |table, root|
+      parts = Array.new(4) { |i| table.insert(Slice[i.to_u64], Slice["x"]) }
+      [parts.reverse, [parts[0], parts[2]], [parts[0], parts[0]], [parts[0]], ["../outside", parts[0]]].each do |names|
+        expect_raises(ArgumentError) { table.merge_parts(names) }
+      end
+      expect_raises(ArgumentError) { table.merge_parts(parts, rows_per_mark: 0) }
+      Dir.children(File.join(root, "parts")).sort.should eq(parts)
+      middle = table.merge_parts(parts[1, 2])
+      expect_raises(ArgumentError) { table.merge_parts(parts) }
+      table.merge_parts([parts[0], middle, parts[3]]).should eq("all_1_4_2")
+      merge_rows(table).map(&.[0]).should eq([0_u64, 1_u64, 2_u64, 3_u64])
+    end
+  end
+
+  it "leaves the original active set and no stage after late data corruption" do
+    with_merge_table do |table, root|
+      names = Array.new(3) { |i| table.insert(Slice[0_u64, 3_u64, 4_u64], Slice["v", "x", "q#{i}"], rows_per_mark: 1) }
+      path = File.join(root, "parts", names.last, CrystalClick::StreamName.hash("v") + ".bin")
+      bytes = File.read(path).to_slice.dup
+      bytes[-1] ^= 1_u8
+      File.write(path, bytes)
+      expect_raises(CrystalClick::CorruptPartError) { table.merge_parts(names, rows_per_mark: 1) }
+      Dir.children(File.join(root, "parts")).sort.should eq(names)
+      Dir.children(File.join(root, "committed")).sort.should eq(names)
+    end
+  end
+
+  it "crosses the compatibility pair row cap and reopens a second-generation merge" do
+    with_merge_table do |table, root|
+      names = Array.new(3) do |p|
+        table.insert_stream(rows_per_mark: 2048) do |sink|
+          40_001.times { |i| sink.append((i * 3 + p).to_u64, "abc".to_slice) }
+        end
+      end
+      name = table.merge_parts(names)
+      another = table.insert(Slice[200_000_u64], Slice["last"])
+      table.merge_parts([name, another]).should eq("all_1_4_2")
+      count = 0
+      CrystalClick::EmbeddedMergeTreeTable.open(root).scan_typed(["pk"]) do |batch|
+        batch.values_for("pk", UInt64).each do |key|
+          key.should eq(count < 120_003 ? count.to_u64 : 200_000_u64)
+          count += 1
+        end
+      end
+      count.should eq(120_004)
+    end
+  end
+
+  it "admits 16 ordered sources and cleans up failed stream inserts" do
+    with_merge_table do |table, root|
+      expect_raises(ArgumentError) { table.insert_stream { |_| nil } }
+      expect_raises(ArgumentError) do
+        table.insert_stream(rows_per_mark: 1) do |sink|
+          sink.append(7_u64, Bytes.empty)
+          sink.append(6_u64, Bytes.empty)
+        end
+      end
+      table.orphan_part_names.should be_empty
+      table.part_paths.should be_empty
+      names = Array.new(16) { |i| table.insert(Slice[5_u64], Slice[i.to_s]) }
+      expect_raises(ArgumentError) { table.merge_parts(names + [names.last]) }
+      table.merge_parts(names).should eq("all_1_16_1")
+      merge_rows(table).map(&.[1]).should eq(Array.new(16, &.to_s))
+      json = CrystalClick::EmbeddedMergeTreeTable.create_json(root + "-json", "pk", "v", [{"field", "String"}])
+      expect_raises(CrystalClick::UnsupportedFormatError) { json.merge_parts(names) }
+      expect_raises(CrystalClick::UnsupportedFormatError) { json.insert_stream { |_| nil } }
+    end
+  end
+
+  it "publishes only one generation when two mergers select overlapping inputs" do
+    with_merge_table do |table, root|
+      names = Array.new(4) do |p|
+        table.insert_stream(rows_per_mark: 256) do |sink|
+          4096.times { |i| sink.append((i * 4 + p).to_u64, "p#{p}".to_slice) }
+        end
+      end
+      gate = Atomic(Int32).new(0)
+      results = Array(String?).new(2, nil)
+      threads = Array.new(2) do |i|
+        Fiber::ExecutionContext::Isolated.new("merger-#{i}") do
+          gate.add(1)
+          until gate.get == 2
+            sleep 100.microseconds
+          end
+          begin
+            results[i] = table.merge_parts(names[i, 3])
+          rescue ex : ArgumentError
+            results[i] = ex.message
+          end
+        end
+      end
+      threads.each(&.wait)
+      results.count { |r| r == "merge inputs must be adjacent active parts in block order" }.should eq(1)
+      results.count { |r| r == "all_1_3_1" || r == "all_2_4_1" }.should eq(1)
+      table.orphan_part_names.should be_empty
+      table.part_paths.size.should eq(2)
+      rows = merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root))
+      rows.sort!.should eq(Array.new(16384) { |i| {i.to_u64, "p#{i % 4}"} })
+    end
+  end
+end

@@ -320,6 +320,11 @@ crystal run examples/embedded_merge_tree_table.cr -- "$root/table"
 crystal run examples/scan_embedded_merge_tree_pk_range.cr -- "$root/table" --lower 2 --upper 3
 ```
 
+For larger String tables use [`insert_stream` and `merge_parts`](mergetree-wide-merge.md).
+Collect the part names in block order and pass 2–16 adjacent names.
+For parts beyond the general reader limits, reopen the embedded table and
+use `scan_typed` for sequential reads.
+
 A commit marker makes a part visible to cooperating processes. A merge
 retains covered history until `reclaim_obsolete!` is explicitly called.
 Unmarked orphans remain invisible and can reserve block numbers. Reclamation

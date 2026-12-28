@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add [streaming inserts and stable multi-part merges](docs/mergetree-wide-merge.md)
+  for embedded UInt64/String tables. Readers can hold an older generation
+  through publication. Large parts support bounded sequential typed scans.
+
 - Pack repeated data in both UInt64 Wide pair writers with bounded LZ4 matches.
   Keep staged readback, checksums and exclusive publication. See the
   [write and parallel read comparison](docs/mergetree-wide-pack.md)

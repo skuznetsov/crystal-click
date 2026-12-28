@@ -1,0 +1,639 @@
+module CrystalClick
+  # Sequential, bounded reader for the UInt64/String Wide profile emitted by
+  # `WidePartWriter.write_uint64_string_pair`. String bytes are borrowed from
+  # the current granule and remain valid until the next call to `advance`.
+  class WideMergeCursor
+    MAX_ROWS_PER_MARK     = 65_536_u64
+    MAX_VALUE_FRAME_BYTES = 16 * 1024 * 1024
+    MAX_KEY_FRAME_BYTES   = MAX_ROWS_PER_MARK.to_i * sizeof(UInt64)
+    # LZ4 literal-length expansion can exceed 64 KiB at the 16 MiB raw cap.
+    MAX_KEY_COMPRESSED_BYTES   = MAX_KEY_FRAME_BYTES + MAX_KEY_FRAME_BYTES // 255 + 64
+    MAX_VALUE_COMPRESSED_BYTES = MAX_VALUE_FRAME_BYTES + MAX_VALUE_FRAME_BYTES // 255 + 64
+    SERIALIZATION_METADATA     = "{\"columns\":[],\"propagate_types_serialization_versions_to_nested_types\":true,\"types_serialization_versions\":{\"string\":1},\"version\":1}"
+
+    getter rows : UInt64
+    getter key : UInt64
+    getter value : Bytes
+    getter mark_index : Int32
+    getter mark_row_offset : UInt64
+    getter mark_rows : Int32
+
+    private struct Mark
+      getter offset : UInt64
+      getter decompressed_offset : UInt64
+      getter rows : UInt64
+
+      def initialize(@offset : UInt64, @decompressed_offset : UInt64, @rows : UInt64)
+      end
+    end
+
+    private struct Layout
+      getter path : String
+      getter rows : UInt64
+      getter mark_count : UInt64
+      getter data_names : Array(String)
+      getter mark_names : Array(String)
+      getter data_entries : Array(PartChecksums::Entry)
+      getter mark_entries : Array(PartChecksums::Entry)
+      getter index_entry : PartChecksums::Entry
+
+      def initialize(
+        @path : String,
+        @rows : UInt64,
+        @mark_count : UInt64,
+        @data_names : Array(String),
+        @mark_names : Array(String),
+        @data_entries : Array(PartChecksums::Entry),
+        @mark_entries : Array(PartChecksums::Entry),
+        @index_entry : PartChecksums::Entry,
+      )
+      end
+    end
+
+    private class MarkReader
+      getter current : Mark
+      getter following : Mark?
+      getter index : UInt64
+
+      @io : File
+      @hasher : CityHashV1::FileHasher
+      @read_count : UInt64
+      @data_size : UInt64
+
+      def initialize(
+        path : String,
+        @index : UInt64,
+        @mark_count : UInt64,
+        @entry : PartChecksums::Entry,
+        @data_size : UInt64,
+      )
+        @hasher = CityHashV1::FileHasher.new
+        @read_count = 0_u64
+        @current = Mark.new(0_u64, 0_u64, 0_u64)
+        @io = File.open(path, "rb")
+        begin
+          @current = read_mark
+          @following = read_mark
+        rescue ex
+          @io.close unless @io.closed?
+          raise ex
+        end
+      end
+
+      def advance : Nil
+        raise CorruptPartError.new("Wide merge mark cursor advanced past its final granule") if @index + 1_u64 >= @mark_count
+        @current = @following || raise(CorruptPartError.new("Wide merge mark cursor lost its lookahead"))
+        @index += 1_u64
+        @following = read_mark
+        nil
+      end
+
+      def finish : Nil
+        sentinel = @following || raise(CorruptPartError.new("Wide merge mark sentinel is missing"))
+        unless @index + 1_u64 == @mark_count && sentinel.rows == 0_u64 &&
+               sentinel.decompressed_offset == 0_u64 && sentinel.offset == @data_size
+          raise CorruptPartError.new("Wide merge mark sentinel is invalid")
+        end
+        unless @read_count == @mark_count + 1_u64 && @hasher.finish == @entry.file_hash
+          raise CorruptPartError.new("Wide merge mark hash or record count does not match checksums.txt")
+        end
+        unless File.size(@io.path).to_u64 == @entry.physical_size
+          raise CorruptPartError.new("Wide merge mark file changed size while reading")
+        end
+        nil
+      end
+
+      def close : Nil
+        @io.close unless @io.closed?
+        nil
+      end
+
+      private def read_mark : Mark
+        bytes = Bytes.new(WidePart::MARK_SIZE)
+        @io.read_fully(bytes)
+        @hasher.update(bytes)
+        @read_count += 1_u64
+        Mark.new(WideMergeCursor.read_u64(bytes, 0), WideMergeCursor.read_u64(bytes, 8), WideMergeCursor.read_u64(bytes, 16))
+      rescue ex : IO::Error
+        raise CorruptPartError.new(ex.message || "cannot read Wide merge mark")
+      end
+    end
+
+    @layout : Layout
+    @data_files : Array(File)
+    @mark_readers : Array(MarkReader)
+    @primary_index : File?
+    @primary_hasher : CityHashV1::FileHasher
+    @data_hashers : Array(CityHashV1::FileHasher)
+    @raw_hashers : Array(CityHashV1::FileHasher)
+    @raw_sizes : Array(UInt64)
+    @data_sizes : Array(UInt64)
+    @key_raw : Bytes
+    @size_raw : Bytes
+    @value_raw : Bytes
+    # The key, length and value lanes remain live together. Compressed
+    # bytes are needed only until the current frame has been hashed.
+    @decoded = Array(CompressedBlock::DecodeWorkspace).new(3) { CompressedBlock::DecodeWorkspace.new(padded_lz4: true) }
+    @compressed = Bytes.empty
+    @value_offset : Int32
+    @previous_key : UInt64
+    @row_index : UInt64
+    @mark_count_seen : UInt64
+    @done : Bool
+    @closed : Bool
+
+    def initialize(path : String, key_name : String, value_name : String)
+      @layout = self.class.validated_layout(path, key_name, value_name)
+      if @layout.mark_count > Int32::MAX.to_u64
+        raise CorruptPartError.new("Wide merge cursor mark index exceeds Int32 range")
+      end
+      @rows = @layout.rows
+      @key = 0_u64
+      @value = Bytes.empty
+      @mark_index = 0
+      @mark_row_offset = 0_u64
+      @mark_rows = 0
+      @value_offset = 0_i32
+      @data_files = [] of File
+      @mark_readers = [] of MarkReader
+      @primary_index = nil
+      @primary_hasher = CityHashV1::FileHasher.new
+      @data_hashers = Array(CityHashV1::FileHasher).new(3) { CityHashV1::FileHasher.new }
+      @raw_hashers = Array(CityHashV1::FileHasher).new(3) { CityHashV1::FileHasher.new }
+      @raw_sizes = Array(UInt64).new(3, 0_u64)
+      @data_sizes = Array(UInt64).new(3, 0_u64)
+      @key_raw = Bytes.empty
+      @size_raw = Bytes.empty
+      @value_raw = Bytes.empty
+      @previous_key = 0_u64
+      @row_index = 0_u64
+      @mark_count_seen = 0_u64
+      @done = false
+      @closed = false
+
+      begin
+        @layout.data_names.each { |name| @data_files << File.open(File.join(@layout.path, name), "rb") }
+        @layout.mark_names.each_with_index do |name, index|
+          @mark_readers << MarkReader.new(
+            File.join(@layout.path, name), 0_u64, @layout.mark_count,
+            @layout.mark_entries[index], @layout.data_entries[index].physical_size
+          )
+        end
+        @primary_index = File.open(File.join(@layout.path, "primary.idx"), "rb")
+        load_granule
+        expose_current_row
+      rescue ex
+        close
+        raise ex
+      end
+    end
+
+    def done? : Bool
+      @done
+    end
+
+    # The last call verifies all physical and raw hashes, frame checksums,
+    # mark sentinels, the primary index, row order, and the declared row count.
+    def advance : Nil
+      raise IO::Error.new("Wide merge cursor is closed") if @closed
+      return if @done
+
+      if @row_index + 1_u64 == @rows
+        verify_eof!
+        @done = true
+        return
+      end
+
+      @row_index += 1_u64
+      if @mark_row_offset + 1_u64 < @mark_rows.to_u64
+        @value_offset += @value.size
+        @mark_row_offset += 1_u64
+      else
+        @mark_index += 1
+        @mark_row_offset = 0_u64
+        @mark_readers.each(&.advance)
+        load_granule
+      end
+      expose_current_row
+      nil
+    end
+
+    def close : Nil
+      return if @closed
+      @data_files.each { |io| io.close unless io.closed? }
+      @mark_readers.each(&.close)
+      if io = @primary_index
+        io.close unless io.closed?
+      end
+      @closed = true
+      nil
+    end
+
+    # Scans bounded metadata, mark and primary-index files, never the data
+    # lanes, and returns the declared UInt64 row count.
+    def self.inspect_part(path : String, key_name : String, value_name : String) : UInt64
+      validated_layout(path, key_name, value_name).rows
+    end
+
+    def self.validated_layout(path : String, key_name : String, value_name : String) : Layout
+      validate_column_name(key_name)
+      validate_column_name(value_name)
+      raise ArgumentError.new("Wide merge key and value names must differ") if key_name == value_name
+      raise CorruptPartError.new("Wide merge part directory must not be a symbolic link") if File.symlink?(path)
+      raise CorruptPartError.new("Wide merge part path is not a directory") unless Dir.exists?(path)
+
+      key_base = StreamName.hash(key_name)
+      size_base = StreamName.hash("#{value_name}.size")
+      value_base = StreamName.hash(value_name)
+      data_names = ["#{key_base}.bin", "#{size_base}.bin", "#{value_base}.bin"]
+      mark_names = ["#{key_base}.mrk2", "#{size_base}.mrk2", "#{value_base}.mrk2"]
+      expected_checksums = ["count.txt", "primary.idx", "serialization.json"] + data_names + mark_names
+      expected_children = expected_checksums + [
+        "checksums.txt", "columns.txt", "columns_substreams.txt",
+        "default_compression_codec.txt", "metadata_version.txt",
+      ]
+      unless Dir.children(path).sort == expected_children.sort
+        raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout")
+      end
+
+      if File.size(File.join(path, "checksums.txt")) > EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
+        raise CorruptPartError.new("Wide merge checksum metadata exceeds the embedded limit")
+      end
+      checksums = PartChecksums.open(path)
+      unless checksums.entries.keys.sort == expected_checksums.sort
+        raise CorruptPartError.new("Wide merge checksum inventory does not match UInt64/String layout")
+      end
+      expected_checksums.each { |name| checksums.validate_selected_entries(path, name) }
+
+      count_info = File.info(File.join(path, "count.txt"), follow_symlinks: false)
+      unless count_info.type.file? && count_info.size >= 1 && count_info.size <= 20
+        raise CorruptPartError.new("Wide merge count.txt size is invalid")
+      end
+      count_bytes = read_metadata(path, "count.txt", count_info.size.to_i)
+      rows = parse_count(count_bytes)
+      raise CorruptPartError.new("Wide merge part must contain at least one row") if rows == 0_u64
+
+      first_mark_entry = checksums.entry(mark_names[0]) || raise(CorruptPartError.new("Wide merge mark checksum entry is missing"))
+      unless first_mark_entry.physical_size >= (2 * WidePart::MARK_SIZE).to_u64 &&
+             first_mark_entry.physical_size % WidePart::MARK_SIZE.to_u64 == 0_u64
+        raise CorruptPartError.new("Wide merge mark file size is invalid")
+      end
+      mark_count = first_mark_entry.physical_size // WidePart::MARK_SIZE.to_u64 - 1_u64
+      if mark_count > Int32::MAX.to_u64 || rows < mark_count || rows > mark_count * MAX_ROWS_PER_MARK
+        raise CorruptPartError.new("Wide merge mark count is inconsistent with row count")
+      end
+      expected_mark_size = first_mark_entry.physical_size
+      raise CorruptPartError.new("Wide merge UInt64 raw size overflows") if rows > UInt64::MAX // sizeof(UInt64).to_u64
+      expected_fixed_raw_size = rows * sizeof(UInt64).to_u64
+
+      validate_plain_checksum(checksums, "count.txt", count_bytes.to_slice)
+      serialization = read_metadata(path, "serialization.json", SERIALIZATION_METADATA.bytesize)
+      raise CorruptPartError.new("Wide merge serialization metadata is not String v1") unless serialization == SERIALIZATION_METADATA
+      validate_plain_checksum(checksums, "serialization.json", serialization.to_slice)
+
+      expected_columns = "columns format version: 1\n2 columns:\n`#{key_name}` UInt64\n`#{value_name}` String\n"
+      expected_substreams = "columns substreams version: 1\n2 columns:\n1 substreams for column `#{key_name}`:\n\t#{key_name}\n2 substreams for column `#{value_name}`:\n\t#{value_name}.size\n\t#{value_name}\n"
+      raise CorruptPartError.new("Wide merge columns metadata differs") unless read_metadata(path, "columns.txt", expected_columns.bytesize) == expected_columns
+      raise CorruptPartError.new("Wide merge substream metadata differs") unless read_metadata(path, "columns_substreams.txt", expected_substreams.bytesize) == expected_substreams
+      raise CorruptPartError.new("Wide merge codec metadata is not LZ4") unless read_metadata(path, "default_compression_codec.txt", "CODEC(LZ4)".bytesize) == "CODEC(LZ4)"
+      raise CorruptPartError.new("Wide merge metadata version is not zero") unless read_metadata(path, "metadata_version.txt", 1) == "0"
+
+      data_entries = data_names.map do |name|
+        entry = checksums.entry(name) || raise(CorruptPartError.new("Wide merge data checksum entry is missing"))
+        unless entry.compressed && entry.uncompressed_size && entry.uncompressed_hash
+          raise CorruptPartError.new("Wide merge data stream lacks compressed checksum metadata")
+        end
+        entry
+      end
+      unless data_entries[0].uncompressed_size == expected_fixed_raw_size && data_entries[1].uncompressed_size == expected_fixed_raw_size
+        raise CorruptPartError.new("Wide merge UInt64 or String-size raw length disagrees with count.txt")
+      end
+      maximum_value_bytes = mark_count * MAX_VALUE_FRAME_BYTES.to_u64
+      if data_entries[2].uncompressed_size.not_nil! > maximum_value_bytes
+        raise CorruptPartError.new("Wide merge String raw length exceeds the per-mark bound")
+      end
+
+      mark_entries = mark_names.map do |name|
+        entry = checksums.entry(name) || raise(CorruptPartError.new("Wide merge mark checksum entry is missing"))
+        unless !entry.compressed && entry.uncompressed_size.nil? && entry.uncompressed_hash.nil?
+          raise CorruptPartError.new("Wide merge marks must use raw .mrk2 checksum metadata")
+        end
+        raise CorruptPartError.new("Wide merge mark file sizes disagree") unless entry.physical_size == expected_mark_size
+        entry
+      end
+      index_entry = checksums.entry("primary.idx") || raise(CorruptPartError.new("Wide merge primary index checksum entry is missing"))
+      unless !index_entry.compressed && index_entry.uncompressed_size.nil? && index_entry.uncompressed_hash.nil? &&
+             index_entry.physical_size == (mark_count + 1_u64) * sizeof(UInt64).to_u64
+        raise CorruptPartError.new("Wide merge primary.idx must be a raw one-key-per-mark index")
+      end
+
+      validate_mark_grid(path, mark_names, data_entries, mark_entries, rows, mark_count)
+      validate_primary_index(path, mark_count, index_entry)
+      Layout.new(path, rows, mark_count, data_names, mark_names, data_entries, mark_entries, index_entry)
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot inspect Wide merge part")
+    end
+
+    private def self.validate_column_name(name : String) : Nil
+      unless name.bytesize > 0 && name.bytesize <= 128 && /\A[A-Za-z_][A-Za-z0-9_]*\z/.matches?(name)
+        raise ArgumentError.new("Wide merge column name must be a bounded ASCII identifier")
+      end
+      nil
+    end
+
+    private def self.read_metadata(path : String, name : String, expected_size : Int) : String
+      file_path = File.join(path, name)
+      info = File.info(file_path, follow_symlinks: false)
+      raise CorruptPartError.new("Wide merge metadata must be a regular file") unless info.type.file?
+      raise CorruptPartError.new("Wide merge metadata size differs") unless info.size == expected_size
+      File.read(file_path)
+    end
+
+    private def self.parse_count(bytes : String) : UInt64
+      raise CorruptPartError.new("Wide merge count.txt is empty") if bytes.empty?
+      value = 0_u64
+      bytes.each_byte do |byte|
+        unless byte >= '0'.ord.to_u8 && byte <= '9'.ord.to_u8
+          raise CorruptPartError.new("Wide merge count.txt is not an unsigned decimal integer")
+        end
+        digit = (byte - '0'.ord.to_u8).to_u64
+        raise CorruptPartError.new("Wide merge row count overflows UInt64") if value > (UInt64::MAX - digit) // 10_u64
+        value = value * 10_u64 + digit
+      end
+      value
+    end
+
+    private def self.validate_plain_checksum(checksums : PartChecksums, name : String, bytes : Bytes) : Nil
+      entry = checksums.entry(name) || raise(CorruptPartError.new("Wide merge metadata checksum entry is missing"))
+      unless !entry.compressed && entry.uncompressed_size.nil? && entry.uncompressed_hash.nil? &&
+             entry.physical_size == bytes.size.to_u64 && entry.file_hash == CityHashV1.file_hash(bytes)
+        raise CorruptPartError.new("Wide merge metadata hash does not match checksums.txt")
+      end
+      nil
+    end
+
+    private def self.validate_mark_grid(
+      path : String,
+      mark_names : Array(String),
+      data_entries : Array(PartChecksums::Entry),
+      mark_entries : Array(PartChecksums::Entry),
+      rows : UInt64,
+      mark_count : UInt64,
+    ) : Nil
+      mark_paths = mark_names.map { |name| File.join(path, name) }
+      ios = [] of File
+      hashers = Array(CityHashV1::FileHasher).new(3) { CityHashV1::FileHasher.new }
+      total_rows = 0_u64
+      previous_offsets = [0_u64, 0_u64, 0_u64]
+      data_sizes = data_entries.map(&.physical_size)
+
+      begin
+        mark_paths.each { |mark_path| ios << File.open(mark_path, "rb") }
+        mark_count.times do |ordinal|
+          marks = Array(Mark).new(3)
+          3.times do |lane|
+            bytes = Bytes.new(WidePart::MARK_SIZE)
+            ios[lane].read_fully(bytes)
+            hashers[lane].update(bytes)
+            marks << Mark.new(read_u64(bytes, 0), read_u64(bytes, 8), read_u64(bytes, 16))
+          end
+          mark_rows = marks[0].rows
+          unless mark_rows > 0_u64 && mark_rows <= MAX_ROWS_PER_MARK &&
+                 marks[1].rows == mark_rows && marks[2].rows == mark_rows
+            raise CorruptPartError.new("Wide merge mark row counts are invalid or differ")
+          end
+          raise CorruptPartError.new("Wide merge mark rows exceed count.txt") if mark_rows > rows - total_rows
+          total_rows += mark_rows
+
+          3.times do |lane|
+            mark = marks[lane]
+            unless mark.decompressed_offset == 0_u64 && mark.offset <= data_sizes[lane]
+              raise CorruptPartError.new("Wide merge mark offset is invalid")
+            end
+            if ordinal == 0_u64
+              raise CorruptPartError.new("Wide merge first mark does not begin at data offset zero") unless mark.offset == 0_u64
+            elsif mark.offset < previous_offsets[lane]
+              raise CorruptPartError.new("Wide merge mark offsets decrease")
+            elsif lane < 2 && mark.offset == previous_offsets[lane]
+              raise CorruptPartError.new("Wide merge fixed-width mark has an empty frame")
+            end
+            max_frame = lane == 2 ? MAX_VALUE_COMPRESSED_BYTES : MAX_KEY_COMPRESSED_BYTES
+            if mark.offset - previous_offsets[lane] > max_frame.to_u64
+              raise CorruptPartError.new("Wide merge mark frame exceeds its compressed bound")
+            end
+            previous_offsets[lane] = mark.offset
+          end
+        end
+
+        3.times do |lane|
+          bytes = Bytes.new(WidePart::MARK_SIZE)
+          ios[lane].read_fully(bytes)
+          hashers[lane].update(bytes)
+          sentinel = Mark.new(read_u64(bytes, 0), read_u64(bytes, 8), read_u64(bytes, 16))
+          unless sentinel.offset == data_sizes[lane] && sentinel.decompressed_offset == 0_u64 && sentinel.rows == 0_u64
+            raise CorruptPartError.new("Wide merge final mark sentinel is invalid")
+          end
+          if sentinel.offset < previous_offsets[lane]
+            raise CorruptPartError.new("Wide merge final mark offset decreases")
+          end
+          if lane < 2 && sentinel.offset == previous_offsets[lane]
+            raise CorruptPartError.new("Wide merge final fixed-width mark has an empty frame")
+          end
+          max_frame = lane == 2 ? MAX_VALUE_COMPRESSED_BYTES : MAX_KEY_COMPRESSED_BYTES
+          if sentinel.offset - previous_offsets[lane] > max_frame.to_u64
+            raise CorruptPartError.new("Wide merge final frame exceeds its compressed bound")
+          end
+          unless hashers[lane].finish == mark_entries[lane].file_hash
+            raise CorruptPartError.new("Wide merge mark file hash does not match checksums.txt")
+          end
+          unless File.size(mark_paths[lane]).to_u64 == mark_entries[lane].physical_size
+            raise CorruptPartError.new("Wide merge mark file changed size while inspecting")
+          end
+        end
+        raise CorruptPartError.new("Wide merge mark rows do not equal count.txt") unless total_rows == rows
+      ensure
+        ios.each { |io| io.close unless io.closed? }
+      end
+      nil
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot validate Wide merge mark grid")
+    end
+
+    private def self.validate_primary_index(path : String, mark_count : UInt64, entry : PartChecksums::Entry) : Nil
+      hasher = CityHashV1::FileHasher.new
+      io = File.open(File.join(path, "primary.idx"), "rb")
+      previous : UInt64? = nil
+      begin
+        (mark_count + 1_u64).times do
+          bytes = Bytes.new(sizeof(UInt64))
+          io.read_fully(bytes)
+          hasher.update(bytes)
+          key = read_u64(bytes, 0)
+          if prior = previous
+            raise CorruptPartError.new("Wide merge primary index keys decrease") if key < prior
+          end
+          previous = key
+        end
+        raise CorruptPartError.new("Wide merge primary index hash does not match checksums.txt") unless hasher.finish == entry.file_hash
+        raise CorruptPartError.new("Wide merge primary index changed size while inspecting") unless File.size(io.path).to_u64 == entry.physical_size
+      ensure
+        io.close unless io.closed?
+      end
+      nil
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot validate Wide merge primary index")
+    end
+
+    # Shared by the small nested MarkReader and the metadata validator.
+    def self.read_u64(bytes : Bytes, offset : Int) : UInt64
+      IO::ByteFormat::LittleEndian.decode(UInt64, bytes[offset, sizeof(UInt64)])
+    end
+
+    private def read_u32(bytes : Bytes, offset : Int) : UInt32
+      IO::ByteFormat::LittleEndian.decode(UInt32, bytes[offset, sizeof(UInt32)])
+    end
+
+    private def load_granule : Nil
+      raise CorruptPartError.new("Wide merge cursor loaded too many granules") if @mark_count_seen >= @layout.mark_count
+      key_mark = @mark_readers[0].current
+      size_mark = @mark_readers[1].current
+      value_mark = @mark_readers[2].current
+      mark_rows = key_mark.rows
+      unless mark_rows > 0_u64 && mark_rows <= MAX_ROWS_PER_MARK &&
+             size_mark.rows == mark_rows && value_mark.rows == mark_rows
+        raise CorruptPartError.new("Wide merge mark row counts differ while streaming")
+      end
+      key_end = @mark_readers[0].following.not_nil!.offset
+      size_end = @mark_readers[1].following.not_nil!.offset
+      value_end = @mark_readers[2].following.not_nil!.offset
+
+      @key_raw = read_lz4_frame(0, key_mark.offset, key_end, MAX_KEY_FRAME_BYTES, MAX_KEY_COMPRESSED_BYTES)
+      @size_raw = read_lz4_frame(1, size_mark.offset, size_end, MAX_KEY_FRAME_BYTES, MAX_KEY_COMPRESSED_BYTES)
+      expected_key_bytes = checked_mul(mark_rows, sizeof(UInt64).to_u64)
+      unless @key_raw.size.to_u64 == expected_key_bytes && @size_raw.size.to_u64 == expected_key_bytes
+        raise CorruptPartError.new("Wide merge key or size frame length disagrees with mark rows")
+      end
+
+      @value_offset = 0_i32
+      string_bytes = 0_u64
+      mark_rows.to_i.times do |row|
+        size = self.class.read_u64(@size_raw, row * sizeof(UInt64))
+        if size > MAX_VALUE_FRAME_BYTES.to_u64 - string_bytes
+          raise CorruptPartError.new("Wide merge String granule exceeds 16 MiB")
+        end
+        string_bytes += size
+      end
+      @value_raw = if string_bytes == 0_u64
+                     unless value_mark.offset == value_end
+                       raise CorruptPartError.new("empty Wide merge String granule has a physical frame")
+                     end
+                     Bytes.empty
+                   else
+                     read_lz4_frame(2, value_mark.offset, value_end, MAX_VALUE_FRAME_BYTES, MAX_VALUE_COMPRESSED_BYTES)
+                   end
+      unless @value_raw.size.to_u64 == string_bytes
+        raise CorruptPartError.new("Wide merge String frame length disagrees with its size stream")
+      end
+
+      first_key = self.class.read_u64(@key_raw, 0)
+      indexed_key = read_primary_key
+      raise CorruptPartError.new("Wide merge primary index mark key disagrees with data") unless indexed_key == first_key
+      @mark_rows = mark_rows.to_i
+      @mark_row_offset = 0_u64
+      @mark_count_seen += 1_u64
+      nil
+    end
+
+    private def read_lz4_frame(lane : Int, start : UInt64, finish : UInt64, max_raw_bytes : Int, max_compressed_bytes : Int) : Bytes
+      if finish <= start || finish - start > max_compressed_bytes.to_u64 || finish > Int64::MAX.to_u64
+        raise CorruptPartError.new("Wide merge frame range is empty, reversed, or over its bound")
+      end
+      length = (finish - start).to_i
+      @compressed = Bytes.new(length) if length > @compressed.size
+      bytes = @compressed[0, length]
+      io = @data_files[lane]
+      raise CorruptPartError.new("Wide merge data is not contiguous") unless start == @data_sizes[lane]
+      io.read_fully(bytes)
+
+      if bytes.size < CompressedBlock::FRAME_HEADER_SIZE || bytes[CompressedBlock::CHECKSUM_SIZE] != CompressedBlock::METHOD_LZ4
+        raise CorruptPartError.new("Wide merge data lane does not contain an LZ4 frame")
+      end
+      compressed_size = read_u32(bytes, CompressedBlock::CHECKSUM_SIZE + 1).to_u64
+      unless compressed_size >= CompressedBlock::HEADER_SIZE.to_u64 &&
+             compressed_size + CompressedBlock::CHECKSUM_SIZE.to_u64 == bytes.size.to_u64
+        raise CorruptPartError.new("Wide merge frame size disagrees with mark offsets")
+      end
+      expected_checksum = {self.class.read_u64(bytes, 0), self.class.read_u64(bytes, 8)}
+      actual_checksum = CityHashV1.hash128(bytes[CompressedBlock::CHECKSUM_SIZE, compressed_size.to_i])
+      raise CorruptPartError.new("Wide merge compressed frame checksum does not match") unless actual_checksum == expected_checksum
+
+      frame = CompressedBlock.decode_frame_into(bytes, 0_i64, @decoded[lane], max_compressed_bytes.to_i64, max_raw_bytes.to_i64)
+      raise CorruptPartError.new("Wide merge compressed frame did not consume its mark range") unless frame.end_offset == bytes.size.to_i64
+      @data_hashers[lane].update(bytes)
+      @data_sizes[lane] = checked_add(@data_sizes[lane], bytes.size.to_u64)
+      @raw_hashers[lane].update(frame.output)
+      @raw_sizes[lane] = checked_add(@raw_sizes[lane], frame.output.size.to_u64)
+      frame.output
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot read Wide merge data frame")
+    end
+
+    private def read_primary_key : UInt64
+      bytes = Bytes.new(sizeof(UInt64))
+      (@primary_index || raise(CorruptPartError.new("Wide merge primary index is closed"))).read_fully(bytes)
+      @primary_hasher.update(bytes)
+      self.class.read_u64(bytes, 0)
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot read Wide merge primary index")
+    end
+
+    private def expose_current_row : Nil
+      offset = @mark_row_offset.to_i
+      @key = self.class.read_u64(@key_raw, offset * sizeof(UInt64))
+      raise CorruptPartError.new("Wide merge source keys decrease") if @key < @previous_key
+      @previous_key = @key
+
+      byte_length = self.class.read_u64(@size_raw, offset * sizeof(UInt64)).to_i
+      if @value_offset.to_i > @value_raw.size - byte_length
+        raise CorruptPartError.new("Wide merge String sizes exceed their frame")
+      end
+      @value = @value_raw[@value_offset.to_i, byte_length]
+      nil
+    end
+
+    private def verify_eof! : Nil
+      raise CorruptPartError.new("Wide merge cursor did not consume every mark") unless @mark_count_seen == @layout.mark_count
+      sentinel_key = read_primary_key
+      raise CorruptPartError.new("Wide merge primary index final key disagrees with data") unless sentinel_key == @key
+      index_entry = @layout.index_entry
+      index_io = @primary_index || raise(CorruptPartError.new("Wide merge primary index is closed"))
+      unless @primary_hasher.finish == index_entry.file_hash && File.size(index_io.path).to_u64 == index_entry.physical_size
+        raise CorruptPartError.new("Wide merge primary index hash or size does not match checksums.txt")
+      end
+
+      3.times do |lane|
+        data_entry = @layout.data_entries[lane]
+        unless @data_sizes[lane] == data_entry.physical_size && @data_hashers[lane].finish == data_entry.file_hash &&
+               @raw_sizes[lane] == data_entry.uncompressed_size.not_nil! &&
+               @raw_hashers[lane].finish == data_entry.uncompressed_hash.not_nil!
+          raise CorruptPartError.new("Wide merge data or raw hash does not match checksums.txt")
+        end
+        unless File.size(@data_files[lane].path).to_u64 == data_entry.physical_size
+          raise CorruptPartError.new("Wide merge data file changed size while reading")
+        end
+      end
+      @mark_readers.each(&.finish)
+      nil
+    end
+
+    private def checked_mul(left : UInt64, right : UInt64) : UInt64
+      raise CorruptPartError.new("Wide merge size arithmetic overflows") if right != 0_u64 && left > UInt64::MAX // right
+      left * right
+    end
+
+    private def checked_add(left : UInt64, right : UInt64) : UInt64
+      raise CorruptPartError.new("Wide merge size arithmetic overflows") if left > UInt64::MAX - right
+      left + right
+    end
+  end
+end

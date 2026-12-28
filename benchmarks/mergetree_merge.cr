@@ -1,0 +1,201 @@
+require "crystal-click"
+require "json"
+require "file_utils"
+
+# Companion to the native MergeTree probe. Input generation and the
+# independent, exact result oracle are outside the publication timer.
+module MergeProbe
+  extend self
+
+  alias Worker = NamedTuple(idle_scans: Int64, idle_ns: Int64, scans: Int64, first_ns: Int64, last_ns: Int64)
+
+  def now : Int64
+    raise "clock_gettime failed" unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC, out t) == 0
+    t.tv_sec.to_i64 * 1_000_000_000_i64 + t.tv_nsec.to_i64
+  end
+
+  def key(shape, part, row, parts, n) : UInt64
+    case shape
+    when "disjoint"    then (part * n + row).to_u64
+    when "partial"     then (part * (n // 2) + row).to_u64
+    when "interleaved" then (row * parts + part).to_u64
+    else                    raise "invalid key distribution"
+    end
+  end
+
+  def bytes(paths) : Int64
+    paths.sum(0_i64) { |path| Dir.children(path).sum(0_i64) { |f| File.size(File.join(path, f)) } }
+  end
+
+  private class Gate
+    @ready = Atomic(Int32).new(0)
+    @start = Atomic(Int64).new(0_i64)
+    @finish = Atomic(Int64).new(0_i64)
+    @aborted = Atomic(Bool).new(false)
+
+    def arrive
+      @ready.add(1)
+    end
+
+    def ready
+      @ready.get
+    end
+
+    def start
+      @start.get
+    end
+
+    def start=(value : Int64)
+      @start.set(value)
+    end
+
+    def finish
+      @finish.get
+    end
+
+    def finish=(value : Int64)
+      @finish.set(value)
+    end
+
+    def abort
+      @aborted.set(true)
+    end
+
+    def aborted?
+      @aborted.get
+    end
+  end
+
+  def worker(table, oracle, gate) : Worker
+    table.with_part_paths do |paths|
+      CrystalClick::WidePart.open_reusable_numeric(paths.first, "pk") do |reader|
+        values = Slice(UInt64).new(oracle.size)
+        marks = reader.mark_count
+        read = -> {
+          reader.read_numeric_mark_range_into("pk", 0, marks, values)
+          raise "reader observed mismatched keys" unless values == oracle
+        }
+        3.times { read.call }
+        gate.arrive
+        until gate.start != 0
+          raise "aborted" if gate.aborted?
+          sleep 100.microseconds
+        end
+        idle_count = 0_i64
+        idle_start = now
+        loop do
+          read.call
+          idle_count += 1
+          break if now - idle_start >= 20_000_000
+        end
+        idle_ns = now - idle_start
+        gate.arrive
+        intervals = [] of Tuple(Int64, Int64)
+        loop do
+          break if gate.aborted?
+          t0 = now
+          read.call
+          t1 = now
+          intervals << {t0, t1}
+          break unless gate.finish == 0
+        end
+        count = first = last = 0_i64
+        intervals.each do |t0, t1|
+          next unless gate.start <= t0 && t1 <= gate.finish
+          first = t0 if count == 0
+          last = t1
+          count += 1
+        end
+        {idle_scans: idle_count, idle_ns: idle_ns, scans: count, first_ns: first, last_ns: last}
+      end
+    end
+  end
+
+  def measure(table, names, workers, oracle)
+    gate = Gate.new
+    reports = Array(Worker?).new(workers, nil)
+    errors = Array(Exception?).new(workers, nil)
+    threads = [] of Fiber::ExecutionContext::Isolated
+    begin
+      workers.times do |i|
+        threads << Fiber::ExecutionContext::Isolated.new("reader-#{i}") do
+          begin
+            reports[i] = worker(table, oracle, gate)
+          rescue ex
+            errors[i] = ex
+            gate.abort
+          end
+        end
+      end
+      until gate.ready == workers || gate.aborted?
+        sleep 100.microseconds
+      end
+      gate.start = 1_i64
+      until gate.ready == 2 * workers || gate.aborted?
+        sleep 100.microseconds
+      end
+      unless gate.aborted?
+        gate.start = now
+        {% if flag?(:legacy_merge) %}
+          raise "legacy requires two parts without a reader lease" unless names.size == 2 && workers == 0
+          table.merge_adjacent(names.first, names.last)
+        {% else %}
+          table.merge_parts(names)
+        {% end %}
+        gate.finish = now
+      end
+    ensure
+      gate.abort
+      threads.each(&.wait)
+    end
+    errors.each { |e| raise e if e }
+    {gate.start, gate.finish, reports.map(&.not_nil!)}
+  end
+
+  def run(root, shape, parts, n, readers, rounds)
+    raise "invalid geometry" unless 2 <= parts <= 16 && 1 <= n <= 1_000_000 && 0 <= readers <= 16 && rounds > 0
+    Dir.mkdir(root)
+    expected = [] of Tuple(UInt64, UInt64, UInt64)
+    parts.times { |p| n.times { |i| expected << {key(shape, p, i, parts, n), p.to_u64, i.to_u64} } }
+    expected.sort!
+    oracle = Slice(UInt64).new(n) { |i| key(shape, 0, i, parts, n) }
+    rounds.times do |r|
+      path = File.join(root, "table-#{r}")
+      table = CrystalClick::EmbeddedMergeTreeTable.create(path, "pk", "v")
+      names = Array(String).new(parts) do |p|
+        keys = Slice(UInt64).new(n) { |i| key(shape, p, i, parts, n) }
+        vals = Slice(String).new(n) { |i| String.new(Slice[p.to_u64, i.to_u64].to_unsafe_bytes) }
+        table.insert(keys, vals, rows_per_mark: 8192)
+      end
+      inputs = table.part_paths
+      raise "wrong input count" unless inputs.size == parts
+      input_bytes = bytes(inputs)
+      t0, t1, workers = measure(table, names, readers, oracle)
+      reopened = CrystalClick::EmbeddedMergeTreeTable.open(path)
+      outputs = reopened.part_paths
+      raise "wrong active output" unless outputs.size == 1 && File.basename(outputs.first) == "all_1_#{parts}_1"
+      count = 0
+      reopened.scan_typed(["pk", "v"]) do |batch|
+        values = batch.strings_for("v")
+        batch.values_for("pk", UInt64).each_with_index do |actual, i|
+          k, p, row = expected[count]
+          payload = values[i].to_slice
+          unless actual == k && payload.size == 16 &&
+                 IO::ByteFormat::LittleEndian.decode(UInt64, payload) == p &&
+                 IO::ByteFormat::LittleEndian.decode(UInt64, payload + 8) == row
+            raise "incorrect merged row #{count}"
+          end
+          count += 1
+        end
+      end
+      raise "wrong merged row count" unless count == expected.size
+      puts({merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
+            input_bytes: input_bytes, output_bytes: bytes(outputs), readers: workers}.to_json)
+      STDOUT.flush
+      FileUtils.rm_r(path) unless ENV["MERGE_KEEP"]? == "1"
+    end
+  end
+end
+
+raise "expected fresh-root shape parts rows-per-part readers rounds" unless ARGV.size == 6
+MergeProbe.run(ARGV[0], ARGV[1], ARGV[2].to_i, ARGV[3].to_i, ARGV[4].to_i, ARGV[5].to_i)

@@ -1,0 +1,249 @@
+module CrystalClick
+  class EmbeddedMergeTreeTable
+    # One decoded granule per source, regardless of total byte count.
+    MAX_MERGE_INPUTS = 16
+
+    # Merge adjacent immutable UInt64/String runs in stable block order.
+    def merge_parts(names : Array(String), rows_per_mark : Int32 = 8192) : String
+      validate_stream_request!(rows_per_mark)
+      unless 2 <= names.size <= MAX_MERGE_INPUTS
+        raise ArgumentError.new("streaming merge requires 2 to #{MAX_MERGE_INPUTS} parts")
+      end
+      sources = names.dup
+      with_reader_lock do
+        # This shared lock excludes inserts and reclamation. Other merges
+        # may run, so reserve the stage and recheck the interval at commit.
+        selected, stage = with_catalog_lock(LibC::FlockOp::EX) do
+          active, _, _, count, markers, _ = inventory_unlocked
+          runs = select_runs(active, sources)
+          preflight_new_part!(count, markers)
+          {runs, PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)}
+        end
+        begin
+          paths = selected.map(&.path)
+          WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) do |sink|
+            merge_sorted(paths) { |key, value| sink.append(key, value) }
+          end
+          {% if flag?(:crystal_click_test_failpoints) %}
+            TestFailpoint.hit("merge_staged")
+          {% end %}
+          verify_stream(stage, paths)
+          with_catalog_lock(LibC::FlockOp::EX) do
+            active, _, physical, count, markers, _ = inventory_unlocked
+            runs = select_runs(active, sources)
+            preflight_new_part!(count - 1, markers) # The stage already occupies a slot.
+            first = runs.first.info.min_block
+            last = runs.last.info.max_block
+            level = runs.max_of(&.info.level)
+            physical.each do |part|
+              if part.info.min_block == first && part.info.max_block == last
+                level = {level, part.info.level}.max
+              end
+            end
+            raise BoundsError.new("embedded merge level is exhausted") if level >= MergeTreePartInfo::MAX_LEVEL
+            publish_stream(stage, canonical_part_name(first, last, level + 1_u32))
+          end
+        ensure
+          with_catalog_lock(LibC::FlockOp::EX) { FileUtils.rm_r(stage) if Dir.exists?(stage) }
+        end
+      end
+    end
+
+    # Compare staged bytes against the inputs without retaining the result.
+    private def verify_stream(stage, paths) : Nil
+      output = WideMergeCursor.new(stage, @key_name, @value_name)
+      begin
+        merge_sorted(paths) do |key, value|
+          if output.done? || output.key != key || output.value != value
+            raise CorruptPartError.new("staged merge differs from the input rows")
+          end
+          output.advance
+        end
+        raise CorruptPartError.new("staged merge has trailing rows") unless output.done?
+      ensure
+        output.close
+      end
+    end
+
+    # Append sorted rows incrementally. The sink copies each value before
+    # append returns. A raised exception leaves no visible part.
+    def insert_stream(rows_per_mark : Int32 = 8192, & : WideMergeSink ->) : String
+      validate_stream_request!(rows_per_mark)
+      with_writer_lock do
+        active, _, physical, count, markers, _ = inventory
+        raise BoundsError.new("embedded table exceeds part limit") if active.size >= MAX_PARTS
+        preflight_new_part!(count, markers)
+        last = physical.reduce(0_i64) { |n, part| {n, part.info.max_block}.max }
+        raise BoundsError.new("embedded part block number is exhausted") if last == Int64::MAX
+        stage = PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)
+        begin
+          WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) { |sink| yield sink }
+          cursor = WideMergeCursor.new(stage, @key_name, @value_name)
+          begin
+            until cursor.done?
+              cursor.advance
+            end
+          ensure
+            cursor.close
+          end
+          publish_stream(stage, canonical_part_name(last + 1, last + 1, 0_u32))
+        ensure
+          FileUtils.rm_r(stage) if Dir.exists?(stage)
+        end
+      end
+    end
+
+    private def validate_stream_request!(rows_per_mark : Int32) : Nil
+      raise UnsupportedFormatError.new("streaming requires a UInt64/String table") unless @json_paths.empty?
+      unless 1 <= rows_per_mark <= WidePartWriter::MAX_ROWS_PER_MARK
+        raise ArgumentError.new("rows_per_mark is outside the writer limit")
+      end
+      validate_layout!
+    end
+
+    private def publish_stream(stage : String, name : String) : String
+      PartWriterInfrastructure::PartDirectoryPublisher.publish_exclusively(stage, File.join(parts_path, name))
+      Dir.mkdir(File.join(committed_path, name))
+      {% if flag?(:crystal_click_test_failpoints) %}
+        TestFailpoint.hit("marker_created")
+      {% end %}
+      name
+    end
+
+    private def select_runs(active : Array(PhysicalPart), names : Array(String)) : Array(PhysicalPart)
+      start = active.index { |part| part.name == names.first }
+      unless start && names.size <= active.size - start && names.each_with_index.all? { |name, i| active[start + i].name == name }
+        raise ArgumentError.new("merge inputs must be adjacent active parts in block order")
+      end
+      active[start, names.size]
+    end
+
+    # Drain a sorted run until its head crosses the smaller of the heap
+    # root's children. Disjoint runs need only one heap repair per part.
+    private def merge_sorted(paths : Array(String), & : UInt64, Bytes ->) : Nil
+      cursors = [] of WideMergeCursor
+      begin
+        paths.each { |path| cursors << WideMergeCursor.new(path, @key_name, @value_name) }
+        heap = (0...cursors.size).reject { |i| cursors[i].done? }
+        (heap.size // 2 - 1).downto(0) { |i| sift_down(heap, cursors, i) }
+        until heap.empty?
+          first = heap[0]
+          cursor = cursors[first]
+          next_run = smaller_child(heap, cursors, 1)
+          loop do
+            yield cursor.key, cursor.value
+            cursor.advance
+            if cursor.done?
+              last = heap.pop
+              heap[0] = last unless heap.empty?
+              break
+            end
+            break if next_run && before?(cursors, next_run, first)
+          end
+          sift_down(heap, cursors, 0) if heap.size > 1
+        end
+      ensure
+        cursors.each(&.close)
+      end
+    end
+
+    private def before?(cursors, a, b) : Bool
+      x = cursors[a].key
+      y = cursors[b].key
+      x < y || (x == y && a < b)
+    end
+
+    private def smaller_child(heap, cursors, left) : Int32?
+      return nil if left >= heap.size
+      if left + 1 < heap.size && before?(cursors, heap[left + 1], heap[left])
+        heap[left + 1]
+      else
+        heap[left]
+      end
+    end
+
+    private def sift_down(heap, cursors, parent) : Nil
+      while child = smaller_child(heap, cursors, parent * 2 + 1)
+        break unless before?(cursors, child, heap[parent])
+        index = parent * 2 + 1
+        index += 1 unless heap[index] == child
+        heap.swap(parent, index)
+        parent = index
+      end
+    end
+
+    # writer.lock pins data for scans. The immutable manifest is a second,
+    # short-lived advisory lock for inventory snapshots and publication.
+    # Always take it after writer.lock and release before reader callbacks.
+    private def with_catalog_lock(operation : LibC::FlockOp, &)
+      {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
+        path = File.join(@root, MANIFEST_FILE)
+        reject_symlink!(path, "manifest")
+        raise UnsupportedFormatError.new("embedded table manifest is missing") unless File.file?(path)
+        File.open(path, "r") do |file|
+          raise IO::Error.from_errno("cannot lock embedded inventory") unless LibC.flock(file.fd, operation) == 0
+          yield
+        end
+      {% else %}
+        raise UnsupportedFormatError.new("embedded inventory locks are unsupported on this platform")
+      {% end %}
+    end
+
+    private def large_stream?(path : String) : Bool
+      return false unless @json_paths.empty?
+      return true if File.size(File.join(path, "primary.idx")) > (WidePartTable::MAX_MARKS_PER_READER + 1) * 8_i64
+      return true if read_part_metadata(path, "count.txt").to_u64?.try { |n| n > WidePart::MAX_ROWS }
+      {@key_name, "#{@value_name}.size", @value_name}.any? do |column|
+        File.size(File.join(path, StreamName.hash(column) + ".bin")) > WidePart::MAX_DATA_FILE_BYTES
+      end
+    end
+
+    private def scan_streams(parts, columns, batch_rows, & : WidePartTableBatch ->) : Nil
+      types = columns.map { |column| embedded_column_type(column).not_nil! }
+      select_key = columns.includes?(@key_name)
+      select_value = columns.includes?(@value_name)
+      source_row = 0_u64
+      parts.each_with_index do |part, index|
+        # Legacy parts can have larger String granules. A large neighbour
+        # must not change the decoding limits for a previously readable part.
+        unless large_stream?(part.path)
+          table = WidePartTable.open_selected_typed([part.path], columns)
+          table.scan_typed(batch_rows) do |batch|
+            batch.rebase_coordinates!(index, source_row + batch.part_row_offset)
+            yield batch
+          end
+          source_row += table.total_row_count
+          next
+        end
+
+        cursor = WideMergeCursor.new(part.path, @key_name, @value_name)
+        begin
+          part_row = 0_u64
+          until cursor.done?
+            mark = cursor.mark_index
+            offset = cursor.mark_row_offset
+            keys = Array(UInt64).new(batch_rows)
+            values = Array(String).new(batch_rows)
+            count = 0
+            while !cursor.done? && cursor.mark_index == mark && count < batch_rows
+              keys << cursor.key if select_key
+              values << String.new(cursor.value) if select_value
+              count += 1
+              cursor.advance
+            end
+            numeric = {} of String => WidePartNumericSlice
+            strings = {} of String => Slice(String)
+            numeric[@key_name] = keys.to_unsafe.to_slice(count) if select_key
+            strings[@value_name] = values.to_unsafe.to_slice(count) if select_value
+            yield WidePartTableBatch.new(index, part.name, part.path, mark, offset, part_row,
+              source_row, columns, types, numeric, strings, {} of String => WidePartNullableSlice, count.to_u64)
+            source_row += count.to_u64
+            part_row += count.to_u64
+          end
+        ensure
+          cursor.close
+        end
+      end
+    end
+  end
+end

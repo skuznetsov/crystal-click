@@ -262,8 +262,9 @@ output equivalence, and measurement conditions must be pinned before using
 that number as evidence. Passing a speed target cannot replace type, MV, or
 projection compatibility.
 
-Boundary 2 now has bounded table ownership, a two-part logical merge, and
-explicit historical-part reclamation, but power-loss recovery remains open. Existing readers
+Boundary 2 includes table ownership, the W5 pair merge, an opt-in
+[streaming merge](mergetree-wide-merge.md) for 2–16 adjacent UInt64/String
+parts, and explicit historical-part reclamation. Power-loss recovery remains open. Existing readers
 and the offline catalog provide useful inputs; the latter remains read-only
 and cannot infer a server's Active state from a physical directory inventory.
 
@@ -420,6 +421,16 @@ checks passed; and the pinned W3 ClickHouse physical oracle remained green.
 The read-lock falsifier first failed on an unlocked child reader and passed
 after shared-lock coverage. A later change to the reader, writer, filesystem
 publication behavior, or manifest format reopens the corresponding claim.
+
+## Streaming extension to W5
+
+`merge_parts` and `insert_stream` use the same layout, publication marker and
+reclamation rules. The new cursor checks complete streams incrementally.
+`scan_typed` uses it for parts above the general reader limits. A shared
+writer lock pins sources during the merge. Short manifest locks serialize
+inventory snapshots and publication. A competing merge that covered any
+selected input invalidates the request before publication. The scope,
+memory bounds and measurements are in the [merge guide](mergetree-wide-merge.md).
 
 ## Verified slice W5: two-part logical merge without reclamation
 

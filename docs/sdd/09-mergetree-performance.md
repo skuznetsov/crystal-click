@@ -168,3 +168,27 @@ publication. Compare the previous SDK, current SDK and native ClickHouse
 and finalization. Read each layout with both retained readers under
 the same publishing load. Keep throughput, tail latency and actual
 stream sizes separate. A smaller file alone cannot qualify a speedup.
+
+## Bounded multi-part merge
+
+The target is a stable k-way merge of adjacent immutable Wide parts with a
+UInt64 key and a binary String value. Stream both columns and the output
+through bounded granules. Retain input block order at equal keys. Keep the
+existing general reader limits and the JSON contract. Refuse unsupported
+shapes, bad order, broken frames or marks, stale source names and conflicts
+before visibility. A failed merge must leave all original parts readable.
+Readers must observe one complete generation. Explicit reclamation must
+never unlink a live source during an embedded scan or an in-flight merge.
+
+Compare the previous two-part embedded merge, the streaming path and an
+actual ClickHouse 27.1 merge of the same rows. Separate preparation, timed
+merge through publication, verification and reclamation. Test disjoint,
+partially overlapping and interleaved ranges. Validate order, duplicate
+stability and binary payloads. Require timestamps showing real reader
+overlap, with idle-reader controls. Record logical and physical byte counts,
+peak memory and host limits separately. The capacity gate requires at least
+150,000,000,000 bytes of actual compressed input data streams, excluding
+marks, indexes and metadata. Enforce `memory.max=8000000000` with
+`memory.swap.max=0`, record cgroup events and RSS, reopen and compare every
+key and payload. Small timings or extrapolations cannot qualify it.
+See the [merge guide](../mergetree-wide-merge.md) for the measured scope.

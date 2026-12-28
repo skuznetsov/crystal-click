@@ -1,0 +1,143 @@
+require "./spec_helper"
+require "../src/crystal-click/internal/wide_merge_sink"
+
+describe CrystalClick::WideMergeSink do
+  it "streams a reader-compatible String part with binary and all-empty marks" do
+    parent = File.tempname("crystal-click-wide-merge-sink")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "stage")
+    Dir.mkdir(stage)
+    borrowed = Bytes[0_u8, 255_u8, 0x41_u8]
+    expected_binary = Bytes[0_u8, 255_u8, 0x41_u8]
+
+    begin
+      CrystalClick::WideMergeSink.open(stage, "pk", "payload", 3) do |sink|
+        sink.append(2_u64, "alpha".to_slice)
+        sink.append(4_u64, borrowed)
+        borrowed[0] = 0x7f_u8
+        sink.append(8_u64, "tail".to_slice)
+        sink.append(9_u64, Bytes.empty)
+        sink.append(12_u64, Bytes.empty)
+        sink.rows.should eq(5_u64)
+      end
+
+      key_part = CrystalClick::WidePart.open(stage, "pk")
+      value_part = CrystalClick::WidePart.open_typed(stage, "payload")
+      key_part.row_count.should eq(5_u64)
+      value_part.row_count.should eq(5_u64)
+      key_part.mark_row_counts.should eq([3_u64, 2_u64])
+      value_part.mark_row_counts.should eq([3_u64, 2_u64])
+      key_part.read_uint64_mark_range("pk", 0, 2).should eq([2_u64, 4_u64, 8_u64, 9_u64, 12_u64])
+      value_part.read_string_mark_range("payload", 0, 2).map(&.to_slice.to_a).should eq([
+        "alpha".to_slice.to_a,
+        expected_binary.to_a,
+        "tail".to_slice.to_a,
+        Bytes.empty.to_a,
+        Bytes.empty.to_a,
+      ])
+
+      checksums = CrystalClick::PartChecksums.open(stage)
+      checksums.entries.each_key do |name|
+        checksums.validate_selected_entries(stage, name)
+      end
+      index = CrystalClick::PrimaryKeyIndex.open(stage, 2, checksums)
+      index.keys.should eq([2_u64, 9_u64, 12_u64])
+      File.read(File.join(stage, "count.txt")).should eq("5")
+      File.read(File.join(stage, "columns.txt")).should eq(
+        "columns format version: 1\n2 columns:\n`pk` UInt64\n`payload` String\n"
+      )
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "flushes before the 16 MiB payload bound and closes files after an error" do
+    parent = File.tempname("crystal-click-wide-merge-sink-bounds")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "stage")
+    Dir.mkdir(stage)
+    large = Bytes.new(8 * 1024 * 1024, 0x61_u8)
+    sink_ref : CrystalClick::WideMergeSink? = nil
+
+    begin
+      CrystalClick::WideMergeSink.open(stage, "pk", "payload", 10) do |sink|
+        sink_ref = sink
+        sink.append(1_u64, large)
+        sink.append(2_u64, large)
+        sink.append(3_u64, Bytes[0x62_u8])
+        sink.rows.should eq(3_u64)
+      end
+
+      key_part = CrystalClick::WidePart.open(stage, "pk")
+      value_part = CrystalClick::WidePart.open_typed(stage, "payload")
+      key_part.mark_row_counts.should eq([2_u64, 1_u64])
+      value_part.mark_row_counts.should eq([2_u64, 1_u64])
+      large_values = value_part.read_string_mark_range("payload", 0, 1)
+      large_values.size.should eq(2)
+      large_values[0].to_slice.should eq(large)
+      large_values[1].to_slice.should eq(large)
+      value_part.read_string_mark_range("payload", 1, 1).should eq(["b"])
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "uses matching LZ4 frames for repeated lengths and payload bytes" do
+    parent = File.tempname("crystal-click-wide-merge-sink-compression")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "stage")
+    Dir.mkdir(stage)
+    repeated = Bytes.new(1024, 0x61_u8)
+
+    begin
+      CrystalClick::WideMergeSink.open(stage, "pk", "payload", 1000) do |sink|
+        1000.times do |row|
+          sink.append(row.to_u64, repeated)
+        end
+      end
+
+      size_file = File.join(stage, "#{CrystalClick::StreamName.hash("payload.size")}.bin")
+      value_file = File.join(stage, "#{CrystalClick::StreamName.hash("payload")}.bin")
+      File.size(size_file).should be < 8_i64 * 1000_i64
+      File.size(value_file).should be < 1024_i64 * 1000_i64
+      decoded = CrystalClick::WidePart.open_typed(stage, "payload").read_string_mark_range("payload", 0, 1)
+      decoded.size.should eq(1000)
+      decoded.each { |value| value.to_slice.should eq(repeated) }
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "rejects oversized rows and descending keys while closing opened files" do
+    parent = File.tempname("crystal-click-wide-merge-sink-errors")
+    Dir.mkdir(parent)
+    stage = File.join(parent, "stage")
+    Dir.mkdir(stage)
+    sink_ref : CrystalClick::WideMergeSink? = nil
+
+    begin
+      expect_raises(ArgumentError) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 2) do |sink|
+          sink_ref = sink
+          sink.append(4_u64, "ok".to_slice)
+          sink.append(3_u64, "descending".to_slice)
+        end
+      end
+      expect_raises(ArgumentError) { sink_ref.not_nil!.append(5_u64, Bytes.empty) }
+
+      FileUtils.rm_rf(stage)
+      Dir.mkdir(stage)
+      sink_ref = nil
+      oversized = Bytes.new(16 * 1024 * 1024 + 1, 0_u8)
+      expect_raises(ArgumentError) do
+        CrystalClick::WideMergeSink.open(stage, "pk", "payload", 2) do |sink|
+          sink_ref = sink
+          sink.append(1_u64, oversized)
+        end
+      end
+      expect_raises(ArgumentError) { sink_ref.not_nil!.append(2_u64, Bytes.empty) }
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end

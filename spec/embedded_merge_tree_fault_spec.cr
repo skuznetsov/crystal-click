@@ -11,6 +11,8 @@ require "./spec_helper"
       case worker
       when "insert"
         table.insert([7_u64].to_unsafe.to_slice(1), ["crash-row"].to_unsafe.to_slice(1), rows_per_mark: 1)
+      when "merge"
+        table.merge_parts(table.part_paths.map { |p| File.basename(p) })
       when "reclaim"
         table.reclaim_obsolete!
       else
@@ -136,6 +138,27 @@ require "./spec_helper"
         reopened.part_paths.map { |path| File.basename(path) }.should eq(["all_1_1_0"])
         Dir.children(File.join(root, "committed")).should eq(["all_1_1_0"])
         embedded_fault_rows(reopened).should eq([{7_u64, "crash-row"}])
+      end
+    end
+
+    it "recovers a staged, renamed or committed streaming merge after SIGKILL" do
+      ["merge_staged", "part_published", "marker_created"].each do |phase|
+        with_embedded_fault_parent do |parent|
+          root = File.join(parent, "table")
+          table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "value")
+          names = Array.new(3) { |i| table.insert(Slice[i.to_u64], Slice[i.to_s]) }
+          sigkill_embedded_fault_worker(root, "merge", phase, File.join(parent, "ready"))
+          reopened = CrystalClick::EmbeddedMergeTreeTable.open(root)
+          expected = phase == "marker_created" ? ["all_1_3_1"] : names
+          reopened.part_paths.map { |p| File.basename(p) }.should eq(expected)
+          embedded_fault_rows(reopened).should eq([{0_u64, "0"}, {1_u64, "1"}, {2_u64, "2"}])
+          if phase != "marker_created"
+            reopened.orphan_part_names.size.should eq(1)
+            reopened.merge_parts(names).should eq(phase == "part_published" ? "all_1_3_2" : "all_1_3_1")
+          end
+          reopened.reclaim_obsolete!
+          embedded_fault_rows(reopened).size.should eq(3)
+        end
       end
     end
 

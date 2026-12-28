@@ -461,4 +461,9 @@ bounded immutable parts in one partition. Use a sorted `UInt64` key with a
 It supports insert, adjacent-part merge, reopen, and typed scans. Store it
 outside ClickHouse server data roots. It uses the same exclusive publisher and
 requires cooperating processes and local advisory locks.
+The [streaming API](mergetree-wide-merge.md) accepts 2–16 adjacent runs
+with `UInt64` keys, binary `String` payloads, raw adaptive marks and one LZ4
+frame per nonempty stream per granule. Each String granule is limited to
+16 MiB. Use `scan_typed` to consume large outputs. The general part reader,
+primary-key candidate scans and `merge_adjacent` retain their original limits.
 See the [embedded table profile](EMBEDDED_MERGETREE_FRONTIER.md).

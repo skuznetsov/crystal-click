@@ -1,0 +1,385 @@
+# Streaming Wide merges in CrystalClick
+
+Use an embedded table outside ClickHouse server data directories. For a sorted
+`UInt64` key and a binary `String` value, `insert_stream` accepts incremental
+rows and `merge_parts` replaces 2–16 adjacent active parts with one part.
+The original `merge_adjacent` remains available within the W5 two-part
+limits. The streaming API does not support JSON, arbitrary ClickHouse parts,
+mutation semantics or a background scheduler.
+
+```crystal
+require "crystal-click/storage"
+
+table = CrystalClick::EmbeddedMergeTreeTable.create(ARGV[0], "pk", "v")
+names = Array.new(4) do |part|
+  table.insert_stream(rows_per_mark: 256) do |sink|
+    1000.times do |i|
+      key = (4 * i + part).to_u64
+      sink.append(key, "row-#{key}".to_slice)
+    end
+  end
+end
+puts table.merge_parts(names, rows_per_mark: 256) # all_1_4_1
+reopened = CrystalClick::EmbeddedMergeTreeTable.open(ARGV[0])
+reopened.scan_typed(["pk", "v"], batch_rows: 128) do |batch|
+  keys = batch.values_for("pk", UInt64)
+  values = batch.strings_for("v")
+  keys.each_with_index { |key, i| raise "wrong row" unless values[i] == "row-#{key}" }
+end
+reopened.reclaim_obsolete! # optional, after releasing all reader leases
+```
+
+Pass the names in ascending block order. Inside one output, ties keep
+source block order, then original row order. Other active parts remain in
+block order. The table does not globally sort an arbitrary selection.
+`sink.append` copies the value before returning. Do not retain the sink
+or a scan batch after its block.
+
+## Memory and correctness
+
+- A [cursor](../src/crystal-click/internal/wide_merge_cursor.cr) walks
+  the raw primary index and three raw adaptive mark streams with one-mark
+  lookahead. The SDK profile has a separate String length stream and one
+  LZ4 frame for each nonempty lane of a granule. Empty String granules can
+  share a physical offset. Each granule has at most 65,536 rows and 16 MiB
+  of String bytes. A larger individual value fails. The
+  [sink](../src/crystal-click/internal/wide_merge_sink.cr) flushes early
+  when the next row would cross the byte cap. Byte counts, row totals and
+  offsets use 64-bit arithmetic. A part can have at most `Int32::MAX` data
+  marks. Filesystem and table inventory limits still apply.
+- Each cursor retains one compressed scratch buffer and separate reusable
+  key, length and payload decode buffers. Reuse is private to the cursor.
+  A borrowed payload expires on advance. The sorted
+  [merge](../src/crystal-click/internal/embedded_stream_merge.cr) uses
+  a heap of source ordinals. It drains the winning source until a competing
+  head precedes it. The second pass reopens the sources and compares each
+  staged key and payload byte with the stable merge before publication.
+  Both passes check order, frame boundaries and checksums, raw and physical
+  stream hashes, index keys, mark grids, cardinality and final sentinels.
+  On large data, the second pass costs another input and output read.
+- Working buffers scale with fan-in and granule size. The runtime,
+  filesystem cache, independent readers and other merges need their own
+  capacity. The library does not enforce a process-wide RAM quota. Reserve
+  disk space for all inputs and the staged result together. Covered sources
+  persist until explicit reclamation. The 8 GB result below is a measured
+  single-merge workload under an external hard limit.
+- The shared `writer.lock` pins files for scans and streaming merges.
+  A short lock on the immutable manifest protects inventory, stage
+  reservation and the marker transition. An overlapping winner invalidates
+  the loser's active interval. A failed rename cannot replace an existing
+  directory. A process killed before marker creation can leave an invisible
+  stage or a reserved orphan. After marker creation readers see the new
+  generation. A pinned reader can finish on the older files. A snapshot of
+  paths alone does not pin them. Use `with_part_paths` while directly
+  reading those files. Inserts and reclamation require the exclusive
+  writer lock and can wait for long scans or merges.
+- This assumes cooperating processes, immutable committed files and local
+  advisory locks. It provides process-crash recovery, with no promise of
+  power-loss durability, protection from arbitrary external filesystem
+  edits or exactly-once retries. Consume `scan_typed` to completion for
+  whole-stream checks. Previously emitted batches cannot be retracted if a
+  later block fails. A large embedded part uses sequential typed scans and
+  can feed another streaming merge. Direct `WidePart`, general
+  `WidePartTable`, primary-key candidate scans and the W5 pair merge
+  keep their existing limits. Small parts alongside large ones keep their
+  existing reader, including legacy values over 16 MiB.
+
+## One merger with concurrent readers
+
+CrystalClick improved over its previous pair merge in all nine cases.
+ClickHouse 27.1 completed merges faster in all 45 matched cases.
+In the 27 cases with readers the SDK's aggregate rate on the retained key
+column was 3.10–5.67× the native rate. This is a hot, repeated key scan.
+It does not predict cold reads, String throughput or query speed.
+
+[All medians](../benchmarks/mergetree_types/wide-merge.csv) ·
+[Per-run timings](../benchmarks/mergetree_types/wide-merge.json.gz) ·
+[Graviton5 repeat](../benchmarks/mergetree_types/wide-merge-graviton-repeat.json.gz)
+
+### How sensitive is the reader advantage?
+
+The SDK already checked 3.24–5.70× as many keys per second before the
+merge. In **22 of 27** primary cases ClickHouse retained a larger
+fraction of its own control rate. For each measured process, divide the
+aggregate busy rate by the sum of its workers' pre-merge rates, then
+take the median of six fractions. Dividing the two medians instead gives
+the same count but changes individual cases. On the separate Graviton5
+repeat those two methods give 6/9 and 5/9. This metric includes start
+synchronization, competition for CPU and incomplete scans at both ends.
+
+After the control, the SDK keeps scanning while C++ workers wait at a
+barrier. The median fraction of the merge outside a worker's first
+complete scan start and last complete scan end was 0.15% for the SDK
+and 1.33% for C++. An outlying C++ worker missed 92.97% of its window.
+Recomputing aggregate rates from each worker's own first-to-last span
+gives 3.07–5.61× in favor of the SDK. Even crediting C++ with two extra
+hypothetical scans per worker yields 2.98–5.47×. The latter is a stress
+test of the boundary rule. Neither adjustment isolates the cost of
+contention. Both series, considered separately, agree on the directions
+of the original absolute reader and merge latency comparisons.
+
+### Two parts, 65,536 rows, no readers
+
+Times are median milliseconds. Speedup is the previous SDK time divided
+by the new SDK time.
+
+| Host | Keys | Previous SDK | Streaming SDK | Speedup | ClickHouse |
+|:---|:---|---:|---:|---:|---:|
+| EPYC 9R14 | disjoint | 21.18 | 14.19 | 1.49× | 5.16 |
+| EPYC 9R14 | partial | 20.66 | 14.61 | 1.41× | 6.64 |
+| EPYC 9R14 | interleaved | 21.23 | 14.74 | 1.44× | 8.19 |
+| M2 Max | disjoint | 20.03 | 16.28 | 1.23× | 4.21 |
+| M2 Max | partial | 19.36 | 15.79 | 1.23× | 4.78 |
+| M2 Max | interleaved | 19.01 | 16.42 | 1.16× | 5.75 |
+| Graviton5 | disjoint | 13.53 | 9.88 | 1.37× | 3.66 |
+| Graviton5 | partial | 13.67 | 9.70 | 1.41× | 4.61 |
+| Graviton5 | interleaved | 13.93 | 10.42 | 1.34× | 6.00 |
+
+### Four interleaved parts, 131,072 rows
+
+The last two columns are aggregate **millions of keys checked per second**
+during the merge. The denominator is the complete merge interval.
+
+| Host | Readers | SDK ms | CH ms | SDK Mkeys/s | CH Mkeys/s |
+|:---|---:|---:|---:|---:|---:|
+| EPYC 9R14 | 0 | 32.34 | 14.51 | — | — |
+| EPYC 9R14 | 1 | 32.06 | 14.82 | 739 | 131 |
+| EPYC 9R14 | 2 | 32.26 | 14.82 | 1475 | 263 |
+| EPYC 9R14 | 4 | 32.91 | 14.88 | 2922 | 523 |
+| M2 Max | 0 | 33.99 | 9.87 | — | — |
+| M2 Max | 1 | 37.26 | 11.03 | 838 | 223 |
+| M2 Max | 2 | 36.70 | 10.88 | 1611 | 431 |
+| M2 Max | 4 | 38.67 | 10.76 | 2641 | 852 |
+| Graviton5 | 0 | 24.17 | 10.89 | — | — |
+| Graviton5 | 1 | 24.10 | 10.69 | 929 | 206 |
+| Graviton5 | 2 | 53.79 | 21.11 | 1431 | 308 |
+| Graviton5 | 4 | 80.67 | 42.25 | 1595 | 360 |
+
+### Workload and interpretation
+
+- The [SDK probe](../benchmarks/mergetree_merge.cr) compares the previous
+  `merge_adjacent` at `6ac074fd8bc2624f8175adff1643b946e16a7b3b` with
+  `merge_parts`. The [native probe](../benchmarks/clickhouse_read_rows/wide_merge.cpp)
+  uses `StorageMergeTree::optimize(final=true)` at ClickHouse 27.1 revision
+  `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. It checks that all input
+  parts are active before the merge and a single Wide result is active after.
+  Each engine times the request through publication. The SDK's staged
+  replay is included. Fixture setup, reopening, exact comparison of every
+  result against the sorted key and payload oracle, and cleanup are outside.
+- Each part has 32,768 rows in four granules. For zero-based part `p`,
+  row `i`, size `n` and fan-in `k`, the three distributions use
+  `p*n+i`, `p*(n/2)+i` or `k*i+p`. The 16-byte String contains little-endian
+  UInt64 values for the source ordinal and row. Duplicate keys exercise
+  stable ordering. The logical inputs match. Each engine writes its own
+  physical parts. Four interleaved inputs occupied 4,217,088 bytes in the
+  SDK and 1,062,721 in ClickHouse. The outputs used 1,950,573 and 759,153
+  bytes respectively. The SDK sums part files and ClickHouse reports
+  `getBytesOnDisk()`. Neither count measures device traffic.
+- Independent workers pin the oldest source part, keep their open reader
+  and reuse output buffers. Each scan checks all keys against a contiguous
+  oracle. The SDK uses `open_reusable_numeric`. C++ uses retained
+  `IMergeTreeReader::readRows` with checksums and synchronous marks.
+  Each worker warms up, then records a control rate for at least 20 ms
+  before the merge. The busy rate counts only complete, verified scans
+  whose endpoints fall inside the merge. All 756 measured worker runs
+  contributed at least one such scan. This does not establish simultaneous
+  CPU residency. The CSV also reports the sum of idle worker rates.
+- The [driver](../scripts/benchmark_wide_merge.py) runs two series in
+  opposite order. Each case in each series uses one discarded process
+  followed by three measured fresh processes. Medians use the six
+  retained observations, 594 timed merges in total. Process RSS includes
+  setup and verification. The archive includes the discarded runs.
+- Hosts were an AMD EPYC 9R14 on Linux x86-64, an Apple M2 Max on macOS
+  ARM64 and a shared two-vCPU Graviton5 t9g.medium on Linux ARM64.
+  EPYC timings used CPUs 8–16 while the capacity test used 24–27 on a
+  separate disk. The shared host's 512 MiB benchmark cgroup had swap
+  disabled and peaked at 201,875,456 bytes. Host swap counters changed
+  outside that cgroup. A second complete Graviton5 series peaked at
+  183,169,024 bytes with no swap-out change on the host. With four
+  readers and interleaved keys it measured 78.64 / 32.97 ms and
+  1,610 / 342 Mkeys/s (SDK / ClickHouse). Keep both series separate.
+  Five runnable workers compete for two vCPUs. These are host observations,
+  with no extrapolation to a dedicated Graviton or ClickHouse Cloud.
+
+## Capacity test
+
+The capacity workload uses four interleaved parts on EPYC, each with
+4,590,000 rows. The primary key is `4*i+p`. Each 8,192-byte value starts
+with that key in little-endian order. The remaining bytes come from a
+deterministic 32 MiB pool. Each granule contains 256 rows. This low
+compressibility deliberately makes the physical test large. Every frame
+uses LZ4, including literal sequences. Framing and literal expansion can
+make these files slightly larger than the uncompressed data. The threshold
+counts the lengths of the compressed `.bin` files alone. Marks, indexes,
+metadata, holes and hypothetical compression ratios contribute nothing.
+
+The budget is 8,000,000,000 bytes, including charged file cache, with
+swap disabled. Each phase gets a fresh Linux cgroup v2 on CPUs 24–27.
+The encrypted gp3 disk was provisioned for 5,000 IOPS and 1,000 MiB/s.
+It grew from 400 GiB to 465 GiB between the SDK and native runs.
+Both engines used the same ext4 filesystem. This measures one merger without concurrent readers at capacity. The
+three-host reader matrix above is a separate small workload.
+
+The [SDK capacity probe](../benchmarks/mergetree_merge_large.cr) writes,
+merges, then reopens in separate processes. The final scan checks global
+offsets, key order and every payload byte. The
+[ClickHouse check](../scripts/check_wide_merge_clickhouse.py) attaches the
+SDK output in a fresh disposable store. It then runs a separate native
+merge over hard links to the four original input files. Background merges
+are stopped before attachment. The native timer brackets
+`SYSTEM START MERGES` and `OPTIMIZE TABLE ... FINAL` with two server
+timestamps in one process. It excludes process startup, attachment,
+separate validation and cleanup. The SDK uses a monotonic timer around
+`merge_parts`, including source replay and verification before publication.
+Neither timing includes the extra filesystem sync between phases.
+
+For both outputs, ClickHouse reads the two columns in a single thread.
+The [independent RowBinary checker](../benchmarks/mergetree_merge_oracle.cr)
+requires the exact key, encoded String length, prefix and 8,184 remaining
+bytes per row, then EOF. It does not call the SDK reader. The checker also
+requires a successful `CHECK TABLE` and exactly one active Wide result.
+
+### Observations on the large fixture
+
+[Phase records, build hashes and decoder pilot](../benchmarks/mergetree_types/wide-merge-large.json)
+
+Four fully allocated LZ4 inputs of 37,823,877,096 bytes each totaled
+**151,295,508,384 bytes** for 18,360,000 rows. Both engines merged
+the same four streams on the same EPYC. Each timed phase ran once.
+
+| Operation | Elapsed seconds | Output stream bytes |
+|:---|---:|---:|
+| SDK generate and publish four parts | 667.924 | 151,295,508,384 |
+| SDK merge with staged replay | 1,466.480 | 151,295,508,301 |
+| SDK reopen and check every row | 485.765 | — |
+| ClickHouse 27.1.1.2425 native FINAL | 1,386.626 | 150,410,295,511 |
+
+The SDK merge took 79.85 seconds longer. This difference describes two
+sequential executions. The runs used different disk capacities and
+validation policies, with no randomized repeats. Neither the generation
+nor the full verification timing is a matching native read or write
+benchmark. See [complete writes](mergetree-wide-pack.md) and
+[retained reads](mergetree-wide-hot.md) for the paired small workloads.
+
+The SDK merge reached 67,992 KiB (66.4 MiB) maximum process RSS. Its
+cgroup reached 8,000,000,000 bytes including charged cache. Both engines
+passed the external limit with zero swap usage and zero OOM events.
+Process RSS in the native record covers the largest process across the
+whole invocation, including verification. It is not a simultaneous
+total or an isolated native merge measurement. The independent readbacks
+both verified all 18,360,000 complete rows and EOF, and both
+`CHECK TABLE` calls returned 1.
+
+The initial native command could exit successfully with four active
+parts still present. The active-part check rejected that attempt.
+With `optimize_throw_if_noop=1`, ClickHouse reported code 388 with
+246.83 GiB free and unreserved versus 281.82 GiB required. The measured
+native result is from the larger volume, after checking the transition
+from four active Wide parts to one. No declined attempt contributes a
+timing.
+
+### Reusing private decoder buffers
+
+An exploratory counterbalanced sequence (ABBA followed by BAAB) compared
+allocating versus reusing the decoder buffers within a cursor on
+smaller cached fixtures. EPYC, with 1,318,479,608 input bytes, improved
+from 3,175.44 to 2,138.35 ms by median (1.48×). M2 Max, with
+296,658,128 bytes, went from 647.45 to 704.07 ms. The four reuse times
+on M2 Max ranged from 469.68 to 1,065.86 ms. These observations motivate
+buffer reuse. They do not establish a portable speedup or measure its
+effect at 150 GB.
+
+The large test spanned three SDK source states. Preparation used the
+pre-reuse build, the merge used the reusable decoder and the final
+readback used a later scan-dispatch adjustment for tables containing
+both small and large parts. The evidence records each build separately.
+A new run with the current tree uses the same build for all three
+phases.
+
+## Reproduce
+
+Use Crystal 1.22.3 in release mode. From the repository root, validate
+the stored measurements and run the relevant specs. The source check
+intentionally fails after changes to the measured code. The archive tests
+can still replay historical results.
+
+```sh
+python3 -B scripts/benchmark_wide_merge.py --check-source
+python3 -B scripts/test_wide_merge.py
+crystal spec -Dcrystal_click_test_failpoints spec/embedded*_spec.cr \
+  spec/wide_merge*spec.cr spec/part_checksums_spec.cr \
+  spec/wide_lz4_numeric_packing_spec.cr spec/wide_part_writer_spec.cr
+```
+
+To collect a new small matrix, use a fresh checkout per host. Set
+`CH_SRC` to a clean checkout of the pinned ClickHouse source and
+`CH_BUILD` to its unprofiled Release Ninja build with
+`clickhouse-read-rows` already built. Set `host` to `linux-x86_64`,
+`linux-arm64` or `macos-arm64`. The Linux ARM64 run used cross-compiled
+objects linked on the target host. Execute the driver on the target
+architecture, keeping the native binary's adjacent `build.json`.
+
+```sh
+set -eu
+out="$PWD/build/merges"
+mkdir -p "$out/legacy" "$out/work"
+git archive 6ac074fd8bc2624f8175adff1643b946e16a7b3b src | tar -xf - -C "$out/legacy"
+stdlib=$(crystal env CRYSTAL_PATH)
+cp benchmarks/mergetree_merge.cr "$out/legacy/probe.cr"
+(cd "$out/legacy" && CRYSTAL_PATH="$PWD/src:$stdlib" \
+  crystal build --release -Dlegacy_merge probe.cr -o ../old)
+export CRYSTAL_PATH="$PWD/src:$stdlib"
+crystal build --release benchmarks/mergetree_merge.cr -o "$out/sdk"
+python3 -B scripts/wide_merge_build.py --clickhouse "$CH_SRC" \
+  --build-dir "$CH_BUILD" --output "$out/native"
+python3 -B scripts/benchmark_wide_merge.py --legacy "$out/old" \
+  --sdk "$out/sdk" --cpp "$out/native/clickhouse-wide-merge" \
+  --work "$out/work" --output "$out/$host.json"
+```
+
+Collect all three JSON files into one directory. Use
+`python3 -B scripts/benchmark_wide_merge.py --import-dir "$results"`
+to replace the main archive and CSV after reviewing the new series.
+The Graviton repeat is a separate run. Keep it with its matching primary.
+
+For the capacity workload, use an empty disposable directory `$scratch`
+on a local filesystem supporting hard links, an official 27.1 binary
+`$ch`, a delegated systemd user scope with memory accounting and GNU
+time. Pick four allowed CPUs in `$cpus`. Running these commands without
+removing either output needs room for the original inputs and SDK
+output **plus** the native reservation of about twice the input size.
+Start with at least 650 GB free and check the actual unreserved space
+before the native merge. To smoke-test the same steps, use `n=40000`
+and `minimum=1300000000` instead. Use synthetic data only. The temporary
+ClickHouse stores hard-link the fixture and are for this test alone.
+
+```sh
+set -eu
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+mkdir -p build/merges
+crystal build --release benchmarks/mergetree_merge_large.cr -o build/merges/large
+crystal build --release benchmarks/mergetree_merge_oracle.cr -o build/merges/oracle
+n=4590000
+minimum=150000000000
+budget() {
+  bash scripts/check_wide_merge_budget.sh taskset -c "$cpus" "$@"
+  sync -f "$scratch"
+}
+for phase in prepare merge verify
+do
+  budget build/merges/large "$scratch/table" "$phase" "$n" "$minimum"
+done
+for mode in large native
+do
+  budget python3 -B scripts/check_wide_merge_clickhouse.py "$mode" "$ch" \
+    "$scratch/table" "$scratch/check-$mode" "$n" --oracle build/merges/oracle
+done
+```
+
+The measured run kept the four original input inodes in a separate
+fixture after the SDK and ClickHouse readbacks agreed. Only the verified
+synthetic SDK output and disposable store were removed before the native
+merge. That allowed the native run to fit on the expanded 465 GiB volume.
+Recheck physical sizes, cgroup enforcement,
+ordered readbacks and overlap on changes to the input distribution,
+reader lifetime, codecs, verification policy, build, machine or storage.

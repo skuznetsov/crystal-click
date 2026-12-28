@@ -362,6 +362,12 @@ directory and supports insertion, adjacent-part merge, reopening and scans
 for its bounded schemas. Its locking and commit markers provide
 process-level coordination with cooperating callers.
 
+For sorted `UInt64` keys and binary `String` values, `insert_stream` writes
+incremental rows and `merge_parts` merges 2–16 adjacent runs while existing
+readers keep their source parts. The [streaming merge guide](docs/mergetree-wide-merge.md)
+covers limits, verification, the 8 GB memory test and comparisons with
+ClickHouse 27.1 on three hosts.
+
 Start with the [storage guide](docs/library-guide.md) for catalog and table
 workflows. The [storage reference](docs/storage-reference.md) details
 supported type, mark and codec profiles, parallel scans, materialized views,

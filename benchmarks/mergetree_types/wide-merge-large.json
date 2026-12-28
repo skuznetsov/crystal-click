@@ -1,0 +1,327 @@
+{
+  "host": "AMD EPYC 9R14, Linux x86-64, c7a.16xlarge",
+  "cpus": "24-27",
+  "volume": {
+    "type": "gp3",
+    "sdk_gib": 400,
+    "native_gib": 465,
+    "iops": 5000,
+    "mib_per_second": 1000,
+    "encrypted": true
+  },
+  "disk_preflight": {
+    "clickhouse_code": 388,
+    "free_gib": 246.83,
+    "required_gib": 281.82,
+    "volume_gib": 400
+  },
+  "sdk_readback_script_sha256": "da8a4affa62698df969aba3422e0cd775e46f945bb87dfda5e2948db88be8448",
+  "parts": 4,
+  "rows_per_part": 4590000,
+  "string_bytes": 8192,
+  "rows_per_granule": 256,
+  "sources_sha256": {
+    "prepare": "3237d09c0a2cd829d6959f69843b9cca9b9bd09fb6f1aefb1fefa3d7b549422b",
+    "merge": "a445637ccd2f099c23c84bb1d322c11b7ac456a829d1be2a5a6be49bde016a0b",
+    "verify": "822cdc14889a1b1a4553f486d902f910fd33bf24eb8aecae1fde05a13fdc15a0"
+  },
+  "binary_sha256": {
+    "prepare": "9bb3c3593be4d3a0696e924c1ce21f8d889f5f82f9cba11a13f54e8f64baeaac",
+    "merge": "c152bcf6a252fa29f90f432b920781c6fe137382f623c33b28f4d079757fe845",
+    "verify": "ff54f52134f4516bde57bb8e0871ac69eb27ef5c1768ec94f8d5558594cc605e",
+    "oracle": "a7441038f0c5585a95b5be55241a925ce84e7282066b15334a0222e5e1db9f37",
+    "clickhouse": "b60ff3fdbeb5ad955a8f1590fc9418e0b5d24c34ef1dc9b7c8134ad30a3565bd"
+  },
+  "harness_sha256": {
+    "benchmarks/mergetree_merge_large.cr": "5f378ca3c800a761121deec6e199284a490ad96a49c6bfcade937b1d585e541f",
+    "benchmarks/mergetree_merge_oracle.cr": "3d04ee37f86043720a477179543bae19bd1e1c3607e72102675c186fedd3acdb",
+    "scripts/check_wide_merge_budget.sh": "3aac4fefa87bb9311b6facd7977cb60e9b85ef8e81495bd42900a76b8f7af4c3",
+    "scripts/check_wide_merge_clickhouse.py": "e8ccdbde2caf4baefaee280320109bf64de2e403895304ae44a6743864531853"
+  },
+  "decoder_probe": {
+    "epyc": {
+      "input_bin_bytes": 1318479608,
+      "samples": [
+        {
+          "decoder": "allocated",
+          "merge_ms": 3069.396708,
+          "max_rss_kib": 48016
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 2129.335816,
+          "max_rss_kib": 49104
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 2189.911546,
+          "max_rss_kib": 48528
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 3508.400125,
+          "max_rss_kib": 48052
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 2145.413654,
+          "max_rss_kib": 48616
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 3057.455554,
+          "max_rss_kib": 47936
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 3281.486225,
+          "max_rss_kib": 48480
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 2131.277643,
+          "max_rss_kib": 48500
+        }
+      ]
+    },
+    "macos": {
+      "input_bin_bytes": 296658128,
+      "samples": [
+        {
+          "decoder": "allocated",
+          "merge_ms": 1043.597,
+          "max_rss_kib": 65600
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 860.293,
+          "max_rss_kib": 81328
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 1065.863,
+          "max_rss_kib": 81680
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 703.059,
+          "max_rss_kib": 64880
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 469.676,
+          "max_rss_kib": 80096
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 591.832,
+          "max_rss_kib": 82432
+        },
+        {
+          "decoder": "allocated",
+          "merge_ms": 584.819,
+          "max_rss_kib": 64992
+        },
+        {
+          "decoder": "reused",
+          "merge_ms": 547.856,
+          "max_rss_kib": 80128
+        }
+      ]
+    }
+  },
+  "sdk": {
+    "prepare": {
+      "records": [
+        {
+          "phase": "part",
+          "part": "all_1_1_0",
+          "elapsed_ns": 164756735497,
+          "bin_bytes": 37823877096
+        },
+        {
+          "phase": "part",
+          "part": "all_2_2_0",
+          "elapsed_ns": 332316564270,
+          "bin_bytes": 75647754192
+        },
+        {
+          "phase": "part",
+          "part": "all_3_3_0",
+          "elapsed_ns": 504350444170,
+          "bin_bytes": 113471631288
+        },
+        {
+          "phase": "part",
+          "part": "all_4_4_0",
+          "elapsed_ns": 667869873033,
+          "bin_bytes": 151295508384
+        },
+        {
+          "phase": "prepare",
+          "elapsed_ns": 667924228406,
+          "input_bin_bytes": 151295508384,
+          "rows": 18360000
+        }
+      ],
+      "start": "Sun Dec 27 23:38:30 UTC 2026",
+      "end": "Sun Dec 27 23:49:38 UTC 2026",
+      "memory_max": 8000000000,
+      "memory_swap_max": 0,
+      "peak_bytes": 8000000000,
+      "swap_bytes": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 140133,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "max_rss_kib": 68580,
+      "wall_s": 667.95,
+      "user_s": 113.07,
+      "system_s": 78.25
+    },
+    "merge": {
+      "records": [
+        {
+          "phase": "merge",
+          "elapsed_ns": 1466480206226,
+          "input_bin_bytes": 151295508384,
+          "output_bin_bytes": 151295508301,
+          "rows": 18360000
+        }
+      ],
+      "start": "Sun Dec 27 23:49:38 UTC 2026",
+      "end": "Mon Dec 28 00:14:04 UTC 2026",
+      "memory_max": 8000000000,
+      "memory_swap_max": 0,
+      "peak_bytes": 8000000000,
+      "swap_bytes": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 276394,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "max_rss_kib": 67992,
+      "wall_s": 1466.56,
+      "user_s": 189.4,
+      "system_s": 109.41
+    },
+    "verify": {
+      "records": [
+        {
+          "phase": "verify",
+          "elapsed_ns": 485765022665,
+          "verified": 18360000,
+          "output_bin_bytes": 151295508301
+        }
+      ],
+      "start": "Mon Dec 28 00:14:04 UTC 2026",
+      "end": "Mon Dec 28 00:22:10 UTC 2026",
+      "memory_max": 8000000000,
+      "memory_swap_max": 0,
+      "peak_bytes": 7999983616,
+      "swap_bytes": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 66201,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "max_rss_kib": 65724,
+      "wall_s": 485.81,
+      "user_s": 73.76,
+      "system_s": 24.94
+    }
+  },
+  "clickhouse": {
+    "sdk": {
+      "records": [
+        {
+          "version": "ClickHouse local version 27.1.1.2425 (official build).",
+          "mode": "large",
+          "bin_bytes": 151295508301,
+          "rows": 18360000
+        },
+        {
+          "verified": 18360000,
+          "format": "RowBinary"
+        },
+        {
+          "check": "all_1_1_0\t1"
+        }
+      ],
+      "start": "Mon Dec 28 00:22:16 UTC 2026",
+      "end": "Mon Dec 28 00:34:15 UTC 2026",
+      "memory_max": 8000000000,
+      "memory_swap_max": 0,
+      "peak_bytes": 8000000000,
+      "swap_bytes": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 62553,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "max_rss_kib": 166284,
+      "wall_s": 718.76,
+      "user_s": 110.82,
+      "system_s": 116.65
+    },
+    "native": {
+      "records": [
+        {
+          "version": "ClickHouse local version 27.1.1.2425 (official build).",
+          "mode": "native",
+          "bin_bytes": 151295508384,
+          "rows": 18360000
+        },
+        {
+          "phase": "native_merge",
+          "elapsed_ns": 1386625820680,
+          "process_ns": 1386723765022,
+          "output_bin_bytes": 150410295511
+        },
+        {
+          "verified": 18360000,
+          "format": "RowBinary"
+        },
+        {
+          "check": "all_1_4_1\t1"
+        }
+      ],
+      "start": "Mon Dec 28 00:36:46 UTC 2026",
+      "end": "Mon Dec 28 01:12:36 UTC 2026",
+      "memory_max": 8000000000,
+      "memory_swap_max": 0,
+      "peak_bytes": 8000000000,
+      "swap_bytes": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 139658,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "max_rss_kib": 335916,
+      "wall_s": 2149.34,
+      "user_s": 253.52,
+      "system_s": 192.3
+    }
+  }
+}

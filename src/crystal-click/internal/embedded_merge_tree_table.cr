@@ -371,8 +371,12 @@ module CrystalClick
       with_reader_lock do
         committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = inventory
         unless committed.empty?
-          table = WidePartTable.open_selected_typed(committed.map(&.path), columns)
-          table.scan_typed(batch_rows) { |batch| yield batch }
+          if committed.any? { |part| large_stream?(part.path) }
+            scan_streams(committed, columns, batch_rows) { |batch| yield batch }
+          else
+            table = WidePartTable.open_selected_typed(committed.map(&.path), columns)
+            table.scan_typed(batch_rows) { |batch| yield batch }
+          end
         end
       end
       nil
@@ -477,7 +481,11 @@ module CrystalClick
       nil
     end
 
-    private def inventory : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
+    private def inventory
+      with_catalog_lock(LibC::FlockOp::SH) { inventory_unlocked }
+    end
+
+    private def inventory_unlocked : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
       validate_layout!
 
       physical = [] of PhysicalPart
@@ -625,6 +633,10 @@ module CrystalClick
         checksums.validate_selected_entries(part.path, name)
       end
 
+      if large_stream?(part.path)
+        WideMergeCursor.inspect_part(part.path, @key_name, @value_name)
+        return nil
+      end
       reader = WidePartTable.open_selected_typed([part.path], [@key_name, @value_name])
       unless reader.column_types == [{@key_name, "UInt64"}, {@value_name, "String"}]
         raise UnsupportedFormatError.new("committed part types do not match the embedded table")

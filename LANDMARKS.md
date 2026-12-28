@@ -82,6 +82,19 @@
   the measured checkout. Repeat the paired measurements after changes
   to codec, granularity, validation, cache policy, build or host load.
 
+- [Streaming Wide merges](docs/mergetree-wide-merge.md) use a bounded
+  cursor per adjacent source, a stable heap and a second independent
+  traversal to check staged bytes before publication. Keep the source
+  lease through publication and revalidate the active interval under the
+  catalog lock. The 2–16 part path covers embedded UInt64 and String.
+  Four LZ4 inputs exceeded 150 GB on EPYC under an 8 GB cgroup including
+  file cache. This single capacity run had no concurrent readers. In the
+  small three-host matrix, distinguish checked keys/s from the fraction
+  retained relative to pre-merge scans. Replay with
+  `python3 -B scripts/benchmark_wide_merge.py --check-source` and
+  `python3 -B scripts/test_wide_merge.py`. Remeasure after changes to
+  codecs, distribution, verification, workload, hardware or disk limits.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)
