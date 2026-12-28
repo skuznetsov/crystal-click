@@ -213,3 +213,29 @@ describe CrystalClick::CityHashV1 do
     CrystalClick::CityHashV1.file_hash(count_bytes).should eq(expected)
   end
 end
+
+describe CrystalClick::CityHashV1::FileHasher do
+  it "chains full unaligned blocks and owns only the incomplete tail across updates" do
+    source = Bytes.new(12_333) { |i| ((i * 31 + i // 257) & 0xff).to_u8 }
+    expected = {0_u64, 0_u64}
+    offset = 0
+    while offset < source.size
+      count = {2048, source.size - offset}.min
+      expected = CrystalClick::CityHashV1.hash128_with_seed(source[offset, count], expected[0], expected[1])
+      offset += count
+    end
+    {0, 1, 2047, 2048, 2049, 4095, 4096, 4097, source.size}.each do |split|
+      hasher = CrystalClick::CityHashV1::FileHasher.new
+      {source[0, split], source[split..]}.each do |piece|
+        storage = Bytes.new(piece.size + 1)
+        unaligned = storage[1..]
+        piece.copy_to(unaligned)
+        hasher.update(unaligned)
+        unaligned.fill(0xff_u8)
+        hasher.update(Bytes.empty)
+      end
+      2.times { hasher.finish.should eq(expected) }
+      expect_raises(ArgumentError) { hasher.update(Bytes.empty) }
+    end
+  end
+end

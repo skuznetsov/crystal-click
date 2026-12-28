@@ -52,15 +52,25 @@ module CrystalClick
       def update(bytes : Bytes) : Nil
         raise ArgumentError.new("cannot update a finalized CityHash file hash") if @finished
         offset = 0
-        while offset < bytes.size
-          copied = {BLOCK_SIZE - @pending_size, bytes.size - offset}.min
-          bytes[offset, copied].copy_to(@pending[@pending_size, copied])
+        if @pending_size > 0
+          copied = {BLOCK_SIZE - @pending_size, bytes.size}.min
+          bytes[0, copied].copy_to(@pending[@pending_size, copied])
           @pending_size += copied
-          offset += copied
-          if @pending_size == BLOCK_SIZE
-            @state_low, @state_high = CityHashV1.hash128_with_seed(@pending, @state_low, @state_high)
-            @pending_size = 0
-          end
+          return if @pending_size < BLOCK_SIZE
+          @state_low, @state_high = CityHashV1.hash128_with_seed(@pending, @state_low, @state_high)
+          @pending_size = 0
+          offset = copied
+        end
+
+        # Complete blocks are consumed synchronously. Only a partial tail
+        # must survive when the caller reuses its input buffer.
+        while bytes.size - offset >= BLOCK_SIZE
+          @state_low, @state_high = CityHashV1.hash128_with_seed(bytes[offset, BLOCK_SIZE], @state_low, @state_high)
+          offset += BLOCK_SIZE
+        end
+        if offset < bytes.size
+          @pending_size = bytes.size - offset
+          bytes[offset, @pending_size].copy_to(@pending)
         end
         nil
       end
