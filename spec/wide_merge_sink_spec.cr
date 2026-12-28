@@ -141,3 +141,28 @@ describe CrystalClick::WideMergeSink do
     end
   end
 end
+
+describe CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace do
+  it "isolates writer state and returns exact frame lengths after shrinking or switching lanes" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    scratch = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    second = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    random = Random.new(17)
+    noise = Bytes.new(180_013)
+    random.random_bytes(noise)
+    periodic = Bytes.new(65_536) { |i| (i % 251).to_u8 }
+    {noise, periodic, Bytes[1_u8], periodic[0, 4096], noise[0, 4097], noise}.each do |raw|
+      expected = encoding.encode_lz4_match_frame(raw)
+      borrowed = encoding.encode_lz4_match_frame(raw, scratch)
+      encoding.encode_lz4_frame(periodic, second)
+      borrowed.should eq(expected)
+      CrystalClick::CompressedBlock.decode_all(borrowed).should eq(raw)
+      borrowed.fill(0xaa_u8)
+      encoding.encode_lz4_frame(raw, scratch).should eq(encoding.encode_lz4_frame(raw))
+    end
+    earlier = encoding.encode_lz4_frame(periodic, scratch)
+    expect_raises(ArgumentError, /overlaps/) do
+      encoding.encode_lz4_match_frame(earlier[0, 4096], scratch)
+    end
+  end
+end

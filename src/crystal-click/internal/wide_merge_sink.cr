@@ -1,7 +1,7 @@
 module CrystalClick
   # Writes a UInt64/String Wide part from a sorted row stream without retaining
-  # completed marks or part-sized buffers. The only retained payload bytes are
-  # the current mark, capped at 16 MiB.
+  # completed marks or part-sized buffers. A mark holds at most 16 MiB of
+  # String bytes. One reusable output frame also covers literal expansion.
   class WideMergeSink
     MAX_STRING_GRANULE_BYTES = 16 * 1024 * 1024
     MAX_ROWS_PER_MARK        = 65_536
@@ -39,6 +39,7 @@ module CrystalClick
     @value_marks_hash : CityHashV1::FileHasher
     @primary_index_hash : CityHashV1::FileHasher
 
+    @frame_workspace = PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
     @key_raw : Bytes
     @size_raw : Bytes
     @value_raw : Bytes
@@ -178,8 +179,8 @@ module CrystalClick
       end
 
       offset = @rows_in_mark * sizeof(UInt64)
-      PartWriterInfrastructure::StreamEncoding.write_uint64_le(@key_raw, offset, key)
-      PartWriterInfrastructure::StreamEncoding.write_uint64_le(@size_raw, offset, value.size.to_u64)
+      IO::ByteFormat::LittleEndian.encode(key, @key_raw[offset, sizeof(UInt64)])
+      IO::ByteFormat::LittleEndian.encode(value.size.to_u64, @size_raw[offset, sizeof(UInt64)])
       if value.size > 0
         ensure_value_capacity(@value_bytes_in_mark + value.size)
         value.copy_to(@value_raw[@value_bytes_in_mark, value.size])
@@ -214,9 +215,12 @@ module CrystalClick
       row_bytes = @rows_in_mark * sizeof(UInt64)
       key_raw = @key_raw[0, row_bytes]
       size_raw = @size_raw[0, row_bytes]
+      # Consume a borrowed frame completely before encoding the next lane.
+      key_mark_offset = @key_data_size
+      size_mark_offset = @size_data_size
       value_mark_offset = @value_data_size
 
-      key_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_frame(key_raw)
+      key_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_frame(key_raw, @frame_workspace)
       next_key_data_size = checked_add(@key_data_size, key_frame.size.to_u64, "key data file")
       key_data_file.write(key_frame)
       @key_data_hash.update(key_frame)
@@ -224,7 +228,7 @@ module CrystalClick
       @key_data_size = next_key_data_size
       @key_raw_size = checked_add(@key_raw_size, row_bytes.to_u64, "key raw size")
 
-      size_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_match_frame(size_raw)
+      size_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_match_frame(size_raw, @frame_workspace)
       next_size_data_size = checked_add(@size_data_size, size_frame.size.to_u64, "String size data file")
       size_data_file.write(size_frame)
       @size_data_hash.update(size_frame)
@@ -234,7 +238,7 @@ module CrystalClick
 
       unless @value_bytes_in_mark == 0
         value_raw = @value_raw[0, @value_bytes_in_mark]
-        value_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_match_frame(value_raw)
+        value_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_match_frame(value_raw, @frame_workspace)
         next_value_data_size = checked_add(@value_data_size, value_frame.size.to_u64, "String data file")
         value_data_file.write(value_frame)
         @value_data_hash.update(value_frame)
@@ -245,8 +249,8 @@ module CrystalClick
 
       write_index_key(first_key)
       row_count = @rows_in_mark.to_u64
-      write_mark(key_marks_file, @key_marks_hash, @key_data_size - key_frame.size.to_u64, 0_u64, row_count)
-      write_mark(size_marks_file, @size_marks_hash, @size_data_size - size_frame.size.to_u64, 0_u64, row_count)
+      write_mark(key_marks_file, @key_marks_hash, key_mark_offset, 0_u64, row_count)
+      write_mark(size_marks_file, @size_marks_hash, size_mark_offset, 0_u64, row_count)
       # Empty String marks have no value frame and point at the current end;
       # nonempty marks point at the start saved before the frame was written.
       write_mark(value_marks_file, @value_marks_hash, value_mark_offset, 0_u64, row_count)

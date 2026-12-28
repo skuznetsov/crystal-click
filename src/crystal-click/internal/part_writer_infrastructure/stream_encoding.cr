@@ -13,14 +13,35 @@ module CrystalClick
       private LZ4_SAMPLE_COUNT  = 4 * 1024
       private LZ4_SAMPLE_STEP   = 16
 
-      def self.encode_lz4_frame(raw : Bytes) : Bytes
+      # A single writer may borrow the returned frame until its next encode.
+      # Never share the workspace between writers or retain a borrowed frame.
+      class LZ4Workspace
+        @storage = Bytes.empty
+        @positions : Array(Int32)?
+
+        def frame(raw : Bytes, size : Int32) : Bytes
+          @storage = Bytes.new(size) if @storage.size < size
+          frame = @storage[0, size]
+          raise ArgumentError.new("LZ4 input overlaps frame scratch") if LZ4.overlapping_buffers?(raw, frame)
+          frame
+        end
+
+        def reset_positions : Array(Int32)
+          table = @positions ||= Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+          table.fill(-1)
+          table
+        end
+      end
+
+      def self.encode_lz4_frame(raw : Bytes, workspace : LZ4Workspace? = nil) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
         literal_size = literal_payload_size(raw.size)
         compressed_size = CompressedBlock::HEADER_SIZE + literal_size
         if compressed_size > WidePart::MAX_FRAME_COMPRESSED_BYTES
           raise ArgumentError.new("compressed frame exceeds reader limit")
         end
-        frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + literal_size, 0_u8)
+        size = CompressedBlock::FRAME_HEADER_SIZE + literal_size
+        frame = workspace ? workspace.frame(raw, size) : Bytes.new(size)
         write_literal_frame(raw, frame)
       end
 
@@ -28,18 +49,19 @@ module CrystalClick
       # sample rejects streams without a long match (including sequential keys
       # and high-entropy values) before the full scan. The destination is
       # capped at the legacy literal frame size, so a weak match cannot grow it.
-      def self.encode_lz4_match_frame(raw : Bytes) : Bytes
+      def self.encode_lz4_match_frame(raw : Bytes, workspace : LZ4Workspace? = nil) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
         if raw.size < LZ4_MIN_RAW_BYTES || raw.size > LZ4_MAX_RAW_BYTES
-          return encode_lz4_frame(raw)
+          return encode_lz4_frame(raw, workspace)
         end
 
-        positions = Array(Int32).new(1 << LZ4_HASH_BITS, -1)
-        return encode_lz4_frame(raw) unless sampled_long_match?(raw, positions)
+        positions = workspace ? workspace.reset_positions : Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+        return encode_lz4_frame(raw, workspace) unless sampled_long_match?(raw, positions)
         positions.fill(-1)
 
         literal_size = literal_payload_size(raw.size)
-        frame = Bytes.new(CompressedBlock::FRAME_HEADER_SIZE + literal_size, 0_u8)
+        size = CompressedBlock::FRAME_HEADER_SIZE + literal_size
+        frame = workspace ? workspace.frame(raw, size) : Bytes.new(size)
         cursor = CompressedBlock::FRAME_HEADER_SIZE
         match_limit = raw.size - LZ4_LAST_LITERALS
         final_match_limit = {LZ4_MFLIMIT, LZ4_MIN_MATCH + LZ4_LAST_LITERALS}.max
