@@ -335,7 +335,9 @@ end
 {% if flag?(:unix) %}
   class CrystalClick::WideMergeCursor
     def self.read_observed_metadata_for_spec(file : String, info : File::Info)
-      read_observed_metadata(file, info)
+      PartDirectory.open(File.dirname(file)) do |directory, _|
+        read_observed_metadata(directory, File.basename(file), info)
+      end
     end
   end
 
@@ -475,7 +477,9 @@ end
       pending = PendingMetadata.new
       size = File.size(path).to_u64
       begin
-        inspection_stream(path, size, pending).close
+        PartDirectory.open(File.dirname(path)) do |directory, _|
+          inspection_stream(directory, File.basename(path), size, pending).close
+        end
         yield
         pending.open(path, size)
       ensure
@@ -587,3 +591,55 @@ end
     end
   end
 {% end %}
+
+class CrystalClick::WideMergeCursor
+  def self.inspect_directory_for_spec(path : String, &)
+    PartDirectory.open(path) do |directory, names|
+      yield
+      directory.info("count.txt").size
+    end
+  end
+end
+
+describe CrystalClick::WideMergeCursor do
+  it "rejects an identical replacement directory before finishing an inspection" do
+    parent = File.tempname("wide-merge-directory-swap")
+    Dir.mkdir(parent)
+    begin
+      path = write_cursor_test_part(parent, "all_1_5_1")
+      replacement = write_cursor_test_part(parent, "all_2_6_1")
+      CrystalClick::WideMergeCursor.inspect_directory_for_spec(path) { }.should eq(1)
+      expect_raises(CrystalClick::CorruptPartError, /directory changed/) do
+        CrystalClick::WideMergeCursor.inspect_directory_for_spec(path) do
+          File.rename(path, path + ".old")
+          File.rename(replacement, path)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+
+  it "only shares the expected schema across inspections and cursors" do
+    parent = File.tempname("wide-merge-schema")
+    Dir.mkdir(parent)
+    begin
+      path = write_cursor_test_part(parent, "all_1_5_1")
+      schema = CrystalClick::WideMergeCursor::Schema.new("pk", "payload")
+      CrystalClick::WideMergeCursor.inspect_part(path, schema).should eq(5_u64)
+      CrystalClick::WideMergeCursor.new(path, schema).close
+      different = CrystalClick::WideMergeCursor::Schema.new("pk", "payload2")
+      expect_raises(CrystalClick::CorruptPartError) { CrystalClick::WideMergeCursor.new(path, different).close }
+      meta = File.join(path, "columns_substreams.txt")
+      original = File.read(meta)
+      File.write(meta, original.sub("payload", "payloae"))
+      File.size(meta).should eq(original.bytesize)
+      expect_raises(CrystalClick::CorruptPartError) { CrystalClick::WideMergeCursor.inspect_part(path, schema) }
+      expect_raises(CrystalClick::CorruptPartError) { CrystalClick::WideMergeCursor.new(path, schema).close }
+      File.write(meta, original)
+      CrystalClick::WideMergeCursor.inspect_part(path, schema).should eq(5_u64)
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end

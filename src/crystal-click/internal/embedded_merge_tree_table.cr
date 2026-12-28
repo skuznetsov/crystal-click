@@ -478,7 +478,7 @@ module CrystalClick
       with_catalog_lock(LibC::FlockOp::SH) { inventory_unlocked }
     end
 
-    private def inventory_unlocked(*, merge_sources : Array(String)? = nil) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
+    private def inventory_unlocked(*, merge_sources : NamedTuple(names: Array(String), schema: WideMergeCursor::Schema)? = nil) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
       validate_layout!
 
       physical = [] of PhysicalPart
@@ -526,8 +526,8 @@ module CrystalClick
       active_markers.each do |marker|
         part = physical_by_name[marker.name]?
         raise CorruptPartError.new("commit marker has no physical part") unless part
-        if merge_sources && merge_sources.includes?(part.name)
-          validate_merge_source!(part)
+        if merge_sources && merge_sources[:names].includes?(part.name)
+          validate_merge_source!(part, merge_sources[:schema])
         else
           validate_part!(part)
         end

@@ -10,11 +10,12 @@ module CrystalClick
         raise ArgumentError.new("streaming merge requires 2 to #{MAX_MERGE_INPUTS} parts")
       end
       sources = names.dup
+      schema = WideMergeCursor::Schema.new(@key_name, @value_name)
       with_reader_lock do
         # This shared lock excludes inserts and reclamation. Other merges
         # may run, so reserve the stage and recheck the interval at commit.
         selected, stage = with_catalog_lock(LibC::FlockOp::EX) do
-          active, _, _, count, markers, _ = inventory_unlocked(merge_sources: sources)
+          active, _, _, count, markers, _ = inventory_unlocked(merge_sources: {names: sources, schema: schema})
           runs = select_runs(active, sources)
           preflight_new_part!(count, markers)
           {runs, PartWriterInfrastructure::PartDirectoryPublisher.create_stage(parts_path)}
@@ -23,14 +24,14 @@ module CrystalClick
         begin
           paths = selected.map(&.path)
           WideMergeSink.open(stage, @key_name, @value_name, rows_per_mark) do |sink|
-            merge_sorted(paths) { |key, value| sink.append(key, value) }
+            merge_sorted(paths, schema) { |key, value| sink.append(key, value) }
           end
           {% if flag?(:crystal_click_test_failpoints) %}
             TestFailpoint.hit("merge_staged")
           {% end %}
-          verify_stream(stage, paths)
+          verify_stream(stage, paths, schema)
           with_catalog_lock(LibC::FlockOp::EX) do
-            active, _, physical, count, markers, _ = inventory_unlocked(merge_sources: sources)
+            active, _, physical, count, markers, _ = inventory_unlocked(merge_sources: {names: sources, schema: schema})
             runs = select_runs(active, sources)
             preflight_new_part!(count - 1, markers) # The stage already occupies a slot.
             first = runs.first.info.min_block
@@ -57,10 +58,10 @@ module CrystalClick
     end
 
     # Compare staged bytes against the inputs without retaining the result.
-    private def verify_stream(stage, paths) : Nil
-      output = StagedComparison.new(stage, @key_name, @value_name)
+    private def verify_stream(stage, paths, schema : WideMergeCursor::Schema = WideMergeCursor::Schema.new(@key_name, @value_name)) : Nil
+      output = StagedComparison.new(stage, schema)
       begin
-        merge_sorted(paths, output) { |key, value| output.consume(key, value) }
+        merge_sorted(paths, schema, output) { |key, value| output.consume(key, value) }
         raise CorruptPartError.new("staged merge has trailing rows") unless output.done?
       ensure
         output.close
@@ -159,13 +160,13 @@ module CrystalClick
     # file set, schema, raw mark grid and monotone index, including hashes.
     # The general reader also probes literal names. A 32-character column
     # could alias a hashed stream, even on a case-insensitive filesystem.
-    private def validate_merge_source!(part : PhysicalPart) : Nil
+    private def validate_merge_source!(part : PhysicalPart, schema : WideMergeCursor::Schema) : Nil
       if @key_name.bytesize == 32 || @value_name.bytesize == 32 ||
          part.path.bytesize > WidePartTable::MAX_PART_PATH_BYTES
         return validate_part!(part)
       end
       begin
-        WideMergeCursor.inspect_part(part.path, @key_name, @value_name)
+        WideMergeCursor.inspect_part(part.path, schema)
       rescue ex : Error
         # Preserve the catalog's existing diagnostics on invalid inputs.
         validate_part!(part)
@@ -193,10 +194,10 @@ module CrystalClick
 
     # Drain a sorted run until its head crosses the smaller of the heap
     # root's children. Disjoint runs need only one heap repair per part.
-    private def merge_sorted(paths : Array(String), output : StagedComparison? = nil, & : UInt64, Bytes ->) : Nil
+    private def merge_sorted(paths : Array(String), schema : WideMergeCursor::Schema, output : StagedComparison? = nil, & : UInt64, Bytes ->) : Nil
       cursors = [] of WideMergeCursor
       begin
-        paths.each { |path| cursors << WideMergeCursor.new(path, @key_name, @value_name) }
+        paths.each { |path| cursors << WideMergeCursor.new(path, schema) }
         output.try &.compare_prefix(cursors)
         # With four live runs only the winning pair changes. Left wins
         # every tie, both within each pair and at the root, preserving the

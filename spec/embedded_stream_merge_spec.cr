@@ -8,6 +8,33 @@ class CrystalClick::EmbeddedMergeTreeTable
   end
 end
 
+# Change the last source after the closed stage has been read back, before the
+# final catalog snapshot. This avoids relying on thread scheduling or sleeps.
+private class CatalogMutationTable < CrystalClick::EmbeddedMergeTreeTable
+  getter injected = false
+
+  def initialize(root : String, @mutation : Symbol)
+    super(root, "pk", "v")
+  end
+
+  private def verify_stream(stage, paths, schema : CrystalClick::WideMergeCursor::Schema) : Nil
+    super(stage, paths, schema)
+    path = File.join(paths.last, "count.txt")
+    raise "unexpected fourth source count" unless File.read(path) == "2"
+    case @mutation
+    when :rewrite
+      File.write(path, "3")
+    when :symlink
+      target = File.join(File.dirname(File.dirname(File.dirname(paths.last))), "original-count")
+      File.rename(path, target)
+      File.symlink(target, path)
+    else
+      raise "unknown mutation"
+    end
+    @injected = true
+  end
+end
+
 # Build a checksummed, internally unordered mark for both sides of the
 # verifier. Only the index endpoints remain sorted.
 class CrystalClick::WideMergeSink
@@ -38,6 +65,35 @@ private def merge_rows(table)
 end
 
 describe CrystalClick::EmbeddedMergeTreeTable do
+  it "revalidates the fourth source metadata after stage readback and before publication" do
+    {:rewrite, :symlink}.each do |mutation|
+      with_merge_table do |table, root|
+        names = Array.new(4) do |i|
+          table.insert(Slice[i.to_u64, (i + 4).to_u64], Slice["a#{i}", "b#{i}"])
+        end
+        original_rows = merge_rows(table)
+        instrumented = CatalogMutationTable.new(root, mutation)
+        expect_raises(CrystalClick::CorruptPartError) { instrumented.merge_parts(names, rows_per_mark: 2) }
+        instrumented.injected.should be_true
+        Dir.children(File.join(root, "parts")).sort.should eq(names)
+        Dir.children(File.join(root, "committed")).sort.should eq(names)
+
+        # Restore the input so visibility can be checked through the public API.
+        path = File.join(root, "parts", names.last, "count.txt")
+        if mutation == :symlink
+          File.symlink?(path).should be_true
+          File.delete(path)
+          File.rename(File.join(File.dirname(root), "original-count"), path)
+        else
+          File.read(path).should eq("3")
+          File.write(path, "2")
+        end
+        table.part_paths.map { |part| File.basename(part) }.should eq(names)
+        merge_rows(table).should eq(original_rows)
+      end
+    end
+  end
+
   it "refuses a plain column name that aliases another hashed stream before publication" do
     parent = File.tempname("embedded-stream-alias")
     Dir.mkdir(parent)

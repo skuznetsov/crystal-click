@@ -66,6 +66,131 @@ module CrystalClick
       end
     end
 
+    # :nodoc:
+    # Only deterministic schema expectations are shared by the catalog
+    # and both merge passes. No paths, file bytes or observations live here.
+    class Schema
+      getter data_names : Tuple(String, String, String)
+      getter mark_names : Tuple(String, String, String)
+      getter columns : String
+      getter substreams : String
+      @checksums : Array(String)
+      @children : Array(String)
+
+      def initialize(key_name : String, value_name : String)
+        validate_column_name(key_name)
+        validate_column_name(value_name)
+        raise ArgumentError.new("Wide merge key and value names must differ") if key_name == value_name
+        key = StreamName.hash(key_name)
+        size = StreamName.hash("#{value_name}.size")
+        value = StreamName.hash(value_name)
+        @data_names = {"#{key}.bin", "#{size}.bin", "#{value}.bin"}
+        @mark_names = {"#{key}.mrk2", "#{size}.mrk2", "#{value}.mrk2"}
+        @checksums = (["count.txt", "primary.idx", "serialization.json"] + @data_names.to_a + @mark_names.to_a).sort!
+        @children = (@checksums + [
+          "checksums.txt", "columns.txt", "columns_substreams.txt",
+          "default_compression_codec.txt", "metadata_version.txt",
+        ]).sort!
+        @columns = "columns format version: 1\n2 columns:\n`#{key_name}` UInt64\n`#{value_name}` String\n"
+        @substreams = "columns substreams version: 1\n2 columns:\n1 substreams for column `#{key_name}`:\n\t#{key_name}\n2 substreams for column `#{value_name}`:\n\t#{value_name}.size\n\t#{value_name}\n"
+      end
+
+      def check_inventory(children : Array(String)) : Nil
+        unless children.sort! == @children
+          raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout")
+        end
+      end
+
+      def check_entries(checksums : PartChecksums) : Nil
+        unless checksums.entries.keys.sort! == @checksums
+          raise CorruptPartError.new("Wide merge checksum inventory does not match UInt64/String layout")
+        end
+      end
+
+      private def validate_column_name(name : String) : Nil
+        unless name.bytesize > 0 && name.bytesize <= 128 && /\A[A-Za-z_][A-Za-z0-9_]*\z/.matches?(name)
+          raise ArgumentError.new("Wide merge column name must be a bounded ASCII identifier")
+        end
+        nil
+      end
+    end
+
+    private RELATIVE_IO = {{ (flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64))) || (flag?(:darwin) && flag?(:aarch64)) }}
+    {% if RELATIVE_IO %}
+      private lib DirectoryIO
+        fun fstatat(fd : LibC::Int, name : LibC::Char*, stat : LibC::Stat*, flags : LibC::Int) : LibC::Int
+        fun openat(fd : LibC::Int, name : LibC::Char*, flags : LibC::Int, ...) : LibC::Int
+      end
+    {% end %}
+
+    # Borrow the directory used for enumeration only within this inspection.
+    # Child names are fixed schema basenames, never strings from the part.
+    private struct PartDirectory
+      getter path : String
+
+      private def initialize(@path : String, @fd : Int32)
+      end
+
+      def self.open(path : String, &)
+        before = File.info?(path, follow_symlinks: false)
+        raise CorruptPartError.new("Wide merge part directory must not be a symbolic link") if before.try(&.type.symlink?)
+        raise CorruptPartError.new("Wide merge part path is not a directory") unless before && before.directory?
+        {% if RELATIVE_IO %}
+          handle = Crystal::System::Dir.open(path)
+          begin
+            fd = LibC.dirfd(handle)
+            unless fd >= 0 && Crystal::System::Dir.info(handle, path).same_file?(before)
+              raise CorruptPartError.new("Wide merge directory changed while opening")
+            end
+            names = Array(String).new(14)
+            while name = Crystal::System::Dir.next(handle, path)
+              next if name == "." || name == ".."
+              raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout") if names.size >= 14
+              names << name
+            end
+            result = yield new(path, fd), names
+            check_path(path, before)
+            result
+          ensure
+            Crystal::System::Dir.close(handle, path)
+          end
+        {% else %}
+          result = yield new(path, -1), Dir.children(path)
+          check_path(path, before)
+          result
+        {% end %}
+      end
+
+      private def self.check_path(path, before) : Nil
+        after = File.info?(path, follow_symlinks: false)
+        unless after && after.directory? && after.same_file?(before)
+          raise CorruptPartError.new("Wide merge directory changed during inspection")
+        end
+      end
+
+      def info(name : String) : File::Info
+        {% if RELATIVE_IO %}
+          unless DirectoryIO.fstatat(@fd, name, out stat, LibC::AT_SYMLINK_NOFOLLOW) == 0
+            raise CorruptPartError.new("cannot inspect Wide merge file")
+          end
+          File::Info.new(stat)
+        {% else %}
+          File.info(File.join(@path, name), follow_symlinks: false)
+        {% end %}
+      end
+
+      {% if flag?(:unix) %}
+        def open_metadata(name : String) : Int32
+          flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
+          {% if RELATIVE_IO %}
+            DirectoryIO.openat(@fd, name, flags)
+          {% else %}
+            LibC.open(File.join(@path, name), flags)
+          {% end %}
+        end
+      {% end %}
+    end
+
     private struct Layout
       getter path : String
       getter rows : UInt64
@@ -257,8 +382,13 @@ module CrystalClick
     @closed : Bool
 
     def initialize(path : String, key_name : String, value_name : String)
+      initialize(path, Schema.new(key_name, value_name))
+    end
+
+    # :nodoc:
+    def initialize(path : String, schema : Schema)
       pending = PendingMetadata.new
-      @layout = self.class.validated_layout(path, key_name, value_name, pending)
+      @layout = self.class.validated_layout(path, schema, pending)
       if @layout.mark_count > Int32::MAX.to_u64
         raise CorruptPartError.new("Wide merge cursor mark index exceeds Int32 range")
       end
@@ -313,6 +443,9 @@ module CrystalClick
 
     private def open_data_files : Nil
       @layout.data_names.each { |name| @data_files << File.open(File.join(@layout.path, name), "rb") }
+      # Each nonempty lane in a single granule has exactly one bounded
+      # read_fully. Avoid a second IO buffer without moving that read.
+      @data_files.each { |io| io.read_buffering = false } if @layout.mark_count == 1_u64
     end
 
     def done? : Bool
@@ -397,50 +530,52 @@ module CrystalClick
     # Scans bounded metadata, mark and primary-index files, never the data
     # lanes, and returns the declared UInt64 row count.
     def self.inspect_part(path : String, key_name : String, value_name : String) : UInt64
-      validated_layout(path, key_name, value_name).rows
+      inspect_part(path, Schema.new(key_name, value_name))
     end
 
-    def self.validated_layout(path : String, key_name : String, value_name : String, pending : PendingMetadata? = nil) : Layout
-      validate_column_name(key_name)
-      validate_column_name(value_name)
-      raise ArgumentError.new("Wide merge key and value names must differ") if key_name == value_name
-      directory = File.info?(path, follow_symlinks: false)
-      raise CorruptPartError.new("Wide merge part directory must not be a symbolic link") if directory.try(&.type.symlink?)
-      raise CorruptPartError.new("Wide merge part path is not a directory") unless directory.try(&.directory?)
+    # :nodoc:
+    def self.inspect_part(path : String, schema : Schema) : UInt64
+      validated_layout(path, schema).rows
+    end
 
-      key_base = StreamName.hash(key_name)
-      size_base = StreamName.hash("#{value_name}.size")
-      value_base = StreamName.hash(value_name)
-      data_names = ["#{key_base}.bin", "#{size_base}.bin", "#{value_base}.bin"]
-      mark_names = ["#{key_base}.mrk2", "#{size_base}.mrk2", "#{value_base}.mrk2"]
-      expected_checksums = ["count.txt", "primary.idx", "serialization.json"] + data_names + mark_names
-      expected_children = expected_checksums + [
-        "checksums.txt", "columns.txt", "columns_substreams.txt",
-        "default_compression_codec.txt", "metadata_version.txt",
-      ]
-      unless Dir.children(path).sort == expected_children.sort
-        raise CorruptPartError.new("Wide merge part file inventory does not match UInt64/String layout")
+    def self.validated_layout(path : String, key_name : String, value_name : String) : Layout
+      validated_layout(path, Schema.new(key_name, value_name))
+    end
+
+    def self.validated_layout(path : String, schema : Schema, pending : PendingMetadata? = nil) : Layout
+      PartDirectory.open(path) do |directory, children|
+        schema.check_inventory(children)
+        inspect_layout(directory, schema, pending)
       end
+    rescue ex : IO::Error
+      raise CorruptPartError.new(ex.message || "cannot inspect Wide merge part")
+    end
 
-      checksum_path = File.join(path, "checksums.txt")
-      checksum_info = File.info(checksum_path, follow_symlinks: false)
+    private def self.inspect_layout(directory : PartDirectory, schema : Schema, pending : PendingMetadata?) : Layout
+      path = directory.path
+      data_names = schema.data_names.to_a
+      mark_names = schema.mark_names.to_a
+      checksum_info = directory.info("checksums.txt")
       raise CorruptPartError.new("Wide merge checksums must be a regular file") unless checksum_info.type.file?
       if checksum_info.size > EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
         raise CorruptPartError.new("Wide merge checksum metadata exceeds the embedded limit")
       end
-      checksums = PartChecksums.parse(read_observed_metadata(checksum_path, checksum_info))
-      unless checksums.entries.keys.sort == expected_checksums.sort
-        raise CorruptPartError.new("Wide merge checksum inventory does not match UInt64/String layout")
-      end
+      checksums = PartChecksums.parse(read_observed_metadata(directory, "checksums.txt", checksum_info))
+      schema.check_entries(checksums)
       # Metadata, marks and index are checked at their individual reads.
       # The three data lanes are not opened during catalog inspection.
-      data_names.each { |name| checksums.validate_selected_entries(path, name) }
+      data_names.each do |name|
+        info = directory.info(name)
+        raise CorruptPartError.new("selected checksum file must not be a symbolic link") if info.type.symlink?
+        raise CorruptPartError.new("selected checksum file is missing") unless info.file?
+        raise CorruptPartError.new("selected checksum file size does not match") unless info.size.to_u64 == checksums.entries[name].physical_size
+      end
 
       count_size = checksums.entries["count.txt"].physical_size
       unless 1_u64 <= count_size <= 20_u64
         raise CorruptPartError.new("Wide merge count.txt size is invalid")
       end
-      count_bytes = read_metadata(path, "count.txt", count_size.to_i)
+      count_bytes = read_metadata(directory, "count.txt", count_size.to_i)
       rows = parse_count(count_bytes)
       raise CorruptPartError.new("Wide merge part must contain at least one row") if rows == 0_u64
 
@@ -458,16 +593,16 @@ module CrystalClick
       expected_fixed_raw_size = rows * sizeof(UInt64).to_u64
 
       validate_plain_checksum(checksums, "count.txt", count_bytes.to_slice)
-      serialization = read_metadata(path, "serialization.json", SERIALIZATION_METADATA.bytesize)
+      serialization = read_metadata(directory, "serialization.json", SERIALIZATION_METADATA.bytesize)
       raise CorruptPartError.new("Wide merge serialization metadata is not String v1") unless serialization == SERIALIZATION_METADATA
       validate_plain_checksum(checksums, "serialization.json", serialization.to_slice)
 
-      expected_columns = "columns format version: 1\n2 columns:\n`#{key_name}` UInt64\n`#{value_name}` String\n"
-      expected_substreams = "columns substreams version: 1\n2 columns:\n1 substreams for column `#{key_name}`:\n\t#{key_name}\n2 substreams for column `#{value_name}`:\n\t#{value_name}.size\n\t#{value_name}\n"
-      raise CorruptPartError.new("Wide merge columns metadata differs") unless read_metadata(path, "columns.txt", expected_columns.bytesize) == expected_columns
-      raise CorruptPartError.new("Wide merge substream metadata differs") unless read_metadata(path, "columns_substreams.txt", expected_substreams.bytesize) == expected_substreams
-      raise CorruptPartError.new("Wide merge codec metadata is not LZ4") unless read_metadata(path, "default_compression_codec.txt", "CODEC(LZ4)".bytesize) == "CODEC(LZ4)"
-      raise CorruptPartError.new("Wide merge metadata version is not zero") unless read_metadata(path, "metadata_version.txt", 1) == "0"
+      expected_columns = schema.columns
+      expected_substreams = schema.substreams
+      raise CorruptPartError.new("Wide merge columns metadata differs") unless read_metadata(directory, "columns.txt", expected_columns.bytesize) == expected_columns
+      raise CorruptPartError.new("Wide merge substream metadata differs") unless read_metadata(directory, "columns_substreams.txt", expected_substreams.bytesize) == expected_substreams
+      raise CorruptPartError.new("Wide merge codec metadata is not LZ4") unless read_metadata(directory, "default_compression_codec.txt", "CODEC(LZ4)".bytesize) == "CODEC(LZ4)"
+      raise CorruptPartError.new("Wide merge metadata version is not zero") unless read_metadata(directory, "metadata_version.txt", 1) == "0"
 
       data_entries = data_names.map do |name|
         entry = checksums.entry(name) || raise(CorruptPartError.new("Wide merge data checksum entry is missing"))
@@ -498,38 +633,27 @@ module CrystalClick
         raise CorruptPartError.new("Wide merge primary.idx must be a raw one-key-per-mark index")
       end
 
-      validate_mark_grid(path, mark_names, data_entries, mark_entries, rows, mark_count, pending)
-      validate_primary_index(path, mark_count, index_entry, pending)
+      validate_mark_grid(directory, mark_names, data_entries, mark_entries, rows, mark_count, pending)
+      validate_primary_index(directory, mark_count, index_entry, pending)
       Layout.new(path, rows, mark_count, data_names, mark_names, data_entries, mark_entries, index_entry)
-    rescue ex : IO::Error
-      raise CorruptPartError.new(ex.message || "cannot inspect Wide merge part")
     end
 
-    private def self.validate_column_name(name : String) : Nil
-      unless name.bytesize > 0 && name.bytesize <= 128 && /\A[A-Za-z_][A-Za-z0-9_]*\z/.matches?(name)
-        raise ArgumentError.new("Wide merge column name must be a bounded ASCII identifier")
-      end
-      nil
-    end
-
-    private def self.read_metadata(path : String, name : String, expected_size : Int) : String
-      file_path = File.join(path, name)
-      info = File.info(file_path, follow_symlinks: false)
+    private def self.read_metadata(directory : PartDirectory, name : String, expected_size : Int) : String
+      info = directory.info(name)
       raise CorruptPartError.new("Wide merge metadata must be a regular file") unless info.type.file?
       raise CorruptPartError.new("Wide merge metadata size differs") unless info.size == expected_size
-      String.new(read_observed_metadata(file_path, info))
+      String.new(read_observed_metadata(directory, name, info))
     end
 
     # Read the whole small file, with one extra byte to detect growth.
     # Never allocate from an unchecked size or follow a replacement symlink.
-    private def self.read_observed_metadata(file_path : String, observed : File::Info, pending : PendingMetadata? = nil) : Bytes
+    private def self.read_observed_metadata(directory : PartDirectory, name : String, observed : File::Info, pending : PendingMetadata? = nil) : Bytes
       unless observed.file? && 0 <= observed.size <= EmbeddedMergeTreeTable::MAX_CHECKSUMS_BYTES
         raise CorruptPartError.new("Wide merge metadata is not a bounded regular file")
       end
       expected = observed.size.to_i
       {% if flag?(:unix) %}
-        flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
-        fd = LibC.open(file_path, flags)
+        fd = directory.open_metadata(name)
         raise CorruptPartError.new("cannot open Wide merge metadata") if fd < 0
         file = MMapDataSource::ScopedDescriptor.new(fd)
         retained = false
@@ -540,7 +664,7 @@ module CrystalClick
           end
           bytes = PendingMetadata.read_descriptor(fd, expected)
           if pending
-            pending.retain(file_path, observed, file, bytes)
+            pending.retain(File.join(directory.path, name), observed, file, bytes)
             retained = true
           end
           bytes
@@ -548,7 +672,7 @@ module CrystalClick
           file.close unless retained
         end
       {% else %}
-        File.open(file_path, "rb") do |file|
+        File.open(File.join(directory.path, name), "rb") do |file|
           opened = file.info
           unless opened.file? && opened.size == expected && opened.same_file?(observed)
             raise CorruptPartError.new("Wide merge metadata changed before opening")
@@ -584,17 +708,17 @@ module CrystalClick
       nil
     end
 
-    private def self.inspection_stream(path : String, expected : UInt64, pending : PendingMetadata?) : File | IO::Memory
-      info = File.info(path, follow_symlinks: false)
+    private def self.inspection_stream(directory : PartDirectory, name : String, expected : UInt64, pending : PendingMetadata?) : File | IO::Memory
+      info = directory.info(name)
       unless info.file? && info.size.to_u64 == expected
         raise CorruptPartError.new("Wide merge mark or index type or size differs")
       end
-      return File.open(path, "rb") if expected > PendingMetadata::LIMIT
-      IO::Memory.new(read_observed_metadata(path, info, pending))
+      return File.open(File.join(directory.path, name), "rb") if expected > PendingMetadata::LIMIT
+      IO::Memory.new(read_observed_metadata(directory, name, info, pending))
     end
 
     private def self.validate_mark_grid(
-      path : String,
+      directory : PartDirectory,
       mark_names : Array(String),
       data_entries : Array(PartChecksums::Entry),
       mark_entries : Array(PartChecksums::Entry),
@@ -602,7 +726,6 @@ module CrystalClick
       mark_count : UInt64,
       pending : PendingMetadata?,
     ) : Nil
-      mark_paths = mark_names.map { |name| File.join(path, name) }
       ios = [] of (File | IO::Memory)
       hashers = Array(CityHashV1::FileHasher).new(3) { CityHashV1::FileHasher.new }
       total_rows = 0_u64
@@ -610,7 +733,7 @@ module CrystalClick
       data_sizes = data_entries.map(&.physical_size)
 
       begin
-        mark_paths.each_with_index { |file, lane| ios << inspection_stream(file, mark_entries[lane].physical_size, pending) }
+        mark_names.each_with_index { |file, lane| ios << inspection_stream(directory, file, mark_entries[lane].physical_size, pending) }
         bytes = Bytes.new(WidePart::MARK_SIZE)
         marks = Array(Mark).new(3)
         mark_count.times do |ordinal|
@@ -668,7 +791,8 @@ module CrystalClick
           unless hashers[lane].finish == mark_entries[lane].file_hash
             raise CorruptPartError.new("Wide merge mark file hash does not match checksums.txt")
           end
-          unless File.size(mark_paths[lane]).to_u64 == mark_entries[lane].physical_size
+          info = directory.info(mark_names[lane])
+          unless info.file? && info.size.to_u64 == mark_entries[lane].physical_size
             raise CorruptPartError.new("Wide merge mark file changed size while inspecting")
           end
         end
@@ -681,10 +805,9 @@ module CrystalClick
       raise CorruptPartError.new(ex.message || "cannot validate Wide merge mark grid")
     end
 
-    private def self.validate_primary_index(path : String, mark_count : UInt64, entry : PartChecksums::Entry, pending : PendingMetadata?) : Nil
+    private def self.validate_primary_index(directory : PartDirectory, mark_count : UInt64, entry : PartChecksums::Entry, pending : PendingMetadata?) : Nil
       hasher = CityHashV1::FileHasher.new
-      index_path = File.join(path, "primary.idx")
-      io = inspection_stream(index_path, entry.physical_size, pending)
+      io = inspection_stream(directory, "primary.idx", entry.physical_size, pending)
       previous : UInt64? = nil
       begin
         bytes = Bytes.new(sizeof(UInt64))
@@ -698,7 +821,8 @@ module CrystalClick
           previous = key
         end
         raise CorruptPartError.new("Wide merge primary index hash does not match checksums.txt") unless hasher.finish == entry.file_hash
-        raise CorruptPartError.new("Wide merge primary index changed size while inspecting") unless File.size(index_path).to_u64 == entry.physical_size
+        info = directory.info("primary.idx")
+        raise CorruptPartError.new("Wide merge primary index changed size while inspecting") unless info.file? && info.size.to_u64 == entry.physical_size
       ensure
         io.close unless io.closed?
       end
