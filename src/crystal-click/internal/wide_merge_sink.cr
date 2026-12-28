@@ -164,6 +164,7 @@ module CrystalClick
 
     # Appends a borrowed String payload. The bytes are copied into the bounded
     # current-mark buffer before this method returns.
+    @[AlwaysInline]
     def append(key : UInt64, value : Bytes) : Nil
       ensure_writable!
       if value.size > MAX_STRING_GRANULE_BYTES

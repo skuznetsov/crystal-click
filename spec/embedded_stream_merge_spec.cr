@@ -203,3 +203,28 @@ describe CrystalClick::EmbeddedMergeTreeTable do
     end
   end
 end
+
+describe CrystalClick::EmbeddedMergeTreeTable do
+  it "keeps the original tie order when each of four sources exhausts first" do
+    4.times do |short|
+      with_merge_table do |table, root|
+        oracle = [] of Tuple(UInt64, Int32, Int32, String)
+        names = Array.new(4) do |source|
+          keys = Array.new(8) { |i| (i * 4 + source).to_u64 }
+          keys.concat([32_u64, 32_u64])
+          keys.concat([32_u64, UInt64::MAX, UInt64::MAX]) unless source == short
+          table.insert_stream(rows_per_mark: source + 1) do |sink|
+            keys.each_with_index do |key, row|
+              payload = row == 1 ? "" : "#{source}\0#{row}"
+              oracle << {key, source, row, payload}
+              sink.append(key, payload.to_slice)
+            end
+          end
+        end
+        table.merge_parts(names, rows_per_mark: 3)
+        merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root)).should eq(
+          oracle.sort!.map { |k, _, _, v| {k, v} })
+      end
+    end
+  end
+end

@@ -55,7 +55,10 @@ or a scan batch after its block.
   path. A borrowed payload expires on advance. Each sink reuses one
   encoded frame and one match table across its lanes. The sorted
   [merge](../src/crystal-click/internal/embedded_stream_merge.cr) uses
-  a heap of source ordinals. It drains the winning source until a competing
+  a two-level tournament for four inputs. The earlier source wins ties
+  within each pair and between pairs. Only the winner's pair needs an
+  update. After the first source ends, or for any other initial fan-in,
+  a heap of source ordinals drains each winning run until a competing
   head precedes it. The second pass reopens the sources and compares each
   staged key and payload byte with the stable merge before publication.
   Both passes check order, frame boundaries and checksums, raw and physical

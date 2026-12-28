@@ -124,6 +124,28 @@ module CrystalClick
       cursors = [] of WideMergeCursor
       begin
         paths.each { |path| cursors << WideMergeCursor.new(path, @key_name, @value_name) }
+        # With four live runs only the winning pair changes. Left wins
+        # every tie, both within each pair and at the root, preserving the
+        # original block order. On the first EOF let the general heap drain
+        # the remaining cursors without reserving any key as a sentinel.
+        if cursors.size == 4
+          a, b, c, d = cursors
+          left = a.key <= b.key ? a : b
+          right = c.key <= d.key ? c : d
+          loop do
+            if left.key <= right.key
+              yield left.key, left.value
+              left.advance
+              break if left.done?
+              left = a.key <= b.key ? a : b
+            else
+              yield right.key, right.value
+              right.advance
+              break if right.done?
+              right = c.key <= d.key ? c : d
+            end
+          end
+        end
         heap = (0...cursors.size).reject { |i| cursors[i].done? }
         (heap.size // 2 - 1).downto(0) { |i| sift_down(heap, cursors, i) }
         until heap.empty?

@@ -194,6 +194,7 @@ module CrystalClick
 
     # The last call verifies all physical and raw hashes, frame checksums,
     # mark sentinels, the primary index, row order, and the declared row count.
+    @[AlwaysInline]
     def advance : Nil
       raise IO::Error.new("Wide merge cursor is closed") if @closed
       return if @done
@@ -616,6 +617,7 @@ module CrystalClick
       raise CorruptPartError.new(ex.message || "cannot read Wide merge primary index")
     end
 
+    @[AlwaysInline]
     private def expose_current_row : Nil
       offset = @mark_row_offset.to_i
       @key = self.class.read_u64(@key_raw, offset * sizeof(UInt64))
