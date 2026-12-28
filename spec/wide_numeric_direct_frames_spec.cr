@@ -94,6 +94,110 @@ class CrystalClick::WidePart
 end
 
 describe "Retained Wide numeric frames" do
+  it "rejects a checksum-valid substitution in the last of four warmed literal frames" do
+    path = File.tempname("wide-four-literals-")
+    other = File.tempname("wide-four-replacement-")
+    begin
+      keys = Slice(UInt64).new(32768) { |i| i.to_u64 }
+      values = Slice(UInt32).new(keys.size, 42_u32)
+      CrystalClick::WidePartWriter.write_uint64_typed_pair(path, "pk", keys, "v", values, rows_per_mark: 8192)
+      changed = keys.dup
+      changed[-1] += 1_u64
+      CrystalClick::WidePartWriter.write_uint64_typed_pair(other, "pk", changed, "v", values, rows_per_mark: 8192)
+      filename = CrystalClick::StreamName.hash("pk") + ".bin"
+      image = File.read(File.join(other, filename)).to_slice.dup
+      image.size.should be > 128 * 1024
+      image.size.should eq(File.size(File.join(path, filename)))
+      CrystalClick::WidePart.open_reusable_numeric(path, "pk") do |reader|
+        dst = Slice(UInt64).new(keys.size)
+        4.times do
+          reader.read_numeric_mark_range_into("pk", 0, 4, dst)
+          dst.should eq(keys)
+          dst.fill(UInt64::MAX)
+        end
+        reader.spec_numeric_input = image
+        expect_raises(CrystalClick::CorruptPartError, /frame changed/) do
+          reader.read_numeric_mark_range_into("pk", 3, 1, dst[0, 8192])
+        end
+        dst.all?(&.==(UInt64::MAX)).should be_true
+        expect_raises(CrystalClick::CorruptPartError, /invalid/) { reader.mark_count }
+      end
+    ensure
+      FileUtils.rm_rf(path)
+      FileUtils.rm_rf(other)
+    end
+  end
+
+  it "checks the private snapshot before admission and every byte on a shared hit" do
+    frames = CrystalClick::WidePart.spec_reuse_frames
+    frames.admitting = true
+    data = numeric_direct_frame(DIRECT_FRAME_VALUES[0, 2])
+    decoded = data[-8, 8].dup
+    frame = CrystalClick::CompressedBlock::Frame.new(data.size.to_i64, decoded)
+    expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+      frames.remember(data, 0_i64, frame) do |copy|
+        copy.to_unsafe.should_not eq(data.to_unsafe)
+        copy.should eq(data)
+        false
+      end
+    end
+    frames.lookup(data, 0_i64) { fail "failed admission retained a frame" }.should be_nil
+    frames.remember(data, 0_i64, frame) { true }
+    decoded.fill(0_u8)
+    expected = data[-8, 8].dup
+    hit = frames.lookup(data, 0_i64) { fail "unchanged frame rehashed" }.not_nil!
+    hit.output.should eq(expected)
+    data.size.times do |i|
+      data[i] ^= 1_u8
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        frames.lookup(data, 0_i64) { false }
+      end
+      data[i] ^= 1_u8
+    end
+    (0...data.size).each do |size|
+      expect_raises(CrystalClick::CorruptPartError, /checksum mismatch/) do
+        frames.lookup(data[0, size], 0_i64) { false }
+      end
+    end
+    hit.output.should eq(expected)
+  end
+
+  it "charges shared bytes only once and declines a frame beyond either byte limit" do
+    # Four equal suffixes fill exactly one budget. The fifth still fits the other.
+    [{32768, 65536}, {256, 262144}].each do |prefix, decoded|
+      frames = CrystalClick::WidePart.spec_reuse_frames
+      frames.admitting = true
+      size = prefix + decoded
+      data = Bytes.new(5 * size, 3_u8)
+      output = Bytes.new(decoded, 3_u8)
+      5.times do |i|
+        offset = i.to_i64 * size
+        frame = CrystalClick::CompressedBlock::Frame.new(offset + size, output)
+        frames.remember(data, offset, frame) do
+          i.should be < 4
+          true
+        end
+      end
+      output.fill(7_u8)
+      4.times do |i|
+        frames.lookup(data, i.to_i64 * size) { fail "unexpected mismatch" }.not_nil!.output.should eq(Bytes.new(decoded, 3_u8))
+      end
+      frames.lookup(data, 4_i64 * size) { fail "unexpected mismatch" }.should be_nil
+    end
+  end
+
+  it "retains separate output if even one byte of the suffix differs" do
+    frames = CrystalClick::WidePart.spec_reuse_frames
+    frames.admitting = true
+    data = Bytes.new(70_000, 3_u8)
+    output = Bytes.new(65_536, 3_u8)
+    output[0] = 4_u8
+    frames.remember(data, 0_i64, CrystalClick::CompressedBlock::Frame.new(data.size.to_i64, output)) { true }
+    expected = output.dup
+    output.fill(8_u8)
+    frames.lookup(data, 0_i64) { fail "unexpected mismatch" }.not_nil!.output.should eq(expected)
+  end
+
   it "stops admitting at each independent storage limit and keeps earlier frames intact" do
     # Fill each budget exactly, then offer one more frame that fits the other two.
     [{32, 32, 8}, {2, 65536, 8}, {2, 32, 524288}].each do |count, encoded, decoded|
@@ -101,24 +205,24 @@ describe "Retained Wide numeric frames" do
       data = Bytes.new((count + 1) * encoded, 3_u8)
       output = Bytes.new(decoded, 7_u8)
       first = CrystalClick::CompressedBlock::Frame.new(encoded.to_i64, output)
-      frames.remember(data, 0_i64, first)
-      frames.lookup(data, 0_i64).should be_nil
+      frames.remember(data, 0_i64, first) { true }
+      frames.lookup(data, 0_i64) { true }.should be_nil
       frames.admitting = true
       (count + 1).times do |i|
         offset = i.to_i64 * encoded
-        frames.remember(data, offset, CrystalClick::CompressedBlock::Frame.new(offset + encoded, output))
+        frames.remember(data, offset, CrystalClick::CompressedBlock::Frame.new(offset + encoded, output)) { true }
       end
-      frames.lookup(data, count.to_i64 * encoded).should be_nil
+      frames.lookup(data, count.to_i64 * encoded) { true }.should be_nil
       output.fill(99_u8)
       count.times do |i|
-        frames.lookup(data, i.to_i64 * encoded).not_nil!.output.should eq(Bytes.new(decoded, 7_u8))
+        frames.lookup(data, i.to_i64 * encoded) { fail "unchanged frame" }.not_nil!.output.should eq(Bytes.new(decoded, 7_u8))
       end
       data[0] ^= 1_u8
-      expect_raises(CrystalClick::CorruptPartError, /frame changed/) { frames.lookup(data, 0_i64) }
+      expect_raises(CrystalClick::CorruptPartError, /frame changed/) { frames.lookup(data, 0_i64) { true } }
     end
   end
 
-  it "rechecks the live checksum and rejects even a valid different frame after warmup" do
+  it "checks the live bytes and rejects even a valid different frame after warmup" do
     with_numeric_direct_frames do |part, data_path, _, frames|
       {false, true}.each do |valid|
         CrystalClick::WidePart.open_reusable_numeric(part, "value") do |reader|

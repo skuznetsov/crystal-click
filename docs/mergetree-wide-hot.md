@@ -104,13 +104,12 @@ can use a verified directory descriptor and `fstatat` with
 descriptor alone would miss redirection of a parent. The original path
 check remains mandatory.
 
-From the third consecutive visit to the same mark range the SDK can save
-owned copies of both compressed and decoded frames. A hit rechecks the
-live checksum and compares every encoded byte, then copies the selected
-decoded bytes into caller-owned output. The [reader contract](mergetree-wide-reuse.md#what-can-be-reused)
-limits this to 32 frames, 1 MiB decoded and 128 KiB encoded **per reader**.
-Larger or less compressible inputs can fall back to decoding. The cache
-never stores a caller buffer or a view into the mapping.
+The SDK measured here saved private encoded and decoded frames on the
+third consecutive visit. It rehashed each live frame on a hit and compared
+every encoded byte before copying the selected bytes to caller storage.
+The [current reader](mergetree-wide-reuse.md#what-can-be-reused) checks
+the private copy at admission, compares every live byte on a hit and can
+share an identical suffix. The historical timings below predate that change.
 
 ClickHouse 27.1 recorded one initial MarkCache miss and one mark-file
 load per process. Subsequent reads on that reader recorded zero hits,

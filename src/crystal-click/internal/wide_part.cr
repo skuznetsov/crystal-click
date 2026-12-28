@@ -16872,7 +16872,10 @@ module CrystalClick
           )
         {% end %}
         loop do
-          if @verify_data_checksums && !valid_compressed_frame_checksum?(data, frame_offset)
+          frame = retained.try do |frames|
+            frames.lookup(data, frame_offset) { valid_compressed_frame_checksum?(data, frame_offset) }
+          end
+          if !frame && @verify_data_checksums && !valid_compressed_frame_checksum?(data, frame_offset)
             raise CorruptPartError.new("compressed frame checksum mismatch")
           end
           if count_profile && !valid_compressed_frame_checksum?(data, frame_offset)
@@ -16906,7 +16909,6 @@ module CrystalClick
             end
           end
           current = frame_offset.to_u64
-          frame = retained.try &.lookup(data, frame_offset)
           cached = !frame.nil?
           {% unless flag?(:big_endian) %}
             if !frame && direct_output && (current != start_offset || start_mark.decompressed_offset == 0)
@@ -16923,7 +16925,9 @@ module CrystalClick
               MAX_FRAME_DECOMPRESSED_BYTES
             )
           end
-          retained.try &.remember(data, frame_offset, frame) unless cached
+          if retained && !cached
+            retained.remember(data, frame_offset, frame) { |copy| valid_compressed_frame_checksum?(copy, 0_i64) }
+          end
           started ||= current == start_offset
           raise CorruptPartError.new("mark does not start at a frame") unless started
           local_start = current == start_offset ? start_mark.decompressed_offset : 0_u64

@@ -73,7 +73,9 @@ module MergeProbe
         marks = reader.mark_count
         read = -> {
           reader.read_numeric_mark_range_into("pk", 0, marks, values)
-          raise "reader observed mismatched keys" unless values == oracle
+          # Match the native probe's full memcmp on contiguous UInt64 keys.
+          # Slice(UInt64)#== uses a scalar loop in this timed region.
+          raise "reader observed mismatched keys" unless values.to_unsafe_bytes == oracle.to_unsafe_bytes
         }
         3.times { read.call }
         gate.arrive

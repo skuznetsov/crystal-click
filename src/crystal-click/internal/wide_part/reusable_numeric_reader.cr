@@ -17,9 +17,9 @@ module CrystalClick
     # catch ordinary changes between reads but cannot synchronize writers.
     # Each read verifies the compressed frames it touches, without verifying
     # whole-file hashes in checksums.txt. Reopen after any source change.
-    # Repeated ranges can retain up to 1 MiB of decoded data and
-    # 128 KiB of encoded frames privately until invalidation or block exit.
-    # Each hit also compares the exact encoded bytes after checksum verification.
+    # Repeated ranges can retain up to 1 MiB of decoded data and 128 KiB
+    # of additional encoded bytes privately until invalidation or block exit.
+    # Each hit compares the entire live frame to a checksum-verified copy.
     # Only the calling fiber may read. The block result can own values,
     # but the reader itself expires on every block exit, including errors.
     def self.open_reusable_numeric(path : String, column : String, & : ReusableNumericReader -> T) : T forall T
@@ -67,8 +67,8 @@ module CrystalClick
       end
     {% end %}
 
-    # One admitted numeric stream per reader. Keep an owned copy of
-    # both representations, never a view of the mapping or caller storage.
+    # One admitted numeric stream per reader. Own both representations,
+    # never a view of the mapping or caller storage.
     # Entry limits also bound overhead for streams with many tiny frames.
     private class ReuseFrames
       MAX_ENTRIES = 32
@@ -80,25 +80,38 @@ module CrystalClick
       @encoded = 0
       @decoded = 0
 
-      # Called only after rechecking the live frame checksum. Equality
-      # includes the header and digest, binding the exact decode input.
-      def lookup(data : Bytes, offset : Int64) : CompressedBlock::Frame?
+      # Exact equality to a privately checksum-verified frame proves that
+      # the live checksum, header and payload are all still valid. Recheck
+      # mismatches to distinguish corruption from a valid replacement.
+      def lookup(data : Bytes, offset : Int64, &) : CompressedBlock::Frame?
         if entry = @frames[offset]?
           encoded, frame = entry
-          unless data[offset.to_i, encoded.size] == encoded
-            raise CorruptPartError.new("reusable Wide frame changed")
+          if offset >= 0 && offset <= data.size.to_i64 - encoded.size && data[offset.to_i, encoded.size] == encoded
+            return frame
           end
-          frame
+          raise CorruptPartError.new("compressed frame checksum mismatch") unless yield
+          raise CorruptPartError.new("reusable Wide frame changed")
         end
       end
 
-      def remember(data : Bytes, offset : Int64, frame : CompressedBlock::Frame) : Nil
+      def remember(data : Bytes, offset : Int64, frame : CompressedBlock::Frame, &) : Nil
         return unless admitting
         length = (frame.end_offset - offset).to_i
         size = frame.output.size
-        return if @frames.size >= MAX_ENTRIES || size > MAX_DECODED - @decoded || length > MAX_ENCODED - @encoded
-        @frames[offset] = {data[offset.to_i, length].dup, CompressedBlock::Frame.new(frame.end_offset, frame.output.dup)}
-        @encoded += length
+        return if @frames.size >= MAX_ENTRIES || size > MAX_DECODED - @decoded
+        # Literal frames can store their decoded bytes once. Prove the
+        # suffix equality instead of assuming a codec or writer layout.
+        # Charge shared bytes to the decoded budget and the rest to encoded.
+        encoded = data[offset.to_i, length]
+        shared = length >= CompressedBlock::FRAME_HEADER_SIZE + size && encoded[length - size, size] == frame.output
+        extra = shared ? length - size : length
+        return if extra > MAX_ENCODED - @encoded
+        # Verify the owned snapshot itself before using it as a witness.
+        copy = encoded.dup
+        raise CorruptPartError.new("compressed frame checksum mismatch") unless yield copy
+        output = shared ? copy[extra, size] : frame.output.dup
+        @frames[offset] = {copy, CompressedBlock::Frame.new(frame.end_offset, output)}
+        @encoded += extra
         @decoded += size
       end
     end

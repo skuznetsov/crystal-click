@@ -217,6 +217,45 @@ depend on the payload and granularity. They measure files, not device I/O.
 Rerun the probe when changing the codec, packing policy or fixture. The
 historical comparisons below use the versions named in each study.
 
+## Repeated key scans during four-way merges
+
+The current [probe](../benchmarks/mergetree_merge.cr) compares all bytes
+of each contiguous UInt64 result inside the scan timer, matching the
+[native probe](../benchmarks/clickhouse_read_rows/wide_merge.cpp).
+A separate control used the previous element-wise equality check. Both
+checks cover every key. Do not combine their rates in a speedup estimate.
+
+On EPYC the element-wise control reproduced a drop from 744 to 648 million
+keys/s between `d225e92` and `8102b97` with one reader during a merge.
+With the byte check the same control gave 878 and 872. With the
+[updated frame cache](mergetree-wide-reuse.md#what-can-be-reused) the
+two controls gave 834 and 1,260 respectively. The size of the earlier
+regression depends on the validation loop and build. These measurements
+do not identify an instruction-level cause.
+
+The following medians use a common byte check in all SDK builds. Each
+case covered all 24 orders of the three SDKs and ClickHouse 27.1
+(`5990dba`), after a discarded warmup per engine. Each input had 32,768
+interleaved keys and 16-byte String values. A reader repeatedly scans the
+first input's keys. Rates sum complete verified scans inside the merge
+interval, in millions of keys per second. Merge times are milliseconds
+without readers. Each SDK cell shows `8102b97` followed by the updated
+reader. The native probe retains its C++ reader across scans.
+
+| Host | SDK 1 reader | CH 1 | SDK 4 readers | CH 4 | SDK merge | CH merge |
+|:---|---:|---:|---:|---:|---:|---:|
+| EPYC 9R14 | 874 → 1,256 | 132 | 3,580 → 5,036 | 525 | 12.304 → 12.309 | 14.067 |
+| M2 Max | 982 → 1,409 | 229 | 3,030 → 3,662 | 877 | 11.946 → 12.117 | 9.040 |
+| Graviton5 | 1,068 → 1,351 | 207 | 1,792 → 2,342 | 348 | 9.063 → 8.870 | 10.484 |
+
+On these inputs the updated SDK kept the earlier merge gain over
+`d225e92` (13.617, 13.031 and 10.210 ms respectively). There was no
+uniform gain over `8102b97`. With four readers, paired median merge
+throughput changed by +0.2% on EPYC, −3.1% on M2 Max and −1.5% on
+Graviton5. The shared two-vCPU Graviton5 hit its 320 MiB cgroup limit
+without an OOM kill. Different key distributions, cold scans, larger
+working sets, storage and compiler changes require fresh measurements.
+
 ## One merger with concurrent readers
 
 The small matrix below covers the initial streaming implementation at

@@ -12,7 +12,7 @@ API in the [complete batch test](#complete-batches).
 [Reproduce](#reproduce)
 
 The tables below describe the original reader before decoded frame reuse.
-See [the current comparison against a retained ClickHouse 27.1 reader](mergetree-wide-hot.md)
+See [the earlier comparison against a retained ClickHouse 27.1 reader](mergetree-wide-hot.md)
 for the updated read costs and the price of populating the cache. The
 [earlier comparison](mergetree-wide-warm.md) also measured fresh C++ readers
 with a warm MarkCache.
@@ -88,13 +88,25 @@ to the verified descriptor. The full-path checks remain the fallback.
 
 The third consecutive read of a range can retain copies of complete frames,
 including frames sliced by a mark boundary. Later overlapping ranges can
-use them. Each lookup still verifies the live frame checksum and compares
-the full encoded bytes to the saved copy before copying the selected
-decoded bytes. A mismatch invalidates the reader. Each reader keeps at
-most 32 entries, 128 KiB encoded and 1 MiB decoded, plus bookkeeping.
-Other frames take the ordinary decode path. No entry retains a mapped
-view or the caller's storage. Invalidation or leaving the block drops
-the references. Garbage collection can reclaim the memory later.
+use them. A miss checks the live checksum before decoding. Admission also
+checks the checksum of the private encoded copy. A hit compares **every
+live byte** with that copy, including the checksum, header and payload.
+Exact equality proves the same checksum still holds without hashing the
+same bytes again. A mismatch triggers a live checksum check for diagnostics.
+Even a checksum-valid replacement invalidates the reader. Source identity
+checks still precede cache access. A hit only copies the selected decoded
+bytes into caller storage.
+
+A reader retains at most 32 entries, 1 MiB of decoded data and 128 KiB
+of additional encoded data, plus bookkeeping. If the entire decoded
+frame equals a suffix of the encoded frame after its header, the private
+copy of that suffix serves both roles and counts once against the decoded
+limit. This is common for literal-only LZ4 frames. The test uses exact
+bytes and makes no assumption about the codec. Otherwise the two copies
+are disjoint and the whole encoded frame counts against the 128 KiB limit.
+An entry that cannot fit takes the ordinary checked decode path. No entry
+retains a mapped view or the caller's storage. Invalidation or leaving the
+block drops the references. Garbage collection can reclaim the memory later.
 
 ## Complete batches
 
