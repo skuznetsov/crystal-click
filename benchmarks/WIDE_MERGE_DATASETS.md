@@ -270,3 +270,83 @@ eight rows at once beat scalar T64 on seven of eight numeric streams.
 Every numeric stream still cost more CPU time to decode than the previous
 LZ4 representation. These measurements exclude hashing and I/O. Rerun
 the comparison after changing the data, code, builds or timing boundaries.
+
+## Full scans after a four-part merge
+
+Compare the updated SDK to `63ff2d4` and the pinned ClickHouse 27.1
+Release build above. Use the same four projections and include the exact
+row comparator in every scan. Measure each engine on its own merged
+output. The SDK starts at `scan_typed` on a reopened table and returns
+owned Strings in batches. The native timer starts with an already
+attached part, creates a reader, calls `readRows` once and checks column
+views. Neither timer measures a SQL query or a preserved reader.
+
+The following p50 values are milliseconds without background readers.
+Each cell shows previous SDK / updated SDK / ClickHouse, with 12
+balanced rounds per case after warmup. The uninstrumented programs are
+`mergetree_merge.cr` and `clickhouse_read_rows/wide_merge.cpp`.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 9.188 / 6.302 / 1.619 | 5.642 / 3.786 / 1.094 | 8.499 / 5.290 / 0.978 |
+| MusicBrainz | 17.512 / 11.942 / 2.821 | 11.189 / 7.874 / 2.356 | 16.754 / 10.549 / 2.046 |
+| GEOROC | 24.338 / 13.316 / 6.264 | 14.867 / 8.664 / 4.009 | 22.534 / 10.975 / 3.319 |
+| ChEMBL | 11.287 / 7.057 / 2.831 | 6.763 / 4.267 / 1.274 | 8.514 / 5.295 / 1.732 |
+
+Compute each time ratio within a round, take the median over rounds
+and then the median over the four projections. Recompute the previous
+SDK in this same run. Do not substitute timings from the earlier study.
+
+| Host | Previous / updated | Previous / CH | Updated / CH |
+| --- | ---: | ---: | ---: |
+| EPYC | 1.53× | 4.83× | 3.22× |
+| Graviton5 | 1.51× | 4.87× | 3.38× |
+| M2 Max | 1.67× | 7.24× | 4.19× |
+
+The updated SDK beat the previous SDK and trailed ClickHouse in all
+144 paired rounds. All 12 nearest-rank scan p95 values also decreased
+versus the previous SDK. With 12 samples each p95 is the observed
+maximum. Another 144 rounds with two key readers during the merge gave
+the same scan ranking. Both readers stop before the full scan. The
+Graviton5 job saw memory pressure at a 320 MiB cgroup limit with swap
+disabled and no OOM events. Across the 12 cases without readers the
+median paired write time fell 0.5% and merge time rose 0.4% versus the
+previous SDK. Individual merge medians changed by up to about 3% in
+either direction.
+
+Separate diagnostic builds on M2 Max timed the following stages in
+milliseconds. Each entry is an independent p50 over 12 scans. All six
+orders of the three builds ran twice, with a fresh process per sample.
+SDK read sums keys, lengths, payload and String construction per sample.
+The C++ setup includes schema, reader and column preparation. Remaining
+checks, batch handling and cleanup fall outside the listed stages.
+
+| Projection | SDK setup before / after | SDK read before / after | CH setup / readRows | Compare updated SDK / CH |
+| --- | ---: | ---: | ---: | ---: |
+| MTA | 1.965 / 1.180 | 5.574 / 3.733 | 0.012 / 0.601 | 0.626 / 0.381 |
+| MusicBrainz | 2.198 / 1.232 | 10.508 / 6.974 | 0.018 / 0.934 | 1.726 / 0.953 |
+| GEOROC | 1.939 / 1.141 | 18.702 / 8.032 | 0.017 / 2.666 | 1.177 / 0.629 |
+| ChEMBL | 1.986 / 1.175 | 6.113 / 2.665 | 0.012 / 1.322 | 0.386 / 0.212 |
+
+On GEOROC, raw payload time including file access fell from 15.05 to
+4.65 ms. On MusicBrainz the length stream went from 30 reads to 15,
+while constructing owned Strings still took 3.10 ms. Allocations and
+GC can shift between stages. These diagnostics do not isolate codec CPU
+time, and the stage proportions need separate measurement on Linux.
+
+The single-part path reuses the reader admitted during the same locked
+inventory. A direct UInt64 and split String pair uses one checked length
+vector per mark. It preflights the materialization budget and checks the
+actual values before delivery. The raw stream may keep one lookahead
+LZ4 frame per scan, up to 2 MiB encoded and 4 MiB decoded. It compares
+the entire current frame to a private snapshot before reuse. The existing
+size, mark, frame, lookahead and optional checksum checks still apply.
+Ordinary typed scans do not rehash all data. Both SDK builds produced
+identical part files. The independent official 27.1.1.2425 check covered
+`CHECK TABLE` and ordered RowBinary on the retained input and output parts.
+
+Run the focused regression checks with
+`crystal spec spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr`.
+The on-disk format is unchanged. The previous reader can consume these
+parts. Rerun timings after changing the source, snapshot, build options,
+host constraints or scan contract.

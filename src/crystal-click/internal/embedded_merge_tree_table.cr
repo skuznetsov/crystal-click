@@ -369,12 +369,18 @@ module CrystalClick
     def scan_typed(columns : Array(String), batch_rows : Int = WidePartTable::DEFAULT_BATCH_ROWS, & : WidePartTableBatch -> Nil) : Nil
       validate_scan_request!(columns, batch_rows)
       with_reader_lock do
-        committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = inventory
+        # Only a single ordinary part in the canonical column order can use
+        # exactly the table admitted during this inventory. Never retain it
+        # beyond this lock or skip a multi-part table's aggregate checks.
+        admitted = [] of WidePartTable if @json_paths.empty? && columns == [@key_name, @value_name]
+        committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = with_catalog_lock(LibC::FlockOp::SH) do
+          inventory_unlocked(scan_reader: admitted)
+        end
         unless committed.empty?
           if committed.any? { |part| large_stream?(part.path) }
             scan_streams(committed, columns, batch_rows) { |batch| yield batch }
           else
-            table = WidePartTable.open_selected_typed(committed.map(&.path), columns)
+            table = admitted.try(&.first?) || WidePartTable.open_selected_typed(committed.map(&.path), columns)
             table.scan_typed(batch_rows) { |batch| yield batch }
           end
         end
@@ -478,7 +484,7 @@ module CrystalClick
       with_catalog_lock(LibC::FlockOp::SH) { inventory_unlocked }
     end
 
-    private def inventory_unlocked(*, merge_sources : NamedTuple(names: Array(String), schema: WideMergeCursor::Schema)? = nil) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
+    private def inventory_unlocked(*, merge_sources : NamedTuple(names: Array(String), schema: WideMergeCursor::Schema)? = nil, scan_reader : Array(WidePartTable)? = nil) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
       validate_layout!
 
       physical = [] of PhysicalPart
@@ -529,7 +535,7 @@ module CrystalClick
         if merge_sources && merge_sources[:names].includes?(part.name)
           validate_merge_source!(part, merge_sources[:schema])
         else
-          validate_part!(part)
+          validate_part!(part, active_markers.size == 1 ? scan_reader : nil)
         end
         committed << part
       end
@@ -562,7 +568,7 @@ module CrystalClick
       nil
     end
 
-    private def validate_part!(part : PhysicalPart) : Nil
+    private def validate_part!(part : PhysicalPart, scan_reader : Array(WidePartTable)? = nil) : Nil
       raise CorruptPartError.new("physical part entry is not a directory") unless reject_symlink!(part.path, "part").try(&.directory?)
 
       unless @json_paths.empty?
@@ -637,6 +643,7 @@ module CrystalClick
       end
       mark_rows = reader.part_mark_row_counts.first? || raise(CorruptPartError.new("committed part has no marks"))
       PrimaryKeyIndex.open(part.path, mark_rows.size, checksums)
+      scan_reader.try &.push(reader)
       nil
     end
 

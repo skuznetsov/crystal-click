@@ -313,7 +313,61 @@ module CrystalClick
     # retained in the callback; no equal-width reinterpretation is permitted.
     def scan_typed(batch_rows : Int = DEFAULT_BATCH_ROWS, & : WidePartTableBatch -> Nil) : Nil
       raise BoundsError.new("batch row count is out of range") if batch_rows <= 0 || batch_rows > MAX_BATCH_ROWS
-      scan_typed_rows(batch_rows) { |batch| yield batch }
+      if direct_uint64_string_scan?
+        scan_uint64_string(batch_rows) { |batch| yield batch }
+      else
+        scan_typed_rows(batch_rows) { |batch| yield batch }
+      end
+    end
+
+    # Only direct, ordinary sized Strings have a single preflight charge
+    # equal to the byte count already enforced by the String decoder.
+    private def direct_uint64_string_scan? : Bool
+      return false unless @typed_mode && !@numeric_mode && !@projection_selected && !@flattened_context && @columns.size == 2
+      @entries.all? do |part|
+        part.readers.size == 2 && part.column_types == ["UInt64", "String"] &&
+          part.readers[1].reader.sized_string? &&
+          part.readers.each_with_index.all? do |selected, index|
+            name = @columns[index]
+            selected.name == name && part.column_sources[index] == {name, name, part.column_types[index]}
+          end
+      end
+    end
+
+    private def scan_uint64_string(batch_rows : Int, & : WidePartTableBatch -> Nil) : Nil
+      source = 0_u64
+      @entries.each_with_index do |part, index|
+        key, value = part.readers
+        part_row = 0_u64
+        value.reader.each_sized_string_mark(value.name, MAX_MARK_MATERIALIZED_BYTES) do |strings, mark|
+          rows = part.mark_row_counts[mark]
+          raise CorruptPartError.new("selected String mark row count changed") unless strings.size.to_u64 == rows
+          keys = key.reader.read_numeric_mark_range(key.name, mark, 1, UInt64)
+          raise CorruptPartError.new("selected numeric mark row count changed") unless keys.size.to_u64 == rows
+          # Recheck actual retained bytes before exposing any slice of this mark.
+          charge = 0_u64
+          strings.each do |string|
+            bytes = string.bytesize.to_u64
+            raise CorruptPartError.new("selected String mark exceeds aggregate materialization limit") if bytes > MAX_MARK_MATERIALIZED_BYTES.to_u64 - charge
+            charge += bytes
+          end
+          offset = 0
+          while offset < keys.size
+            count = Math.min(batch_rows.to_i, keys.size - offset)
+            numeric = {key.name => keys.to_unsafe.to_slice(keys.size)[offset, count].as(WidePartNumericSlice)}
+            text = {value.name => strings.to_unsafe.to_slice(strings.size)[offset, count]}
+            yield WidePartTableBatch.new(index, part.name, part.path, mark, offset.to_u64,
+              part_row + offset, source + part_row + offset, @columns, part.column_types,
+              numeric, text, {} of String => WidePartNullableSlice, count.to_u64)
+            offset += count
+          end
+          part_row += rows
+        end
+        raise CorruptPartError.new("part row count changed during scan") unless part_row == part.row_count
+        source += part_row
+      end
+      raise CorruptPartError.new("source row count mismatch") unless source == @total_row_count
+      nil
     end
 
     # :nodoc:

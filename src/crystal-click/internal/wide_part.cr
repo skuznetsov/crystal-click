@@ -1,6 +1,7 @@
 require "json"
 require "./wide_part/variant_discriminator_decoder"
 require "./wide_part/low_cardinality_binary_codec"
+require "./wide_part/string_scan_frames"
 
 module CrystalClick
   class WidePart
@@ -10214,11 +10215,33 @@ module CrystalClick
       raise UnsupportedFormatError.new("String accessor requires an exact String column") unless @column_type == "String"
       return read_single_stream_string_mark_range(column, first_mark, mark_count) if @single_stream_string
 
+      read_sized_string_range(column, first_mark, mark_count, MAX_STRING_RANGE_BYTES, nil)
+    end
+
+    # :nodoc:
+    def sized_string? : Bool
+      @column_type == "String" && !@single_stream_string
+    end
+
+    # :nodoc:
+    # The size vector is private to one mark. Its validated total is both
+    # the preflight charge and the exact size required of the raw stream.
+    def each_sized_string_mark(column : String, max_bytes : Int, & : Array(String), Int32 -> Nil) : Nil
+      ensure_column(column)
+      raise UnsupportedFormatError.new("expected a sized String column") unless sized_string?
+      frames = StringScanFrames.new
+      mark_count.times do |index|
+        yield read_sized_string_range(column, index, 1, max_bytes, frames), index
+      end
+    end
+
+    private def read_sized_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?) : Array(String)
       string_stream = @streams[column]
       sizes, total_bytes = read_string_sizes(column, first_mark, mark_count)
+      raise CorruptPartError.new("selected String mark exceeds aggregate materialization limit") if total_bytes > max_bytes
       raw_start, raw_end, raw_rows = checked_stream_mark_range(string_stream, first_mark, mark_count)
       raise CorruptPartError.new("selected String substream marks changed") unless raw_rows == sizes.size.to_u64
-      raw_bytes = read_mark_range_bytes(string_stream, raw_start, raw_end, total_bytes.to_i, 1)
+      raw_bytes = read_mark_range_bytes(string_stream, raw_start, raw_end, total_bytes.to_i, 1, frames)
       values = Array(String).new(sizes.size)
       StringPayloadDecoder.each(sizes, raw_bytes, "String") do |string_value, _index|
         values << string_value
@@ -16480,16 +16503,22 @@ module CrystalClick
       end_mark : Mark,
       expected_bytes : Int,
       element_width : Int32,
+      string_frames : StringScanFrames? = nil,
     ) : Bytes
       raise CorruptPartError.new("selected byte count exceeds limit") if expected_bytes < 0 || expected_bytes > MAX_DATA_FILE_BYTES
-      output = Bytes.new(expected_bytes)
+      output = Bytes.empty
       offset = 0
-      each_mark_range_bytes(stream, start_mark, end_mark, expected_bytes, element_width) do |chunk|
-        raise CorruptPartError.new("selected byte count exceeds allocation") if chunk.size > output.size - offset
-        chunk.copy_to(output.to_unsafe + offset, chunk.size)
+      each_mark_range_bytes(stream, start_mark, end_mark, expected_bytes, element_width, string_frames: string_frames) do |chunk|
+        raise CorruptPartError.new("selected byte count exceeds allocation") if chunk.size > expected_bytes - offset
+        if chunk.size == expected_bytes && string_frames.try(&.owns?(chunk))
+          output = chunk
+        else
+          output = Bytes.new(expected_bytes) if output.empty?
+          chunk.copy_to(output.to_unsafe + offset, chunk.size)
+        end
         offset += chunk.size
       end
-      raise CorruptPartError.new("selected byte count mismatch") unless offset == output.size
+      raise CorruptPartError.new("selected byte count mismatch") unless offset == expected_bytes
       output
     end
 
@@ -16678,6 +16707,7 @@ module CrystalClick
       scan_image : WideScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
       numeric_output : Bytes? = nil,
+      string_frames : StringScanFrames? = nil,
       & : Bytes -> Nil
     ) : Nil
       mapped_data = nil.as(Bytes?)
@@ -16705,6 +16735,8 @@ module CrystalClick
       # empty-payload stream semantics used by the composite type plans.
       empty_payload_stream = if direct_primitive_numeric
                                false
+                             elsif @column_type == "String"
+                               stream.name == @column
                              elsif plan = WidePart.variant_type_plan(@column_type)
                                stream.name != plan.discriminator_stream(@column)
                              elsif plan = GeometryColumnType.for_type(@column_type)
@@ -16855,7 +16887,7 @@ module CrystalClick
         variant_profile = false
         dynamic_profile = false
         array_map_profile = false
-        unless direct_primitive_numeric
+        unless direct_primitive_numeric || @column_type == "String"
           qbit_profile = !QBitColumnType.for_type(@column_type).nil?
           geometry_profile = !GeometryColumnType.for_type(@column_type).nil?
           point_profile = !PointColumnType.for_type(@column_type).nil?
@@ -16915,6 +16947,9 @@ module CrystalClick
               frame = decode_complete_numeric_frame(data, frame_offset, end_mark, direct_output, selected_bytes)
             end
           {% end %}
+          if !frame && string_frames
+            frame = string_frames.decode?(data, frame_offset, current == end_offset && end_mark != stream.sentinel)
+          end
           unless frame
             workspace ||= CompressedBlock::DecodeWorkspace.new(padded_lz4: @verify_data_checksums && direct_primitive_numeric)
             frame = CompressedBlock.decode_frame_into(
