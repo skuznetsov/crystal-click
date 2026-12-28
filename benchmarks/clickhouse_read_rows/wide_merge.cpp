@@ -31,6 +31,7 @@
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
 #include <Common/ThreadStatus.h>
+#include <Common/typeid_cast.h>
 #include <Core/Block.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -57,6 +58,8 @@ namespace
 using Clock = std::chrono::steady_clock;
 constexpr UInt64 idle_window_ns = 20000000ULL;
 constexpr size_t index_granularity = 8192;
+constexpr size_t max_fixture_payload_bytes = 64 * 1024 * 1024;
+constexpr size_t max_fixture_row_bytes = 65536;
 
 [[noreturn]] void fail(const std::string & message)
 {
@@ -88,6 +91,12 @@ std::string withTrailingSlash(const fs::path & path)
     return value;
 }
 
+struct FixtureRow
+{
+    UInt64 key;
+    std::string payload;
+};
+
 struct Options
 {
     fs::path root;
@@ -96,12 +105,14 @@ struct Options
     size_t rows_per_part = 0;
     size_t readers = 0;
     size_t rounds = 0;
+    std::vector<FixtureRow> fixture;
+    fs::path source_parts;
 };
 
 Options parseOptions(int argc, char ** argv)
 {
     if (argc != 7)
-        fail("usage: clickhouse-wide-merge <fresh-root> <shape:disjoint|partial|interleaved> <parts> <rows-per-part> <readers> <rounds>");
+        fail("usage: clickhouse-wide-merge <fresh-root> <shape:disjoint|partial|interleaved|fixture|fixture-parts> <parts> <rows-per-part> <readers> <rounds>");
 
     Options options;
     options.root = fs::absolute(argv[1]).lexically_normal();
@@ -110,8 +121,16 @@ Options parseOptions(int argc, char ** argv)
     options.rows_per_part = parseSize(argv[4], "rows-per-part");
     options.readers = parseSize(argv[5], "readers");
     options.rounds = parseSize(argv[6], "rounds");
-    if (options.shape != "disjoint" && options.shape != "partial" && options.shape != "interleaved")
-        fail("shape must be disjoint, partial, or interleaved");
+    if (options.shape == "fixture-parts")
+    {
+        const char * source = std::getenv("WIDE_MERGE_PARTS");
+        if (!source || !*source || !fs::is_directory(fs::symlink_status(source)))
+            fail("fixture-parts requires WIDE_MERGE_PARTS to name a local directory");
+        options.source_parts = source;
+        options.shape = "fixture";
+    }
+    if (options.shape != "disjoint" && options.shape != "partial" && options.shape != "interleaved" && options.shape != "fixture")
+        fail("shape must be disjoint, partial, interleaved, or fixture");
     if (options.parts < 2 || options.parts > 32 || !options.rows_per_part || options.rows_per_part > 1048576
         || options.readers > 8 || options.rounds != 1)
         fail("require parts in 2..32, rows-per-part in 1..1048576, readers in 0..8, and rounds=1 (run one process per round)");
@@ -124,6 +143,8 @@ Options parseOptions(int argc, char ** argv)
 
 UInt64 keyFor(const Options & options, size_t part, size_t row)
 {
+    if (options.shape == "fixture")
+        return options.fixture[part * options.rows_per_part + row].key;
     if (options.shape == "disjoint")
         return static_cast<UInt64>(part) * options.rows_per_part + row;
     if (options.shape == "partial")
@@ -145,6 +166,73 @@ UInt64 decodeLittleEndian(std::string_view bytes)
     for (size_t i = 0; i < sizeof(value); ++i)
         value |= static_cast<UInt64>(static_cast<UInt8>(bytes[i])) << (i * 8);
     return value;
+}
+
+/// Read the fixture twice. The first pass validates every length and the total
+/// payload budget before allocating any row payloads. The second pass repeats
+/// the checks while loading, so a changed file cannot bypass the bounds.
+void loadFixture(Options & options)
+{
+    const char * path = std::getenv("WIDE_MERGE_FIXTURE");
+    if (!path || !*path)
+        fail("fixture shape requires WIDE_MERGE_FIXTURE to name a local binary file");
+    if (!fs::is_regular_file(path))
+        fail("WIDE_MERGE_FIXTURE must name a regular file");
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        fail("cannot open WIDE_MERGE_FIXTURE");
+
+    const size_t rows = options.parts * options.rows_per_part;
+    for (size_t pass = 0; pass < 2; ++pass)
+    {
+        size_t payload_bytes = 0;
+        UInt64 previous_key = 0;
+        for (size_t index = 0; index < rows; ++index)
+        {
+            std::array<char, 12> header{};
+            if (!input.read(header.data(), header.size()))
+                fail("fixture truncated inside row header");
+            const UInt64 key = decodeLittleEndian(std::string_view(header.data(), 8));
+            UInt32 length = 0;
+            for (size_t byte = 0; byte < sizeof(length); ++byte)
+                length |= static_cast<UInt32>(static_cast<UInt8>(header[8 + byte])) << (8 * byte);
+            if (index % options.rows_per_part && key < previous_key)
+                fail("fixture keys must be sorted within each part");
+            previous_key = key;
+            if (length > max_fixture_row_bytes || length > max_fixture_payload_bytes - payload_bytes)
+                fail("fixture payload exceeds per-row or aggregate limit");
+            payload_bytes += length;
+            if (pass == 0)
+            {
+                std::array<char, 4096> discard{};
+                size_t remaining = length;
+                while (remaining)
+                {
+                    const size_t chunk = std::min(remaining, discard.size());
+                    if (!input.read(discard.data(), chunk))
+                        fail("fixture truncated inside row payload");
+                    remaining -= chunk;
+                }
+            }
+            else
+            {
+                std::string payload(length, '\0');
+                if (length && !input.read(payload.data(), length))
+                    fail("fixture truncated inside row payload");
+                options.fixture.push_back({key, std::move(payload)});
+            }
+        }
+        if (input.peek() != std::char_traits<char>::eof() || input.bad())
+            fail("fixture has trailing bytes or could not be read");
+        if (pass == 0)
+        {
+            input.clear();
+            input.seekg(0);
+            if (!input)
+                fail("cannot rewind fixture");
+            options.fixture.reserve(rows);
+        }
+    }
 }
 
 std::string tableUuid(size_t index)
@@ -186,11 +274,31 @@ ProbeTable makeTable(
     const fs::path & root,
     size_t index,
     DB::ContextMutablePtr context,
-    const DB::StorageInMemoryMetadata & metadata)
+    const DB::StorageInMemoryMetadata & metadata,
+    const Options & options)
 {
     const auto uuid = tableUuid(index);
     const auto relative = fs::path("db") / "store" / uuid.substr(0, 3) / uuid;
     fs::create_directories(root / relative);
+    // A separate control attaches copies of the SDK's physical source parts.
+    // Never attach the original files or the already merged output.
+    if (!options.source_parts.empty())
+    {
+        for (size_t i = 1; i <= options.parts; ++i)
+        {
+            const auto name = "all_" + std::to_string(i) + "_" + std::to_string(i) + "_0";
+            const auto source = options.source_parts / name;
+            const auto target = root / relative / name;
+            if (!fs::is_directory(fs::symlink_status(source)) || !fs::create_directory(target))
+                fail("expected a fresh destination and a regular input part directory");
+            for (const auto & entry : fs::directory_iterator(source))
+            {
+                if (!fs::is_regular_file(entry.symlink_status()))
+                    fail("expected only regular files in the input part");
+                fs::copy_file(entry.path(), target / entry.path().filename());
+            }
+        }
+    }
 
     auto settings = std::make_unique<DB::MergeTreeSettings>(context->getMergeTreeSettings());
     settings->set("index_granularity", DB::Field(UInt64(index_granularity)));
@@ -232,10 +340,18 @@ DB::Block makeBlock(const Options & options, size_t part)
     for (size_t row = 0; row < options.rows_per_part; ++row)
     {
         keys->insertValue(keyFor(options, part, row));
-        std::array<char, 16> payload{};
-        encodeLittleEndian(part, payload.data());
-        encodeLittleEndian(row, payload.data() + 8);
-        values->insertData(payload.data(), payload.size());
+        if (options.shape == "fixture")
+        {
+            const auto & payload = options.fixture[part * options.rows_per_part + row].payload;
+            values->insertData(payload.data(), payload.size());
+        }
+        else
+        {
+            std::array<char, 16> payload{};
+            encodeLittleEndian(part, payload.data());
+            encodeLittleEndian(row, payload.data() + 8);
+            values->insertData(payload.data(), payload.size());
+        }
     }
     return DB::Block{
         DB::ColumnWithTypeAndName(std::move(keys), DB::make_intrusive<DB::DataTypeUInt64>(), "pk"),
@@ -245,10 +361,11 @@ DB::Block makeBlock(const Options & options, size_t part)
 DB::MergeTreeData::MutableDataPartPtr writePart(
     const Options & options,
     size_t part_index,
+    DB::Block block,
     const ProbeTable & table,
     DB::ContextMutablePtr context)
 {
-    DB::BlockWithPartition with_partition(std::make_shared<DB::Block>(makeBlock(options, part_index)), DB::Row{});
+    DB::BlockWithPartition with_partition(std::make_shared<DB::Block>(std::move(block)), DB::Row{});
     DB::MergeTreeDataWriter writer(*table.storage);
     auto temporary = writer.writeTempPart(with_partition, table.metadata, context,
         /*may_have_leftover=*/ true, /*defer_fsync=*/ false);
@@ -341,9 +458,17 @@ void verifySourceScan(
         {
             if (count != key_oracle.size())
                 fail("concurrent key-only source scan found an unexpected row count");
-            const auto & keys = assert_cast<const DB::ColumnUInt64 &>(*current.front()).getData();
-            if (std::memcmp(keys.data(), key_oracle.data(), key_oracle.size() * sizeof(UInt64)) != 0)
-                fail("concurrent key-only source scan differs from its contiguous key oracle");
+            if (const auto * keys = typeid_cast<const DB::ColumnUInt64 *>(current.front().get()))
+            {
+                if (std::memcmp(keys->getData().data(), key_oracle.data(), count * sizeof(UInt64)) != 0)
+                    fail("concurrent key-only source scan differs from its contiguous key oracle");
+            }
+            else
+            {
+                for (size_t i = 0; i < count; ++i)
+                    if (current.front()->getUInt(i) != key_oracle[i])
+                        fail("concurrent key-only source scan differs from its key oracle");
+            }
         });
     if (rows != key_oracle.size())
         fail("concurrent key-only source scan found an unexpected row count");
@@ -401,7 +526,8 @@ void runReaderWorker(
         const DB::NamesAndTypesList key_column{all_columns.front()};
         auto reader = makeReader(source_part, key_column, snapshot, storage_settings, context);
         DB::MutableColumns columns;
-        columns.emplace_back(all_columns.front().type->createColumn());
+        /// Preallocated buffers must match the actual part serialization, including Sparse.
+        columns.emplace_back(all_columns.front().type->createColumn(*source_part->getSerialization("pk")));
         columns.front()->reserve(options.rows_per_part);
         DB::Columns shared_columns(1);
 
@@ -482,7 +608,8 @@ void verifyMergedPart(
     const DB::StorageSnapshotPtr & snapshot,
     const DB::MergeTreeSettingsPtr & storage_settings,
     const DB::ContextMutablePtr & context,
-    const std::vector<ExpectedRow> & expected)
+    const std::vector<ExpectedRow> & expected,
+    const Options & options)
 {
     const DB::NamesAndTypesList columns = part->getColumns();
     if (columns.size() != 2 || columns.front().name != "pk" || std::next(columns.begin())->name != "v")
@@ -491,7 +618,7 @@ void verifyMergedPart(
     DB::MutableColumns materialized;
     for (const auto & column : columns)
     {
-        materialized.emplace_back(column.type->createColumn());
+        materialized.emplace_back(column.type->createColumn(*part->getSerialization(column.name)));
         materialized.back()->reserve(index_granularity);
     }
     DB::Columns shared(columns.size());
@@ -507,7 +634,13 @@ void verifyMergedPart(
                 if (current[0]->getUInt(row) != want.key)
                     fail("merged part key or output ordering differs from the exact expected merge");
                 const std::string_view payload = current[1]->getDataAt(row);
-                if (payload.size() != 16 || decodeLittleEndian(payload.substr(0, 8)) != want.part
+                if (options.shape == "fixture")
+                {
+                    const auto & expected_payload = options.fixture[want.part * options.rows_per_part + want.row].payload;
+                    if (payload != std::string_view(expected_payload))
+                        fail("merged part binary String payload differs from the exact expected merge");
+                }
+                else if (payload.size() != 16 || decodeLittleEndian(payload.substr(0, 8)) != want.part
                     || decodeLittleEndian(payload.substr(8, 8)) != want.row)
                     fail("merged part binary String payload differs from the exact expected merge");
                 ++checked;
@@ -560,6 +693,7 @@ UInt64 overlappingReaderNanoseconds(const std::vector<ReaderResult> & results, U
 
 struct RoundResult
 {
+    UInt64 insert_ns = 0;
     UInt64 start_ns = 0;
     UInt64 end_ns = 0;
     UInt64 input_bytes = 0;
@@ -596,10 +730,17 @@ RoundResult runRound(const Options & options, size_t round)
     context->setPath(withTrailingSlash(root));
     context->setTemporaryStoragePath(withTrailingSlash(root / "tmp"), 1073741824ULL);
     const auto in_memory_metadata = makeMetadata(context);
-    auto table = makeTable(root, round + 1, context, in_memory_metadata);
+    auto table = makeTable(root, round + 1, context, in_memory_metadata, options);
 
-    for (size_t part = 0; part < options.parts; ++part)
-        writePart(options, part, table, context);
+    UInt64 insert_ns = 0;
+    for (size_t part = 0; options.source_parts.empty() && part < options.parts; ++part)
+    {
+        // Materialize input outside the timed writer and publication interval.
+        auto block = makeBlock(options, part);
+        const UInt64 insert_start_ns = monotonicNanoseconds();
+        writePart(options, part, std::move(block), table, context);
+        insert_ns += monotonicNanoseconds() - insert_start_ns;
+    }
 
     const auto input_parts = table.storage->getVisibleDataPartsVector(context);
     if (input_parts.size() != options.parts)
@@ -607,11 +748,13 @@ RoundResult runRound(const Options & options, size_t round)
     for (size_t index = 0; index < input_parts.size(); ++index)
     {
         const auto expected_min_block = static_cast<Int64>(index + 1);
-        if (input_parts[index]->info.min_block != expected_min_block || !DB::isWidePart(input_parts[index]))
+        if (input_parts[index]->info.min_block != expected_min_block || input_parts[index]->info.max_block != expected_min_block
+            || input_parts[index]->rows_count != options.rows_per_part || !DB::isWidePart(input_parts[index]))
             fail("visible source parts are not the expected ordered Wide parts");
     }
 
     RoundResult result;
+    result.insert_ns = insert_ns;
     result.rows = options.parts * options.rows_per_part;
     for (const auto & part : input_parts)
         result.input_bytes += part->getBytesOnDisk();
@@ -695,7 +838,7 @@ RoundResult runRound(const Options & options, size_t round)
     result.output_bytes = output_part->getBytesOnDisk();
 
     const auto expected = expectedRows(options);
-    verifyMergedPart(output_part, snapshot, storage_settings, context, expected);
+    verifyMergedPart(output_part, snapshot, storage_settings, context, expected, options);
 
     for (auto & reader : result.readers)
     {
@@ -719,7 +862,8 @@ RoundResult runRound(const Options & options, size_t round)
 
 void printResult(const RoundResult & result)
 {
-    std::cout << "{\"merge_ns\":" << result.merge_ns
+    std::cout << "{\"insert_ns\":" << result.insert_ns
+              << ",\"merge_ns\":" << result.merge_ns
               << ",\"input_bytes\":" << result.input_bytes
               << ",\"output_bytes\":" << result.output_bytes
               << ",\"rows\":" << result.rows
@@ -757,7 +901,10 @@ int main(int argc, char ** argv)
     try
     {
         DB::MainThreadStatus::getInstance();
-        return run(parseOptions(argc, argv));
+        auto options = parseOptions(argc, argv);
+        if (options.shape == "fixture")
+            loadFixture(options);
+        return run(options);
     }
     catch (const DB::Exception & exception)
     {

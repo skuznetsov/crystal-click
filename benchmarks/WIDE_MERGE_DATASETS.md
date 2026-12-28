@@ -1,0 +1,103 @@
+# Small public Wide parts
+
+These benchmarks compare the embedded CrystalClick table with the native
+ClickHouse 27.1 MergeTree implementation. They use small projections of
+[public datasets](https://trillionrows.com/) served by the ClickHouse playground.
+Each row has a UInt64 key and a binary String. Other columns and original
+table engines are outside the comparison.
+
+| Source table | Rows | Key and value | Ingestion order |
+| --- | ---: | --- | --- |
+| [mta_subway_station_monthly_ridership](https://trillionrows.com/dataset/mta) | 49,512 | ridership, station_complex | month, station_complex_id |
+| [musicbrainz_area](https://trillionrows.com/dataset/musicbrainz) | 120,212 | id, name | last_updated, id |
+| [georoc_references](https://trillionrows.com/dataset/georoc) | 23,512 | id, reference | year NULLS LAST, id |
+| [chembl_docs](https://trillionrows.com/dataset/chembl) | 8,192 | doc_id, abstract | doc_id |
+
+The query converts keys with `toUInt64` and missing abstracts to empty strings.
+The limits guarantee four equal runs. Split in ingestion order, then stably
+sort each quarter by key. Equal keys preserve source and row order. Each
+fixture record contains a little-endian UInt64, a little-endian UInt32 byte
+count and exactly that many payload bytes. The bounds are 64 KiB per value
+and 64 MiB of aggregate values. Each public RowBinary response is capped at
+16 MiB. The manifest records exact SQL and both hashes. A changed snapshot
+requires a new measurement.
+
+## Reproduce
+
+Use Bash, Python 3.11+, curl, Crystal 1.22.3 with libzstd, Clang, CMake and
+Ninja. Set CH_SRC to a clean ClickHouse checkout with submodules at
+`5990dbacadd0f1d4cfbc52e5301140dd274fb90a` and CH_BUILD to a new out-of-tree
+directory. Use a case-sensitive volume on macOS. CH_LOCAL points to a separate
+official ClickHouse 27.1 executable for the independent check. Run from the
+repository root in fresh local directories. The source build is much larger
+than the data. Reuse a matching Release build by skipping the configure/build
+command for the reference.
+
+```bash
+set -euo pipefail
+mkdir -p runs/work runs/kept
+python3 -B scripts/prepare_wide_merge_datasets.py runs/data --fetch > runs/data.json
+python3 -B scripts/prepare_wide_merge_datasets.py runs/data | cmp - runs/data.json
+(cd scripts && python3 -B -m unittest test_wide_merge_datasets)
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+crystal build --release benchmarks/mergetree_merge.cr -o runs/merge
+crystal build --release benchmarks/mergetree_dataset_reader.cr -o runs/reader
+opts=()
+if [ "$(uname -s)" = Linux ]; then opts=(--jemalloc); fi
+python3 -B scripts/build_mergetree_reference.py "$CH_SRC" "$CH_BUILD" --clickhouse-source 27.1 "${opts[@]}"
+python3 -B scripts/wide_merge_build.py --clickhouse "$CH_SRC" --build-dir "$CH_BUILD" --output "$PWD/runs/native"
+cpp=runs/native/clickhouse-wide-merge
+python3 -B scripts/smoke_wide_merge_datasets.py runs/merge "$cpp"
+probe=(python3 -B scripts/benchmark_wide_merge_datasets.py --sdk runs/merge --cpp "$cpp" --work runs/work)
+fixtures=()
+for f in runs/data/*.bin; do fixtures+=(--fixture "$f"); done
+"${probe[@]}" "${fixtures[@]}" --rounds 24 --output runs/own.json
+"${probe[@]}" "${fixtures[@]}" --rounds 24 --same-input --output runs/same.json
+for f in runs/data/*.bin; do
+  "${probe[@]}" --fixture "$f" --readers 0 --rounds 1 --retain-pair --output "runs/kept/$(basename "$f").json"
+done
+python3 -B scripts/verify_wide_merge_datasets.py "$CH_LOCAL" runs/data runs/kept/*.json > runs/verified.jsonl
+python3 -B scripts/benchmark_wide_dataset_readers.py --reader runs/reader --cpp "$cpp" --data runs/data \
+  --work runs/work --output runs/reader.json runs/kept/*.json
+```
+
+Use only your own disposable retained directories. Retained records contain
+local paths. Keep them in place until both checks have finished. To replay a
+frozen snapshot, put the four original `.rowbinary` files in runs/data and
+omit `--fetch`. Compare the resulting manifest with the original.
+
+## What the clocks cover
+
+Each case excludes a warmup pair. Each measured pair runs fresh processes in
+balanced randomized order. All cases have four Wide parts and 8,192 rows per
+mark, including a short last granule where needed.
+
+* With each engine writing its own inputs, time the sum of four writes through
+  publication. Input generation and typed column materialization are outside
+  the clock. Workers start after all inserts.
+* With `--same-input`, ClickHouse attaches copies of SDK parts before timing.
+  The runner checks all four directory digests, including metadata. The SDK
+  reproduces those files for each run. There is no writer comparison here.
+* Time `merge_parts` through publication, including the SDK's staged readback
+  and catalog recheck, versus `StorageMergeTree::optimize(final=true)`.
+  Output packing and service guarantees can differ. Both probes independently
+  check every ordered key and String outside the clock. The verifier attaches
+  separate retained copies, runs `CHECK TABLE` and compares natural row order
+  with a stable sort of each original RowBinary projection.
+* Two retained readers repeatedly scan the first source part's entire key
+  column. They check every key on every scan. Report the sum of worker rates
+  over their own idle windows of at least 20 ms. During the merge count only
+  complete scans enclosed by that merge, divided by its duration. The idle
+  and active numbers measure different intervals. No String or SQL query
+  throughput is implied.
+* The separate reader control uses each producer's first part in turn. Both
+  readers scan identical bytes. Only the pre-merge idle window of the C++
+  probe counts. The SDK opens the retained part directly. This does not test
+  importing foreign parts into the SDK table.
+
+The initial run used an M2 Max on macOS 26.7.3 and SDK sources at
+`8a9f4a71b75e4afe7d4b7b50322d8ea9701c4c13`. ClickHouse won 383 of 384 merge
+pairs. On identical SDK inputs without readers, the median paired C++/SDK
+merge-time ratios were 0.462 for MTA, 0.422 for MusicBrainz, 0.412 for GEOROC
+and 0.396 for ChEMBL. Reader rankings depended on the producer. Recheck when
+changing the data, source revision, build, layout, reader count or host.

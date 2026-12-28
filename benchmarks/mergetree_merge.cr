@@ -23,6 +23,37 @@ module MergeProbe
     end
   end
 
+  # The fixture is part-major. Check the length and total budget before
+  # allocating each payload, and keep typed input slices outside the timer.
+  def load_fixture(parts : Int32, n : Int32) : Array(Tuple(Slice(UInt64), Slice(String)))
+    path = ENV["WIDE_MERGE_FIXTURE"]? || raise "WIDE_MERGE_FIXTURE is required"
+    total = 0_u64
+    File.open(path, "rb") do |io|
+      header = Bytes.new(12)
+      result = Array(Tuple(Slice(UInt64), Slice(String))).new(parts) do
+        keys = Slice(UInt64).new(n)
+        values = Slice(String).new(n) do |row|
+          io.read_fully(header)
+          key = IO::ByteFormat::LittleEndian.decode(UInt64, header)
+          size = IO::ByteFormat::LittleEndian.decode(UInt32, header + 8).to_u64
+          raise "fixture keys decrease within a part" if row > 0 && key < keys[row - 1]
+          raise "fixture payload exceeds 65536 bytes" if size > 65_536
+          raise "fixture payload exceeds 64 MiB" if size > 64_u64 * 1024 * 1024 - total
+          total += size
+          bytes = Bytes.new(size.to_i)
+          io.read_fully(bytes)
+          keys[row] = key
+          String.new(bytes)
+        end
+        {keys, values}
+      end
+      raise "trailing fixture bytes" if io.read_byte
+      result
+    rescue IO::EOFError
+      raise "truncated fixture"
+    end
+  end
+
   def bytes(paths) : Int64
     paths.sum(0_i64) { |path| Dir.children(path).sum(0_i64) { |f| File.size(File.join(path, f)) } }
   end
@@ -156,18 +187,32 @@ module MergeProbe
 
   def run(root, shape, parts, n, readers, rounds)
     raise "invalid geometry" unless 2 <= parts <= 16 && 1 <= n <= 1_000_000 && 0 <= readers <= 16 && rounds > 0
+    fixture = shape == "fixture" ? load_fixture(parts, n) : nil
     Dir.mkdir(root)
     expected = [] of Tuple(UInt64, UInt64, UInt64)
-    parts.times { |p| n.times { |i| expected << {key(shape, p, i, parts, n), p.to_u64, i.to_u64} } }
+    parts.times do |p|
+      n.times do |i|
+        k = fixture ? fixture[p][0][i] : key(shape, p, i, parts, n)
+        expected << {k, p.to_u64, i.to_u64}
+      end
+    end
     expected.sort!
-    oracle = Slice(UInt64).new(n) { |i| key(shape, 0, i, parts, n) }
+    oracle = fixture ? fixture[0][0] : Slice(UInt64).new(n) { |i| key(shape, 0, i, parts, n) }
     rounds.times do |r|
       path = File.join(root, "table-#{r}")
       table = CrystalClick::EmbeddedMergeTreeTable.create(path, "pk", "v")
+      insert_ns = 0_i64
       names = Array(String).new(parts) do |p|
-        keys = Slice(UInt64).new(n) { |i| key(shape, p, i, parts, n) }
-        vals = Slice(String).new(n) { |i| String.new(Slice[p.to_u64, i.to_u64].to_unsafe_bytes) }
-        table.insert(keys, vals, rows_per_mark: 8192)
+        keys, vals = if fixture
+                       fixture[p]
+                     else
+                       {Slice(UInt64).new(n) { |i| key(shape, p, i, parts, n) },
+                        Slice(String).new(n) { |i| String.new(Slice[p.to_u64, i.to_u64].to_unsafe_bytes) }}
+                     end
+        started = now
+        name = table.insert(keys, vals, rows_per_mark: 8192)
+        insert_ns += now - started
+        name
       end
       inputs = table.part_paths
       raise "wrong input count" unless inputs.size == parts
@@ -180,18 +225,22 @@ module MergeProbe
       reopened.scan_typed(["pk", "v"]) do |batch|
         values = batch.strings_for("v")
         batch.values_for("pk", UInt64).each_with_index do |actual, i|
-          k, p, row = expected[count]
+          k, p, row = expected[count]? || raise "unexpected merged row #{count}"
           payload = values[i].to_slice
-          unless actual == k && payload.size == 16 &&
-                 IO::ByteFormat::LittleEndian.decode(UInt64, payload) == p &&
-                 IO::ByteFormat::LittleEndian.decode(UInt64, payload + 8) == row
+          valid = if fixture
+                    payload == fixture[p.to_i][1][row.to_i].to_slice
+                  else
+                    payload.size == 16 && IO::ByteFormat::LittleEndian.decode(UInt64, payload) == p &&
+                      IO::ByteFormat::LittleEndian.decode(UInt64, payload + 8) == row
+                  end
+          unless actual == k && valid
             raise "incorrect merged row #{count}"
           end
           count += 1
         end
       end
       raise "wrong merged row count" unless count == expected.size
-      puts({merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
+      puts({insert_ns: insert_ns, merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
             input_bytes: input_bytes, output_bytes: bytes(outputs), readers: workers}.to_json)
       STDOUT.flush
       FileUtils.rm_r(path) unless ENV["MERGE_KEEP"]? == "1"
