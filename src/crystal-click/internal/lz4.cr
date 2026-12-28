@@ -132,6 +132,17 @@ module CrystalClick
                   copy_match_disjoint(output, produced, distance, match_length)
                 end
                 output_cursor += match_length
+              elsif token == 0x1b
+                # One literal followed by a 15-byte match. Both fit the
+                # existing margins. The literal itself counts as history
+                # for distance one, and short distances can overlap.
+                distance = (input_cursor + 2).value.to_i | ((input_cursor + 3).value.to_i << 8)
+                output_cursor.value = (input_cursor + 1).value
+                produced = (output_cursor - output_pointer).to_i32! &+ 1
+                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
+                copy_match_disjoint(output, produced, distance, 15)
+                input_cursor += 4
+                output_cursor += 16
               elsif match_nibble == 15 && literal_length < 15
                 # The extension is at offset 3..17, inside the 18-byte input
                 # margin. Check the full output before moving either cursor.

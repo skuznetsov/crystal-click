@@ -121,7 +121,9 @@ module CrystalClick
         values : Slice(T),
         rows_per_mark : Int32,
         schedule : TupleLeafMarkSchedule? = nil,
+        pack : Bool = false,
       ) : Array(ChecksumRecord) forall T
+        workspace = StreamEncoding::LZ4Workspace.new if pack
         if schedule && schedule.not_nil!.leaf_count != values.size
           raise ArgumentError.new("Tuple String stream differs from its mark schedule")
         end
@@ -184,7 +186,7 @@ module CrystalClick
               StreamEncoding.write_uint64_le(value_mark_bytes, mark.outer_rows.to_u64)
 
               unless rows == 0
-                size_frame = StreamEncoding.encode_lz4_frame(sizes_raw)
+                size_frame = workspace ? StreamEncoding.encode_lz4_match_frame(sizes_raw, workspace) : StreamEncoding.encode_lz4_frame(sizes_raw)
                 raise ArgumentError.new("String size stream exceeds reader limit") if size_data_size > MAX_DATA_FILE_BYTES.to_u64 - size_frame.size.to_u64
                 size_data_file.write(size_frame)
                 size_data_hash.update(size_frame)
@@ -193,7 +195,7 @@ module CrystalClick
               end
 
               unless string_raw.empty?
-                string_frame = StreamEncoding.encode_lz4_frame(string_raw)
+                string_frame = workspace ? StreamEncoding.encode_lz4_record_frame(string_raw, workspace) : StreamEncoding.encode_lz4_frame(string_raw)
                 raise ArgumentError.new("String data stream exceeds reader limit") if value_data_size > MAX_DATA_FILE_BYTES.to_u64 - string_frame.size.to_u64
                 value_data_file.write(string_frame)
                 value_data_hash.update(string_frame)

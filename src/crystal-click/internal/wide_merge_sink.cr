@@ -239,7 +239,7 @@ module CrystalClick
 
       unless @value_bytes_in_mark == 0
         value_raw = @value_raw[0, @value_bytes_in_mark]
-        value_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_match_frame(value_raw, @frame_workspace)
+        value_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(value_raw, @frame_workspace)
         next_value_data_size = checked_add(@value_data_size, value_frame.size.to_u64, "String data file")
         value_data_file.write(value_frame)
         @value_data_hash.update(value_frame)

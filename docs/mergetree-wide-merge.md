@@ -47,6 +47,16 @@ or a scan batch after its block.
   when the next row would cross the byte cap. Byte counts, row totals and
   offsets use 64-bit arithmetic. A part can have at most `Int32::MAX` data
   marks. Filesystem and table inventory limits still apply.
+- For the `UInt64, String` pair, array inserts pack String lengths and
+  payloads using the same bounded LZ4 policy as streaming inserts and
+  merges. Key frames stay literal. The [encoder](../src/crystal-click/internal/part_writer_infrastructure/stream_encoding.cr)
+  probes binary payloads of 4 KiB through 4 MiB for a regular stride.
+  A sample only selects a distance. Each match needs a growing word,
+  unchanged high bytes and an exact match of the next eight bytes.
+  A mismatch or counter reset discards that attempt and runs the general
+  encoder, which can fall back to literals. There is no required String
+  layout or new on-disk tag. The resulting frame fits the literal bound
+  but can be larger than a frame found by the general match search.
 - Each cursor owns one compressed scratch buffer. Key and length frames
   decode into separate buffers. For the last lane, a checked LZ4 frame
   containing only a canonical final literal sequence can supply the
@@ -104,6 +114,26 @@ or a scan batch after its block.
   `WidePartTable`, primary-key candidate scans and the W5 pair merge
   keep their existing limits. Small parts alongside large ones keep their
   existing reader, including legacy values over 16 MiB.
+
+## Reproducing the packed file sizes
+
+Run the [small probe](../benchmarks/mergetree_merge.cr) from the repository
+root. It uses 16-byte binary values containing the source and row ordinals.
+The final two arguments select zero readers and one run.
+
+```sh
+work=$(mktemp -d)
+CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)" crystal build --release \
+  benchmarks/mergetree_merge.cr -o "$work/merge"
+"$work/merge" "$work/fresh" interleaved 4 32768 0 1
+```
+
+For this fixture, total input file sizes fell from 4,217,088 bytes at
+`1486ccc` to 1,588,780. The merged part fell from 1,950,573 to 1,586,461
+bytes. Its literal key stream alone occupies 1,053,104 bytes. These counts
+depend on the payload and granularity. They measure files, not device I/O.
+Rerun the probe when changing the codec, packing policy or fixture. The
+historical comparisons below use the versions named in each study.
 
 ## One merger with concurrent readers
 

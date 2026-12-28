@@ -101,6 +101,82 @@ module CrystalClick
         finish_lz4_frame(frame, payload_size, raw.size)
       end
 
+      # Probe regular binary records. A sample only picks a candidate distance.
+      # Every emitted match must be proved again from the actual input bytes.
+      def self.encode_lz4_record_frame(raw : Bytes, workspace : LZ4Workspace) : Bytes
+        if LZ4_MIN_RAW_BYTES <= raw.size <= LZ4_MAX_RAW_BYTES
+          # A changing word can be in either half of a 16-byte record.
+          # The largest probe ends at byte 264, inside the 4 KiB minimum.
+          distance = 16
+          while distance <= 128
+            {0, 8}.each do |shift|
+              if sampled_records?(raw, distance, shift)
+                if frame = pack_records(raw, workspace, distance, shift)
+                  return frame
+                end
+                return encode_lz4_match_frame(raw, workspace)
+              end
+            end
+            distance += 16
+          end
+        end
+        encode_lz4_match_frame(raw, workspace)
+      end
+
+      @[AlwaysInline]
+      private def self.word_at(raw : Bytes, offset : Int32) : UInt64
+        IO::ByteFormat::LittleEndian.decode(UInt64, raw[offset, 8])
+      end
+
+      private def self.sampled_records?(raw : Bytes, distance : Int32, shift : Int32) : Bool
+        position = distance + shift
+        8.times do
+          diff = word_at(raw, position) ^ word_at(raw, position - distance)
+          return false if diff == 0 || diff > 0xffff
+          return false unless same8?(raw, position + 8, position + 8 - distance)
+          position += 16
+        end
+        true
+      end
+
+      # At a distance of at least one record, the unchanged high bytes
+      # and the second word form one standard, non-overlapping LZ4 match.
+      private def self.pack_records(raw : Bytes, workspace : LZ4Workspace, distance : Int32, shift : Int32) : Bytes?
+        literal_size = literal_payload_size(raw.size)
+        frame = workspace.frame(raw, CompressedBlock::FRAME_HEADER_SIZE + literal_size)
+        cursor = CompressedBlock::FRAME_HEADER_SIZE
+        anchor = 0
+        position = distance + shift
+        # Each match consumes 16 bytes with at most four changed bytes.
+        # Even the first sequence (prefix <= 136, one extension byte)
+        # fits in the consumed space. Leave 16..31 literal bytes so an
+        # incomplete trailing record cannot spoil an otherwise good run.
+        limit = raw.size - 32
+        while position <= limit
+          current = word_at(raw, position)
+          previous = word_at(raw, position - distance)
+          # A counter reset may reveal a long repeated cycle beyond the
+          # sample. Let the general encoder try longer matches instead.
+          return nil unless current > previous
+          diff = current ^ previous
+          return nil if diff > UInt32::MAX
+          return nil unless same8?(raw, position + 8, position + 8 - distance)
+          if anchor == position && diff <= 255
+            # One literal and the two offset bytes, with no length extension.
+            token = 0x1b | (raw[position].to_i << 8) | (distance << 16)
+            IO::ByteFormat::LittleEndian.encode(token, frame[cursor, 4])
+            cursor += 4
+          else
+            start = position + 8 - diff.leading_zeros_count // 8
+            cursor = write_match_sequence(frame, cursor, raw, anchor, start, start - distance, position + 16 - start)
+          end
+          position += 16
+          anchor = position
+        end
+        cursor = write_final_literals(frame, cursor, raw, anchor, raw.size - anchor)
+        finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
+      end
+
       private def self.sampled_long_match?(raw : Bytes, positions : Array(Int32)) : Bool
         last = raw.size - LZ4_LAST_LITERALS - LZ4_MIN_MATCH
         step = {LZ4_SAMPLE_STEP, (raw.size // LZ4_SAMPLE_COUNT + 3) // 4 * 4}.max

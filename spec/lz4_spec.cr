@@ -752,3 +752,24 @@ describe CrystalClick::LZ4 do
     end
   end
 end
+
+describe CrystalClick::LZ4 do
+  it "checks the one-literal 15-byte match against produced history, including overlaps" do
+    # Four literal bytes and a four-byte match seed eight bytes of history.
+    prefix = Bytes[0x40, 1, 2, 3, 4, 4, 0]
+    suffix = Bytes[0xf0, 1] + Bytes.new(16) { |i| i.to_u8 }
+    {1, 2, 7, 8, 9}.each do |distance|
+      input = prefix + Bytes[0x1b, 42, distance.to_u8, 0] + suffix
+      expected = CrystalClick::LZ4.decode(input, 40)
+      target = Bytes.new(48, 0xbd_u8)
+      CrystalClick::LZ4.decode_into_disjoint_padded(input, target[0, 47], 40).should eq(expected)
+      target.last.should eq(0xbd_u8)
+    end
+    {0, 10, 257}.each do |distance|
+      input = prefix + Bytes[0x1b, 42, distance.to_u8!, (distance >> 8).to_u8] + suffix
+      expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+        CrystalClick::LZ4.decode_into_disjoint_padded(input, Bytes.new(47), 40)
+      end
+    end
+  end
+end

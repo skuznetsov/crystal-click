@@ -198,3 +198,69 @@ describe CrystalClick::WidePartWriter do
     end
   end
 end
+
+describe "Wide UInt64/String physical packing" do
+  it "packs size and record lanes, keeps the key scan literal and seeks across a short tail" do
+    parent = File.tempname("crystal-click-wide-records")
+    Dir.mkdir(parent)
+    keys = Slice(UInt64).new(16_391) { |i| i.to_u64 }
+    values = Slice(String).new(keys.size) do |i|
+      String.new(Slice[(i % 4).to_u64, (i // 4).to_u64].to_unsafe_bytes)
+    end
+    begin
+      path = File.join(parent, "part")
+      CrystalClick::WidePartWriter.write_uint64_string_pair(path, "pk", keys, "v", values)
+      part = CrystalClick::WidePart.open_typed(path, "v")
+      part.read_string_mark_range("v", 1, 2).should eq(values[8192..].to_a)
+      part.read_string_mark_range("v", 0, 1).should eq(values[0, 8192].to_a)
+      File.size(File.join(path, "#{CrystalClick::StreamName.hash("v.size")}.bin")).should be < 2048
+      File.size(File.join(path, "#{CrystalClick::StreamName.hash("v")}.bin")).should be < keys.size * 5
+      File.size(File.join(path, "#{CrystalClick::StreamName.hash("pk")}.bin")).should be > keys.size * 8
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+end
+
+describe CrystalClick::PartWriterInfrastructure::StreamEncoding do
+  it "keeps long periodic matches even when a counter wraps well past the sample" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    {2, 17, 251, 997}.each do |period|
+      raw = Bytes.new(131_072)
+      8192.times do |i|
+        IO::ByteFormat::LittleEndian.encode((i % period).to_u64, raw[16 * i, 8])
+      end
+      packed = encoding.encode_lz4_record_frame(raw, workspace)
+      CrystalClick::CompressedBlock.decode_all(packed).should eq(raw)
+      packed.should eq(encoding.encode_lz4_match_frame(raw))
+    end
+  end
+
+  it "checks the entire proposed match and keeps LZ4 tails on both record alignments" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    {0, 8}.each do |shift|
+      {1, 3, 8}.each do |period|
+        16.times do |tail|
+          raw = Bytes.new(8224, 0xa5_u8)[tail, 8192 + tail]
+          512.times do |i|
+            IO::ByteFormat::LittleEndian.encode((i % period).to_u64, raw[16 * i + 8 - shift, 8])
+            n = (i // period).to_u64 + 0xfff0_u64
+            n += 0x01000000_u64 if i > 300
+            IO::ByteFormat::LittleEndian.encode(n, raw[16 * i + shift, 8])
+          end
+          frame = encoding.encode_lz4_record_frame(raw, workspace)
+          frame.size.should be < raw.size // 2
+          CrystalClick::CompressedBlock.decode_all(frame).should eq(raw)
+          wide_packing_final_literal_count(frame[CrystalClick::CompressedBlock::FRAME_HEADER_SIZE..]).should be >= 5
+          # The probe passes, but a byte near the end breaks the record.
+          raw[8048 + tail] ^= 0x80_u8
+          frame = encoding.encode_lz4_record_frame(raw, workspace)
+          CrystalClick::CompressedBlock.decode_all(frame).should eq(raw)
+          frame.size.should be <= encoding.encode_lz4_frame(raw).size
+        end
+      end
+    end
+  end
+end
