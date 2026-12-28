@@ -8,6 +8,15 @@ class CrystalClick::EmbeddedMergeTreeTable
   end
 end
 
+# Build a checksummed, internally unordered mark for both sides of the
+# verifier. Only the index endpoints remain sorted.
+class CrystalClick::WideMergeSink
+  def append_unordered_for_spec(key : UInt64) : Nil
+    @last_key = nil
+    append(key, Bytes.empty)
+  end
+end
+
 private def with_merge_table(&)
   parent = File.tempname("embedded-stream-merge")
   Dir.mkdir(parent)
@@ -100,6 +109,135 @@ describe CrystalClick::EmbeddedMergeTreeTable do
         end
       end
       merge_rows(table).should eq([{2_u64, "a\0"}, {2_u64, "b\0"}])
+    end
+  end
+
+  it "compares staged row boundaries, late bytes and keys across different granules" do
+    with_merge_table do |table, root|
+      table.insert(Slice[1_u64, 4_u64, 4_u64, 9_u64, 15_u64],
+        Slice["a\0", "bc", "def", "g", "tail\0z"], rows_per_mark: 2)
+      table.insert(Slice[2_u64, 4_u64, 8_u64, 12_u64, 20_u64],
+        Slice["h", "ij", "", "kl", "last\0x"], rows_per_mark: 3)
+      expected = [
+        {1_u64, "a\0"}, {2_u64, "h"}, {4_u64, "bc"}, {4_u64, "def"}, {4_u64, "ij"},
+        {8_u64, ""}, {9_u64, "g"}, {12_u64, "kl"}, {15_u64, "tail\0z"}, {20_u64, "last\0x"},
+      ]
+      original = merge_rows(table)
+
+      shifted = expected.dup
+      shifted[-2] = {15_u64, "tail\0"}
+      shifted[-1] = {20_u64, "zlast\0x"}
+      shifted.map(&.[1]).join.should eq(expected.map(&.[1]).join)
+      shifted.map { |row| row[1].bytesize }.should_not eq(expected.map { |row| row[1].bytesize })
+      changed_byte = expected.dup
+      changed_byte[-1] = {20_u64, "last\0y"}
+      changed_key = expected.dup
+      changed_key[-1] = {21_u64, "last\0x"}
+
+      # Each stage is closed and independently read to EOF, including its
+      # checksums. The incorrect stages remain valid, sorted Wide parts.
+      cases = [{expected, true}, {expected, true}, {shifted, false},
+               {changed_byte, false}, {changed_key, false}]
+      cases.each_with_index do |(rows, matches), i|
+        stage = "#{root}-compare-#{i}"
+        Dir.mkdir(stage)
+        rows_per_mark = i == 0 ? 1 : 4
+        CrystalClick::WideMergeSink.open(stage, "pk", "v", rows_per_mark) do |sink|
+          rows.each { |key, value| sink.append(key, value.to_slice) }
+        end
+        cursor = CrystalClick::WideMergeCursor.new(stage, "pk", "v")
+        read_rows = [] of Tuple(UInt64, String)
+        begin
+          until cursor.done?
+            read_rows << {cursor.key, String.new(cursor.value)}
+            cursor.advance
+          end
+        ensure
+          cursor.close
+        end
+        read_rows.should eq(rows)
+        if matches
+          table.verify_stream_for_spec(stage)
+        else
+          expect_raises(CrystalClick::CorruptPartError, /staged merge/) do
+            table.verify_stream_for_spec(stage)
+          end
+        end
+      end
+      merge_rows(table).should eq(original)
+    end
+  end
+
+  it "checks each lane of a winning granule at a nonzero staged offset" do
+    with_merge_table do |table, root|
+      table.insert(Slice[1_u64, 2_u64, 3_u64], Slice["a", "", "bb"], rows_per_mark: 3)
+      table.insert(Slice[3_u64, 5_u64, UInt64::MAX], Slice["cd", "ef", ""], rows_per_mark: 3)
+      # The tie at 3 belongs to the first part. The second part occupies
+      # the last three rows of the same staged mark.
+      expected = [{1_u64, "a"}, {2_u64, ""}, {3_u64, "bb"},
+                  {3_u64, "cd"}, {5_u64, "ef"}, {UInt64::MAX, ""}]
+      shifted = expected.dup
+      shifted[3] = {3_u64, "c"}
+      shifted[4] = {5_u64, "def"}
+      changed = expected.dup
+      changed[4] = {5_u64, "eg"}
+      rekeyed = expected.dup
+      rekeyed[4] = {6_u64, "ef"}
+      missing = expected.first(5)
+      trailing = expected + [{UInt64::MAX, ""}]
+      [expected, shifted, changed, rekeyed, missing, trailing].each_with_index do |rows, i|
+        stage = "#{root}-window-#{i}"
+        Dir.mkdir(stage)
+        CrystalClick::WideMergeSink.open(stage, "pk", "v", 6) do |sink|
+          rows.each { |key, value| sink.append(key, value.to_slice) }
+        end
+        if i == 0
+          table.verify_stream_for_spec(stage)
+        else
+          expect_raises(CrystalClick::CorruptPartError, /staged merge/) do
+            table.verify_stream_for_spec(stage)
+          end
+        end
+      end
+    end
+  end
+
+  it "splits a later mark when its endpoint ties an earlier source" do
+    with_merge_table do |table, root|
+      table.insert(Slice[2_u64, 4_u64], Slice["a", "d"], rows_per_mark: 2)
+      table.insert(Slice[1_u64, 2_u64], Slice["b", "c"], rows_per_mark: 2)
+      # Even though the later part starts lower, its last row loses
+      # the tie. A whole-mark comparison would reverse these two rows.
+      ["bacd", "bcad"].each_with_index do |values, i|
+        stage = "#{root}-tie-#{i}"
+        Dir.mkdir(stage)
+        CrystalClick::WideMergeSink.open(stage, "pk", "v", 4) do |sink|
+          [1_u64, 2_u64, 2_u64, 4_u64].each_with_index do |key, row|
+            sink.append(key, values.to_slice[row, 1])
+          end
+        end
+        if i == 0
+          table.verify_stream_for_spec(stage)
+        else
+          expect_raises(CrystalClick::CorruptPartError, /staged merge differs/) { table.verify_stream_for_spec(stage) }
+        end
+      end
+    end
+  end
+
+  it "rejects identical checksummed granules with an internal key inversion" do
+    with_merge_table do |table, root|
+      name = "all_1_1_0"
+      part = File.join(root, "parts", name)
+      stage = "#{root}-inverted"
+      [part, stage].each do |path|
+        Dir.mkdir(path)
+        CrystalClick::WideMergeSink.open(path, "pk", "v", 4) do |sink|
+          [1_u64, 3_u64, 2_u64, 4_u64].each { |key| sink.append_unordered_for_spec(key) }
+        end
+      end
+      Dir.mkdir(File.join(root, "committed", name))
+      expect_raises(CrystalClick::CorruptPartError, /keys decrease/) { table.verify_stream_for_spec(stage) }
     end
   end
 

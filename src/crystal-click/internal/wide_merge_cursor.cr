@@ -175,8 +175,7 @@ module CrystalClick
     @decoded = Array(CompressedBlock::DecodeWorkspace).new(3) { CompressedBlock::DecodeWorkspace.new }
     @compressed = Bytes.empty
     @value_offset : Int32
-    @previous_key : UInt64
-    @row_index : UInt64
+    @loaded_rows : UInt64
     @mark_count_seen : UInt64
     @done : Bool
     @closed : Bool
@@ -207,8 +206,7 @@ module CrystalClick
       @key_raw = Bytes.empty
       @size_raw = Bytes.empty
       @value_raw = Bytes.empty
-      @previous_key = 0_u64
-      @row_index = 0_u64
+      @loaded_rows = 0_u64
       @mark_count_seen = 0_u64
       @done = false
       @closed = false
@@ -241,22 +239,59 @@ module CrystalClick
       raise IO::Error.new("Wide merge cursor is closed") if @closed
       return if @done
 
-      if @row_index + 1_u64 == @rows
+      if @mark_row_offset + 1_u64 < @mark_rows.to_u64
+        @value_offset += @value.size
+        @mark_row_offset += 1_u64
+        expose_current_row
+      else
+        advance_granule
+      end
+      nil
+    end
+
+    # The last key is only a candidate bound until every adjacent pair
+    # has been checked. On a tie the earlier input owns the whole run.
+    protected def compare_leading_mark?(output, inputs : Array(WideMergeCursor), first : Int32) : Bool
+      return false if @done || @mark_row_offset != 0 || output.done?
+      raise IO::Error.new("Wide merge cursor is closed") if @closed
+      return false if @mark_rows > output.mark_rows - output.mark_row_offset.to_i
+      last = self.class.read_u64(@key_raw, (@mark_rows - 1) * sizeof(UInt64))
+      inputs.each_with_index do |other, i|
+        next if first == i || other.done?
+        return false if last > other.key || (last == other.key && first > i)
+      end
+
+      previous = @key
+      1.upto(@mark_rows - 1) do |row|
+        key = self.class.read_u64(@key_raw, row * sizeof(UInt64))
+        raise CorruptPartError.new("Wide merge source keys decrease") if key < previous
+        previous = key
+      end
+      output.compare_window(@mark_rows, @key_raw, @size_raw, @value_raw)
+      advance_window(@mark_rows, @value_raw.size)
+      true
+    end
+
+    # Position the cursor on the last matched row, then take the ordinary
+    # transition, including cross-mark ordering, sentinels and EOF hashes.
+    protected def advance_window(rows : Int32, bytes : Int32) : Nil
+      @mark_row_offset += (rows - 1).to_u64
+      @value_offset += bytes - self.class.read_u64(@size_raw, @mark_row_offset.to_i * sizeof(UInt64)).to_i
+      expose_current_row
+      advance
+    end
+
+    # Only cross a mark after its final row. The newly read grid is
+    # checked against both totals, independently of the catalog snapshot.
+    private def advance_granule : Nil
+      if @loaded_rows == @rows
         verify_eof!
         @done = true
         return
       end
-
-      @row_index += 1_u64
-      if @mark_row_offset + 1_u64 < @mark_rows.to_u64
-        @value_offset += @value.size
-        @mark_row_offset += 1_u64
-      else
-        @mark_index += 1
-        @mark_row_offset = 0_u64
-        @mark_readers.each(&.advance)
-        load_granule
-      end
+      @mark_index += 1
+      @mark_readers.each(&.advance)
+      load_granule
       expose_current_row
       nil
     end
@@ -612,6 +647,10 @@ module CrystalClick
              size_mark.rows == mark_rows && value_mark.rows == mark_rows
         raise CorruptPartError.new("Wide merge mark row counts differ while streaming")
       end
+      if mark_rows > @rows - @loaded_rows ||
+         (mark_rows == @rows - @loaded_rows) != (@mark_count_seen + 1_u64 == @layout.mark_count)
+        raise CorruptPartError.new("Wide merge streaming mark rows disagree with count.txt")
+      end
       key_end = @mark_readers[0].following.not_nil!.offset
       size_end = @mark_readers[1].following.not_nil!.offset
       value_end = @mark_readers[2].following.not_nil!.offset
@@ -646,6 +685,7 @@ module CrystalClick
       raise CorruptPartError.new("Wide merge primary index mark key disagrees with data") unless indexed_key == first_key
       @mark_rows = mark_rows.to_i
       @mark_row_offset = 0_u64
+      @loaded_rows += mark_rows
       @mark_count_seen += 1_u64
       nil
     end
@@ -735,9 +775,9 @@ module CrystalClick
     @[AlwaysInline]
     private def expose_current_row : Nil
       offset = @mark_row_offset.to_i
-      @key = self.class.read_u64(@key_raw, offset * sizeof(UInt64))
-      raise CorruptPartError.new("Wide merge source keys decrease") if @key < @previous_key
-      @previous_key = @key
+      key = self.class.read_u64(@key_raw, offset * sizeof(UInt64))
+      raise CorruptPartError.new("Wide merge source keys decrease") if key < @key
+      @key = key
 
       byte_length = self.class.read_u64(@size_raw, offset * sizeof(UInt64)).to_i
       if @value_offset.to_i > @value_raw.size - byte_length

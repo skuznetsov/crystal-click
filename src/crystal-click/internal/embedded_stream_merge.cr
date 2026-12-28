@@ -58,17 +58,61 @@ module CrystalClick
 
     # Compare staged bytes against the inputs without retaining the result.
     private def verify_stream(stage, paths) : Nil
-      output = WideMergeCursor.new(stage, @key_name, @value_name)
+      output = StagedComparison.new(stage, @key_name, @value_name)
       begin
-        merge_sorted(paths) do |key, value|
-          if output.done? || output.key != key || output.value != value
-            raise CorruptPartError.new("staged merge differs from the input rows")
-          end
-          output.advance
-        end
+        merge_sorted(paths, output) { |key, value| output.consume(key, value) }
         raise CorruptPartError.new("staged merge has trailing rows") unless output.done?
       ensure
         output.close
+      end
+    end
+
+    # Dedicated to the closed stage. Input rows drive the comparison, so
+    # no staged String slice needs to survive between calls. Use the same
+    # mark transitions, frame validation and final hashes as a row cursor.
+    private class StagedComparison < WideMergeCursor
+      # Only consume a prefix of whole winning marks. The first input
+      # wins ties. A partial overlap or a different staged mark boundary
+      # hands both streams to the normal stable merge at the exact heads.
+      def compare_prefix(inputs : Array(WideMergeCursor)) : Nil
+        loop do
+          first = nil
+          inputs.each_with_index do |input, i|
+            next if input.done?
+            first = i if first.nil? || input.key < inputs[first].key
+          end
+          break unless first && inputs[first].compare_leading_mark?(self, inputs, first)
+        end
+      end
+
+      # Equal lengths distinguish different String boundaries even when
+      # concatenated bytes match. The identical key lane inherits the
+      # checked ordering. Both cursors already checked their first key.
+      def compare_window(rows : Int32, keys : Bytes, sizes : Bytes, values : Bytes) : Nil
+        offset = @mark_row_offset.to_i * sizeof(UInt64)
+        unless @key_raw[offset, keys.size] == keys && @size_raw[offset, sizes.size] == sizes &&
+               values.size <= @value_raw.size - @value_offset && @value_raw[@value_offset, values.size] == values
+          raise CorruptPartError.new("staged merge differs from the input rows")
+        end
+        advance_window(rows, values.size)
+      end
+
+      @[AlwaysInline]
+      def consume(key : UInt64, value : Bytes) : Nil
+        offset = @mark_row_offset.to_i * sizeof(UInt64)
+        if @done || key < @key || self.class.read_u64(@key_raw, offset) != key ||
+           self.class.read_u64(@size_raw, offset) != value.size.to_u64 ||
+           @value_raw[@value_offset, value.size] != value
+          raise CorruptPartError.new("staged merge differs from the input rows")
+        end
+        @key = key
+        if @mark_row_offset + 1_u64 < @mark_rows.to_u64
+          @value_offset += value.size
+          @mark_row_offset += 1_u64
+        else
+          advance_granule
+        end
+        nil
       end
     end
 
@@ -149,15 +193,16 @@ module CrystalClick
 
     # Drain a sorted run until its head crosses the smaller of the heap
     # root's children. Disjoint runs need only one heap repair per part.
-    private def merge_sorted(paths : Array(String), & : UInt64, Bytes ->) : Nil
+    private def merge_sorted(paths : Array(String), output : StagedComparison? = nil, & : UInt64, Bytes ->) : Nil
       cursors = [] of WideMergeCursor
       begin
         paths.each { |path| cursors << WideMergeCursor.new(path, @key_name, @value_name) }
+        output.try &.compare_prefix(cursors)
         # With four live runs only the winning pair changes. Left wins
         # every tie, both within each pair and at the root, preserving the
         # original block order. On the first EOF let the general heap drain
         # the remaining cursors without reserving any key as a sentinel.
-        if cursors.size == 4
+        if cursors.size == 4 && cursors.none?(&.done?)
           a, b, c, d = cursors
           left = a.key <= b.key ? a : b
           right = c.key <= d.key ? c : d

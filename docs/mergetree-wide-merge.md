@@ -69,11 +69,20 @@ or a scan batch after its block.
   within each pair and between pairs. Only the winner's pair needs an
   update. After the first source ends, or for any other initial fan-in,
   a heap of source ordinals drains each winning run until a competing
-  head precedes it. The second pass reopens the sources and compares each
-  staged key and payload byte with the stable merge before publication.
-  Both passes check order, frame boundaries and checksums, raw and physical
-  stream hashes, index keys, mark grids, cardinality and final sentinels.
-  On large data, the second pass costs another input and output read.
+  head precedes it.
+- Before publication a second pass reopens every input and the closed
+  stage. It compares a prefix of whole input granules when each fits in
+  the remaining staged mark and its last key wins against every other
+  head, including the source ordinal on ties. It checks every adjacent
+  key for order and compares the decoded keys, String lengths and payload
+  bytes exactly. Lengths matter even when the concatenated bytes agree.
+  Both cursors advance through the ordinary mark and EOF checks. At the
+  first overlap or split boundary, the stable merge resumes from the
+  current heads and checks each remaining row directly against the staged
+  lanes. Neither pass retains a result-sized buffer or reuses a digest
+  from the other pass. Both check order, frame boundaries and checksums,
+  raw and physical stream hashes, index keys, mark grids, cardinality and
+  final sentinels. The second pass still reads all input and output data.
 - Before staging and again before publication, the catalog validates all
   active parts. Selected sources use the streaming cursor's layout checks
   for the exact file set, schema, checksums, mark grid and primary index.
