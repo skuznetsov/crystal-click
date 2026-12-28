@@ -90,8 +90,10 @@ or a scan batch after its block.
 
 ## One merger with concurrent readers
 
-The following measurements and capacity test cover the initial streaming
-implementation at `a959bc5`, before the subsequent buffer reuse changes.
+The small matrix below covers the initial streaming implementation at
+`a959bc5`. The separate capacity test used three earlier build states,
+as described under [Capacity test](#capacity-test). Both studies predate
+the later changes to buffer reuse and heap repair.
 
 CrystalClick improved over its previous pair merge in all nine cases.
 ClickHouse 27.1 completed merges faster in all 45 matched cases.

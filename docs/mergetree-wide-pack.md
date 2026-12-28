@@ -1,5 +1,8 @@
 # Wide part packing, writes and parallel reads
 
+This archive measures the packing change at `6ac074f`. It predates the
+subsequent optimizations to staged UInt64 readback and file hashing.
+
 **Packing repeated UInt64 values sped up both writing and reading.**
 Full CrystalClick writes improved by 1.10–1.47× on three hosts. At the
 highest reader counts the SDK read the new parts 1.47–1.85× as fast
