@@ -178,3 +178,28 @@ describe CrystalClick::EmbeddedMergeTreeTable do
     end
   end
 end
+
+describe CrystalClick::EmbeddedMergeTreeTable do
+  it "matches an independent stable sort through heap repairs, ties and uneven exhaustion" do
+    random = Random.new(239)
+    {2, 3, 4, 7, 12, 16}.each do |fan_in|
+      with_merge_table do |table, root|
+        oracle = [] of Tuple(UInt64, Int32, Int32, String)
+        names = Array.new(fan_in) do |source|
+          keys = Array.new(random.rand(1..77)) { random.rand(0..20).to_u64 }.sort!
+          keys << UInt64::MAX if source.even?
+          table.insert_stream(rows_per_mark: random.rand(1..13)) do |sink|
+            keys.each_with_index do |key, row|
+              payload = "#{source}\0#{row}"
+              oracle << {key, source, row, payload}
+              sink.append(key, payload.to_slice)
+            end
+          end
+        end
+        table.merge_parts(names, rows_per_mark: 11)
+        actual = merge_rows(CrystalClick::EmbeddedMergeTreeTable.open(root))
+        actual.should eq(oracle.sort!.map { |k, _, _, v| {k, v} })
+      end
+    end
+  end
+end

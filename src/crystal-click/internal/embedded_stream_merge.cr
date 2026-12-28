@@ -129,18 +129,28 @@ module CrystalClick
         until heap.empty?
           first = heap[0]
           cursor = cursors[first]
-          next_run = smaller_child(heap, cursors, 1)
+          child = smaller_child_index(heap, cursors, 1)
+          # Only the leader advances. Its nearest competitor and that
+          # competitor's key stay constant for the entire winning run.
+          challenger = child ? heap[child] : nil
+          threshold = challenger ? cursors[challenger].key : 0_u64
           loop do
             yield cursor.key, cursor.value
             cursor.advance
             if cursor.done?
               last = heap.pop
               heap[0] = last unless heap.empty?
+              sift_down(heap, cursors, 0) if heap.size > 1
               break
             end
-            break if next_run && before?(cursors, next_run, first)
+            if child && challenger && (cursor.key > threshold || (cursor.key == threshold && first > challenger))
+              # The winner of this comparison belongs at the root. Repair
+              # only the subtree now occupied by the old leader.
+              heap.swap(0, child)
+              sift_down(heap, cursors, child)
+              break
+            end
           end
-          sift_down(heap, cursors, 0) if heap.size > 1
         end
       ensure
         cursors.each(&.close)
@@ -153,20 +163,18 @@ module CrystalClick
       x < y || (x == y && a < b)
     end
 
-    private def smaller_child(heap, cursors, left) : Int32?
+    private def smaller_child_index(heap, cursors, left) : Int32?
       return nil if left >= heap.size
       if left + 1 < heap.size && before?(cursors, heap[left + 1], heap[left])
-        heap[left + 1]
+        left + 1
       else
-        heap[left]
+        left
       end
     end
 
     private def sift_down(heap, cursors, parent) : Nil
-      while child = smaller_child(heap, cursors, parent * 2 + 1)
-        break unless before?(cursors, child, heap[parent])
-        index = parent * 2 + 1
-        index += 1 unless heap[index] == child
+      while index = smaller_child_index(heap, cursors, parent * 2 + 1)
+        break unless before?(cursors, heap[index], heap[parent])
         heap.swap(parent, index)
         parent = index
       end
