@@ -2099,3 +2099,126 @@ uses SDK block cuts. It excludes file I/O, other streams and validation.
 Native part sizes and full insert times require their own measurements.
 The replay preceded the final worker changes. The encoder sources and
 extracted inputs matched byte for byte after those changes.
+
+## Compact positions and ordered LZ4 search
+
+Keep the writer from `23f8174` on S9. The experimental branch
+`s9-lz4-compact-batch` preserves the observed part sizes. It took
+longer to write on both Linux hosts in both series. The shared Mac
+showed substantial variation between series.
+
+The experiment keeps 16,384 buckets. For workspace-backed short-word
+inputs up to 32 KiB it uses UInt16 positions without tags. This halves
+the active table from 64 to 32 KiB. A reused workspace may retain the
+larger allocation. Larger inputs retain the tagged Int32 entries.
+One bounded eight-byte load supplies four consecutive five-byte probes.
+The search updates buckets in order and stops at the first exact match.
+It checks the tail individually and keeps the end-minus-two seed.
+
+### Part sizes
+
+Each row sums the four original input parts, including marks and
+metadata. Sizes matched across hosts and between SDK versions. The
+relative difference uses ClickHouse as the denominator.
+
+| Projection | Rows | Either SDK, bytes | ClickHouse, bytes | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| MTA | 49,512 | 316,362 | 543,158 | −41.76% |
+| MusicBrainz | 120,212 | 1,072,059 | 1,786,510 | −39.99% |
+| GEOROC | 23,512 | 2,971,550 | 3,446,127 | −13.77% |
+| ChEMBL | 8,192 | 1,440,084 | 1,630,307 | −11.67% |
+| Total | 201,428 | 5,800,055 | 7,406,102 | −21.69% |
+
+Counting only `.bin` streams gives 5,782,293 and 7,386,790 bytes
+respectively. The pre-existing difference reflects the entire physical
+layout, including codecs, T64 and block boundaries. This experiment
+does not attribute it to the LZ4 search.
+
+### Full inserts
+
+Compare the old SDK, the experiment and native ClickHouse 27.1 C++
+(`5990dbacadd0f1d4cfbc52e5301140dd274fb90a`) on the same four frozen
+sorted UInt64/String projections. Each series excludes one warmup per
+writer and uses all six launch orders twice per dataset. Each fresh
+process writes four parts into a new table. The SDK times admission,
+worker startup, encoding, independent staged content comparison and
+exclusive publication. The staged comparison does not recompute frame
+checksums. The C++ timer covers writeTempPart, finalize, commit and
+prewarm. The engines provide different internal checks. Preparing the
+input, subsequent reads, merge and external validation are outside both
+timers. The nearest-rank p95 is the maximum of 12 observations.
+
+Times below are primary p50 milliseconds. Savings are the median of
+`100 × (1 − candidate / old)` within paired rounds, positive when faster.
+The last column is the primary median of paired candidate / C++ times.
+
+| Host | Dataset | Old | Candidate | C++ | Saving | Repeat saving | Candidate / C++ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 39.636 | 40.128 | 18.486 | -2.87% | -2.99% | 2.231× |
+| M2 Max | MusicBrainz | 19.331 | 19.229 | 9.545 | -0.16% | +0.37% | 1.983× |
+| M2 Max | GEOROC | 35.129 | 35.787 | 18.737 | -4.05% | -0.10% | 1.933× |
+| M2 Max | ChEMBL | 22.683 | 22.547 | 11.557 | +1.43% | +0.96% | 1.917× |
+| Graviton 5 | MTA | 6.608 | 6.726 | 4.284 | -1.47% | -2.23% | 1.598× |
+| Graviton 5 | MusicBrainz | 10.242 | 10.435 | 6.702 | +0.07% | -2.88% | 1.519× |
+| Graviton 5 | GEOROC | 23.150 | 23.873 | 13.377 | -2.89% | -0.70% | 1.777× |
+| Graviton 5 | ChEMBL | 13.356 | 13.502 | 7.859 | -0.59% | -1.28% | 1.707× |
+| EPYC | MTA | 11.176 | 11.268 | 5.776 | -1.84% | -0.06% | 1.957× |
+| EPYC | MusicBrainz | 16.076 | 16.781 | 8.988 | -4.20% | -2.19% | 1.857× |
+| EPYC | GEOROC | 32.769 | 33.628 | 17.049 | -3.03% | +0.10% | 1.978× |
+| EPYC | ChEMBL | 20.835 | 21.219 | 10.220 | -1.46% | -1.35% | 2.076× |
+
+Summing the four p50 times per host gives the following totals in
+milliseconds. These are descriptive sums of medians. They do not
+measure one combined operation.
+
+| Host | Old | Candidate | C++ | Repeat old | Repeat candidate | Repeat C++ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max, macOS ARM64 | 116.78 | 117.69 | 58.33 | 90.06 | 90.00 | 44.90 |
+| Graviton 5, Linux ARM64 | 53.36 | 54.54 | 32.22 | 53.78 | 54.69 | 32.20 |
+| EPYC, Linux x86-64 | 80.86 | 82.90 | 42.03 | 82.17 | 82.56 | 42.05 |
+
+The candidate beat the previous SDK in 100 of 288 rounds and C++ in
+zero. Only two of twelve cases had a lower candidate p50 than the old
+SDK in both series. The Mac and Graviton were shared. Graviton had two
+visible CPUs, a 320 MiB memory limit and no swap. EPYC ran on CPUs 8–16.
+Absolute Mac times changed substantially even for C++. These small
+projections do not predict large-part or concurrent throughput.
+
+### Isolating the two changes
+
+Only one of 32 String blocks qualified for compact positions by size,
+a 21,464-byte ChEMBL block. All 64 T64 intermediates for keys and
+lengths qualified by size. A String-only replay would therefore miss
+most compact-table work.
+
+A separate binary on Graviton and Mac compared the old scalar encoder,
+ordered batches with the wide table forced, and the complete candidate.
+Each variant reproduced the retained frames before timing. Each sweep
+covered all 64 word blocks or all 32 String blocks. We rotated the six
+orders twice and computed median paired changes. Word timings include
+T64, wrapper choice and checksums. Relative to forced-wide batches,
+the compact variant took 11.65% longer on Graviton and 10.62% longer
+on Mac for the word blocks. The comparison includes the change in
+tag filtering. On Graviton, wide batches took 4.93% longer than scalar
+on Strings and the complete candidate took 4.14% longer. These replay
+times do not isolate individual instructions or predict insert time.
+
+### Correctness and reproduction
+
+Run `crystal spec spec/wide_lz4_compact_batch_spec.cr` in both debug
+and release modes on the experimental branch. The eight examples
+include 336 direct width comparisons on read-only and unaligned input,
+collisions, the last legal probe, overlap rejection and workspace reuse.
+Disabling the second probe in a scratch copy caused four failures.
+A separate baseline comparison decoded 1,436 byte-identical frames
+across 142 inputs (141 distinct sizes) and four distributions. Official ClickHouse
+27.1.1.2425 checked the 32 retained input trees and eight merge outputs
+on macOS against ordered RowBinary controls.
+
+The selected debug suites passed 382 examples each on Mac and EPYC
+and 336 on Graviton. The Mac release subset passed 92. These suites
+included the first six new examples. The expanded eight passed on
+Mac in debug and release with the same library source. The accompanying
+offline archive contains the two source patches, frozen fixtures, raw
+timings, reducer, isolated replay and build instructions. Repeat the
+comparisons after changes to the encoder, compiler, part cuts or timer.

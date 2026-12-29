@@ -357,3 +357,37 @@ Observe actual dispatch and weak references after collection. A dropped
 Array object alone is insufficient if a pointer to its backing buffer
 still keeps every sampled String alive. Keep this diagnostic separate
 from the timed workload and the correctness tests.
+
+## Compact LZ4 search and ordered batches
+
+Use `23f8174` as the byte oracle. Keep the full 14-bit bucket space.
+An entry narrower than a block offset is admissible only when its
+position and empty sentinel are distinguishable for the entire search,
+including sampling and the end-minus-two seed. Reject truncated offsets,
+stale workspace hits, speculative table updates past a hit and skipped
+candidates. Check each candidate against the source before emission.
+A batch may read only bytes already inside the input and may commit
+positions only up to and including the first proven match. Preserve
+the numeric and length paths, the literal cap and the reader checks.
+
+Require exact frames across the width change, collisions within a batch,
+the final probe, workspace reuse, overlapping matches and far distances.
+Test scratch alias rejection before writes. Compare the complete sorted
+parts against the previous SDK and verify ordered RowBinary. Separate
+physical part bytes from encoded stream bytes. Compare the same three
+writers, input cuts, fresh processes, launch orders and two series as
+in the parallel writer study. Treat a lower scratch footprint and a
+faster isolated codec as separate from an improvement in full inserts.
+
+The experiment uses 16-bit positions for workspace-backed short-word
+blocks of at most 32 KiB. The all-ones sentinel is outside this domain.
+A compact view borrows the backing array only for one synchronous encode,
+until the next workspace reset. Check overlap across the entire live
+array before clearing or replacing it. A previous wide allocation can
+remain resident when the compact view uses only its first half.
+
+Keep the scalar writer on the S9 branch. The
+[paired insert measurements](../../benchmarks/WIDE_MERGE_DATASETS.md#compact-positions-and-ordered-lz4-search)
+showed no density gain and slower Linux totals in both series. Revisit
+the decision only with new matched insert evidence and the same byte,
+alias and independent readback checks.

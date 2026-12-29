@@ -12,6 +12,8 @@ module CrystalClick
       private LZ4_MFLIMIT       =     12
       private LZ4_MAX_DISTANCE  = 65_535
       private LZ4_HASH_BITS     =     14
+      # Larger blocks benefit from the tag filter on dense probes.
+      private LZ4_COMPACT_LIMIT = 32 * 1024
       private LZ4_SIZE_MASK     = (1 << (LZ4_HASH_BITS - 1)) - 1
       private LZ4_SAMPLE_COUNT  = 4 * 1024
       private LZ4_SAMPLE_STEP   = 16
@@ -37,19 +39,27 @@ module CrystalClick
           end
         end
 
-        def reset_positions(raw : Bytes = Bytes.empty) : Array(Int32)
-          table = @positions ||= Array(Int32).new(1 << LZ4_HASH_BITS, -1)
-          # A borrowed table can itself be the source of a byte slice.
-          # Reject it before clearing the table or recording any probes.
-          storage = table.to_unsafe.to_slice(table.size).to_unsafe_bytes
-          raise ArgumentError.new("LZ4 input overlaps position scratch") if LZ4.overlapping_buffers?(raw, storage)
-          # An internal borrower may have resized the Array. Only a full
-          # table covers every hash bucket. Replace it after the alias check.
-          if table.size != (1 << LZ4_HASH_BITS)
-            return @positions = Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+        private def position_storage(raw : Bytes, words : Int32) : Array(Int32)
+          # Both widths use the same allocation. Reject borrowed input
+          # before replacing, clearing or narrowing any part of it.
+          if table = @positions
+            storage = table.to_unsafe.to_slice(table.size).to_unsafe_bytes
+            raise ArgumentError.new("LZ4 input overlaps position scratch") if LZ4.overlapping_buffers?(raw, storage)
+            return table if table.size == words || table.size == (1 << LZ4_HASH_BITS)
           end
-          table.fill(-1)
-          table
+          @positions = Array(Int32).new(words, -1)
+        end
+
+        def reset_positions(raw : Bytes = Bytes.empty) : Array(Int32)
+          position_storage(raw, 1 << LZ4_HASH_BITS).fill(-1)
+        end
+
+        def reset_compact_positions(raw : Bytes) : Slice(UInt16)
+          raise ArgumentError.new("oversized compact LZ4 block") if raw.size > LZ4_COMPACT_LIMIT
+          storage = position_storage(raw, 1 << (LZ4_HASH_BITS - 1))
+          # Each aligned Int32 covers two UInt16 slots. A wider table
+          # left by a previous block can lend its first half.
+          storage.to_unsafe.as(UInt16*).to_slice(1 << LZ4_HASH_BITS).fill(UInt16::MAX)
         end
       end
 
@@ -117,10 +127,18 @@ module CrystalClick
           return encode_lz4_frame(raw, workspace)
         end
 
+        if short_words && raw.size <= LZ4_COMPACT_LIMIT && workspace
+          table = workspace.reset_compact_positions(raw)
+          return encode_with_table(raw, workspace, table, sizes, short_words, planes)
+        end
         positions = workspace ? workspace.reset_positions(raw) : Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+        encode_with_table(raw, workspace, positions.to_unsafe.to_slice(positions.size), sizes, short_words, planes)
+      end
+
+      private def self.encode_with_table(raw, workspace, table : Slice(T), sizes, short_words, planes) : Bytes forall T
         unless sizes || planes
-          return encode_lz4_frame(raw, workspace) unless sampled_match_stream?(raw, positions, short_words)
-          positions.fill(-1)
+          return encode_lz4_frame(raw, workspace) unless sampled_match_stream?(raw, table, short_words)
+          table.fill(T.new!(-1))
         end
 
         literal_size = literal_payload_size(raw.size)
@@ -133,41 +151,24 @@ module CrystalClick
         anchor = 0
         position = 0
 
-        # The cleared table is never resized during this encode. Borrow
-        # its fixed extent once and keep bounds checks on every bucket.
-        table = positions.to_unsafe.to_slice(positions.size)
         # The raw block is at most 4 MiB. Probe and match indices stay
         # within it, and the output cursor advances only after a capacity
         # check against the literal frame. These sums fit in Int32.
         while position <= match_start_limit
           if short_words
-            hash, tag = tagged_hash5(raw, position)
-            entry = table[hash]
-            current = position | tag
-            table[hash] = current
-            # Every occupied slot holds an earlier offset, including
-            # the end-2 seed. Its gap is in 1...2^22, so a higher tag
-            # adds at least 2^22 and a lower tag makes the gap negative.
-            # Widen before subtracting: the empty UInt32::MAX must not
-            # wrap to distance one at position zero. Only an equal tag
-            # and a gap in 1..65535 can reach the full five-byte check.
-            gap = current.to_u32!.to_u64 &- entry.to_u32!.to_u64
-            if gap &- 1_u64 >= LZ4_MAX_DISTANCE
-              position &+= 1
-              next
-            end
-            reference = entry & LZ4_OFFSET_MASK
+            position, reference = find_short_match(raw, table, position, match_start_limit)
+            break if reference < 0
           elsif sizes
             # The two halves of the same bounded table index single
             # lengths and consecutive pairs. Prefer a proven pair over
             # the most recent isolated length. Keep all probes aligned.
             hash = hash8(raw, position) & LZ4_SIZE_MASK
-            reference = table[hash]
-            table[hash] = position
+            reference = table[hash].to_i
+            table[hash] = T.new(position)
             if position + 16 <= match_limit
               pair_hash = (hash ^ (hash8(raw, position + 8) >> 1)) + LZ4_SIZE_MASK + 1
-              pair = table[pair_hash]
-              table[pair_hash] = position
+              pair = table[pair_hash].to_i
+              table[pair_hash] = T.new(position)
               if pair >= 0 && position - pair <= LZ4_MAX_DISTANCE &&
                  same8?(raw, pair, position) && same8?(raw, pair + 8, position + 8)
                 reference = pair
@@ -175,16 +176,11 @@ module CrystalClick
             end
           else
             hash = hash8(raw, position)
-            reference = table[hash]
-            table[hash] = position
+            reference = table[hash].to_i
+            table[hash] = T.new(position)
           end
 
-          matched = if short_words
-                      same5?(raw, reference, position)
-                    else
-                      reference >= 0 && position &- reference <= LZ4_MAX_DISTANCE && same8?(raw, reference, position)
-                    end
-          if matched
+          if short_words || (reference >= 0 && position &- reference <= LZ4_MAX_DISTANCE && same8?(raw, reference, position))
             match_length = extend_match(raw, reference, position, match_limit, short_words ? 5 : LZ4_MIN_MATCH)
             match_length &= ~7 if sizes
             # Probes can land inside a match. Extend only across
@@ -223,17 +219,18 @@ module CrystalClick
             # The last two bytes of the match can prefix the next word.
             if short_words && position <= match_start_limit
               hash, tag = tagged_hash5(raw, position &- 2)
-              table[hash] = (position &- 2) | tag
+              # The compact seed fits in UInt16. Only the high tag bits drop.
+              table[hash] = T.new!((position &- 2) | tag)
             end
             next
           end
 
-          # Length streams advance one UInt64. Text probes every byte.
+          # Length streams advance one UInt64.
           # Numeric misses still probe residues 0..4 modulo eight, which
           # intersect every shift of themselves, including odd distances.
           position += if sizes
                         8
-                      elsif short_words || (position & 7) < 4
+                      elsif (position & 7) < 4
                         1
                       else
                         4
@@ -385,7 +382,7 @@ module CrystalClick
         finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
       end
 
-      private def self.sampled_match_stream?(raw : Bytes, positions : Array(Int32), short_words : Bool) : Bool
+      private def self.sampled_match_stream?(raw : Bytes, positions : Slice(T), short_words : Bool) : Bool forall T
         last = raw.size - LZ4_LAST_LITERALS - LZ4_MIN_MATCH
         step = {LZ4_SAMPLE_STEP, (raw.size // LZ4_SAMPLE_COUNT + 3) // 4 * 4}.max
         position = 0
@@ -397,12 +394,59 @@ module CrystalClick
         false
       end
 
-      private def self.sampled_match?(raw : Bytes, position : Int32, positions : Array(Int32), short_words : Bool) : Bool
+      private def self.sampled_match?(raw : Bytes, position : Int32, positions : Slice(T), short_words : Bool) : Bool forall T
         hash = short_words ? hash5(raw, position) : hash8(raw, position)
-        reference = positions[hash]
-        positions[hash] = position
-        reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
+        reference = positions[hash].to_i
+        positions[hash] = T.new(position)
+        0 <= reference < position && position - reference <= LZ4_MAX_DISTANCE &&
           (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
+      end
+
+      # Four adjacent five-byte prefixes fit in one checked word. Commit
+      # probes in order, so collisions see previous lanes and a match
+      # leaves no speculative updates in the skipped input.
+      @[AlwaysInline]
+      private def self.find_short_match(raw, table, position, limit) : {Int32, Int32}
+        while position <= limit &- 3
+          word = word_at(raw, position)
+          {% for lane in 0...4 %}
+            prefix = (word >> {{lane * 8}}) << 24
+            reference = probe_short(raw, table, position &+ {{lane}}, prefix)
+            return {position &+ {{lane}}, reference} if reference >= 0
+          {% end %}
+          position &+= 4
+        end
+        while position <= limit
+          reference = probe_short(raw, table, position, word_at(raw, position) << 24)
+          return {position, reference} if reference >= 0
+          position &+= 1
+        end
+        {position, -1}
+      end
+
+      @[AlwaysInline]
+      private def self.probe_short(raw, table : Slice(T), position, prefix) : Int32 forall T
+        mixed = prefix &* 11_400_714_785_074_694_791_u64
+        bucket = (mixed >> (64 - LZ4_HASH_BITS)).to_i
+        entry = table[bucket]
+        reference = 0
+        {% if T == UInt16 %}
+          # The final legal probe precedes 65535. No occupied slot
+          # can equal the sentinel or be more than 65535 bytes old.
+          table[bucket] = position.to_u16
+          reference = entry.to_i
+          return -1 if reference >= position
+        {% else %}
+          tag = (mixed >> (32 - LZ4_HASH_BITS)).to_i! & ~LZ4_OFFSET_MASK
+          current = position | tag
+          table[bucket] = current
+          # The tag steps by 2^22, larger than any in-block gap. Widen
+          # first so the empty UInt32::MAX never wraps to a short gap.
+          gap = current.to_u32!.to_u64 &- entry.to_u32!.to_u64
+          return -1 if gap &- 1_u64 >= LZ4_MAX_DISTANCE
+          reference = entry & LZ4_OFFSET_MASK
+        {% end %}
+        (word_at(raw, reference) << 24) == prefix ? reference : -1
       end
 
       # Keep the same bucket and use the next ten hash bits to reject

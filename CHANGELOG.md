@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Evaluate compact positions and ordered four-probe LZ4 search on the
+  experimental branch only. [Measurements](benchmarks/WIDE_MERGE_DATASETS.md#compact-positions-and-ordered-lz4-search)
+  show unchanged part sizes and slower inserts on both Linux hosts.
+  Keep the previous writer on the S9 branch.
+
 - Compress independent key and String streams concurrently for eligible
   WidePart inserts. Reuse one worker per process and keep the serial path
   under contention. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#parallel-widepart-stream-compression)
