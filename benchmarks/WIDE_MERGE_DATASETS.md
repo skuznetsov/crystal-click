@@ -656,3 +656,106 @@ mtime, callback errors, oversized frames and escaped String views.
 Run `crystal spec spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr spec/wide_string_view_spec.cr spec/embedded_merge_tree_table_spec.cr spec/mmap_data_source_spec.cr`.
 Repeat the measurements after changes to the reader, codec, inventory
 contract, benchmark consumer, fixtures, toolchain or host limits.
+
+### Reusing checked part generations on the full scan
+
+The baseline is `40bb2ba20287c845d06afe4cf718cf2a149ef938`. Both SDK
+builds use Crystal 1.22.3, release optimization, `-Dwide_string_view`
+and the same merge harness. ClickHouse 27.1 uses the native release
+harness at `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. The four frozen
+projections have a UInt64 key and a binary String. Each fresh process
+writes four inputs, merges them and checks every merged row in order.
+A discarded warm-up precedes 12 balanced rounds per case. The primary
+comparison has no readers during the merge. Two readers during the merge
+and the native attachment of copies of SDK inputs are separate controls.
+
+The SDK opens the table and calls `part_paths` before timing the checked
+scan. The candidate can reuse the parsed reader from that inventory.
+It still validates live marker intervals, file identities and exact
+metadata under the existing locks. ClickHouse starts with the output
+part attached, creates a reader, executes one `readRows` call and checks
+the materialized columns. No MarkCache or uncompressed cache is supplied.
+The native harness enables compressed-block checksums. The SDK preserves
+its existing size and structural validation policy. The two scopes differ
+in setup, output representation, codec mix and verification work.
+
+Full scan p50 in milliseconds, shown as previous SDK / updated SDK / ClickHouse.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 4.419 / 3.752 / 1.637 | 2.112 / 1.852 / 1.069 | 3.708 / 2.899 / 0.986 |
+| MusicBrainz | 7.673 / 7.156 / 2.783 | 4.800 / 4.524 / 2.241 | 7.129 / 6.068 / 2.314 |
+| GEOROC | 9.801 / 9.193 / 6.560 | 6.451 / 6.144 / 4.014 | 8.198 / 7.346 / 3.620 |
+| ChEMBL | 4.936 / 4.251 / 2.882 | 2.881 / 2.393 / 1.246 | 3.821 / 3.103 / 1.718 |
+
+The host comparison takes the median of the 12 paired time ratios per
+projection, then the median across four projections. A lower time ratio
+is better. The p95 values in the accompanying report are the maximum of
+12 observations. They are weak evidence about tails.
+
+Separate diagnostic binaries use one fresh process per trial and rotate
+all six orders of baseline SDK, candidate SDK and ClickHouse twice.
+The SDK records open, explicit path inventory, the checked scan and a
+second checked scan on the same handle. Its catalog interval includes
+locking and inventory through entry to the canonical reader. It measures
+frame decoding, data opens, descriptor and path status, map and unmap
+calls, and the callback that checks keys and String views. For ClickHouse
+the probe measures reader construction, `readRows`, comparison, and the
+nested compressed block decode and checksum calls. Thread-local profile
+events count file opens, read calls, bytes and compressed blocks. These
+diagnostic times carry instrumentation overhead. The headline results
+above use the uninstrumented binaries.
+
+| Host | Scan time change vs previous SDK | Updated SDK time / ClickHouse | Updated SDK wins vs previous | Catalog p50 before / after (µs) | Open p50 before / after (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EPYC | −11.2% | 1.88× | 39 / 48 | 867 / 238 | 1,014 / 1,274 |
+| Graviton5 | −7.9% | 1.78× | 40 / 48 | 400 / 93 | 496 / 592 |
+| M2 Max | −18.3% | 2.37× | 48 / 48 | 1,178 / 366 | 1,488 / 1,861 |
+
+The last two columns take the median of four diagnostic p50s, rounded
+to microseconds. Cache population made every initial open slower.
+The interval from open through explicit path inventory and the first
+scan improved in all 12 cases, as did the second scan on the same
+handle. The primary scan won 127 of 144 pairs against the previous
+SDK and two against ClickHouse. ClickHouse led by median paired time
+in every projection on every host, including the shared-input control.
+After merges with two key readers, the updated SDK won 132 of 144
+pairs against the previous SDK. Workers had stopped before timing
+the scan. These were shared hosts. The M2 Max baseline ChEMBL sample
+maximum was 22.53 ms. The Graviton5 job reached its 320 MiB cgroup
+limit with no swap allowance and no OOM kills.
+
+Decode time was lower in the updated SDK than in ClickHouse in only
+two cases, EPYC GEOROC (4.21 vs 4.73 ms) and EPYC ChEMBL (1.96 vs
+2.02 ms). On MusicBrainz the respective SDK and ClickHouse decode
+times were 2.58 and 0.99 ms on EPYC, 1.45 and 0.68 ms on Graviton5,
+and 1.42 and 0.46 ms on M2 Max. Key and value comparison took longer
+in the SDK in all 12 cases. Subtracting the comparison interval within
+each trial still left the SDK behind in each case. On EPYC GEOROC,
+time outside catalog, frame decode, measured stream calls and comparison
+fell from 3.04 to 0.62 ms on the second SDK scan. These residuals include
+scheduling and instrumentation. They do not identify the cost of
+allocation, page faults or any other single cause.
+
+The native sized String path computes offsets and total length before a
+bulk read into the resized character array. The file reader can decode
+straight into the destination when the block, seek position and padding
+permit it. See `SerializationString.cpp` in
+`deserializeBinaryBulkWithSizeStream` and `CompressedReadBufferFromFile.cpp`
+in `readBigWithPadding` at the pinned ClickHouse revision. These are code
+paths available to the native reader. The timing probes pool decoder
+paths and cannot isolate an individual optimization or LZ4 kernel.
+
+Candidate and baseline SDK part files matched byte for byte. Official
+ClickHouse 27.1.1.2425 checked matching retained parts with `CHECK TABLE`
+and ordered RowBinary. The following specs cover generation
+changes, exact metadata invalidation, bounded fallback, live data frames
+and overlapping scans.
+
+```sh
+crystal spec spec/wide_catalog_generation_spec.cr spec/wide_catalog_reuse_spec.cr spec/wide_catalog_live_spec.cr
+```
+
+Remeasure after changes to inventory, validation, codec selection,
+projection, consumer, build settings or host limits. The results are specific to these projections
+and these hosts.

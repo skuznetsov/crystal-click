@@ -589,3 +589,31 @@ merge. That allowed the native run to fit on the expanded 465 GiB volume.
 Recheck physical sizes, cgroup enforcement,
 ordered readbacks and overlap on changes to the input distribution,
 reader lifetime, codecs, verification policy, build, machine or storage.
+
+### Reusing an admitted catalog generation
+
+A table handle may reuse ordinary UInt64 and sized String part admissions
+between path inventories and canonical scans. Every lookup must first
+validate the table layout, manifest, marker set and physical namespace
+under the existing locks. The active generation is identified by the
+part name, directory identity, complete file roster, regular-file
+identities, sizes and modification times, and exact metadata, index
+and mark bytes. Equal timestamps alone cannot authorize a hit. Each scan
+still opens live data streams and applies the same bounds and checksum
+policy.
+
+Up to eight ordinary admissions per handle retain at most 256 KiB of
+raw metadata each, plus the parsed reader objects. Process memory also
+includes scan-local buffers. Opening the handle fills this cache.
+Publication requires a matching snapshot before and after ordinary
+admission. The cache mutex protects just the reader-set reference.
+
+Only completed inventories can publish an immutable reader set. A miss,
+replacement or oversized snapshot must take the ordinary validation
+path. A failed inventory cannot authorize a subsequent scan. No data
+mapping, decoded frame, cursor, mutable output or catalog lock may
+survive as part of the cached generation. Writers and merge admission
+continue to validate independently. Multi-part scans must preserve
+aggregate checks. This is a local optimization under the existing
+immutable-file and cooperating-process contract. It adds no marker,
+disk format or persistent cache.

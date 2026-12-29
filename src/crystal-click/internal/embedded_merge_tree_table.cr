@@ -36,6 +36,67 @@ module CrystalClick
       end
     end
 
+    # Only immutable admissions cross scan boundaries. Every lookup still
+    # resolves the active marker intervals and validates the live namespace.
+    private class CatalogGeneration
+      MAX_PARTS    = 8
+      MAX_METADATA = 256_i64 * 1024
+
+      private record Member, path : String, info : File::Info, bytes : String?
+
+      getter reader : WidePartTable
+
+      def initialize(@directory : File::Info, @names : Array(String), @members : Array(Member), @reader : WidePartTable)
+      end
+
+      # Bound both the number of cached readers and their mark arrays. The
+      # ordinary validator decides whether a part outside this budget is valid.
+      def self.capture(path : String, names : Array(String))
+        directory = File.info?(path, follow_symlinks: false)
+        return unless directory && directory.directory?
+        return unless Dir.children(path).sort == names
+        remaining = MAX_METADATA
+        members = names.map do |name|
+          file = File.join(path, name)
+          info = File.info?(file, follow_symlinks: false)
+          return unless info && info.file?
+          bytes = nil
+          unless name.ends_with?(".bin")
+            return unless 0 <= info.size <= remaining
+            remaining -= info.size
+            bytes = File.read(file)
+            return unless bytes.bytesize == info.size
+          end
+          Member.new(file, info, bytes)
+        end
+        {directory, names, members}
+      rescue IO::Error
+        nil
+      end
+
+      # Exact metadata equality is essential even when a writer restores
+      # mtime. Data bytes are never cached and retain the live scan checks.
+      def matches?(path : String) : Bool
+        directory = File.info?(path, follow_symlinks: false)
+        return false unless directory && directory.directory? && directory.same_file?(@directory)
+        return false unless Dir.children(path).sort == @names
+        @members.all? do |member|
+          info = File.info?(member.path, follow_symlinks: false)
+          next false unless info && info.file? && info.same_file?(member.info) &&
+                            info.size == member.info.size && info.modification_time == member.info.modification_time
+          expected = member.bytes
+          !expected || File.read(member.path) == expected
+        end
+      rescue IO::Error
+        false
+      end
+    end
+
+    # Readers take a reference to a completed, read-only set. No lock is
+    # held across filesystem access or user callbacks by this cache.
+    @catalog_mutex = Mutex.new
+    @catalog_generations = {} of String => CatalogGeneration
+
     private struct Schema
       getter format_version : Int32
       getter key_name : String
@@ -182,7 +243,9 @@ module CrystalClick
     # Do not reenter a table write from the callback; that can self-deadlock.
     def with_part_paths(&block : Array(String) -> T) : T forall T
       with_reader_lock do
-        committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = inventory
+        committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = with_catalog_lock(LibC::FlockOp::SH) do
+          inventory_unlocked(scan_reader: @json_paths.empty? ? [] of WidePartTable : nil)
+        end
         yield committed.map(&.path)
       end
     end
@@ -370,8 +433,8 @@ module CrystalClick
       validate_scan_request!(columns, batch_rows)
       with_reader_lock do
         # Only a single ordinary part in the canonical column order can use
-        # exactly the table admitted during this inventory. Never retain it
-        # beyond this lock or skip a multi-part table's aggregate checks.
+        # the reader matched by this inventory. A multi-part table must
+        # still pass its aggregate checks before the first batch.
         admitted = [] of WidePartTable if @json_paths.empty? && columns == [@key_name, @value_name]
         committed, _orphans, _physical, _physical_entry_count, _marker_count, _covered = with_catalog_lock(LibC::FlockOp::SH) do
           inventory_unlocked(scan_reader: admitted)
@@ -534,11 +597,17 @@ module CrystalClick
 
       physical_by_name = physical.to_h { |part| {part.name, part} }
       committed = [] of PhysicalPart
+      if scan_reader
+        previous = @catalog_mutex.synchronize { @catalog_generations }
+        generations = {} of String => CatalogGeneration
+      end
       active_markers.each do |marker|
         part = physical_by_name[marker.name]?
         raise CorruptPartError.new("commit marker has no physical part") unless part
         if merge_sources && merge_sources[:names].includes?(part.name)
           validate_merge_source!(part, merge_sources[:schema])
+        elsif previous && generations && generations.size < CatalogGeneration::MAX_PARTS
+          admit_generation(part, previous, generations, active_markers.size == 1 ? scan_reader : nil)
         else
           validate_part!(part, active_markers.size == 1 ? scan_reader : nil)
         end
@@ -561,6 +630,9 @@ module CrystalClick
       committed.sort_by! { |part| {part.info.min_block, part.info.max_block, part.info.name} }
       raise BoundsError.new("embedded table exceeds active part limit") if committed.size > MAX_PARTS
       orphan_names.sort!
+      if generations
+        @catalog_mutex.synchronize { @catalog_generations = generations }
+      end
       {committed, orphan_names, physical, parts_children.size, marker_names.size, covered_markers}
     end
 
@@ -573,16 +645,27 @@ module CrystalClick
       nil
     end
 
-    private def validate_part!(part : PhysicalPart, scan_reader : Array(WidePartTable)? = nil) : Nil
-      raise CorruptPartError.new("physical part entry is not a directory") unless reject_symlink!(part.path, "part").try(&.directory?)
-
-      unless @json_paths.empty?
-        validate_json_part_contents!(part)
-        return nil
+    private def admit_generation(part, previous, generations, scan_reader) : Nil
+      if cached = previous[part.name]?
+        if cached.matches?(part.path)
+          generations[part.name] = cached
+          scan_reader.try &.push(cached.reader)
+          return
+        end
       end
 
-      expected_columns = "columns format version: 1\n2 columns:\n`#{@key_name}` UInt64\n`#{@value_name}` String\n"
-      expected_substreams = "columns substreams version: 1\n2 columns:\n1 substreams for column `#{@key_name}`:\n\t#{@key_name}\n2 substreams for column `#{@value_name}`:\n\t#{@value_name}.size\n\t#{@value_name}\n"
+      # Bracket full admission with an exact snapshot and recheck. Never
+      # attach a newly observed image to an older reader on a failed match.
+      snapshot = CatalogGeneration.capture(part.path, ordinary_part_files.first.sort!)
+      selected = scan_reader || [] of WidePartTable
+      validate_part!(part, selected)
+      if snapshot && (reader = selected.first?)
+        generation = CatalogGeneration.new(*snapshot, reader)
+        generations[part.name] = generation if generation.matches?(part.path)
+      end
+    end
+
+    private def ordinary_part_files
       expected_files = [
         "columns.txt",
         "columns_substreams.txt",
@@ -602,6 +685,20 @@ module CrystalClick
       end
       raise UnsupportedFormatError.new("embedded table column streams collide") unless expected_files.uniq.size == expected_files.size
 
+      {expected_files, checksummed_files}
+    end
+
+    private def validate_part!(part : PhysicalPart, scan_reader : Array(WidePartTable)? = nil) : Nil
+      raise CorruptPartError.new("physical part entry is not a directory") unless reject_symlink!(part.path, "part").try(&.directory?)
+
+      unless @json_paths.empty?
+        validate_json_part_contents!(part)
+        return nil
+      end
+
+      expected_columns = "columns format version: 1\n2 columns:\n`#{@key_name}` UInt64\n`#{@value_name}` String\n"
+      expected_substreams = "columns substreams version: 1\n2 columns:\n1 substreams for column `#{@key_name}`:\n\t#{@key_name}\n2 substreams for column `#{@value_name}`:\n\t#{@value_name}.size\n\t#{@value_name}\n"
+      expected_files, checksummed_files = ordinary_part_files
       children = Dir.children(part.path)
       unless children.sort == expected_files.sort
         raise CorruptPartError.new("committed part has an unexpected physical layout")
