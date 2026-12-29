@@ -2099,3 +2099,153 @@ uses SDK block cuts. It excludes file I/O, other streams and validation.
 Native part sizes and full insert times require their own measurements.
 The replay preceded the final worker changes. The encoder sources and
 extracted inputs matched byte for byte after those changes.
+
+## WidePart LZ4 backward match extension
+
+The control is the parallel writer at `23f8174`. Only the two loads
+that extend an accepted match backward change. The full prefix check
+already establishes an upper bound for both positions. The loop can
+only decrease them. It checks that the current position is strictly
+above the nonnegative literal anchor and the reference is strictly above
+zero before subtracting one from each. Thus both byte loads are inside
+the current block, including when the source overlaps the match. The
+distance and the end of the match remain fixed. The search order, forward
+extension, sequence writer, literal fallback and reader are unchanged.
+
+### Corpus and timing
+
+The four public UInt64/String projections above have 32 String frames
+covering 11,953,142 decoded bytes. They contain 1,039,421 matches. Of
+these, 611,352 have length 5–7, 623,134 follow zero literals and 2,985
+overlap their source.
+
+The first experiment combined a different forward loop with paired
+capacity tests and an unconditional short-sequence extension store.
+It reduced isolated String time by 2.59% on M2 Max and 1.62% on
+Graviton 5. It took 1.72% longer on EPYC and lost 47 of 48 replay
+pairs. An exploratory EPYC screen of 30 builds found a 1.10% time
+increase for the emission change alone. Two builds of the control
+differed by 0.31%. A second implementation used conditional stores on
+x86-64. In a balanced three-way replay it took 25.016 ms on EPYC
+versus 25.021 ms for backward extension alone, and lost all 12 MTA
+pairs against each alternative. On Graviton the corresponding totals
+were 18.982 and 18.935 ms. The split won all 12 Graviton MTA pairs
+against each alternative. Its mixed results did not justify a second
+architecture-specific path. The tables use only backward extension.
+
+All four projections were used during tuning, so the repeats test
+measurement stability on this corpus only.
+
+Each host ran two series of fresh processes. Each dataset had one
+excluded warmup followed by 12 measured triplets in each series, with
+all six launch orders twice. Each value covers four inserts into a
+fresh local table without readers. The native C++ writer at ClickHouse
+27.1 `5990dbac` includes finalization, commit and prewarm. The SDK
+includes worker startup, admission, staged file readback and publication.
+It checks staged keys, row boundaries and payload bytes without
+recomputing frame checksums in that comparison. Neither clock includes
+preparation, the subsequent merge or the independent integrity checks.
+Mac and Graviton were shared. Graviton used two visible CPUs under
+a 320 MiB limit without swap in the benchmark scopes. EPYC used CPUs
+8–16.
+
+The three times are primary medians in milliseconds. Savings are medians
+of the paired reductions in SDK time, with positive values indicating
+less elapsed time. The last column is the primary median of the paired
+updated SDK to ClickHouse time ratios. The two series remain separate.
+
+| Host | Projection | Baseline | Updated | C++ | Saving | Repeat saving | Updated / C++ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 15.200 | 15.327 | 7.106 | -0.75% | +1.79% | 2.150× |
+| M2 Max | MusicBrainz | 21.049 | 21.200 | 10.192 | +0.81% | -4.74% | 2.134× |
+| M2 Max | GEOROC | 33.413 | 32.591 | 18.564 | +1.24% | +1.76% | 1.913× |
+| M2 Max | ChEMBL | 21.644 | 22.035 | 11.442 | -1.01% | +0.72% | 1.938× |
+| Graviton 5 | MTA | 6.499 | 6.575 | 4.142 | -0.99% | -3.06% | 1.580× |
+| Graviton 5 | MusicBrainz | 10.312 | 10.095 | 6.713 | +0.03% | +1.28% | 1.497× |
+| Graviton 5 | GEOROC | 23.750 | 23.477 | 13.418 | +0.50% | +0.29% | 1.746× |
+| Graviton 5 | ChEMBL | 13.301 | 13.289 | 7.932 | +1.03% | +0.88% | 1.675× |
+| EPYC | MTA | 11.037 | 11.112 | 5.798 | -0.10% | +0.55% | 1.920× |
+| EPYC | MusicBrainz | 16.603 | 16.049 | 8.926 | +1.99% | -1.55% | 1.810× |
+| EPYC | GEOROC | 32.711 | 32.864 | 17.104 | -0.61% | +0.98% | 1.919× |
+| EPYC | ChEMBL | 20.875 | 20.862 | 10.214 | -0.02% | -0.15% | 2.043× |
+
+Each encoder replay process verifies the original String frames, warms
+up, then encodes at least 12 MiB per projection. The time per sweep
+includes frame checksums. A second check compares every frame and its
+decoded bytes after the timer. Two separately compiled SDK executables
+alternate order for 12 pairs. Replays omit the other streams and disk
+operations. The full writer can overlap work on two lanes, so replay
+times cannot be subtracted from insert times to infer other phase costs.
+
+The following reductions compare sums of the four dataset medians.
+Replay wins count the 48 individual pairs on a host. The last two
+columns divide updated insert time by ClickHouse insert time.
+
+| Host | String ms, old → new | Replay saving | Replay wins | Insert saving | Repeat saving | Insert / C++ | Repeat / C++ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 20.191 → 20.122 | +0.34% | 25/48 | +0.17% | -0.62% | 1.93× | 2.06× |
+| Graviton 5 | 19.214 → 18.969 | +1.28% | 45/48 | +0.79% | +0.81% | 1.66× | 1.64× |
+| EPYC | 25.156 → 24.982 | +0.69% | 43/48 | +0.42% | +0.05% | 1.92× | 1.93× |
+
+The Linux String gains were consistent across all four projections in
+the isolated replay. An earlier balanced replay against both the control
+and the split saved 0.85% on EPYC and 1.70% on Graviton over the control.
+On M2 Max that comparison took 0.10% longer. There is no clear Mac gain.
+
+In two earlier EPYC insert series with other verification work on the
+host, insert time rose by 1.02% in one and fell by 3.07% in the other.
+An initial debug run reported a thread identity error in the live
+catalog spec. A clean build passed all 380 selected cases and 20 separate
+repeats of that spec before the fresh +0.42% and +0.05% runs. The
+earlier results stay separate.
+A forced blocking call on macOS reproduced how the pre-scan thread
+could be reused while the callback ran on another thread. There was no
+thread trace of the original EPYC error.
+
+Across the six fresh series, 156 of 288 insert rounds took less time
+than the previous SDK. Only four of twelve host and projection pairs
+had lower p50 in both series. On the Mac repeat, one MusicBrainz write
+took 184.799 ms against a baseline maximum of 38.874 ms. With twelve
+rounds, nearest-rank p95 is the maximum. Keep the backward change for
+the reproducible Linux encoder result. The evidence does not establish
+a whole-insert speedup. ClickHouse took less time in all 288 matched
+rounds, including finalization and prewarm.
+
+Each size sums four complete input parts with marks, indexes and
+metadata. Physical sizes match across hosts. The two SDK revisions
+produce identical bytes. The difference from ClickHouse includes the
+SDK's T64 wrapping and separate String streams, so these numbers
+describe the whole layouts.
+
+| Projection | Both SDKs, bytes | ClickHouse, bytes | SDK reduction |
+| --- | ---: | ---: | ---: |
+| MTA | 316,362 | 543,158 | 41.76% |
+| MusicBrainz | 1,072,059 | 1,786,510 | 39.99% |
+| GEOROC | 2,971,550 | 3,446,127 | 13.77% |
+| ChEMBL | 1,440,084 | 1,630,307 | 11.67% |
+| Total | 5,800,055 | 7,406,102 | 21.69% |
+
+### Byte equality and boundaries
+
+The two SDKs were required to reproduce the same physical part hashes.
+Official ClickHouse 27.1.1.2425 checked 32 inputs and eight merge
+outputs across the SDK and C++ writers using `CHECK TABLE` and ordered
+RowBinary compared to the source projections. Each native host also
+decoded both sides of 1,880 byte-identical frame pairs over five input
+patterns, including unaligned slices, workspace reuse, irregular repeats,
+the history window, literal fallback and the 4 MiB cap.
+
+The sequence tests pin exact tokens, literal bytes, distances and
+extensions for lengths 18, 19, 273 and 274, including zero literals,
+overlap and a match ending five bytes before an inaccessible page.
+A second guard places the beginning of the history immediately after
+an inaccessible page. On both macOS and EPYC, 768 additional encodes
+per host guarded the ends of both input and output. In separate macOS
+scratch builds, changing the extension threshold from 19 to 20 failed
+three of four examples. Removing the history lower bound triggered a
+memory fault in the guard test.
+
+```sh
+crystal spec spec/wide_lz4_{sequence_output,match_boundaries,probe_order,density}_spec.cr
+crystal spec --release spec/wide_lz4_{sequence_output,match_boundaries,probe_order,density}_spec.cr
+```

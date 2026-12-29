@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reuse the checked LZ4 prefix bounds when extending a WidePart match
+  backward. [Three-host measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-backward-match-extension)
+  show lower String encoding time on Linux with identical part bytes.
+  Full insert timings remain inconclusive.
+
 - Compress independent key and String streams concurrently for eligible
   WidePart inserts. Reuse one worker per process and keep the serial path
   under contention. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#parallel-widepart-stream-compression)

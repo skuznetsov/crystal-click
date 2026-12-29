@@ -357,3 +357,26 @@ Observe actual dispatch and weak references after collection. A dropped
 Array object alone is insufficient if a pointer to its backing buffer
 still keeps every sampled String alive. Keep this diagnostic separate
 from the timed workload and the correctness tests.
+
+## LZ4 backward match extension
+
+Use the dense parallel writer at `23f8174` as the control. Keep the
+probe order, match boundaries, five final literals, literal fallback,
+scratch alias checks and emitted bytes. Keep reader and publication
+checks outside the change.
+
+Both `same5?` and `same8?` read the two match starts with `word_at`,
+which checks each offset against `0..raw.size - 8`. The backward loop
+only decrements these offsets. Before reading either preceding byte
+it must establish `position > anchor >= 0` and `reference > 0`.
+This holds for overlapping matches as well. Revisit both loads if a
+new candidate path can bypass the prefix proof or move a start forward.
+
+Require identical frames, checksums, part trees and ordered RowBinary.
+Test unaligned inputs, both ends of a guarded block, exact sequence
+lengths on both sides of an extension threshold and workspace reuse.
+The guard at the beginning of history must detect a missing reference
+check. Compare String encoding and complete inserts separately. The
+[three-host runs](../../benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-backward-match-extension)
+support the Linux encoder change. They leave the existing sequence
+writer in place and do not establish a full insert improvement.

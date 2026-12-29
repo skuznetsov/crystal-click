@@ -190,7 +190,7 @@ module CrystalClick
             # Probes can land inside a match. Extend only across
             # equal bytes in the pending literals. The distance and end of
             # the proven match stay fixed, including for overlapping copies.
-            while position > anchor && reference > 0 && raw[position - 1] == raw[reference - 1]
+            while position > anchor && reference > 0 && raw.to_unsafe[position &- 1] == raw.to_unsafe[reference &- 1]
               reference &-= 1
               position &-= 1
               match_length &+= 1
