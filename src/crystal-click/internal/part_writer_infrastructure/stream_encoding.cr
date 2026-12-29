@@ -417,22 +417,40 @@ module CrystalClick
         word_at(raw, left) == word_at(raw, right)
       end
 
-      # The first eight bytes already matched. Compare the next word before
-      # probing long periodic ranges. Little endian puts the first differing
-      # byte at the low end of the XOR, including on unaligned input slices.
+      # The caller proved a five- or eight-byte prefix. Stay on word probes
+      # for the first four additional words. Most matches end before a
+      # 256-byte slice comparison would pay off. The limit excludes the
+      # required final literals, even when reference and position overlap.
       @[AlwaysInline]
       private def self.extend_match(raw : Bytes, reference : Int32, position : Int32, limit : Int32, length : Int32) : Int32
-        while position + length + 8 <= limit
-          left = word_at(raw, reference + length)
-          right = word_at(raw, position + length)
-          return length + (left ^ right).trailing_zeros_count // 8 if left != right
+        available = limit - position
+        while length <= available - 8
+          diff = word_at(raw, reference + length) ^ word_at(raw, position + length)
+          return length + (diff.trailing_zeros_count.to_i >> 3) unless diff == 0
           length += 8
-          while position + length + 256 <= limit &&
-                raw[reference + length, 256] == raw[position + length, 256]
-            length += 256
+          if length >= 5 + 4 * 8
+            return extend_long_match(raw, reference, position, available, length)
           end
         end
-        while position + length < limit && raw[reference + length] == raw[position + length]
+        while length < available && raw[reference + length] == raw[position + length]
+          length += 1
+        end
+        length
+      end
+
+      # Keep the bulk comparison out of the short-match loop. After the
+      # first unequal chunk, locate the mismatch in that chunk or the tail.
+      @[NoInline]
+      private def self.extend_long_match(raw : Bytes, reference : Int32, position : Int32, available : Int32, length : Int32) : Int32
+        while length <= available - 256 && raw[reference + length, 256] == raw[position + length, 256]
+          length += 256
+        end
+        while length <= available - 8
+          diff = word_at(raw, reference + length) ^ word_at(raw, position + length)
+          return length + (diff.trailing_zeros_count.to_i >> 3) unless diff == 0
+          length += 8
+        end
+        while length < available && raw[reference + length] == raw[position + length]
           length += 1
         end
         length

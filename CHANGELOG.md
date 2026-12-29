@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Defer the WidePart LZ4 bulk comparison until four more words match.
+  [Write profiles](benchmarks/WIDE_MERGE_DATASETS.md#widepart-write-profiles-and-lz4-match-extension)
+  show lower frame encoding time on all three hosts. Full writes improved
+  slightly on Linux. The macOS measurements were mixed.
+
 - Reduce [WidePart insertion time](benchmarks/WIDE_MERGE_DATASETS.md#physical-streams-and-paired-staged-readback)
   by reusing the key buffer, packing nested T64 directly, filtering LZ4
   misses and validating staged UInt64/String marks together. The retained

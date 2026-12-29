@@ -719,3 +719,21 @@ ownership and lifetime of returned views do not change.
 
 The [measurements](../benchmarks/WIDE_MERGE_DATASETS.md#simd-string-lengths-and-offsets)
 separate building offsets in memory from reading the complete merged part.
+
+### Extending matches in WidePart LZ4 frames
+
+After checking distance and the five- or eight-byte prefix, the writer
+compares up to four more eight-byte words before trying a 256-byte
+slice. A nonzero little-endian XOR gives the first mismatch in bytes
+from its trailing zero count. The long path skips only fully equal
+slices. At the first unequal slice it resumes at the same offset with
+word comparisons, followed by the byte tail.
+
+The latest possible end is five bytes before the input ends. Each load
+must fit in the remaining range at the current position. The reference
+precedes that position, so its range also fits, including overlapping
+matches. Both sides read immutable input. The tag, distance, prefix and
+word bounds checks still apply. The change preserves sequence boundaries,
+frame checksums and the staged readback and publication requirements.
+See the [write profiles](../benchmarks/WIDE_MERGE_DATASETS.md#widepart-write-profiles-and-lz4-match-extension)
+for the workloads and their limits.

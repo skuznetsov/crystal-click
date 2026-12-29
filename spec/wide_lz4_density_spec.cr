@@ -243,3 +243,30 @@ describe CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace do
     raw.should eq(original)
   end
 end
+
+# Reach the exact prefix widths without relying on a particular hash probe.
+class CrystalClick::PartWriterInfrastructure::StreamEncoding
+  def self.density_extension(raw : Bytes, distance : Int32, prefix : Int32) : Int32
+    extend_match(raw, 0, distance, raw.size - 5, prefix)
+  end
+end
+
+describe "Wide LZ4 match extension" do
+  it "stops at the first mismatch or the final literals across short and bulk boundaries" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    {1, 3, 8, 65_535}.each do |distance|
+      {5, 8}.each do |prefix|
+        {0, 24, 32, 288, 544}.each do |span|
+          8.times do |lane|
+            match = prefix + span + lane
+            raw = Bytes.new(lane + distance + match + 264 + 5, 0x61_u8)[lane..]
+            raw[distance + match] = 0x62_u8
+            encoding.density_extension(raw, distance, prefix).should eq(match)
+            raw[distance + match] = 0x61_u8
+            encoding.density_extension(raw[0, distance + match + 5], distance, prefix).should eq(match)
+          end
+        end
+      end
+    end
+  end
+end

@@ -238,3 +238,20 @@ readers, type checks, row limits, mark schedules and primary index checks.
 Compare against 0e62d03 and native ClickHouse 27.1 on the four frozen
 projections. Require matching complete SDK trees, exact ordered readback
 and a paired, balanced insertion timer on all three hosts.
+
+### Matching repeated bytes in the Wide writer
+
+Profile four inserts into a fresh table at f5cffaa and in native
+ClickHouse 27.1. Use separate uninstrumented binaries for speed claims.
+Account for nested frame checksums, codec calls and finalizer work only
+inside their enclosing timers. Check the effect of profiling against the
+ordinary writer on every target.
+
+Investigate short matches before paying for a long slice comparison.
+Both verified prefix widths (five and eight bytes) must extend to the
+same first mismatch as a scalar scan, even with overlap, unaligned input
+and a mismatch in the last word. Reserve the final five literals. Keep
+the check for long periodic matches, checked indexing and all existing
+admission, readback and publication checks. Reject changes to encoded
+bytes, complete part trees or ordered readback. Revert the local matcher
+if the gain disappears in paired end-to-end measurements.

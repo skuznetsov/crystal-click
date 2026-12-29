@@ -1257,3 +1257,115 @@ records, including all T64 widths and the 4 MiB LZ4 boundary. Run
 to exercise final-frame substitution, short marks and LZ4 collisions.
 Recheck after changing the writer, validator, fixtures, build or host.
 This comparison covers only these small local UInt64/String projections.
+
+## WidePart write profiles and LZ4 match extension
+
+Measure four sorted inserts on one fresh local table per projection,
+without readers. Use the same four frozen UInt64/String projections as
+above. Compare CrystalClick `f5cffaa`, the revised LZ4 matcher and native
+ClickHouse 27.1 `5990dbacadd0`. Fixture preparation, sorting, typed input
+construction and C++ block construction precede the timer. The subsequent
+merge and row check are outside it. These are small local writes. These
+times do not predict SQL ingestion, large parts or remote storage.
+
+### Where the time went
+
+The baseline profiling run interleaved ordinary and instrumented binaries
+of both engines in fresh processes. Each projection had one excluded
+warmup and twelve measured rounds covering all even permutations of the
+four arms. Each entry below is the sum in ms of the four projection
+medians for that clock. Independent medians need not add up.
+
+| Host | SDK total | Frames | Of which String values | Catalog | Staged recheck | CH total | writeTempPart | CH LZ4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 103.53 | 30.16 | 26.90 | 22.83 | 21.31 | 42.17 | 37.39 | 18.44 |
+| Graviton5 | 62.02 | 28.35 | 26.14 | 7.55 | 14.61 | 32.95 | 31.88 | 19.02 |
+| EPYC | 97.04 | 41.28 | 37.04 | 16.39 | 21.91 | 41.83 | 40.38 | 23.04 |
+
+SDK frame encoding was the largest individual phase across the suite
+on each machine. It includes numeric T64 choices, frame checksums and
+assembly. String values accounted for 89–92% of this interval. GEOROC
+and ChEMBL spent most time here on every host. Catalog checks or staged
+revalidation led on MTA and on two of three MusicBrainz runs. Catalog
+work includes two scans per insert and checks of 0, 1, 2 and 3 live parts.
+On M2 Max the catalog and recheck together took more time than encoding.
+The timed SDK operation also covers input checks, packing, stream hashes,
+metadata, I/O, exclusive rename and the publication marker. The residual
+includes setup and stream I/O. Each sample reconciles to its outer clock.
+
+ClickHouse spends most of the interval in `writeTempPart`. The outer
+clock also covers finalization, storage commit, publication, transaction
+commit and cache prewarming. The C++ LZ4 timer measures just the codec.
+Nested C++ clocks can overlap and accumulate across finalizer threads.
+Subtracting the two encoding intervals cannot isolate the cost of safety.
+Over 24 engine and projection comparisons the ratio of instrumented to
+ordinary p50 ranged from 0.968 to 1.028. Use separate uninstrumented runs
+to evaluate end-to-end time.
+
+### Changing the matcher
+
+The previous matcher could attempt a 256-byte comparison after only
+one extra matching word. The revised matcher checks four additional
+words before calling the long path. The first unequal chunk still gets
+an exact word and byte scan. No validation moved outside the write.
+
+The frame measurements below use twelve alternating, instrumented
+baseline and candidate pairs per projection. Full writes use the first
+complete, uninstrumented three-engine series per host. Each writer had
+one excluded warmup per projection and twelve fresh-process rounds with
+all six launch orders twice. Times are sums of four medians in ms.
+Saving here is one minus the ratio of the sums.
+
+| Host | Frames before → after | Frame saving | Full write before → after | Full saving | CH full write |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 31.907 → 30.353 | 4.87% | 109.477 → 110.734 | -1.15% | 44.455 |
+| Graviton5 | 28.944 → 27.565 | 4.76% | 61.523 → 60.067 | 2.37% | 32.286 |
+| EPYC | 41.845 → 40.730 | 2.66% | 98.968 → 97.707 | 1.27% | 42.000 |
+
+Per-projection times below are uninstrumented p50 in ms. Paired saving
+is the median of `100 × (1 − updated / previous)` across matched rounds.
+The last column is the median paired ratio. Values above one favor
+ClickHouse. These statistics can differ from a ratio of medians.
+
+| Host | Projection | Previous | Updated | ClickHouse | Paired saving | Updated / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 19.062 | 19.534 | 6.843 | -4.01% | 2.877× |
+| M2 Max | MusicBrainz | 24.583 | 25.110 | 9.343 | -3.48% | 2.685× |
+| M2 Max | GEOROC | 40.070 | 40.361 | 16.869 | -0.22% | 2.331× |
+| M2 Max | ChEMBL | 25.764 | 25.728 | 11.400 | -0.05% | 2.210× |
+| Graviton5 | MTA | 7.889 | 7.693 | 4.183 | 2.69% | 1.847× |
+| Graviton5 | MusicBrainz | 11.964 | 11.946 | 6.812 | 0.54% | 1.740× |
+| Graviton5 | GEOROC | 26.748 | 25.849 | 13.395 | 3.39% | 1.932× |
+| Graviton5 | ChEMBL | 14.921 | 14.578 | 7.895 | 2.11% | 1.846× |
+| EPYC | MTA | 14.124 | 13.852 | 5.824 | 1.22% | 2.374× |
+| EPYC | MusicBrainz | 21.099 | 21.198 | 8.939 | 0.42% | 2.351× |
+| EPYC | GEOROC | 40.172 | 39.281 | 16.992 | 2.07% | 2.315× |
+| EPYC | ChEMBL | 23.573 | 23.375 | 10.245 | 1.10% | 2.273× |
+
+The updated SDK won 94 of 144 primary pairs against the previous SDK
+and zero against ClickHouse. The two Linux hosts each contributed
+38 wins out of 48 against the baseline. On EPYC the suite saved 0.84%
+in a separate repeat. MusicBrainz reversed to a small loss. Graviton5
+repeats saved 2.58% and 2.15%. The longer Graviton5 timing group reached
+its 320 MiB cgroup limit with 307 max events and no OOM. The third
+series ran separately with no max or OOM events. Swap was disabled
+inside each group.
+
+Both ARM hosts were shared. The Mac suite was 0.26% slower on the
+second run and 1.16% faster on the third. A Mac-only check excluded
+ClickHouse and randomized all six orders of two byte-identical controls
+and the update in each of six blocks. The update beat the mean of
+the controls in 21, 18, 28 and 24 of 36 rounds for MTA, MusicBrainz,
+GEOROC and ChEMBL respectively. The full-write effect on Mac remains
+inconclusive. Nearest-rank p95 is the maximum of twelve. Mac GEOROC
+rose from 44.73 to 104.13 ms in the primary run. No general tail
+improvement is established.
+
+All SDK input and merged part trees matched byte for byte. Official
+ClickHouse 27.1.1.2425 on macOS checked 40 retained parts with
+`CHECK TABLE` and exact ordered RowBinary. Separate codec runs matched
+2,790 size and digest records. Run
+`crystal spec -Dcrystal_click_test_failpoints spec/wide_lz4_density_spec.cr spec/wide_staged_streams_spec.cr`
+for exact match boundaries, collisions and changed staged streams.
+Refresh these observations after changing the writer, checks, inputs,
+compiler, storage or host conditions.
