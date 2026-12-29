@@ -339,7 +339,7 @@ module CrystalClick
       @entries.each_with_index do |part, index|
         key, value = part.readers
         part_row = 0_u64
-        key.reader.each_packed_string_pair(key.name, value.reader, value.name, MAX_MARK_MATERIALIZED_BYTES) do |keys, strings, mark|
+        key.reader.each_packed_string_pair_slices(key.name, value.reader, value.name, MAX_MARK_MATERIALIZED_BYTES) do |keys, strings, mark|
           rows = part.mark_row_counts[mark]
           raise CorruptPartError.new("selected String mark row count changed") unless strings.size.to_u64 == rows
           raise CorruptPartError.new("selected numeric mark row count changed") unless keys.size.to_u64 == rows
@@ -348,7 +348,7 @@ module CrystalClick
           offset = 0
           while offset < keys.size
             count = Math.min(batch_rows.to_i, keys.size - offset)
-            numeric = keys.to_unsafe.to_slice(keys.size)[offset, count]
+            numeric = keys[offset, count]
             yield WidePartTableBatch.packed_string_pair(index, part.name, part.path, mark,
               offset, part_row + offset, source + part_row + offset, @columns, part.column_types,
               numeric, strings)

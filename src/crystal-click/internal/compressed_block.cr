@@ -29,6 +29,15 @@ module CrystalClick
         @t64_stage = Bytes.empty
       end
 
+      # Transfer the final buffer to a single frame owner. Only the
+      # private intermediate of a T64 + LZ4 chain survives the transfer.
+      # A later decode must never overwrite a published result.
+      def decode_owned(data : Bytes, max_compressed_size : Int64, max_decompressed_size : Int64) : Frame
+        frame = CompressedBlock.decode_frame_into(data, 0_i64, self, max_compressed_size, max_decompressed_size)
+        @buffer = Bytes.empty
+        frame
+      end
+
       def buffer_for(size : Int) : Bytes
         raise CorruptPartError.new("negative decode workspace size") if size < 0
         @buffer = Bytes.new(size) if size > @buffer.size

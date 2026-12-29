@@ -10,6 +10,7 @@ module CrystalClick
 
       @pending : Tuple(Int64, Bytes, CompressedBlock::Frame)?
       @owned = Bytes.empty
+      @workspace : CompressedBlock::DecodeWorkspace?
       @mapping : CompactRetainedDataMappingCache?
 
       def self.open(& : self -> Nil) : Nil
@@ -40,9 +41,12 @@ module CrystalClick
         @mapping.try &.close
       end
 
-      # Only complete, privately decoded buffers survive workspace reuse.
-      def owns?(bytes : Bytes) : Bool
-        @owned.size == bytes.size && @owned.to_unsafe == bytes.to_unsafe
+      # A writable batch must never alias a frame still needed by the
+      # next mark, even if the current selection spans its entire output.
+      def transfer?(bytes : Bytes) : Bool
+        return false if @pending || @owned.size != bytes.size || @owned.to_unsafe != bytes.to_unsafe
+        @owned = Bytes.empty
+        true
       end
 
       def decode?(data : Bytes, offset : Int64, retain : Bool) : CompressedBlock::Frame?
@@ -64,7 +68,7 @@ module CrystalClick
         header = offset.to_i + CompressedBlock::CHECKSUM_SIZE
         method = data[header]
         lz4 = method == CompressedBlock::METHOD_LZ4
-        return unless lz4 || (retain && (method == CompressedBlock::METHOD_T64 || method == CompressedBlock::METHOD_MULTIPLE))
+        return unless lz4 || method == CompressedBlock::METHOD_T64 || method == CompressedBlock::METHOD_MULTIPLE
         compressed = IO::ByteFormat::LittleEndian.decode(UInt32, data[header + 1, 4])
         size = IO::ByteFormat::LittleEndian.decode(UInt32, data[header + 5, 4])
         return unless CompressedBlock::HEADER_SIZE <= compressed <= MAX_INPUT - CompressedBlock::CHECKSUM_SIZE
@@ -80,10 +84,8 @@ module CrystalClick
                     CompressedBlock.decode_frame_into_disjoint_padded_destination(
                       encoded, 0_i64, buffer, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
                   else
-                    # Never refill this workspace. Its output belongs to
-                    # the snapshot, even for a nested T64 + LZ4 frame.
-                    CompressedBlock.decode_frame_into(encoded, 0_i64, CompressedBlock::DecodeWorkspace.new,
-                      MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
+                    workspace = @workspace ||= CompressedBlock::DecodeWorkspace.new
+                    workspace.decode_owned(encoded, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
                   end
         frame = CompressedBlock::Frame.new(offset + decoded.end_offset, decoded.output)
         @owned = frame.output

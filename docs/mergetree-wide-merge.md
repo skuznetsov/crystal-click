@@ -617,3 +617,14 @@ continue to validate independently. Multi-part scans must preserve
 aggregate checks. This is a local optimization under the existing
 immutable-file and cooperating-process contract. It adds no marker,
 disk format or persistent cache.
+
+### Owning decoded output in the paired scan
+
+For the exact UInt64 and split String scan the ownership test is a full
+frame, an exact selected extent and no outstanding lookahead for those
+bytes. A mutable key window must never refer to the next mark, an mmap
+or a reusable decoder buffer. Keep the existing frame, mark, checksum,
+length and live-file checks before publishing a batch. Measure copied
+and adopted bytes separately on complete frames. Attack the boundary
+with shared frames, escaped and mutated windows and late corruption.
+A lower allocation count alone does not demonstrate copy elimination.

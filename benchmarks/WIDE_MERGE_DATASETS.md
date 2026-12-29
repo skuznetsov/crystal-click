@@ -759,3 +759,103 @@ crystal spec spec/wide_catalog_generation_spec.cr spec/wide_catalog_reuse_spec.c
 Remeasure after changes to inventory, validation, codec selection,
 projection, consumer, build settings or host limits. The results are specific to these projections
 and these hosts.
+
+## Direct output for paired WidePart scans
+
+This comparison starts at `407862bb6539fe4b1c3e05ede2024c317c912c42`.
+Both SDK builds use the same `-Dwide_string_view` consumer. The new
+reader can transfer an exact, independently owned decoded UInt64 frame
+to the key column and adopt the first decoded String length frame.
+Both versions can already adopt the raw LZ4 String payload. Building
+checked Int32 offsets, storing compressed lookahead and decoding nested
+codecs still require memory. Shared and partial frames retain a copy path.
+The checksummed numeric reader keeps its existing destination handling.
+
+Use the four projections above, four inputs per merge, one excluded
+warm-up and 12 balanced measured rounds. The primary condition below
+uses no background readers. The SDK opens the table and calls
+`part_paths` before the clock. The scan includes catalog admission and
+every key and value comparison. ClickHouse 27.1 constructs a reader over
+its attached merged part, calls `readRows` and checks every row. It uses
+synchronous pread, compressed block checksum verification and no supplied
+MarkCache or uncompressed cache. The SDK uses its existing SizeChecked
+policy. The APIs, integrity policies and physical layouts differ.
+
+Full scan p50 in milliseconds, shown as previous SDK / updated SDK / ClickHouse.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 3.734 / 3.118 / 1.567 | 1.771 / 1.813 / 1.042 | 2.893 / 2.888 / 0.988 |
+| MusicBrainz | 7.137 / 6.384 / 2.737 | 4.538 / 4.450 / 2.363 | 5.733 / 5.854 / 2.017 |
+| GEOROC | 9.265 / 9.421 / 6.476 | 6.151 / 6.099 / 4.074 | 6.530 / 6.476 / 3.067 |
+| ChEMBL | 4.251 / 4.274 / 2.841 | 2.652 / 2.626 / 1.308 | 2.697 / 2.647 / 1.427 |
+
+Within each projection take the median of paired SDK time ratios.
+Across the four projections the median change was −3.1% on EPYC,
+−0.1% on Graviton5 and −0.8% on M2 Max. The corresponding updated SDK
+times relative to ClickHouse were 1.76×, 1.83× and 2.47×. The SDK won
+80 of 144 pairs against the previous version and zero against ClickHouse.
+ClickHouse also led all 12 projection medians when given copies of the
+SDK input parts. With two key readers during merge, stopped before
+the scan, the SDK won 83 of 144 pairs against the previous version
+and five against ClickHouse. These small shared-host samples give
+weak evidence for a general scan speedup. With 12 samples the
+nearest-rank p95 is the maximum.
+
+### Allocation and page fault controls
+
+Separate instrumented builds ran all six orders of the three engines
+twice per projection after one excluded warm-up each. Each SDK process
+also scanned a second time on the same handle. Compare the first scan
+of each SDK version, using the median of each set of 12 observations.
+The allocation counts cover Crystal GC malloc, malloc_atomic and realloc
+requests, charging realloc at its new size. Boehm's allocation totals
+provide a second check. Native counters cover selected ClickHouse
+Allocator, AllocatorWithMemoryTracking and AlignedBuffer sites on the
+scan thread. The boundaries differ and neither measures resident memory.
+
+| Projection | SDK requested bytes change | EPYC minor faults | Graviton5 minor faults | M2 Max minor faults |
+| --- | ---: | ---: | ---: | ---: |
+| MTA | −18.5% | 645.5 → 593 | 11 → 245.5 | 179 → 170.5 |
+| MusicBrainz | −21.0% | 1121.5 → 1118.5 | 1130 → 1118 | 74.5 → 70.5 |
+| GEOROC | −2.7% | 714.5 → 714 | 932.5 → 388 | 366 → 365 |
+| ChEMBL | −3.9% | 744 → 742 | 761 → 745.5 | 279 → 274 |
+
+Requested bytes fell in all 12 cases, with a median reduction of 11.2%.
+Request counts fell by a median of 6.7%. The per-projection change above
+is the median across hosts. Across one scan of each projection on one
+host the baseline copied 1,611,424 key bytes and 262,144 length bytes
+at final frame assembly. The candidate copied zero bytes at those
+sites. Both versions adopted every payload byte in these fixtures.
+The accounting checks each stream against its expected decoded size.
+
+Of 144 measured first scans, 103 had a GC event before and 75 after
+the change. Summed collection time fell from 65.72 to 47.99 ms. Of the
+144 second scans, 55 had a collection in each version and summed time
+rose from 30.90 to 33.54 ms. On EPYC MTA the first scan went from
+12 of 12 with GC to zero, while the second went from four to 12.
+The median of the two scan times added within each diagnostic trial
+was 5.849 ms before and 5.850 ms after. First-scan gains can move work
+to the following scan.
+
+Process getrusage recorded zero major faults during the checked scans.
+Minor faults fell in 11 of 12 first-scan comparisons. The Graviton5 MTA
+increase persisted on the second scan (11.5 to 190.5). The job reached
+its 320 MiB memory limit with no swap allowance and no OOM kills.
+Pages were 4 KiB on Linux and 16 KiB on macOS. Fault counts alone
+cannot distinguish allocator, mapping and cache effects or exclude
+read I/O. The SDK comparison interval was longer in all 12 cases.
+Subtracting that interval per trial still left the SDK behind in all 12.
+
+The SDK part trees matched byte for byte. Official ClickHouse
+27.1.1.2425 checked retained copies with `CHECK TABLE` and ordered
+RowBinary. Exercise both complete and split frames, mutation across
+mark boundaries, retained writable windows and GC with the following
+command.
+
+```sh
+crystal spec --release -Dcrystal_click_test_failpoints spec/wide_direct_scan_spec.cr spec/wide_full_scan_frames_spec.cr spec/wide_string_view_spec.cr
+```
+
+Remeasure after changes to frame shapes, checksum mode, consumer,
+fixtures, compiler, allocator, host load or memory limits.

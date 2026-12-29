@@ -10262,8 +10262,6 @@ module CrystalClick
     end
 
     # :nodoc:
-    # Keep all three streams independent. Keys in a published batch are
-    # writable, so copy them into a fresh array even on a lookahead hit.
     def each_packed_string_pair(column : String, values : WidePart, value_column : String, max_bytes : Int,
                                 & : Array(UInt64), PackedStringMark, Int32 -> Nil) : Nil
       StringScanFrames.open do |frames|
@@ -10272,6 +10270,36 @@ module CrystalClick
           yield keys, strings, index
         end
       end
+    end
+
+    # :nodoc:
+    def each_packed_string_pair_slices(column : String, values : WidePart, value_column : String, max_bytes : Int,
+                                       & : Slice(UInt64), PackedStringMark, Int32 -> Nil) : Nil
+      StringScanFrames.open do |frames|
+        values.each_packed_string_mark(value_column, max_bytes) do |strings, index|
+          keys = read_packed_keys(column, index, frames)
+          yield keys, strings, index
+        end
+      end
+    end
+
+    # Complete frames become the column storage. Shared or partial frames
+    # are assembled into a separate allocation by read_mark_range_bytes.
+    private def read_packed_keys(column : String, index : Int32, frames : StringScanFrames) : Slice(UInt64)
+      # The checksummed numeric path already fills caller storage for
+      # complete LZ4 and ZSTD spans, including multi-frame selections.
+      if @verify_data_checksums || {{ flag?(:big_endian) }}
+        keys = read_numeric_range_with_frames(column, index, 1, UInt64, nil, frames)
+        return keys.to_unsafe.to_slice(keys.size)
+      end
+      start, finish, size = checked_numeric_mark_range(column, index, 1, "UInt64", 8)
+      raise BoundsError.new("empty mark range") unless start
+      stream = @streams[@direct_uint64_stream_name || @column]
+      bytes = read_mark_range_bytes(stream, start, finish, size, 8, frames)
+      if bytes.to_unsafe.address % alignof(UInt64) != 0
+        return Slice(UInt64).new(size // 8) { |i| u64(bytes, i * 8) }
+      end
+      bytes.to_unsafe.as(UInt64*).to_slice(size // 8)
     end
 
     private def read_packed_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?, length_frames : StringScanFrames? = nil) : PackedStringMark
@@ -16548,7 +16576,7 @@ module CrystalClick
       offset = 0
       each_mark_range_bytes(stream, start_mark, end_mark, expected_bytes, element_width, string_frames: string_frames) do |chunk|
         raise CorruptPartError.new("selected byte count exceeds allocation") if chunk.size > expected_bytes - offset
-        if chunk.size == expected_bytes && string_frames.try(&.owns?(chunk))
+        if chunk.size == expected_bytes && string_frames.try(&.transfer?(chunk))
           output = chunk
         else
           output = Bytes.new(expected_bytes) if output.empty?
