@@ -945,3 +945,87 @@ crystal spec --release spec/wide_string_batch_spec.cr spec/wide_string_batch_gua
 
 Repeat the comparison when the compiler, CPU target, allocator, fixtures,
 checksum settings, batching or timer boundaries change.
+
+## SIMD String lengths and offsets
+
+The control is CrystalClick `eb02c12`. Compile the same
+`benchmarks/mergetree_merge.cr` against both trees with
+`--release -Dwide_string_view -Dwide_compare_probe -Dwide_batch_compare`.
+Use the pinned ClickHouse 27.1 source above. Each case starts with four
+parts, one excluded warmup and 12 balanced rounds. The primary condition
+has zero readers during merge. The read retains the merged UInt64 and
+String columns. The exact key and binary String check consumes that same
+output after the clock stops on every arm. SDK batch comparison is timed
+separately. Table attachment and SDK table reopening precede the clock.
+The SDK uses SizeChecked mode. The native probe builds a fresh reader with
+synchronous pread and checksums, without a supplied MarkCache or uncompressed
+cache. This is a warm post-merge read on small projections.
+
+Each cell gives **new SDK / native ClickHouse p50 in ms**, then the median
+of the 12 paired **previous SDK time / new SDK time** ratios. A ratio
+above one favors the new SDK. Paired medians can disagree with ratios of
+marginal medians. ClickHouse uses its own input and output parts here.
+
+| Projection | EPYC, Linux x86-64 | Graviton5, Linux ARM64 | M2 Max, macOS ARM64 |
+| --- | ---: | ---: | ---: |
+| MTA | 2.399 / 1.119 · 1.029× | 1.213 / 0.599 · 1.060× | 2.054 / 0.666 · 0.924× |
+| MusicBrainz | 4.745 / 1.568 · 1.065× | 2.788 / 1.264 · 1.081× | 3.281 / 0.965 · 1.052× |
+| GEOROC | 7.137 / 5.426 · 0.981× | 4.748 / 3.335 · 1.003× | 5.319 / 2.494 · 1.049× |
+| ChEMBL | 3.577 / 2.464 · 1.025× | 2.140 / 0.992 · 1.001× | 2.305 / 1.306 · 1.008× |
+
+The updated SDK led the previous one in 97 of 144 rounds and 10 of 12
+case medians. The median of those case ratios was 1.027×. MusicBrainz
+had the clearest gain across hosts. The M2 Max repeat used the same
+binaries and files. Its ratios were 1.048×, 1.083×, 0.978× and 1.004×
+in table order. MTA and GEOROC reversed direction. Keep the original
+run and repeat separate. The apparent EPYC GEOROC slowdown also warrants
+caution, with five of twelve rounds favoring the new SDK.
+
+ClickHouse won 141 of 144 paired full reads and all 12 cases. The median
+of the case medians of paired new SDK / native time was 2.10×, with a
+range of 1.33–3.45×. When ClickHouse merged SDK inputs and read its own
+output it won 143 of 144 pairs. With two key readers during merge, stopped
+before the output read, the SDK change won 79 of 144 pairs at a median
+case ratio of 1.004×. Native ClickHouse on its own parts won 143 of 144.
+The Graviton5 job reached its 320 MiB memory limit without swap or OOM
+kills. Host load and the short intervals limit interpretation of small
+differences. Nearest-rank p95 is the maximum of 12 observations.
+
+### In-memory control
+
+Prepare sorted split marks of up to 8,192 rows, then time
+`PackedStringMark.read` with an existing payload. Include allocation of
+the ends and consumption of the last view length per mark. Check all
+boundaries and bytes outside the clock. The second control walks every
+view and consumes its length. Neither includes disk I/O, decompression
+or payload copying. Alternate the previous and new executables in the
+order ABBA BAAB, with five observations of at least six million rows per
+process and mode. The table gives previous / new median ns per row for
+the first control, using 20 observations per variant.
+
+| Projection | EPYC | Graviton5 | M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 3.54× | 3.00× | 1.23× |
+| MusicBrainz | 4.33× | 3.39× | 2.31× |
+| GEOROC | 4.88× | 3.47× | 4.25× |
+| ChEMBL | 5.29× | 3.76× | 5.75× |
+
+The median of the 12 decoder ratios was 3.65×. With every view visited
+the range was 1.19–2.24×. These controls isolate the SDK change and
+do not measure a ClickHouse decoder. Disassembly showed SSE2 on EPYC
+and NEON on both ARM targets. The Linux ARM64 excerpt came from the
+object before native linking.
+
+Official ClickHouse 27.1.1.2425 checked retained copies with `CHECK TABLE`
+and ordered RowBinary. Physical inventories from the measurements matched
+the checked copies. Both SDKs produced identical files. In a throwaway
+build, ignoring the high-bit reduction caused two tests to fail. Exercise
+input and output guard pages, full-width lengths, scalar fallback, exact
+error order and aggregate limits with the following command.
+
+```sh
+crystal spec --release spec/wide_string_lengths_simd_spec.cr spec/wide_string_prefix_kernel_spec.cr
+```
+
+Repeat the measurements when changing compiler flags, processor target,
+allocator, clocks, fixture contents, validation policy or reader lifetime.

@@ -660,3 +660,30 @@ ordered UInt64 and every String against the original fixture after the
 clock on both engines. Reject the observation on any error. Report packed
 comparison as a separate experiment, with the same input and independent
 row check. Measurements that include the oracle use a different boundary.
+
+### Split String length decoding
+
+After decompression, the split String reader has an exact byte slice of
+little-endian UInt64 lengths. On little-endian x86-64 and AArch64,
+`PackedStringMark` builds exclusive byte ends in groups of eight. SSE2
+and NEON each load 64 bytes and write 32 bytes per group. The loads may
+be unaligned. No padding or speculative payload access is required.
+
+Two four-lane prefix sums share a carry from the preceding group. Their
+Int32 ends stay private until a reduction over the **original UInt64
+words** proves that every vectorized length is below 32,768. At most
+65,536 rows qualify, so even the largest admitted sum is 2,147,418,112
+and every prefix fits in Int32. The last vector end then bounds all
+earlier ends. Both the 256 MiB data limit and the 64 MiB String range
+limit still apply. If the reduction or a limit check fails, discard the
+scratch values and replay the original scalar checks from row zero.
+This preserves the first error and also admits valid larger strings.
+
+The scalar loop handles any remaining rows and all other targets.
+The aggregate caller budget applies to the entire mark before fetching
+the payload, including rows outside a requested window. The supplied
+payload must still match the exact sum. The file format, checksum mode,
+ownership and lifetime of returned views do not change.
+
+The [measurements](../benchmarks/WIDE_MERGE_DATASETS.md#simd-string-lengths-and-offsets)
+separate building offsets in memory from reading the complete merged part.

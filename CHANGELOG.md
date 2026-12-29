@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Decode split WidePart String lengths and build byte offsets in groups of
+  eight with SSE2 or NEON. Keep scalar validation for long strings, partial
+  groups and exceptional inputs. See the [full-read comparison with
+  ClickHouse 27.1](benchmarks/WIDE_MERGE_DATASETS.md#simd-string-lengths-and-offsets).
+
 - Add [streaming inserts and stable multi-part merges](docs/mergetree-wide-merge.md)
   for embedded UInt64/String tables. Readers can hold an older generation
   through publication. Large parts support bounded sequential typed scans.

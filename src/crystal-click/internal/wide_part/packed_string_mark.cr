@@ -1,4 +1,5 @@
 require "./string_view"
+require "./string_prefix"
 
 module CrystalClick
   class WidePart
@@ -18,13 +19,16 @@ module CrystalClick
       # stream before requesting it, including rows the caller may skip.
       def self.read(lengths : Bytes, max_bytes : Int, & : Int32 -> Bytes) : self
         raise CorruptPartError.new("truncated String length") unless lengths.size % 8 == 0
-        total = 0_u64
-        ends = Slice(Int32).new(lengths.size // 8) do |index|
+        ends = Slice(Int32).new(lengths.size // 8)
+        index = vector_prefix(lengths, ends)
+        total = index == 0 ? 0_u64 : ends[index - 1].to_u64
+        while index < ends.size
           length = IO::ByteFormat::LittleEndian.decode(UInt64, lengths[index * 8, 8])
           raise CorruptPartError.new("String size exceeds selected data limit") if length > MAX_DATA_FILE_BYTES.to_u64 - total
           raise CorruptPartError.new("String read range exceeds materialization limit") if length > MAX_STRING_RANGE_BYTES.to_u64 - total
           total += length
-          total.to_i32
+          ends[index] = total.to_i32
+          index += 1
         end
         raise CorruptPartError.new("selected String mark exceeds aggregate materialization limit") if total > max_bytes
         payload = yield total.to_i32
