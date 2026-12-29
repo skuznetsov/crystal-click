@@ -524,3 +524,135 @@ and ordered RowBinary output. Recheck the contract with
 `crystal spec spec/wide_string_view_spec.cr spec/wide_string_offsets_spec.cr spec/wide_packed_strings_spec.cr spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr`.
 Remeasure after changes to the build, fixture, host limits, reader,
 validation settings or scan consumer.
+
+## Full scans with per-stream lookahead and checked mappings
+
+The baseline is `a4cabdd`. Both builds use the same
+`benchmarks/mergetree_merge.cr`, `--release -Dwide_string_view` and
+the full key and byte comparison. The frozen projections contain 49,512
+MTA, 120,212 MusicBrainz, 23,512 GEOROC and 8,192 ChEMBL rows. Each
+fresh process merges four parts before scanning the result. The primary
+case has no additional readers. Two key readers in the secondary case
+stop before the scan. Each case excludes one warmup round and balances
+the order of the four probes over 12 measured rounds.
+
+A fresh locked catalog inventory still checks every scan. For the
+canonical single ordinary part, the reader already admitted by that
+inventory determines the small-part route. This avoids repeating the
+threshold probes for the primary index, row count and three streams.
+Multi-part, large-part and alternate projections keep their existing
+dispatch. This assumes cooperating processes and immutable committed
+parts as in the [embedded table contract](../docs/mergetree-wide-merge.md).
+
+The direct pair scan keeps separate readers for keys, lengths and
+payload. Each stream retains at most one lookahead snapshot per part,
+bounded to 2 MiB of encoded input and 4 MiB of decoded output plus
+applicable padding. Reuse requires the same offset and exact equality
+of the entire encoded frame, including its checksum field. The existing
+checksum policy runs before reuse. The default typed scan checks sizes
+and structure without hashing every data file. The decoder still visits
+the next boundary before publishing the current mark. Writable keys
+have their own storage and String views retain private decoded bytes.
+
+Each stream still opens the live file without following a final symlink
+and checks the descriptor for every nonempty range. A read-only shared
+mapping can be reused only after the source identity, size and
+modification time checks. A changed identity disables mapping reuse.
+The three mappings close on part exit, including exceptions and early
+returns. No mapping or catalog decision is carried across scans.
+The shared reader lock prevents cooperating writers from reclaiming
+the parts. The catalog lock only covers inventory. The no-follow open checks the leaf
+file. It does not pin every parent directory against out-of-band
+replacement or make a mapping safe against external truncation.
+The change does not alter part bytes or require a data migration.
+
+The SDK includes catalog and reader admission. The native ClickHouse
+27.1 probe starts with an attached part, creates a reader and uses
+`readRows` with column views. Both compare every key and value to the
+fixture. In the shared-input control ClickHouse merges copies of SDK
+inputs and scans its own result. These warm API timings include the
+consumer and do not measure SQL throughput or isolated codec speed.
+
+Full scan p50 in milliseconds, shown as previous SDK / updated SDK / ClickHouse.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 5.074 / 4.405 / 1.598 | 2.486 / 2.142 / 1.034 | 4.062 / 3.699 / 0.984 |
+| MusicBrainz | 9.200 / 7.848 / 2.750 | 5.692 / 4.899 / 2.207 | 7.431 / 6.380 / 1.861 |
+| GEOROC | 9.927 / 9.541 / 6.473 | 6.405 / 6.011 / 3.925 | 7.223 / 7.240 / 3.042 |
+| ChEMBL | 4.382 / 4.832 / 2.768 | 2.814 / 2.830 / 1.266 | 3.793 / 3.641 / 1.506 |
+
+For each projection, take the median of 12 within-round updated /
+reference time ratios, then take the median of four ratios per host.
+Full scan times fell 9.2% on EPYC, 8.8% on Graviton5 and 5.4% on M2 Max.
+The updated SDK led the previous SDK in 11 of 12 primary cases by this
+measure and 113 of 144 paired rounds. It took 2.26, 2.13 and 2.90 times
+as long as ClickHouse respectively. ClickHouse led all 12 cases with
+both its own and shared inputs. After merges with two readers the
+updated SDK led the previous SDK in 10 cases and 107 rounds. It trailed
+on EPYC GEOROC by 1.5% and ChEMBL by 1.1%. ClickHouse led all 12 cases
+with each input choice in this condition as well.
+
+The strongest improvement was on MTA and MusicBrainz. The small
+differences on other projections need caution. On EPYC ChEMBL, the
+updated SDK lost 7 of 12 rounds. Its paired median time rose 1.0%,
+while the separate p50 values rose from 4.382 to 4.832 ms. On Graviton5
+ChEMBL and M2 Max GEOROC the separate p50 values also rose despite
+small paired improvements. Nearest-rank p95 is the maximum of 12
+samples. It rose on Graviton5 GEOROC (6.903 to 7.554 ms), Graviton5
+ChEMBL (3.000 to 3.088 ms) and Mac ChEMBL (4.008 to 4.057 ms).
+All hosts were shared. The Graviton5 job, including tests, reached its
+320 MiB limit with swap disabled and zero OOM events.
+
+### Phase measurements
+
+Separate SDK Release builds timed one catalog admission and accumulated
+checked frame decodes, data opens, descriptor stats, path size lookups,
+mmap and munmap calls within the scan. These runs used one discarded
+pair and 12 alternating pairs per projection without background readers.
+The catalog interval runs from just before scan timing to entry into
+the typed pair scan. Data counters start after that point. They exclude
+file closes, later page faults outside the measured operations and
+the snapshot comparisons. The uninstrumented comparisons above contain
+no diagnostic counters. The two sets of timings are not additive.
+
+Diagnostic phase times in microseconds, previous SDK → updated SDK.
+Each cell takes the median of four projection medians. The open
+column is included in open + stat. The grouping gives each dataset
+equal weight and can hide differences in both directions.
+
+| Host | Catalog admission | Decode | Open | Open + stat | Map + unmap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EPYC | 893.0 → 870.6 | 2,870.2 → 2,249.6 | 70.1 → 41.4 | 127.1 → 96.7 | 171.3 → 58.6 |
+| Graviton5 | 400.2 → 389.7 | 1,888.5 → 1,493.5 | 28.2 → 17.0 | 55.4 → 43.0 | 123.0 → 45.2 |
+| M2 Max | 1,189.5 → 1,217.5 | 1,782.0 → 1,518.8 | 227.0 → 219.5 | 266.8 → 257.5 | 101.0 → 28.8 |
+
+Catalog effects were small relative to decode time. With the same
+within-round calculation as for full scans, the catalog interval fell
+2.3% on EPYC, 3.8% on Graviton5 and 0.4% on M2 Max. On the Mac,
+the separately aggregated medians in the table rose by 28 µs.
+A post-hoc Mac check kept the same instrumented binaries and ran
+60 more alternating pairs per projection after one discarded pair.
+The paired catalog time fell 2.2% across projections. It improved on
+MTA, GEOROC and ChEMBL but rose 2.1% on MusicBrainz (26 wins in 60).
+The follow-up is excluded from the primary results. These mixed
+observations give little support for a large catalog speedup on macOS.
+
+Each projection had identical operation counts across all three hosts.
+MTA went from 33 to 21 checked decodes and from 21 to 3 mappings.
+MusicBrainz went from 73 to 45 decodes and 45 to 3 mappings.
+GEOROC went from 13 to 9 decodes and 9 to 3 mappings. One-mark ChEMBL
+still required 3 of each. Live data opens stayed at 21, 45, 9 and 3
+respectively. The change avoids repeated decoder and mapping work.
+It uses a scoped descriptor for live opens and leaves the LZ4 kernel
+unchanged. These measurements cannot separate all interactions between
+the changes.
+
+The two revisions produced identical physical part trees. Official
+ClickHouse 27.1.1.2425 verified matching retained parts with
+`CHECK TABLE` and ordered RowBinary output. The tests cover final symlink
+substitution, same-size inode replacement, T64 mutations with restored
+mtime, callback errors, oversized frames and escaped String views.
+Run `crystal spec spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr spec/wide_string_view_spec.cr spec/embedded_merge_tree_table_spec.cr spec/mmap_data_source_spec.cr`.
+Repeat the measurements after changes to the reader, codec, inventory
+contract, benchmark consumer, fixtures, toolchain or host limits.

@@ -2,13 +2,43 @@ module CrystalClick
   class WidePart
     # An ordinary range also decodes the frame at the next mark, even
     # when none of its output belongs to this mark. Preserve that check.
-    # Keep at most one such LZ4 frame for this raw stream and this scan.
+    # Each stream owns one bounded lookahead for the duration of one part.
+    # Neither the mapping nor reusable decoder storage may escape to a batch.
     private class StringScanFrames
       private MAX_INPUT  = 2 * 1024 * 1024
       private MAX_OUTPUT = 4 * 1024 * 1024
 
       @pending : Tuple(Int64, Bytes, CompressedBlock::Frame)?
       @owned = Bytes.empty
+      @mapping : CompactRetainedDataMappingCache?
+
+      def self.open(& : self -> Nil) : Nil
+        frames = new
+        callback_error = nil.as(Exception?)
+        begin
+          yield frames
+        rescue ex
+          callback_error = ex
+          raise ex
+        ensure
+          begin
+            frames.close
+          rescue cleanup_error : Error
+            raise MMapCleanupError.new(callback_error, cleanup_error) if callback_error
+            raise cleanup_error
+          end
+        end
+      end
+
+      # The shared mapping owner reopens the path without following symlinks
+      # and checks the descriptor, size, inode and mtime on every mark.
+      def mapping(path : String, size : Int64) : CompactRetainedDataMappingCache
+        @mapping ||= CompactRetainedDataMappingCache.new(path, size)
+      end
+
+      def close : Nil
+        @mapping.try &.close
+      end
 
       # Only complete, privately decoded buffers survive workspace reuse.
       def owns?(bytes : Bytes) : Bool
@@ -32,7 +62,9 @@ module CrystalClick
         # bounds. Never size an allocation from an unchecked frame header.
         return unless 0 <= offset <= data.size.to_i64 - CompressedBlock::FRAME_HEADER_SIZE
         header = offset.to_i + CompressedBlock::CHECKSUM_SIZE
-        return unless data[header] == CompressedBlock::METHOD_LZ4
+        method = data[header]
+        lz4 = method == CompressedBlock::METHOD_LZ4
+        return unless lz4 || (retain && (method == CompressedBlock::METHOD_T64 || method == CompressedBlock::METHOD_MULTIPLE))
         compressed = IO::ByteFormat::LittleEndian.decode(UInt32, data[header + 1, 4])
         size = IO::ByteFormat::LittleEndian.decode(UInt32, data[header + 5, 4])
         return unless CompressedBlock::HEADER_SIZE <= compressed <= MAX_INPUT - CompressedBlock::CHECKSUM_SIZE
@@ -43,9 +75,16 @@ module CrystalClick
         # each mark and compare the entire frame before consuming it again.
         encoded = data[offset.to_i, length]
         encoded = encoded.dup if retain
-        buffer = Bytes.new(size.to_i + LZ4::PADDING_SIZE)
-        decoded = CompressedBlock.decode_frame_into_disjoint_padded_destination(
-          encoded, 0_i64, buffer, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
+        decoded = if lz4
+                    buffer = Bytes.new(size.to_i + LZ4::PADDING_SIZE)
+                    CompressedBlock.decode_frame_into_disjoint_padded_destination(
+                      encoded, 0_i64, buffer, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
+                  else
+                    # Never refill this workspace. Its output belongs to
+                    # the snapshot, even for a nested T64 + LZ4 frame.
+                    CompressedBlock.decode_frame_into(encoded, 0_i64, CompressedBlock::DecodeWorkspace.new,
+                      MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
+                  end
         frame = CompressedBlock::Frame.new(offset + decoded.end_offset, decoded.output)
         @owned = frame.output
         @pending = {offset, encoded, frame} if retain

@@ -377,10 +377,15 @@ module CrystalClick
           inventory_unlocked(scan_reader: admitted)
         end
         unless committed.empty?
-          if committed.any? { |part| large_stream?(part.path) }
+          # validate_part! already classified a single canonical ordinary
+          # part and retained its reader only when it fits this path. Reuse
+          # that admission directly instead of repeating size/count probes.
+          if table = admitted.try(&.first?)
+            table.scan_typed(batch_rows) { |batch| yield batch }
+          elsif committed.any? { |part| large_stream?(part.path) }
             scan_streams(committed, columns, batch_rows) { |batch| yield batch }
           else
-            table = admitted.try(&.first?) || WidePartTable.open_selected_typed(committed.map(&.path), columns)
+            table = WidePartTable.open_selected_typed(committed.map(&.path), columns)
             table.scan_typed(batch_rows) { |batch| yield batch }
           end
         end

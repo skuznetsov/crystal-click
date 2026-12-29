@@ -151,6 +151,92 @@ describe "ordinary Wide full typed scans" do
     end
   end
 
+  it "reopens every stream and rejects a symlink substituted between marks" do
+    ["pk", "value.size", "value"].each do |stream|
+      with_full_scan_table do |table, part|
+        path = File.join(part, CrystalClick::StreamName.hash(stream) + ".bin")
+        delivered = [] of UInt64
+        expect_raises(CrystalClick::CorruptPartError) do
+          scan_full_route(table) do |batch|
+            if delivered.empty?
+              File.rename(path, path + ".original")
+              File.symlink(path + ".original", path)
+            end
+            delivered.concat(batch.values_for("pk", UInt64).to_a)
+          end
+        end
+        delivered.should eq(FULL_SCAN_KEYS[0, 3])
+      end
+    end
+  end
+
+  it "checks a same-size replacement inode even with identical timestamps" do
+    ["pk", "value.size", "value"].each do |stream|
+      with_full_scan_table do |table, part|
+        path = File.join(part, CrystalClick::StreamName.hash(stream) + ".bin")
+        delivered = [] of UInt64
+        expect_raises(CrystalClick::Error) do
+          scan_full_route(table) do |batch|
+            if delivered.empty?
+              original = File.info(path)
+              File.rename(path, path + ".original")
+              File.copy(path + ".original", path)
+              invalidate_full_scan_frame(part, stream, 1)
+              File.touch(path, original.modification_time)
+              File.size(path).should eq(original.size)
+              File.info(path).same_file?(original).should be_false
+            end
+            delivered.concat(batch.values_for("pk", UInt64).to_a)
+          end
+        end
+        delivered.should eq(FULL_SCAN_KEYS[0, 3])
+      end
+    end
+  end
+
+  it "rechecks nested T64 keys and raw T64 lengths after in-place changes" do
+    {"pk" => 0x91_u8, "value.size" => 0x93_u8}.each do |stream, method|
+      root = File.tempname("crystal-click-t64-lookahead-")
+      begin
+        table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "value")
+        keys = Slice(UInt64).new(16_384) { |i| i.to_u64 }
+        table.insert(keys, Slice(String).new(keys.size, "abcd"), rows_per_mark: 8192)
+        base = File.join(table.part_paths.first, CrystalClick::StreamName.hash(stream))
+        path = base + ".bin"
+        marks = File.read(base + ".mrk2").to_slice
+        start = IO::ByteFormat::LittleEndian.decode(UInt64, marks[CrystalClick::WidePart::MARK_SIZE, 8]).to_i
+        File.read(path).to_slice[start + CrystalClick::CompressedBlock::CHECKSUM_SIZE].should eq(method)
+        delivered = 0
+        expect_raises(CrystalClick::Error) do
+          table.scan_typed(["pk", "value"], batch_rows: 4096) do |batch|
+            delivered += batch.values_for("pk", UInt64).size
+            next unless delivered == 8192
+            saved = File.info(path).modification_time
+            File.open(path, "r+b") do |io|
+              io.seek(start.to_i64 + CrystalClick::CompressedBlock::FRAME_HEADER_SIZE)
+              io.write_byte(0xff_u8)
+            end
+            File.touch(path, saved)
+          end
+        end
+        delivered.should eq(8192)
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
+  it "preserves a callback exception and supports a new scan" do
+    with_full_scan_table do |table, _part|
+      expect_raises(ArgumentError, "stop scan") do
+        scan_full_route(table) { |_| raise ArgumentError.new("stop scan") }
+      end
+      actual = [] of UInt64
+      scan_full_route(table) { |batch| actual.concat(batch.values_for("pk", UInt64).to_a) }
+      actual.should eq(FULL_SCAN_KEYS)
+    end
+  end
+
   it "uses the bounded generic decoder for an oversized lookahead frame" do
     root = File.tempname("crystal-click-large-lookahead-")
     begin

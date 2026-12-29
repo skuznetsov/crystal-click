@@ -1937,12 +1937,19 @@ module CrystalClick
       type : T.class,
       scan_image : WideScanImage? = nil,
     ) : Array(T) forall T
+      read_numeric_range_with_frames(column, first_mark, mark_count, type, scan_image, nil)
+    end
+
+    private def read_numeric_range_with_frames(
+      column : String, first_mark : Int, mark_count : Int, type : T.class,
+      scan_image : WideScanImage?, frames : StringScanFrames?,
+    ) : Array(T) forall T
       expected_type = WidePart.numeric_type_name(type)
       element_width = numeric_type_width(expected_type)
       start_mark, end_mark, expected_bytes = checked_numeric_mark_range(column, first_mark, mark_count, expected_type, element_width)
       count = expected_bytes // element_width
       Array(T).build(count) do |pointer|
-        fill_numeric_range(start_mark, end_mark, expected_bytes, element_width, Slice.new(pointer, count), scan_image)
+        fill_numeric_range(start_mark, end_mark, expected_bytes, element_width, Slice.new(pointer, count), scan_image, frames)
         count
       end
     end
@@ -1986,11 +1993,12 @@ module CrystalClick
       element_width : Int32,
       destination : Slice(T),
       scan_image : WideScanImage?,
+      string_frames : StringScanFrames? = nil,
     ) : Nil forall T
       offset = 0
       output = destination.to_unsafe_bytes
       each_mark_range_bytes(start_mark, end_mark, expected_bytes, element_width, scan_image: scan_image,
-        numeric_output: output) do |bytes|
+        numeric_output: output, string_frames: string_frames) do |bytes|
         raise CorruptPartError.new("selected byte count exceeds allocation") if bytes.size > expected_bytes - offset
         {% if flag?(:big_endian) %}
           index = 0
@@ -10244,14 +10252,30 @@ module CrystalClick
     def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
       ensure_column(column)
       raise UnsupportedFormatError.new("expected a sized String column") unless sized_string?
-      frames = StringScanFrames.new
-      mark_count.times do |index|
-        yield read_packed_string_range(column, index, 1, max_bytes, frames), index
+      StringScanFrames.open do |raw|
+        StringScanFrames.open do |lengths|
+          mark_count.times do |index|
+            yield read_packed_string_range(column, index, 1, max_bytes, raw, lengths), index
+          end
+        end
       end
     end
 
-    private def read_packed_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?) : PackedStringMark
-      lengths = read_string_length_bytes("#{column}.size", first_mark, mark_count)
+    # :nodoc:
+    # Keep all three streams independent. Keys in a published batch are
+    # writable, so copy them into a fresh array even on a lookahead hit.
+    def each_packed_string_pair(column : String, values : WidePart, value_column : String, max_bytes : Int,
+                                & : Array(UInt64), PackedStringMark, Int32 -> Nil) : Nil
+      StringScanFrames.open do |frames|
+        values.each_packed_string_mark(value_column, max_bytes) do |strings, index|
+          keys = read_numeric_range_with_frames(column, index, 1, UInt64, nil, frames)
+          yield keys, strings, index
+        end
+      end
+    end
+
+    private def read_packed_string_range(column, first_mark, mark_count, max_bytes, frames : StringScanFrames?, length_frames : StringScanFrames? = nil) : PackedStringMark
+      lengths = read_string_length_bytes("#{column}.size", first_mark, mark_count, length_frames)
       PackedStringMark.read(lengths, max_bytes) do |total|
         stream = @streams[column]
         raw_start, raw_end, raw_rows = checked_stream_mark_range(stream, first_mark, mark_count)
@@ -14869,10 +14893,10 @@ module CrystalClick
       read_string_sizes_from_stream("#{column}%2Eb.size", first_mark, mark_count)
     end
 
-    private def read_string_length_bytes(stream_name : String, first_mark : Int, mark_count : Int) : Bytes
+    private def read_string_length_bytes(stream_name : String, first_mark : Int, mark_count : Int, frames : StringScanFrames? = nil) : Bytes
       size_stream = @streams[stream_name]
       size_start, size_end, rows = checked_stream_mark_range(size_stream, first_mark, mark_count)
-      read_mark_range_bytes(size_stream, size_start, size_end, checked_byte_count(rows, 8), 8)
+      read_mark_range_bytes(size_stream, size_start, size_end, checked_byte_count(rows, 8), 8, frames)
     end
 
     private def read_string_sizes_from_stream(stream_name : String, first_mark : Int, mark_count : Int) : {Array(UInt64), UInt64}
@@ -16693,6 +16717,7 @@ module CrystalClick
       scan_image : WideScanImage? = nil,
       decode_workspace : CompressedBlock::DecodeWorkspace? = nil,
       numeric_output : Bytes? = nil,
+      string_frames : StringScanFrames? = nil,
       & : Bytes -> Nil
     ) : Nil
       raise BoundsError.new("empty mark range") unless start_mark
@@ -16706,6 +16731,7 @@ module CrystalClick
         scan_image: scan_image,
         decode_workspace: decode_workspace,
         numeric_output: numeric_output,
+        string_frames: string_frames,
       ) do |bytes|
         yield bytes
       end
@@ -16875,7 +16901,7 @@ module CrystalClick
         end
         return
       end
-      with_scan_data_bytes(stream.data_path, data_size, mapped_data) do |data|
+      with_scan_data_bytes(stream.data_path, data_size, mapped_data, string_frames) do |data|
         raise CorruptPartError.new("mark frame offset exceeds data") if start_offset >= data_size || end_offset > data_size || end_offset == data_size && !eof_boundary
         raise CorruptPartError.new("mark frame offsets are reversed") if start_offset > end_offset
 
@@ -17047,12 +17073,14 @@ module CrystalClick
       path : String,
       data_size : Int64,
       mapped_data : Bytes?,
+      string_frames : StringScanFrames?,
       & : Bytes -> Nil
     ) : Nil
       if data = mapped_data
         yield data
       else
-        MMapDataSource.with_file(path, data_size, MAX_DATA_FILE_BYTES) do |data|
+        mapping = string_frames.try &.mapping(path, data_size)
+        MMapDataSource.with_file(path, data_size, MAX_DATA_FILE_BYTES, mapping) do |data|
           yield data
         end
       end
