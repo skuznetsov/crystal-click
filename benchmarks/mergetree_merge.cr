@@ -185,6 +185,46 @@ module MergeProbe
     {gate.start, gate.finish, reports.map(&.not_nil!)}
   end
 
+  # Optional consumption probe. Build a separate packed reference from
+  # the sorted fixture after validating the retained output row by row.
+  # Only the comparison of already packed windows is on this clock.
+  {% if flag?(:wide_compare_probe) %}
+    {% unless flag?(:wide_string_view) %}
+      {% raise "wide_compare_probe requires wide_string_view" %}
+    {% end %}
+
+    def compare_strings(retained, fixture, expected)
+      index = 0
+      references = retained.map do |_, values|
+        lengths = Bytes.new(values.size * 8)
+        payload = IO::Memory.new
+        values.size.times do |i|
+          _, p, row = expected[index]
+          value = fixture[p.to_i][1][row.to_i]
+          IO::ByteFormat::LittleEndian.encode(value.bytesize.to_u64, lengths[i * 8, 8])
+          payload.write(value.to_slice)
+          index += 1
+        end
+        mark = CrystalClick::WidePart::PackedStringMark.read(lengths, payload.size) { payload.to_slice }
+        CrystalClick::WideStringView.new(mark, 0, values.size)
+      end
+      raise "incomplete packed reference" unless index == expected.size
+      start = now
+      retained.each_with_index do |(_, values), i|
+        reference = references[i]
+        {% if flag?(:wide_batch_compare) %}
+          raise "packed String comparison failed" unless values.bytes_equal?(reference)
+        {% else %}
+          raise "packed String shape mismatch" unless values.size == reference.size
+          values.size.times do |row|
+            raise "packed String comparison failed" unless values[row] == reference[row]
+          end
+        {% end %}
+      end
+      now - start
+    end
+  {% end %}
+
   def run(root, shape, parts, n, readers, rounds)
     raise "invalid geometry" unless 2 <= parts <= 16 && 1 <= n <= 1_000_000 && 0 <= readers <= 16 && rounds > 0
     fixture = shape == "fixture" ? load_fixture(parts, n) : nil
@@ -238,15 +278,30 @@ module MergeProbe
       reopened = CrystalClick::EmbeddedMergeTreeTable.open(path)
       outputs = reopened.part_paths
       raise "wrong active output" unless outputs.size == 1 && File.basename(outputs.first) == "all_1_#{parts}_1"
-      count = 0
       scan_start = now
+      retained = {% if flag?(:wide_string_view) %}
+                   [] of Tuple(Slice(UInt64), CrystalClick::WideStringView)
+                 {% else %}
+                   [] of Tuple(Slice(UInt64), Slice(String))
+                 {% end %}
       reopened.scan_typed(["pk", "v"]) do |batch|
         values = {% if flag?(:wide_string_view) %}
                    batch.string_view_for("v")
                  {% else %}
                    batch.strings_for("v")
                  {% end %}
-        batch.values_for("pk", UInt64).each_with_index do |actual, i|
+        keys = batch.values_for("pk", UInt64)
+        raise "incomplete output columns" unless keys.size == values.size
+        retained << {keys, values}
+      end
+      scan_end = now
+      scan_ns = scan_end - scan_start
+
+      # Consume the exact retained output. A fresh scan could silently
+      # validate different data, especially across a mark boundary.
+      count = 0
+      retained.each do |keys, values|
+        keys.each_with_index do |actual, i|
           k, p, row = expected[count]? || raise "unexpected merged row #{count}"
           valid : Bool = {% if flag?(:wide_string_view) %}
             # Match all bytes in place, including embedded NULs. The fixture
@@ -276,8 +331,18 @@ module MergeProbe
         end
       end
       raise "wrong merged row count" unless count == expected.size
-      scan_ns = now - scan_start
-      puts({insert_ns: insert_ns, scan_ns: scan_ns, merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
+      verify_ns = now - scan_end
+      comparison_ns = 0_i64
+      comparison = "disabled"
+      {% if flag?(:wide_compare_probe) %}
+        if fixture
+          comparison_ns = compare_strings(retained, fixture, expected)
+          comparison = {{ flag?(:wide_batch_compare) ? "batch" : "row" }}
+        end
+      {% end %}
+      puts({insert_ns: insert_ns, scan_ns: scan_ns, verify_ns: verify_ns, scan_scope: "retained_columns_v1",
+            comparison_ns: comparison_ns, comparison: comparison,
+            merge_ns: t1 - t0, start_ns: t0, end_ns: t1, rows: count,
             input_bytes: input_bytes, output_bytes: bytes(outputs), readers: workers}.to_json)
       STDOUT.flush
       FileUtils.rm_r(path) unless ENV["MERGE_KEEP"]? == "1"

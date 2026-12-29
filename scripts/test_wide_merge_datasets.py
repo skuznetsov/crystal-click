@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline counterexamples for the public Wide merge fixture pipeline."""
 import hashlib
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -9,11 +10,27 @@ from unittest.mock import patch
 
 import benchmark_wide_merge_datasets as bench
 import prepare_wide_merge_datasets as prep
+import smoke_wide_merge_datasets as smoke
 import verify_wide_merge_datasets as proof
 import benchmark_wide_dataset_readers as readers
 
 
 class DatasetTest(unittest.TestCase):
+    def test_retained_scan_smoke_contract(self):
+        sample = dict(scan_ns=2000, verify_ns=0, rows=4, scan_scope='retained_columns_v1')
+        self.assertEqual(smoke.validate_sample(json.dumps(sample), 4), sample)
+        for field in sample:
+            with self.assertRaises(ValueError):
+                smoke.validate_sample(json.dumps({k: v for k, v in sample.items() if k != field}), 4)
+        for field, value in (('scan_ns', 0), ('scan_ns', True), ('verify_ns', -1),
+                             ('verify_ns', False), ('verify_ns', 0.5), ('rows', 5),
+                             ('rows', 4.0), ('scan_scope', 'with_row_checks')):
+            with self.assertRaises(ValueError):
+                smoke.validate_sample(json.dumps({**sample, field: value}), 4)
+        for invalid in ('', '[]', 'null', '{}{}'):
+            with self.assertRaises(ValueError):
+                smoke.validate_sample(invalid, 4)
+
     def test_stable_local_sort(self):
         rows = [(9, b'\x00'), (0, b''), (9, b'\xff')] * 4
         record = struct.Struct('<QI')

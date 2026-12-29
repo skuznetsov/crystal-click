@@ -639,50 +639,65 @@ std::vector<ExpectedRow> expectedRows(const Options & options)
     return expected;
 }
 
-void verifyMergedPart(
+size_t readMergedPart(
     const DB::MergeTreeData::DataPartPtr & part,
     const DB::StorageSnapshotPtr & snapshot,
     const DB::MergeTreeSettingsPtr & storage_settings,
     const DB::ContextMutablePtr & context,
-    const std::vector<ExpectedRow> & expected,
-    const Options & options)
+    DB::MergeTreeReaderPtr & reader,
+    DB::MutableColumns & materialized,
+    DB::Columns & shared)
 {
     const DB::NamesAndTypesList columns = part->getColumns();
     if (columns.size() != 2 || columns.front().name != "pk" || std::next(columns.begin())->name != "v")
         fail("merged part physical schema differs from pk UInt64, v String");
-    auto reader = makeReader(part, columns, snapshot, storage_settings, context);
-    DB::MutableColumns materialized;
+    reader = makeReader(part, columns, snapshot, storage_settings, context);
     for (const auto & column : columns)
     {
         materialized.emplace_back(column.type->createColumn(*part->getSerialization(column.name)));
         materialized.back()->reserve(index_granularity);
     }
-    DB::Columns shared(columns.size());
-    size_t checked = 0;
-    const size_t total = scanPart(*reader, part, materialized, shared,
+    shared.resize(columns.size());
+    return scanPart(*reader, part, materialized, shared,
         [&](size_t count, const DB::MutableColumns & current)
         {
-            for (size_t row = 0; row < count; ++row)
-            {
-                if (checked >= expected.size())
-                    fail("merged part contains more rows than the expected input");
-                const auto & want = expected[checked];
-                if (current[0]->getUInt(row) != want.key)
-                    fail("merged part key or output ordering differs from the exact expected merge");
-                const std::string_view payload = current[1]->getDataAt(row);
-                if (options.shape == "fixture")
-                {
-                    const auto & expected_payload = options.fixture[want.part * options.rows_per_part + want.row].payload;
-                    if (payload != std::string_view(expected_payload))
-                        fail("merged part binary String payload differs from the exact expected merge");
-                }
-                else if (payload.size() != 16 || decodeLittleEndian(payload.substr(0, 8)) != want.part
-                    || decodeLittleEndian(payload.substr(8, 8)) != want.row)
-                    fail("merged part binary String payload differs from the exact expected merge");
-                ++checked;
-            }
+            if (current.size() != 2)
+                fail("native readRows returned an unexpected merged column count");
+            for (const auto & column : current)
+                if (!column || column->size() != count)
+                    fail("native readRows returned an unexpected merged column shape");
         });
-    if (total != expected.size() || checked != expected.size() || part->rows_count != expected.size())
+}
+
+void verifyMergedPartValues(
+    const DB::MergeTreeData::DataPartPtr & part,
+    size_t rows,
+    const DB::MutableColumns & materialized,
+    const std::vector<ExpectedRow> & expected,
+    const Options & options)
+{
+    if (rows != expected.size() || part->rows_count != expected.size())
+        fail("merged part row count differs from the exact expected merge");
+
+    size_t checked = 0;
+    for (size_t row = 0; row < rows; ++row)
+    {
+        const auto & want = expected[checked];
+        if (materialized[0]->getUInt(row) != want.key)
+            fail("merged part key or output ordering differs from the exact expected merge");
+        const std::string_view payload = materialized[1]->getDataAt(row);
+        if (options.shape == "fixture")
+        {
+            const auto & expected_payload = options.fixture[want.part * options.rows_per_part + want.row].payload;
+            if (payload != std::string_view(expected_payload))
+                fail("merged part binary String payload differs from the exact expected merge");
+        }
+        else if (payload.size() != 16 || decodeLittleEndian(payload.substr(0, 8)) != want.part
+            || decodeLittleEndian(payload.substr(8, 8)) != want.row)
+            fail("merged part binary String payload differs from the exact expected merge");
+        ++checked;
+    }
+    if (checked != expected.size())
         fail("merged part row count differs from the exact expected merge");
 }
 
@@ -738,6 +753,7 @@ struct RoundResult
     std::vector<ReaderResult> readers;
     UInt64 merge_ns = 0;
     UInt64 scan_ns = 0;
+    UInt64 verify_ns = 0;
     size_t visible_parts = 0;
     UInt64 reader_overlap_ns = 0;
     size_t max_concurrent_readers = 0;
@@ -875,9 +891,20 @@ RoundResult runRound(const Options & options, size_t round)
     result.output_bytes = output_part->getBytesOnDisk();
 
     const auto expected = expectedRows(options);
+    DB::MergeTreeReaderPtr merged_reader;
+    DB::MutableColumns materialized;
+    DB::Columns shared;
     const auto scan_start = monotonicNanoseconds();
-    verifyMergedPart(output_part, snapshot, storage_settings, context, expected, options);
+    const size_t scanned_rows = readMergedPart(
+        output_part, snapshot, storage_settings, context, merged_reader, materialized, shared);
     result.scan_ns = monotonicNanoseconds() - scan_start;
+    if (!result.scan_ns)
+        fail("native merged-part scan interval must be positive");
+
+    const auto verify_start = monotonicNanoseconds();
+    verifyMergedPartValues(output_part, scanned_rows, materialized, expected, options);
+    result.verify_ns = monotonicNanoseconds() - verify_start;
+    /// Tiny smoke fixtures may verify within one CLOCK_MONOTONIC tick on Darwin.
 
     for (auto & reader : result.readers)
     {
@@ -904,6 +931,8 @@ void printResult(const RoundResult & result)
     std::cout << "{\"insert_ns\":" << result.insert_ns
               << ",\"merge_ns\":" << result.merge_ns
               << ",\"scan_ns\":" << result.scan_ns
+              << ",\"verify_ns\":" << result.verify_ns
+              << ",\"scan_scope\":\"retained_columns_v1\""
               << ",\"input_bytes\":" << result.input_bytes
               << ",\"output_bytes\":" << result.output_bytes
               << ",\"rows\":" << result.rows

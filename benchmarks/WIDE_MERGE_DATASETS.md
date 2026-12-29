@@ -84,14 +84,32 @@ mark, including a short last granule where needed.
   check every ordered key and String outside the clock. The verifier attaches
   separate retained copies, runs `CHECK TABLE` and compares natural row order
   with a stable sort of each original RowBinary projection.
-* Both probes now report `scan_ns` for a full scan of the merged key and
-  value columns after the merge and after stopping the concurrent readers.
-  The interval includes comparison against every expected key and payload.
-  The SDK opens its table before the interval, then calls `scan_typed` with
-  catalog validation and typed String materialization. C++ selects the part
-  before the interval, then constructs its reader and checks column views
-  through `getDataAt`. This is a checked end-to-end scan with different API
-  costs. It does not isolate decompression or measure a retained reader.
+* Both probes emit `scan_scope=retained_columns_v1`. The `scan_ns`
+  interval ends when the entire merged key and String output is retained,
+  after all concurrent readers have stopped. Shape checks stay inside.
+  The SDK opens the table and calls `part_paths` before timing. It then
+  runs `scan_typed` with live catalog checks and retains every pair of
+  key and value windows. The default build uses typed Strings. With
+  `-Dwide_string_view` it retains the original read-only views. Native
+  C++ starts from the attached part, creates a reader and columns, and
+  calls `readRows` for the whole part. Reader creation, allocation and
+  batching costs differ. Neither arm starts from a preserved reader.
+* `verify_ns` measures the independent ordered check of all keys and
+  binary values from the exact output held above. A mismatch aborts the
+  sample before any timing is emitted. There is no reread. A very small
+  smoke fixture may verify within one Darwin clock tick. Both intervals
+  must be positive in the timed dataset matrix. Older studies below
+  include the row oracle in the scan interval unless marked otherwise.
+* For a separate equality experiment, build the current SDK harness with
+  `-Dwide_string_view -Dwide_compare_probe` against both SDK revisions.
+  Add `-Dwide_batch_compare` for the candidate. Both SDK arms independently
+  pack the fixture in expected merge order after verification, using the
+  retained batch shapes. Only the equality checks are in `comparison_ns`.
+  The `row` build compares individual ReadOnlyString values. The `batch`
+  build calls `WideStringView#bytes_equal?` once per window. This experiment
+  compares equal values. Reference construction, reading, key comparison
+  and the required row oracle are outside it. Native C++ has no extra
+  equality probe, so whole-process times include different work.
 * Two retained readers repeatedly scan the first source part's entire key
   column. They check every key on every scan. Report the sum of worker rates
   over their own idle windows of at least 20 ms. During the merge count only
@@ -859,3 +877,71 @@ crystal spec --release -Dcrystal_click_test_failpoints spec/wide_direct_scan_spe
 
 Remeasure after changes to frame shapes, checksum mode, consumer,
 fixtures, compiler, allocator, host load or memory limits.
+
+## Retained reads and packed String equality
+
+This study uses the SDK at `7de02a5` as a control and the same new
+retained-column harness for both SDK trees. The primary condition uses
+four parts, no concurrent readers during merge and ClickHouse's own
+inputs. The output read follows the merge on a warm host. Each case has
+one excluded warm-up and 12 measured rounds. The four arms are the
+control SDK, the updated SDK, native ClickHouse 27.1 and native ClickHouse
+merging copies of the SDK inputs. Every arm occupies each position three
+times and precedes every other arm six times. Both native arms read their
+own merged output. The SDK retains SizeChecked mode. C++ uses synchronous
+pread with checksums and no supplied MarkCache or uncompressed cache.
+
+Each cell gives full read p50 in milliseconds as SDK / ClickHouse, followed
+by the median paired **row / batch equality** speedup on the two SDK arms.
+The clocks are separate. The read times exclude the mandatory row oracle
+on all arms. Speedups above one apply only to comparing two already packed,
+equal String columns. They include comparing boundaries and payloads.
+The two SDKs use the same read path.
+
+| Projection | EPYC, Linux x86-64 | Graviton5, Linux ARM64 | M2 Max, macOS ARM64 |
+| --- | ---: | ---: | ---: |
+| MTA | 2.493 / 1.104 · 4.57× | 1.137 / 0.617 · 7.00× | 2.608 / 1.028 · 10.33× |
+| MusicBrainz | 4.959 / 1.430 · 5.19× | 2.881 / 1.227 · 8.49× | 3.602 / 1.027 · 18.37× |
+| GEOROC | 7.342 / 5.364 · 1.14× | 4.717 / 3.343 · 1.78× | 5.386 / 2.654 · 1.56× |
+| ChEMBL | 3.672 / 2.458 · 1.20× | 2.005 / 1.070 · 1.59× | 2.323 / 1.381 · 1.54× |
+
+Batch equality won 142 of 144 pairs. Average payloads were 17.38 bytes
+on MTA and 10.72 on MusicBrainz, versus 291.96 on GEOROC and 358.81 on
+ChEMBL. This pattern is consistent with removing per-row overhead. The
+test changes both the number of payload comparisons and the offset loop.
+It cannot attribute the whole gain to SIMD or predict early exits on
+unequal data. The measured EPYC executable uses SSE2 psubd, pxor and por.
+The M2 Max executable and the Linux ARM64 object use NEON sub, eor and orr.
+
+For the primary read, the median of the twelve case medians of paired
+SDK / native elapsed times was 1.96×, ranging from 1.34× to 3.53×.
+ClickHouse led all twelve cases and won 142 of 144 pairs. It also led
+all twelve cases after merging SDK inputs. The corresponding median
+updated / control SDK time was 0.989×. Small variations between the
+two SDK scans cannot be credited to the separately timed equality call.
+With two key readers during merge, stopped before reading the output,
+batch equality won 140 of 144 pairs and ClickHouse won 141 of 144 full
+reads on its own parts. These results describe the four projections.
+
+A full repeat on the same M2 Max followed a high MTA p95. The original
+observations remain in the table. With no concurrent readers during merge,
+MTA SDK read p95 went from 10.605 to 10.320 ms and C++ p95 from 5.030
+to 1.274 ms. Empirical p95 is the maximum of 12 samples. Shared host load
+limits tail comparisons. In the repeat, the MusicBrainz equality speedup
+was 14.69× and ChEMBL was 1.24×. The read and equality rankings held
+for all four projections. The Graviton5 job reached its 320 MiB cgroup
+limit with zero swap allowance and no OOM kills.
+
+All runs checked the retained keys and bytes in order. Official ClickHouse
+27.1.1.2425 independently checked retained copies with `CHECK TABLE` and
+ordered RowBinary. Measured file trees and sizes matched those copies.
+Two fault-injection builds changed the last retained MTA key after the
+read clock. Both SDK and native probes rejected the run without printing
+a sample. Run the boundary suite with the following command.
+
+```sh
+crystal spec --release spec/wide_string_batch_spec.cr spec/wide_string_batch_guard_spec.cr
+```
+
+Repeat the comparison when the compiler, CPU target, allocator, fixtures,
+checksum settings, batching or timer boundaries change.

@@ -40,6 +40,39 @@ module CrystalClick
         ReadOnlyString.new(@payload, start, @ends[row] - start)
       end
 
+      # :nodoc:
+      def same_string_window?(offset : Int32, other : self, other_offset : Int32, count : Int32) : Bool
+        if count < 0 || offset < 0 || offset > size || count > size - offset ||
+           other_offset < 0 || other_offset > other.size || count > other.size - other_offset
+          raise BoundsError.new("String comparison window is outside its selected mark")
+        end
+        return true if count == 0
+        left = @ends[offset, count]
+        right = other.@ends[other_offset, count]
+        start = offset == 0 ? 0 : @ends[offset - 1]
+        other_start = other_offset == 0 ? 0 : other.@ends[other_offset - 1]
+        length = left.last - start
+        return false unless length == right.last - other_start
+        return false unless same_ends?(left, right, start - other_start)
+        ReadOnlyString.new(@payload, start, length) == ReadOnlyString.new(other.@payload, other_start, length)
+      end
+
+      # The difference of two validated cumulative ends fits in Int32.
+      # OR-reducing the mismatches lets LLVM compare multiple boundaries
+      # per vector. Even a zero-length row contributes an end. The loop
+      # covers exactly two equal-sized slices, including any scalar tail.
+      @[NoInline]
+      private def same_ends?(left : Slice(Int32), right : Slice(Int32), delta : Int32) : Bool
+        return false unless left.size == right.size
+        mismatch = 0
+        i = 0
+        while i < left.size
+          mismatch |= (left.unsafe_fetch(i) &- right.unsafe_fetch(i)) ^ delta
+          i &+= 1
+        end
+        mismatch == 0
+      end
+
       def materialize(offset : Int32, count : Int32) : Array(String)
         if offset < 0 || count < 0 || offset > size || count > size - offset
           raise BoundsError.new("String callback window is outside its selected mark")

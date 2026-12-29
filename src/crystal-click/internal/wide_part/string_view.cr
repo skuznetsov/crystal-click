@@ -84,6 +84,13 @@ module CrystalClick
       @mark.read_only_string(@offset + index.to_i)
     end
 
+    # Binary equality of every row in order. Mark origins and the bytes
+    # before or after the two windows do not participate in the comparison.
+    def bytes_equal?(other : self) : Bool
+      return false unless @size == other.size
+      @mark.same_string_window?(@offset, other.@mark, other.@offset, @size)
+    end
+
     def each(& : ReadOnlyString ->) : Nil
       @size.times { |i| yield self[i] }
     end

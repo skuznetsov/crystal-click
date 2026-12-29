@@ -628,3 +628,35 @@ length and live-file checks before publishing a batch. Measure copied
 and adopted bytes separately on complete frames. Attack the boundary
 with shared frames, escaped and mutated windows and late corruption.
 A lower allocation count alone does not demonstrate copy elimination.
+
+### Packed binary equality and the full read clock
+
+Use `left.string_view_for("v").bytes_equal?(right.string_view_for("v"))`
+for ordered, binary equality of two typed batch windows. The result is one
+Boolean for the whole window. It is independent of the marks' starting
+positions. Retaining a view keeps its decoded storage alive. No writable
+slice or materialized String is exposed by this comparison.
+
+Row count and total extent must agree. For each pair of exclusive ends
+`a[i]` and `b[i]`, equality of relative positions is equivalent to
+`a[i] - b[i] == start_a - start_b`. All ends and starts are validated
+nonnegative Int32 values, so each difference fits. LLVM can vectorize
+the reduction of the XOR differences. The loop uses only the validated
+slices, with no required padding. A single comparison of the two exact
+ReadOnlyString spans then checks the bytes. This distinguishes empty
+rows and shifted boundaries even when the concatenated bytes agree.
+The scalar semantics apply on every target.
+
+The [differential specs](../spec/wide_string_batch_spec.cr) cover binary
+values, shifted origins, malformed windows and retained views. The
+[guard-page specs](../spec/wide_string_batch_guard_spec.cr) put both ends
+arrays and both payloads immediately before inaccessible pages on macOS
+and Linux. Run both specs in release mode after compiler or target changes
+and inspect the emitted `same_ends?` loop before making a SIMD claim.
+
+The full read clock includes obtaining and retaining both output columns.
+Stop it before the first reference comparison. Independently check each
+ordered UInt64 and every String against the original fixture after the
+clock on both engines. Reject the observation on any error. Report packed
+comparison as a separate experiment, with the same input and independent
+row check. Measurements that include the oracle use a different boundary.

@@ -10,6 +10,27 @@ import subprocess
 import tempfile
 
 
+def validate_sample(stdout, expected_rows):
+    try:
+        sample = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError('benchmark output is not valid JSON') from exc
+    if not isinstance(sample, dict):
+        raise ValueError('benchmark output must be a JSON object')
+    if type(sample.get('rows')) is not int or sample['rows'] != expected_rows:
+        raise ValueError('benchmark output has an invalid row count')
+    if type(sample.get('scan_scope')) is not str or sample['scan_scope'] != 'retained_columns_v1':
+        raise ValueError('benchmark output has a missing or invalid scan_scope')
+    for field in ('scan_ns', 'verify_ns'):
+        value = sample.get(field)
+        # A four-row oracle can fit inside one macOS monotonic clock tick.
+        # The timed dataset matrix separately requires positive verification times.
+        minimum = 0 if field == 'verify_ns' else 1
+        if type(value) is not int or value < minimum:
+            raise ValueError(f'benchmark output has a missing or invalid {field}')
+    return sample
+
+
 def exercise(binary, d, cpp):
     def rec(k, value):
         return struct.pack('<QI', k, len(value)) + value
@@ -34,9 +55,12 @@ def exercise(binary, d, cpp):
             [binary, path, shape, '4', str(n), '1', '1'], env=opts, capture_output=True, text=True, timeout=60
         )
         if expect is None:
-            if (p.returncode or json.loads(p.stdout)['rows'] != 4 * n * int(env.get('WIDE_MERGE_REPEAT', 1))
-                    or json.loads(p.stdout)['scan_ns'] <= 0):
+            if p.returncode:
                 raise ValueError((binary.name, name, p.returncode, p.stdout[:200], p.stderr[:600]))
+            try:
+                validate_sample(p.stdout, 4 * n * int(env.get('WIDE_MERGE_REPEAT', 1)))
+            except ValueError as exc:
+                raise ValueError((binary.name, name, str(exc), p.stdout[:200], p.stderr[:600])) from exc
         elif not p.returncode or expect not in p.stderr:
             raise ValueError((binary.name, name, p.returncode, p.stdout[:200], p.stderr[:600]))
         return path
