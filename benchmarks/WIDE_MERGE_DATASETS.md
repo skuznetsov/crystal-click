@@ -419,3 +419,108 @@ Both SDKs produced identical part trees, matched to the official
 Rolling back the reader requires no data migration. Refresh the comparison
 after a change to the source, build settings, fixtures, resource limits
 or scan contract.
+
+## Full scans with read-only String views
+
+A consumer of the direct UInt64 and split String pair can compare binary
+values without constructing a Crystal String for each row.
+
+```crystal
+table.scan_typed(["pk", "v"]) do |batch|
+  values = batch.string_view_for("v")
+  batch.values_for("pk", UInt64).each_with_index do |key, row|
+    value = values[row]
+    puts key if value.bytes_equal?("a\0b")
+  end
+end
+```
+
+For a standalone split String column, use
+`part.each_string_view("v") { |values, mark_index| ... }`.
+`WideStringView` checks the row index within its window and returns a
+`CrystalClick::ReadOnlyString` value. Byte indexes are zero-based.
+`bytesize`, `empty?`, `[]`, `each_byte`, `bytes_equal?`, equality and
+hashing use binary data, including NUL and invalid UTF-8. A view request
+on an unsupported carrier raises `UnsupportedFormatError`. Existing
+`strings_for` callers still get a `Slice(String)` on demand. Replacing
+a slot in that slice cannot change the decoded bytes seen by a view.
+
+Each returned value keeps the mark's private decoded payload alive,
+including after the callback, reader closure and removal of the part.
+Keeping one short value may retain a whole mark. Use `to_s` or
+`to_bytes` to detach a copy. Even an arbitrary IO receives a copy.
+The backing slice is private because protected methods in Crystal can
+also be called by unrelated types in the same namespace. This is an API
+boundary for SDK-returned values. It assumes trusted library code and
+does not protect against unsafe pointer operations or type redefinition.
+
+The mark reader checks all lengths and the exact payload and row counts
+before exposing a window. Frame, lookahead, metadata, inventory and
+configured checksum checks still run. The normal scan does not recompute
+full-file hashes. The representation on disk is unchanged. Switching back
+to `strings_for` needs no data migration.
+
+Use SDK revision `70fca03` as the baseline with the same benchmark
+source from this revision. Compile the candidate benchmark with
+`-Dwide_string_view` and the baseline without that flag. The flag selects
+the consumer in the benchmark only. The library API is always available.
+The fixture path in both builds compares each key and all payload bytes
+to the same ordered expectations. A separate control changing one final
+byte after writing the parts must fail with `incorrect merged row`.
+The synthetic 16-byte control has different validation code and is
+excluded from these timing results.
+
+The primary comparison covers the four projections above, with 12
+balanced rounds after warmup and no background readers. Each engine reads
+its own merged Wide part. The SDK timer includes locked catalog validation,
+decoding and checking both columns. Native ClickHouse 27.1 starts with
+the output attached, constructs a reader, calls `readRows` and compares
+the results via column views. This measures two API paths on warm data.
+It does not isolate decoding, reuse a persistent reader or measure SQL.
+In the shared-input control ClickHouse merges copies of the SDK inputs
+and reads its own output. The two readers in the secondary workload
+scan keys only during the merge and stop before the full scan.
+
+Full scan p50 in milliseconds, shown as previous SDK / read-only view / ClickHouse.
+
+| Projection | Linux x86-64 EPYC | Linux ARM64 Graviton5 | macOS ARM64 M2 Max |
+| --- | ---: | ---: | ---: |
+| MTA | 5.920 / 5.094 / 1.604 | 3.243 / 2.384 / 1.038 | 5.088 / 4.272 / 1.027 |
+| MusicBrainz | 11.271 / 9.270 / 2.570 | 7.068 / 5.781 / 2.220 | 9.894 / 7.544 / 1.926 |
+| GEOROC | 12.124 / 9.782 / 6.384 | 8.847 / 6.969 / 4.065 | 9.619 / 7.787 / 3.245 |
+| ChEMBL | 6.932 / 4.394 / 2.884 | 3.979 / 2.878 / 1.262 | 4.588 / 3.859 / 1.688 |
+
+For each projection take the median of the 12 within-round view /
+reference time ratios. For each host take the median of its four ratios.
+Full scan time fell 18.2% on EPYC, 25.9% on Graviton5 and 17.7% on
+M2 Max. The view led the previous SDK in 12 of 12 cases and 141 of 144
+paired rounds. It took 2.40, 2.30 and 3.15 times as long as ClickHouse
+respectively. ClickHouse led every case by the paired median, including
+the shared-input control. After merges with two readers the view led the
+previous SDK in all 144 rounds. ClickHouse again led every case.
+
+A separate M2 Max Release diagnostic measured the change in
+`GC.stats.total_bytes` during each complete scan after one discarded pair
+and 12 alternating pairs per projection. Median managed allocations fell
+41.34% on MTA, 41.44% on MusicBrainz, 43.55% on GEOROC and 49.83% on
+ChEMBL. On a second pass requesting both columns and consuming only keys,
+the two builds differed by at most 0.17%. These counts cover scan setup
+and validation and do not measure peak memory or RSS.
+
+The hosts were shared. The Graviton5 job reached its 320 MiB cgroup
+limit, with swap disabled for the job and zero OOM events. In the primary
+matrix MusicBrainz on Graviton5 was the only increase in nearest-rank p95,
+from 7.284 to 10.054 ms. With 12 rounds this is the observed maximum.
+A separate follow-up selected this case after seeing the results. With
+the same binaries, matching part trees and 60 more balanced rounds, the
+view led in 58 rounds. The p95 was 6.179 ms for the view, 7.289 ms for
+the previous SDK and 2.430 ms for ClickHouse. The follow-up stayed below
+the cgroup limit. It does not establish why the original spike occurred
+and is excluded from every primary aggregate.
+
+Both SDKs wrote identical part trees. Fingerprints matched retained
+parts checked by official ClickHouse 27.1.1.2425 with `CHECK TABLE`
+and ordered RowBinary output. Recheck the contract with
+`crystal spec spec/wide_string_view_spec.cr spec/wide_string_offsets_spec.cr spec/wide_packed_strings_spec.cr spec/wide_full_scan_spec.cr spec/wide_full_scan_frames_spec.cr`.
+Remeasure after changes to the build, fixture, host limits, reader,
+validation settings or scan consumer.

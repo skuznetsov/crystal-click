@@ -10232,6 +10232,14 @@ module CrystalClick
       end
     end
 
+    # Read an exact split String column without constructing owned Strings.
+    # Each callback receives one completely checked mark and its mark index.
+    def each_string_view(column : String, & : WideStringView, Int32 -> Nil) : Nil
+      each_packed_string_mark(column, MAX_STRING_RANGE_BYTES) do |packed, index|
+        yield WideStringView.new(packed, 0, packed.size), index
+      end
+    end
+
     # :nodoc:
     def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
       ensure_column(column)

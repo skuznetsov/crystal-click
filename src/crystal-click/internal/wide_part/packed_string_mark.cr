@@ -1,3 +1,5 @@
+require "./string_view"
+
 module CrystalClick
   class WidePart
     # :nodoc:
@@ -32,6 +34,12 @@ module CrystalClick
         new(payload, ends)
       end
 
+      def read_only_string(row : Int32) : ReadOnlyString
+        raise BoundsError.new("String row outside mark") unless 0 <= row < size
+        start = row == 0 ? 0 : @ends[row - 1]
+        ReadOnlyString.new(@payload, start, @ends[row] - start)
+      end
+
       def materialize(offset : Int32, count : Int32) : Array(String)
         if offset < 0 || count < 0 || offset > size || count > size - offset
           raise BoundsError.new("String callback window is outside its selected mark")
@@ -54,6 +62,10 @@ module CrystalClick
           if @offset < 0 || @count < 0 || @offset > @mark.size || @count > @mark.size - @offset
             raise BoundsError.new("String callback window is outside its selected mark")
           end
+        end
+
+        def read_only_view : WideStringView
+          WideStringView.new(@mark, @offset, @count)
         end
 
         def strings : Slice(String)

@@ -1233,6 +1233,19 @@ module CrystalClick
       batch_sidecar.nullable_values[column]?.try(&.as(Slice(BFloat16Value?))) || raise(UnsupportedFormatError.new("Nullable(BFloat16) column was not materialized in this batch"))
     end
 
+    # Original bytes for a direct UInt64 and split String scan. Refuse
+    # other carriers instead of silently falling back to String allocation.
+    # A retained row keeps its whole mark payload alive.
+    def string_view_for(column : String) : WideStringView
+      index = column_index(column)
+      raise UnsupportedFormatError.new("String view requires an exact String column") unless @column_types[index] == "String"
+      pair = @column_values
+      if pair.is_a?(PackedStringPairValues) && pair.view_column_index == index
+        return pair.view.read_only_view
+      end
+      raise UnsupportedFormatError.new("String view requires a packed String batch")
+    end
+
     def strings_for(column : String) : Slice(String)
       index = column_index(column)
       raise UnsupportedFormatError.new("String accessor requires an exact String column") unless @column_types[index] == "String"

@@ -241,16 +241,34 @@ module MergeProbe
       count = 0
       scan_start = now
       reopened.scan_typed(["pk", "v"]) do |batch|
-        values = batch.strings_for("v")
+        values = {% if flag?(:wide_string_view) %}
+                   batch.string_view_for("v")
+                 {% else %}
+                   batch.strings_for("v")
+                 {% end %}
         batch.values_for("pk", UInt64).each_with_index do |actual, i|
           k, p, row = expected[count]? || raise "unexpected merged row #{count}"
-          payload = values[i].to_slice
-          valid = if fixture
-                    payload == fixture[p.to_i][1][row.to_i].to_slice
-                  else
-                    payload.size == 16 && IO::ByteFormat::LittleEndian.decode(UInt64, payload) == p &&
-                      IO::ByteFormat::LittleEndian.decode(UInt64, payload + 8) == row
-                  end
+          valid : Bool = {% if flag?(:wide_string_view) %}
+            # Match all bytes in place, including embedded NULs. The fixture
+            # and its expected row order are identical in both builds.
+            value = values[i]
+            if fixture
+              value.bytes_equal?(fixture[p.to_i][1][row.to_i].to_slice)
+            else
+              pair = uninitialized UInt8[16]
+              IO::ByteFormat::LittleEndian.encode(p, pair.to_slice)
+              IO::ByteFormat::LittleEndian.encode(row, pair.to_slice + 8)
+              value.bytes_equal?(pair.to_slice)
+            end
+          {% else %}
+            payload = values[i].to_slice
+            if fixture
+              payload == fixture[p.to_i][1][row.to_i].to_slice
+            else
+              payload.size == 16 && IO::ByteFormat::LittleEndian.decode(UInt64, payload) == p &&
+                IO::ByteFormat::LittleEndian.decode(UInt64, payload + 8) == row
+            end
+          {% end %}
           unless actual == k && valid
             raise "incorrect merged row #{count}"
           end
