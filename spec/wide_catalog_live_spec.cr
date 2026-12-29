@@ -41,13 +41,14 @@ describe "live reads through a warm WidePart catalog" do
         table = CrystalClick::EmbeddedMergeTreeTable.open(root)
         results = [] of String
         done = Channel(Exception?).new(1)
-        owner = Thread.current
         table.scan_typed(["pk", "v"]) do |batch|
           next unless batch.values_for("pk", UInt64)[0] == 1
           saved = batch.string_view_for("v")
+          # The scan can resume on a different thread after file I/O.
+          callback_thread = Thread.current
           worker = Fiber::ExecutionContext::Isolated.new("warm catalog scan") do
             begin
-              raise "expected another thread" if Thread.current == owner
+              raise "expected another thread" if Thread.current == callback_thread
               table.scan_typed(["pk", "v"]) { |other| results.concat(other.strings_for("v").to_a) }
               done.send(nil)
             rescue ex
