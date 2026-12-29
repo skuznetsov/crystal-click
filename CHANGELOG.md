@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Compress independent key and String streams concurrently for eligible
+  WidePart inserts. Reuse one worker per process and keep the serial path
+  under contention. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#parallel-widepart-stream-compression)
+  include two series per host and a separate replay of the original
+  ClickHouse 27.1 and bundled LZ4 encoders.
+
 - Filter WidePart LZ4 short-word candidates by tag and history distance
   in one comparison. Keep the exact prefix check and probe order.
   [Insert measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-match-search-and-insert-time)

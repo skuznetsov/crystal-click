@@ -1,0 +1,110 @@
+module CrystalClick
+  module WidePartWriter
+    {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+      # Do not queue behind another part or grow a pool with the writer count.
+      @@string_worker_busy = Atomic(Int32).new(0)
+
+      @@string_worker : StringStreamWorker?
+
+      private def self.string_worker : StringStreamWorker?
+        worker = @@string_worker
+        return worker if worker && worker.pid == Process.pid
+
+        # Only startup can fall back. No work has been submitted yet.
+        begin
+          @@string_worker = StringStreamWorker.new
+        rescue RuntimeError
+          nil
+        end
+      end
+
+      # An isolated context that opens files owns an event loop. Reuse it
+      # across parts so its descriptors stay bounded even on long-lived tables.
+      private class StringStreamWorker
+        getter pid = Process.pid
+        @lock = Thread::Mutex.new
+        @ready = Thread::ConditionVariable.new
+        @finished = Thread::ConditionVariable.new
+        @pending : Tuple(String, String, Slice(String), Int32)?
+        @stopped : Exception?
+        @result : Array(ChecksumRecord) | Exception | Nil
+
+        def initialize
+          Fiber::ExecutionContext::Isolated.new("wide-strings") do
+            serve
+          end
+        end
+
+        def dispatch(stage, value_name, values, rows_per_mark) : Bool
+          @lock.synchronize do
+            return false if @stopped
+            @pending = {stage, value_name, values, rows_per_mark}
+            @ready.signal
+            true
+          end
+        end
+
+        # A conservative collector can see stale String pointers in the
+        # stack space reused by the next condition wait (observed on ARM64).
+        # Clear a bounded local array after the encoder returns. Volatile
+        # prevents dead-store removal. Correctness never depends on collection.
+        @[NoInline]
+        private def clear_transient_stack : Nil
+          scratch = uninitialized UInt8[16384]
+          Intrinsics.memset(scratch.to_unsafe.as(Void*), 0_u8, LibC::SizeT.new(sizeof(typeof(scratch))), true)
+        end
+
+        private def serve : Nil
+          loop do
+            @lock.synchronize do
+              until @pending
+                @ready.wait(@lock)
+              end
+            end
+            finish(run_one)
+          end
+        rescue ex
+          # An unexpected loop exit must also wake an accepted insert.
+          @lock.synchronize do
+            @pending = nil
+            @stopped = ex
+            @finished.signal
+          end
+        end
+
+        # The single lease excludes redispatch until drain. Keep the input
+        # and all encoder locals off the stack frame parked between jobs.
+        @[NoInline]
+        private def run_one : Array(ChecksumRecord) | Exception
+          input = @pending.not_nil!
+          begin
+            LeafStreamWriter.write_string_streams(*input, pack: true)
+          rescue ex
+            ex
+          end
+        end
+
+        private def finish(result) : Nil
+          clear_transient_stack
+          @lock.synchronize do
+            @pending = nil
+            @result = result
+            @finished.signal
+          end
+        end
+
+        # An embedded insert can hold a blocking flock. Suspending its
+        # fiber here could let a sibling block the same thread on that lock.
+        def drain : Array(ChecksumRecord) | Exception
+          @lock.synchronize do
+            until result = @result || @stopped
+              @finished.wait(@lock)
+            end
+            @result = nil
+            result
+          end
+        end
+      end
+    {% end %}
+  end
+end

@@ -317,3 +317,43 @@ subtraction. Recheck the distance proof if the 22-bit position field,
 the block cap or the order of table updates changes. Measure search
 and extension separately on replay, then check the selected change in
 both full insert series on each host.
+
+### Concurrent Wide UInt64/String insert
+
+Keep the ordered encoder in `dbcd143` as the byte oracle. Only split
+independent physical streams after input, name and size admission. Use
+at most one additional active compressor per process. A busy slot,
+small input or a runtime without isolated contexts must still use the
+serial writer. Each lane owns its workspaces, hashers, marks and files.
+Keep both inputs borrowed until the synchronous call returns. Wait for
+both lanes even on failure, before cleanup, checksums, staged readback
+or exclusive publication. Never retry a partially written stage.
+
+Require an overlap witness inside the two encoders, byte identity under
+forced contention, and failed key and String writes with no publication,
+no stranded slot and a successful retry. Check exact part trees on all
+four frozen projections, then compare two balanced full-insert series
+against the baseline and native ClickHouse 27.1 on each host. Charge
+startup and synchronization to the writer. Report elapsed time with
+the extra CPU made explicit.
+
+Keep the isolated worker alive across writes. A new execution context
+per part leaked event descriptors on macOS. Check the descriptor count
+after warmup, worker reuse, and both single and simultaneous lane errors.
+A writer can hold a blocking table lock. Do not yield its fiber while
+waiting for the worker. Check this with two insertions into the same
+table on a single default scheduler thread and a yielding negative
+control under an external timeout.
+
+Keep large literal-only payloads off the worker to bound its scratch space.
+Use the largest raw String mark during admission, with a 4 MiB ceiling
+matching the LZ4 search limit. A large total across ordinary marks is
+still eligible. Test both sides of this distinction and replay the
+large-insert and streaming-merge cases in one process under 320 MiB.
+
+Check idle-worker retention in fresh debug and release processes. Use
+a serial control, a parallel run and a deliberately rooted input.
+Observe actual dispatch and weak references after collection. A dropped
+Array object alone is insufficient if a pointer to its backing buffer
+still keeps every sampled String alive. Keep this diagnostic separate
+from the timed workload and the correctness tests.

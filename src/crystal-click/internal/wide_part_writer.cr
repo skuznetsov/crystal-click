@@ -423,7 +423,7 @@ module CrystalClick
       values : Slice(String),
       rows_per_mark : Int32 = 8192,
     ) : String
-      validate_string_inputs(destination, key_name, keys, value_name, values, rows_per_mark)
+      parallel_eligible = validate_string_inputs(destination, key_name, keys, value_name, values, rows_per_mark)
 
       target = File.expand_path(destination)
       parent = File.dirname(target)
@@ -432,16 +432,7 @@ module CrystalClick
 
       stage = create_stage(parent)
       begin
-        records = [] of ChecksumRecord
-        records.concat(LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true))
-        records.concat(LeafStreamWriter.write_string_streams(stage, value_name, values, rows_per_mark, pack: true))
-        records << write_primary_index(stage, keys, rows_per_mark)
-        records << write_checksummed_file(stage, "count.txt", keys.size.to_s)
-        records << write_checksummed_file(stage, "serialization.json", PartSchemaMetadata.serialization_metadata)
-        write_plain_metadata(stage, "columns.txt", PartSchemaMetadata.string_columns_metadata(key_name, value_name))
-        write_plain_metadata(stage, "default_compression_codec.txt", "CODEC(LZ4)")
-        write_plain_metadata(stage, "metadata_version.txt", "0")
-        write_plain_metadata(stage, "columns_substreams.txt", PartSchemaMetadata.string_substreams_metadata(key_name, value_name))
+        records = write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible)
         write_checksums(stage, records)
         validate_staged_string_part(stage, key_name, value_name, keys, values, rows_per_mark)
         publish_exclusively(stage, target)
@@ -449,6 +440,52 @@ module CrystalClick
       ensure
         FileUtils.rm_rf(stage) if Dir.exists?(stage)
       end
+    end
+
+    # Only the ordinary pair has disjoint physical names and no shared
+    # mark schedule or transport budget. The caller owns keys and metadata.
+    # The worker borrows values until both String streams have been closed.
+    private def self.write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible)
+      {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        if parallel_eligible && @@string_worker_busy.compare_and_set(0, 1)[1]
+          begin
+            if (worker = string_worker) && worker.dispatch(stage, value_name, values, rows_per_mark)
+              begin
+                records = LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true)
+                metadata = begin
+                  write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark)
+                rescue ex
+                  ex
+                end
+              ensure
+                strings = worker.drain
+              end
+              # Preserve serial error precedence regardless of completion order.
+              raise strings if strings.is_a?(Exception)
+              raise metadata if metadata.is_a?(Exception)
+              return records.concat(strings).concat(metadata)
+            end
+          ensure
+            @@string_worker_busy.set(0)
+          end
+        end
+      {% end %}
+
+      records = LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true)
+      records.concat(LeafStreamWriter.write_string_streams(stage, value_name, values, rows_per_mark, pack: true))
+      records.concat(write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark))
+    end
+
+    private def self.write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark)
+      records = [] of ChecksumRecord
+      records << write_primary_index(stage, keys, rows_per_mark)
+      records << write_checksummed_file(stage, "count.txt", keys.size.to_s)
+      records << write_checksummed_file(stage, "serialization.json", PartSchemaMetadata.serialization_metadata)
+      write_plain_metadata(stage, "columns.txt", PartSchemaMetadata.string_columns_metadata(key_name, value_name))
+      write_plain_metadata(stage, "default_compression_codec.txt", "CODEC(LZ4)")
+      write_plain_metadata(stage, "metadata_version.txt", "0")
+      write_plain_metadata(stage, "columns_substreams.txt", PartSchemaMetadata.string_substreams_metadata(key_name, value_name))
+      records
     end
 
     # Write one immutable part with a sorted UInt64 primary key and a
@@ -11162,7 +11199,7 @@ module CrystalClick
       value_name : String,
       values : Slice(String),
       rows_per_mark : Int32,
-    ) : Nil
+    ) : Bool
       raise ArgumentError.new("destination must not be empty") if destination.empty?
       validate_column_name(key_name)
       validate_column_name(value_name)
@@ -11191,6 +11228,7 @@ module CrystalClick
       size_data_bytes = 0_i64
       string_data_bytes = 0_i64
       total_string_bytes = 0_i64
+      largest_mark_bytes = 0_i64
       start_row = 0
       while start_row < values.size
         rows = {rows_per_mark, values.size - start_row}.min
@@ -11218,6 +11256,7 @@ module CrystalClick
           total_string_bytes += value_size
         end
 
+        largest_mark_bytes = {largest_mark_bytes, raw_string_size}.max
         unless raw_string_size == 0
           string_frame_size = checked_string_frame_size(raw_string_size, "String payload")
           if string_frame_size > MAX_DATA_FILE_BYTES - string_data_bytes
@@ -11228,7 +11267,9 @@ module CrystalClick
         start_row += rows
       end
 
-      nil
+      # Above the LZ4 search limit a mark is literal-only. Keep its large
+      # scratch buffers off the worker to limit peak memory.
+      (keys.size >= 8192 || total_string_bytes >= 128 * 1024) && largest_mark_bytes <= (1 << 22)
     end
 
     private def self.validate_dynamic_string_inputs(

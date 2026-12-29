@@ -1891,3 +1891,211 @@ cgroup limit with swap disabled. EPYC timing used CPUs 8–16.
 The same four projections informed candidate selection. Remeasure
 for larger parts, different data, concurrent readers, new compilers
 or changes to the validation policy.
+
+## Parallel WidePart stream compression
+
+The ordinary UInt64/String writer at `dbcd143` encoded the key column
+and then both String streams. They have different admitted physical
+names and separate workspaces. The writer can overlap the key stream
+and metadata with the String lengths and payload. It keeps dependent
+String work together. The rule used throughout the two series admits
+parts with at least 8,192 rows or 128 KiB of raw payload when every
+raw String mark is at most 4 MiB. Larger marks use the literal-only
+path and stay on the caller. The existing validation pass supplies
+both sizes. Fifteen of sixteen measured inputs qualified. The first
+ChEMBL input stayed serial at 2,048 rows and 21,464 payload bytes.
+
+One process-wide slot is reserved with an atomic compare-and-set.
+The worker owns its files, scratch space and checksums. A competing
+writer uses its own serial path. Small parts and unsupported runtimes
+also stay serial. A context startup failure can fall back before
+dispatch. Once accepted, a job must drain, even on a key or metadata
+failure. Failure precedence and checksum order follow the serial
+writer. Staged readback, exclusive publication and cleanup remain on
+the caller after the join. Input slices remain borrowed until return.
+
+A discarded prototype created an isolated context per part. Its macOS
+descriptor count grew from 24 to 125 in 100 eligible inserts. With a
+reused worker the count reached 27 on warmup and stayed at 27 over the
+next 50 eligible and 50 small inserts. A non-yielding wait prevents a
+sibling fiber from blocking the same scheduler thread on the table lock.
+A two-insert control produced two parts and 8,193 rows. Inserting a
+yield before waiting made that control time out. Ten separate tests
+with six simultaneous writers each observed one helper and five
+serial encoders, with identical contents in all six output directories.
+
+### Worker memory
+
+A prototype with no per-mark ceiling lost a Graviton test process to
+the 320 MiB cgroup limit. In a two-example diagnostic, median process
+VmHWM after the row and payload limit example was 243,384 KiB for
+the baseline and 279,396 KiB for the prototype. This includes two
+inserts with one 32 MiB + 1 byte String each. Five baseline and three
+prototype readings were available. One further run was interrupted.
+The test in isolation cannot identify the precise allocation.
+
+A separate [worker retention probe](wide_worker_retention.cr) uses
+64 MiB across 16 marks. It observed all 256 sampled Strings alive on
+Linux ARM64 debug after five collections on three fresh runs, despite
+the source Array being collected. The serial and release controls on
+that Linux ARM64 host did not show this behavior. A separate readiness
+flag and a separate completion method each failed to remove the symptom.
+After the encoder returns, the worker now clears a 16 KiB local array
+with volatile stores before signaling completion. The three Linux ARM64
+debug runs with this change retained 1, 0 and 0 sampled Strings.
+Collection and stack layout vary by runtime. Correctness does not
+depend on reclaiming any particular object.
+
+Run the probe in fresh processes, using the same compiler as the writer.
+It checks dispatch, an allocation-only control, a rooted positive control
+and unrooted writes. Exit 2 flags a surviving Array or more than 16
+surviving Strings out of 256. The allocation-only control can also trip
+the alarm. Compare counts across modes before attributing an observation
+to a worker. This is a diagnostic outside the correctness suite.
+
+```sh
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+crystal build benchmarks/wide_worker_retention.cr -o /tmp/wide-retention
+for mode in idle serial parallel held; do
+  /tmp/wide-retention "$mode" || test "$?" = 2 || exit 1
+done
+```
+
+### Full insert results
+
+Each primary and repeat series used the same three binaries per host,
+one excluded warmup, then all six launch orders twice per projection.
+Each sample times four inserts on a fresh table, including worker startup
+in the SDK. The native ClickHouse 27.1 C++ path includes temporary part
+creation, finalization, commit and prewarm. The SDK includes admission,
+independent staged file readback and publication. It compares staged
+keys, row boundaries and payload bytes without recomputing frame
+checksums in that comparison. The implementations perform different
+checks. Input preparation, the later merge and the independent oracles
+are outside the insert timer.
+
+The first three timings are primary medians in milliseconds. Paired
+savings are medians of 1 − new / old within rounds. The last column
+uses the median paired time ratio, where a value above one favors
+ClickHouse. The two series are separate.
+
+| Host | Dataset | Serial | Parallel | CH 27.1 | Paired saving | Repeat saving | Parallel / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 17.983 | 15.509 | 7.049 | +13.29% | +8.97% | 2.232× |
+| M2 Max | MusicBrainz | 23.116 | 18.464 | 9.253 | +17.99% | +13.33% | 2.035× |
+| M2 Max | GEOROC | 32.280 | 29.540 | 16.248 | +8.42% | +6.24% | 1.826× |
+| M2 Max | ChEMBL | 22.063 | 20.517 | 11.050 | +5.97% | +6.52% | 1.868× |
+| Graviton 5 | MTA | 6.962 | 6.750 | 4.161 | +3.95% | +6.78% | 1.647× |
+| Graviton 5 | MusicBrainz | 11.002 | 10.533 | 6.858 | +5.06% | +4.92% | 1.533× |
+| Graviton 5 | GEOROC | 23.327 | 23.452 | 13.534 | -0.04% | +0.49% | 1.741× |
+| Graviton 5 | ChEMBL | 13.193 | 13.480 | 7.922 | -2.15% | -3.37% | 1.711× |
+| EPYC | MTA | 12.088 | 11.132 | 5.847 | +8.36% | +8.31% | 1.898× |
+| EPYC | MusicBrainz | 18.202 | 16.082 | 8.926 | +11.44% | +9.22% | 1.796× |
+| EPYC | GEOROC | 34.897 | 34.519 | 17.099 | +2.50% | +6.29% | 1.994× |
+| EPYC | ChEMBL | 21.189 | 21.034 | 10.283 | +1.14% | +1.88% | 2.049× |
+
+These totals sum the four p50 times per machine. The saving compares
+the two sums. CPU change compares summed median child user and system
+times for the whole process, including startup, reads, verification and
+merge. It cannot isolate the insert CPU cost.
+
+| Host | Serial ms | Parallel ms | CH ms | Saving | Repeat saving | Process CPU change | Repeat CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 95.44 | 84.03 | 43.60 | 11.96% | 8.96% | -3.47% | -2.46% |
+| Graviton 5 | 54.48 | 54.22 | 32.47 | 0.49% | 0.29% | +1.80% | +2.33% |
+| EPYC | 86.38 | 82.77 | 42.15 | 4.18% | 6.30% | -2.21% | -0.56% |
+
+The updated writer beat its baseline in 115 of 144 primary rounds
+and 122 of 144 repeat rounds. It lost all 288 comparisons with native
+C++. In 10 of twelve cases it improved p50 in both series. On Graviton
+the savings in the two sums were below 0.5%. Both MTA and MusicBrainz
+improved, while GEOROC p50 rose 0.53% and 0.57% and ChEMBL p50 rose
+2.18% and 4.56%. In the repeat, ChEMBL p95 rose from 13.34 to
+20.20 ms. With twelve rounds, nearest-rank p95 is the maximum.
+The ChEMBL regression extended to all 24 paired Graviton rounds.
+The two Graviton cases with fewer than 8,192 rows per input qualify
+only by payload size, with one small ChEMBL input staying serial.
+Total elapsed time includes allocation and scheduling effects, so it
+cannot isolate the time saved by overlap itself.
+
+All measured SDK input and merge-output trees matched the serial
+control byte for byte. Official ClickHouse 27.1.1.2425 on macOS
+checked the 40 retained parts from both implementations and the ordered
+RowBinary output. A changed T64 lookahead frame still failed before
+publication. Selected debug tests passed on Mac and EPYC (376 each)
+and Graviton (330). The selected Mac release tests passed (86).
+
+The final Graviton memory replay ran baseline, candidate, candidate,
+baseline. Process VmHWM after the first example ranged from 242,872
+to 255,104 KiB for the baseline and 208,968 to 241,072 KiB for the
+candidate. Both large marks now take the serial path. These few
+observations do not establish the cause of the earlier increase.
+The selected suite still reached the 320 MiB cgroup limit including
+file cache. Neither that suite nor either final timing group recorded
+an OOM event. This does not establish headroom for other inputs.
+
+The initial retention check used three fresh processes per mode and
+build on all three machines. In those debug and release runs the
+unrooted Array was collected and at most one of 256 sampled Strings
+survived. The strong-reference control retained all 256 every time.
+Three runs missed intermittent retention on macOS.
+
+In a separate Mac release series, all 24 launch orders ran four times.
+After five collections all 256 sampled Strings survived in 8/96 processes
+without an insert, 9/96 with serial writes and 4/96 with parallel writes.
+The rooted control retained all 256 in 96/96. An earlier 12-process
+series had 1, 1 and 4 full samples, respectively. In a Mac debug control
+using the previous SDK without any insert, 3/36 kept the full sample.
+In one of five parallel debug processes the first sample remained live
+through seven subsequent writes. No second full sample accumulated in
+those runs. These observations neither identify the conservative root
+nor establish prompt collection or a memory bound for repeated writes.
+
+The Mac and Graviton were shared. Graviton used native Linux ARM64
+binaries linked from cross-compiled objects, two visible CPUs and a
+320 MiB memory limit with swap disabled for the test scope. EPYC ran
+on CPUs 8–16. Recheck with other row widths, block cuts, larger parts,
+concurrent readers or different runtime and thread budgets.
+
+### Original ClickHouse LZ4 on matched String blocks
+
+At ClickHouse `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`,
+`src/Core/Settings.cpp` defaults `use_lz4_library_compression` to false.
+`src/Compression/CompressionCodecLZ4.cpp` selects `LZ4::compress` in
+`src/Compression/LZ4_compress_faster.cpp`. Setting the flag selects
+the bundled `LZ4_compress_default`. The native writer used the default.
+
+The custom MinLZ-derived search uses a 16 KiB table of UInt16 offsets
+with a sliding base. It hashes five bytes, checks a four-byte prefix
+and tests three positions from one load. Below 64 KiB it uses a denser
+search. Larger blocks can skip positions and the step grows after
+misses. It also suppresses isolated matches of at most five bytes
+after a gap above 512 bytes since the last match found. CrystalClick
+uses a 64 KiB table of tagged positions and verifies five bytes in its
+short-word path. Adopting the ClickHouse search would change match
+choices. The parallel writer leaves the SDK codec unchanged.
+
+A separate M2 Max experiment linked the original Release object and
+the same tree's bundled LZ4 library at
+`aa4647fad575d01a874aaaadcdbe8e6a40e072f5`. All three encoders used
+the same 32 decoded SDK String payload blocks, output framing and
+CityHash. The SDK and upstream safe decoder checked each frame outside
+timing. Both series used all six encoder orders twice after warmup.
+Times are p50 milliseconds per pass, summed across datasets on the
+last line. Byte totals include the frame headers and checksums.
+
+| Dataset | SDK ms | CH custom ms | Bundled ms | SDK bytes | CH custom bytes | Bundled bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MTA | 0.824 | 0.769 | 0.818 | 192,101 | 190,647 | 191,330 |
+| MusicBrainz | 2.306 | 1.737 | 2.153 | 922,023 | 958,719 | 976,860 |
+| GEOROC | 10.926 | 9.509 | 10.737 | 2,916,984 | 3,054,363 | 3,266,859 |
+| ChEMBL | 5.524 | 5.002 | 5.681 | 1,424,173 | 1,479,610 | 1,576,261 |
+| Total | 19.581 | 17.017 | 19.388 | 5,455,281 | 5,683,339 | 6,011,310 |
+
+The repeat totals were 19.752, 17.080 and 19.561 ms. The SDK used
+4.01% fewer bytes than the custom compressor and took 15.1% longer in
+the first series. The foreign calls include C ABI overhead. This replay
+uses SDK block cuts. It excludes file I/O, other streams and validation.
+Native part sizes and full insert times require their own measurements.
+The replay preceded the final worker changes. The encoder sources and
+extracted inputs matched byte for byte after those changes.
