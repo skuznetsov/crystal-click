@@ -11,6 +11,12 @@ module CrystalClick
         DynamicBulk
       end
 
+      # Any exact stored declaration, after the same file, grammar and dotted
+      # path checks as every shape-specific read.
+      def self.read_declaration(part_path : String, requested_column : String) : String?
+        read_matching_shape(part_path, requested_column, nil)
+      end
+
       def self.read(part_path : String, requested_column : String) : String?
         read_matching_shape(part_path, requested_column, SelectedShape::Object)
       end
@@ -30,7 +36,7 @@ module CrystalClick
       private def self.read_matching_shape(
         part_path : String,
         requested_column : String,
-        shape : SelectedShape,
+        shape : SelectedShape?,
       ) : String?
         raise ArgumentError.new("selected column name must not be empty") if requested_column.empty?
 

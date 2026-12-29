@@ -40,10 +40,8 @@ module CrystalClick
             unless decoded_keys.to_unsafe_bytes == keys[start, rows].to_unsafe_bytes
               raise CorruptPartError.new("staged String stream readback differs from input")
             end
-            rows.times do |offset|
-              unless packed.read_only_string(offset).bytes_equal?(values[start + offset])
-                raise CorruptPartError.new("staged String stream readback differs from input")
-              end
+            unless packed.matches_input?(values[start, rows])
+              raise CorruptPartError.new("staged String stream readback differs from input")
             end
             start += rows
           end

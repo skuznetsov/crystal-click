@@ -1369,3 +1369,113 @@ ClickHouse 27.1.1.2425 on macOS checked 40 retained parts with
 for exact match boundaries, collisions and changed staged streams.
 Refresh these observations after changing the writer, checks, inputs,
 compiler, storage or host conditions.
+
+## Catalog admission and staged String verification
+
+Compare the previous SDK at `f156ac5`, the update and the native
+ClickHouse 27.1 C++ writer at `5990dbac`. The four frozen UInt64/String
+projections above contain 49,512 MTA, 120,212 MusicBrainz, 23,512 GEOROC
+and 8,192 ChEMBL rows. Each time covers four inserts on a fresh table
+with 8,192 rows per mark and no concurrent readers. Input preparation,
+the subsequent merge and the independent output checks are outside
+the insert clock. CrystalClick still includes catalog admission,
+staged readback and publication. The two writers have different
+validation and commit procedures.
+
+Each uninstrumented series excludes one warmup per writer and projection.
+Twelve rounds in fresh processes cover all six writer orders twice.
+Run a separate series with the same binaries after the SDK phase study.
+Both series are reported in order of execution. Host totals sum the
+four projection medians in ms. The saving is one minus the ratio of
+those sums.
+
+| Host | Previous | Updated | ClickHouse | Saving | Repeat saving | Updated / CH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 118.69 | 111.76 | 47.81 | 5.84% | 3.02% | 2.34× |
+| Graviton 5 | 59.60 | 57.02 | 31.74 | 4.33% | 4.20% | 1.80× |
+| EPYC | 97.77 | 92.44 | 42.03 | 5.45% | 4.74% | 2.20× |
+
+The table below shows primary p50 in ms and the median of the paired
+savings `100 × (1 − updated / previous)` for each series. The last column
+is the primary median paired time ratio. A ratio above one favors
+ClickHouse. Paired statistics can differ from ratios of medians.
+
+| Host | Projection | Previous | Updated | ClickHouse | Paired saving | Repeat paired saving | Updated / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 25.934 | 23.054 | 8.040 | +15.35% | -2.07% | 2.790× |
+| M2 Max | MusicBrainz | 25.461 | 24.353 | 9.959 | +5.76% | +12.45% | 2.440× |
+| M2 Max | GEOROC | 40.739 | 39.196 | 17.956 | +4.86% | +6.32% | 2.174× |
+| M2 Max | ChEMBL | 26.552 | 25.152 | 11.852 | +5.37% | +4.89% | 2.115× |
+| Graviton 5 | MTA | 7.694 | 7.204 | 4.155 | +7.19% | +7.58% | 1.721× |
+| Graviton 5 | MusicBrainz | 11.774 | 11.320 | 6.610 | +2.99% | +3.91% | 1.719× |
+| Graviton 5 | GEOROC | 25.703 | 24.922 | 13.173 | +2.72% | +2.71% | 1.891× |
+| Graviton 5 | ChEMBL | 14.433 | 13.576 | 7.802 | +5.75% | +5.18% | 1.736× |
+| EPYC | MTA | 13.962 | 12.146 | 5.811 | +12.63% | +11.53% | 2.089× |
+| EPYC | MusicBrainz | 21.187 | 19.753 | 8.939 | +7.28% | +3.93% | 2.221× |
+| EPYC | GEOROC | 39.129 | 38.200 | 17.073 | +2.57% | +2.64% | 2.246× |
+| EPYC | ChEMBL | 23.489 | 22.338 | 10.204 | +4.44% | +4.26% | 2.193× |
+
+The update beat the previous SDK in 129 of 144 primary rounds and
+126 of 144 repeat rounds. It beat ClickHouse in zero primary rounds and
+two repeat rounds, both on Mac. ClickHouse had the lowest p50 in every
+case in both series. Mac MTA changed direction on repeat. Nearest-rank
+p95 is the largest of twelve samples. For example, Mac GEOROC went
+from 58.02 to 66.40 ms at p95 despite lower p50. These measurements
+do not establish faster tails or predict large-part ingestion.
+
+### Where the time changed
+
+Separate instrumented SDK builds alternated for twelve pairs per case.
+The catalog interval covers the four live inventories, including all
+eight directory scans and six existing-part checks. Plain String and
+ten fixed-width numeric types avoid eight specialized probes after the
+selected declaration passes the same metadata checks. Recursive QBit
+admission can reject names missing the required canonical spelling.
+Each recheck still opens the staged data and compares every key, String
+boundary and payload byte, including the final short mark.
+
+Each cell is a sum of four p50 values in ms, previous → updated. Opens
+include checksum metadata, both column readers and the primary index.
+The remainder includes decoding, comparison and other checks. It is
+computed within each sample. Medians of these components need not add
+up to the median of the recheck.
+
+| Host | Catalog | Full staged recheck | Opens | Recheck remainder | Instrumented total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 27.89 → 19.52 | 25.37 → 22.80 | 9.32 → 7.96 | 16.15 → 14.49 | 124.39 → 111.14 |
+| Graviton 5 | 7.68 → 5.23 | 14.30 → 14.42 | 3.39 → 3.16 | 10.87 → 11.25 | 59.96 → 58.25 |
+| EPYC | 16.52 → 12.89 | 21.95 → 21.94 | 7.11 → 6.69 | 14.85 → 15.24 | 96.44 → 91.80 |
+
+Catalog time fell 30.03% on M2 Max, 31.91% on Graviton 5 and 22.01%
+on EPYC. Opening staged files got cheaper in all twelve cases. The
+full recheck fell 10.12% on Mac, rose 0.84% on Graviton 5 and was nearly
+unchanged on EPYC (0.03% lower). The remainder rose 3.53% on Graviton 5
+and 2.59% on EPYC. The Linux measurements do not establish a speedup
+of the full recheck.
+
+An isolated monotonic wall-clock test compared both loops on identical
+predecoded marks. After one warmup, 24 alternating pairs each ran
+twelve passes per loop. Median paired savings for MTA, MusicBrainz,
+GEOROC and ChEMBL were 4.67%, 4.49%, 3.58% and 7.47% on Mac and
+6.82%, 7.17%, 0.03% and 3.40% on Graviton 5. This excludes decompression
+and file operations. There was no separate EPYC loop test.
+
+Both ARM hosts were shared. Linux ARM64 used cross-compiled objects
+linked and run on Graviton 5. Its link and spec group reached the
+320 MiB limit with 305 max events. Each timing group had zero max
+events. All groups had swap disabled and zero OOM events. Linux x86-64
+used CPUs 8–16 on EPYC. The failpoint-enabled selections passed 355
+examples each on Mac and EPYC and a smaller portable selection of 309
+on Graviton 5. Another 52 dispatch examples and 30 release examples
+passed on Mac.
+
+All SDK input and merged part trees matched the baseline byte for byte.
+Official ClickHouse 27.1.1.2425 on Mac checked 40 retained parts using
+`CHECK TABLE` and ordered RowBinary. A changed T64 key frame with a
+valid checksum, matching size, inode and mtime prevented publication
+and left no staging residue. The checks retain the existing checksum
+policy and immutable-part assumptions. Run
+`crystal spec -Dcrystal_click_test_failpoints spec/wide_part_ordinary_dispatch_spec.cr spec/wide_staged_streams_spec.cr spec/wide_string_batch_guard_spec.cr`
+for dispatch, boundary, byte-change and guard-page cases. Repeat the
+comparison after changes to the writer, validation, fixtures, compiler,
+storage or host conditions.

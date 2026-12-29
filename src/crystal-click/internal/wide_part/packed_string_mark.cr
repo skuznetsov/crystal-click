@@ -45,6 +45,24 @@ module CrystalClick
       end
 
       # :nodoc:
+      # Compare one complete decoded mark with the original writer input.
+      # Carry the previous end forward. Even empty rows must match their
+      # boundary, and neither operand needs padding or a trailing NUL.
+      def matches_input?(values : Slice(String)) : Bool
+        return false unless values.size == size
+        start = 0
+        values.each_with_index do |value, i|
+          finish = @ends[i]
+          return false unless start <= finish <= @payload.size && finish - start == value.bytesize
+          unless value.empty?
+            return false unless LibC.memcmp(@payload.to_unsafe + start, value.to_unsafe, value.bytesize) == 0
+          end
+          start = finish
+        end
+        start == @payload.size
+      end
+
+      # :nodoc:
       def same_string_window?(offset : Int32, other : self, other_offset : Int32, count : Int32) : Bool
         if count < 0 || offset < 0 || offset > size || count > size - offset ||
            other_offset < 0 || other_offset > other.size || count > other.size - other_offset

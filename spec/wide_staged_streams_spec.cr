@@ -92,3 +92,37 @@ describe "physical WidePart streams" do
     end
   end
 end
+
+describe "staged packed String comparison" do
+  it "checks every boundary and byte of a sliced, binary input" do
+    values = ["ignored", "", "\0", "a\0b", "", "\xff\x80", "x" * 255, "", "tail", "", "ignored"]
+    expected = values.to_unsafe.to_slice(values.size)[1, values.size - 2]
+    lengths = IO::Memory.new
+    payload = IO::Memory.new
+    expected.each do |value|
+      lengths.write_bytes(value.bytesize.to_u64, IO::ByteFormat::LittleEndian)
+      payload.write(value.to_slice)
+    end
+    mark = CrystalClick::WidePart::PackedStringMark.read(lengths.to_slice, payload.size) { |_| payload.to_slice }
+    mark.matches_input?(expected).should be_true
+    mark.matches_input?(expected[0, expected.size - 1]).should be_false
+    mark.matches_input?(values.to_unsafe.to_slice(values.size)).should be_false
+
+    expected.each_with_index do |value, i|
+      {0, value.bytesize - 1}.each do |byte|
+        next if value.empty?
+        changed = expected.dup
+        bytes = value.to_slice.dup
+        bytes[byte] ^= 1_u8
+        changed[i] = String.new(bytes)
+        mark.matches_input?(changed).should be_false
+      end
+      next if i == 0 || value.empty?
+      shifted = expected.dup
+      shifted[i - 1] += value.byte_slice(0, 1)
+      shifted[i] = value.byte_slice(1, value.bytesize - 1)
+      shifted.join.should eq(expected.join)
+      mark.matches_input?(shifted).should be_false
+    end
+  end
+end

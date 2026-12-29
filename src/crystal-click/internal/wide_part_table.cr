@@ -5002,15 +5002,18 @@ module CrystalClick
           custom_geo_bulk_declaration = nil.as(String?)
           generic_static_bulk_declaration = nil.as(String?)
           if @typed_mode && !@numeric_mode && flattened_context.nil? && shared_primitive_readers.nil?
-            object_declaration = WidePart.selected_json_declaration(path, column)
-            array_object_declaration = WidePart.selected_array_json_declaration(path, column)
-            recursive_declaration = WidePart.selected_recursive_json_declaration(path, column)
-            dynamic_bulk_declaration = WidePart.selected_dynamic_bulk_declaration(path, column)
-            simple_aggregate_bulk_declaration = WidePart.selected_simple_aggregate_bulk_declaration(path, column)
-            aggregate_function_bulk_declaration = WidePart.selected_aggregate_function_bulk_declaration(path, column)
-            qbit_bulk_declaration = WidePart.selected_qbit_bulk_declaration(path, column)
-            custom_geo_bulk_declaration = WidePart.selected_custom_geo_bulk_declaration(path, column)
-            generic_static_bulk_declaration = WidePart.selected_generic_static_binary_bulk_declaration(path, column)
+            stored_declaration = WidePart.selected_stored_declaration(path, column)
+            unless stored_declaration && WidePart.ordinary_typed_declaration?(stored_declaration)
+              object_declaration = stored_declaration if stored_declaration && WidePart.json_type?(stored_declaration)
+              array_object_declaration = WidePart.selected_array_json_declaration(path, column)
+              recursive_declaration = WidePart.selected_recursive_json_declaration(path, column)
+              dynamic_bulk_declaration = WidePart.selected_dynamic_bulk_declaration(path, column)
+              simple_aggregate_bulk_declaration = WidePart.selected_simple_aggregate_bulk_declaration(path, column)
+              aggregate_function_bulk_declaration = WidePart.selected_aggregate_function_bulk_declaration(path, column)
+              qbit_bulk_declaration = WidePart.selected_qbit_bulk_declaration(path, column)
+              custom_geo_bulk_declaration = WidePart.selected_custom_geo_bulk_declaration(path, column)
+              generic_static_bulk_declaration = WidePart.selected_generic_static_binary_bulk_declaration(path, column)
+            end
           end
 
           mark_rows = [] of UInt64

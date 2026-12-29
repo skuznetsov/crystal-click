@@ -625,6 +625,15 @@ aggregate checks. This is a local optimization under the existing
 immutable-file and cooperating-process contract. It adds no marker,
 disk format or persistent cache.
 
+During typed table admission the dispatcher parses the exact selected
+declaration once before choosing an owner. Only plain String and the ten
+fixed-width numeric types handled by the ordinary reader can skip the
+specialized type probes. The probe still checks file kind, metadata size,
+grammar, duplicate names and ambiguous dotted JSON paths. The physical
+reader still opens and validates the selected streams. No dispatch hint
+survives the admission. Recursive QBit products require the literal
+`QBit(` in their canonical declaration. Its presence alone admits nothing.
+
 ### Staged String verification
 
 The scalar writer reuses an owned key buffer, passing only the populated
@@ -643,10 +652,14 @@ the staged files and decodes paired marks. It checks both row counts,
 then compares the entire native UInt64 slice with the corresponding input
 slice. The reader handles alignment and little-endian decoding. A pending
 frame can be reused only if its full encoded snapshot matches the live
-bytes. The validator checks each length-delimited value through a mark-local
-`ReadOnlyString`. This includes empty strings, embedded zero bytes and
-non-UTF-8 payloads. The final short mark, stream bounds, mark row counts,
-checksum policy and primary index are checked before publication.
+bytes. The validator walks the packed mark's exclusive byte ends and the
+original input slice together. Each end must be within the payload and
+the difference from its predecessor must equal that row's byte length.
+Each nonempty span is compared byte for byte without constructing a view.
+The last end must consume the whole payload. Empty strings, embedded
+zero bytes and non-UTF-8 payloads all retain their exact boundaries. The
+final short mark, stream bounds, mark row counts, checksum policy and
+primary index are checked before publication.
 Single-stream and nullable strings retain their existing readback paths.
 No view enters the generation cache.
 

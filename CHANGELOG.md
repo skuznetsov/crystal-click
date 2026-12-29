@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reduce repeated WidePart catalog checks for ordinary typed columns and
+  compare staged split String marks directly with their input slices.
+  [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#catalog-admission-and-staged-string-verification)
+  show lower total insert time on three hosts. The complete staged
+  recheck improved on the Mac and was nearly flat on Linux.
+
 - Defer the WidePart LZ4 bulk comparison until four more words match.
   [Write profiles](benchmarks/WIDE_MERGE_DATASETS.md#widepart-write-profiles-and-lz4-match-extension)
   show lower frame encoding time on all three hosts. Full writes improved

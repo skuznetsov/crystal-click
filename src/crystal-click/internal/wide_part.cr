@@ -1512,6 +1512,19 @@ module CrystalClick
       SelectedJsonMetadataProbe.read(part_path, column_name)
     end
 
+    # Exact stored declaration of a selected physical column, or nil when the
+    # name is not a literal column. Table dispatch reads it once per column.
+    def self.selected_stored_declaration(part_path : String, column_name : String) : String?
+      SelectedJsonMetadataProbe.read_declaration(part_path, column_name)
+    end
+
+    # Plain String and fixed-width numeric declarations belong to the ordinary
+    # typed reader. No Object, Dynamic or BinaryBulk owner admits them, so
+    # dispatch does not need to reread columns.txt for each of those owners.
+    def self.ordinary_typed_declaration?(type : String) : Bool
+      type == "String" || supports_numeric_type?(type)
+    end
+
     # Return a selected Array of one normalized JSON declaration only. This is
     # a dispatch hint for the dedicated recursive reader, not a general type
     # admission rule for Array(JSON) or wider persisted JSON compositions.

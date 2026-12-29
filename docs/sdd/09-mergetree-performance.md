@@ -255,3 +255,19 @@ the check for long periodic matches, checked indexing and all existing
 admission, readback and publication checks. Reject changes to encoded
 bytes, complete part trees or ordered readback. Revert the local matcher
 if the gain disappears in paired end-to-end measurements.
+
+### Catalog admission and staged value comparison on insert
+
+Use `f156ac5` as the control. Preserve the admission of each new live
+part, exact metadata comparisons on reuse, all namespace and file type
+checks and rollback of partial admissions. A shortcut for a simple type
+must not admit an unsupported declaration or hide malformed metadata.
+Read the staged files independently. Verify every key, byte boundary
+and payload against the original input, including empty strings, NULs,
+invalid UTF-8 and a short final mark. Equal concatenated payloads with
+different row boundaries must fail before publication.
+
+Keep the controls and checks inside each writer's existing clock. Accept
+a faster path only with matched physical output, ordered readback and
+native paired timings on the four frozen projections. If the change
+weakens admission or revalidation, retain the previous path.

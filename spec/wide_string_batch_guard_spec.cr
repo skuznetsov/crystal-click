@@ -28,6 +28,29 @@ require "./spec_helper"
     end
   end
 
+  describe CrystalClick::WidePart::PackedStringMark do
+    it "checks the last staged byte without reading beyond the mark" do
+      with_batch_guard do |end_ptr|
+        with_batch_guard do |bytes_ptr|
+          ends = Slice.new(end_ptr.as(Int32*) - 3, 3)
+          [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1023, 1024].each do |n|
+            bytes = Slice.new(bytes_ptr - n, n)
+            bytes.fill(0xff_u8)
+            ends[0] = 0
+            ends[1] = ends[2] = n
+            mark = CrystalClick::WidePart::PackedStringMark.batch_guard_fixture(bytes, ends)
+            input = Slice["", String.new(bytes), ""]
+            mark.matches_input?(input).should be_true
+            if n > 0
+              bytes[n - 1] ^= 1_u8
+              mark.matches_input?(input).should be_false
+            end
+          end
+        end
+      end
+    end
+  end
+
   describe CrystalClick::WideStringView do
     it "compares exact offset and payload tails next to inaccessible pages" do
       with_batch_guard do |end_a|

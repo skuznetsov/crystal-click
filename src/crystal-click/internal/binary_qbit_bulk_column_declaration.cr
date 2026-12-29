@@ -55,6 +55,9 @@ module CrystalClick
       limits : BinaryCodecLimits = BinaryBulkCodec::DEFAULT_LIMITS,
     ) : BinaryDataType?
       return nil if source.bytesize.to_i64 > limits.max_bytes
+      # Only a canonical spelling is admitted, and it names every QBit node.
+      # Skip building and unwinding a rejection for each ordinary column type.
+      return nil unless source.includes?("QBit(")
       parsed = BinaryRecursiveDataTypeNameReader.parse_canonical(source, limits) || return nil
       declaration = new(parsed, limits)
       return nil unless declaration.declaration == source
