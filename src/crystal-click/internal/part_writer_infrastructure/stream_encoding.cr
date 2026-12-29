@@ -143,16 +143,20 @@ module CrystalClick
           if short_words
             hash, tag = tagged_hash5(raw, position)
             entry = table[hash]
-            table[hash] = position | tag
-            # XOR cancels equal tags. A mismatch leaves a high bit set
-            # in the unsigned result. Empty (-1) keeps all 22 offset
-            # bits set, beyond the last legal match start. Only earlier
-            # offsets survive, still subject to distance and byte checks.
-            reference = entry ^ tag
-            if reference.to_u32! >= position.to_u32!
+            current = position | tag
+            table[hash] = current
+            # Every occupied slot holds an earlier offset, including
+            # the end-2 seed. Its gap is in 1...2^22, so a higher tag
+            # adds at least 2^22 and a lower tag makes the gap negative.
+            # Widen before subtracting: the empty UInt32::MAX must not
+            # wrap to distance one at position zero. Only an equal tag
+            # and a gap in 1..65535 can reach the full five-byte check.
+            gap = current.to_u32!.to_u64 &- entry.to_u32!.to_u64
+            if gap &- 1_u64 >= LZ4_MAX_DISTANCE
               position &+= 1
               next
             end
+            reference = entry & LZ4_OFFSET_MASK
           elsif sizes
             # The two halves of the same bounded table index single
             # lengths and consecutive pairs. Prefer a proven pair over
@@ -175,8 +179,12 @@ module CrystalClick
             table[hash] = position
           end
 
-          if reference >= 0 && position &- reference <= LZ4_MAX_DISTANCE &&
-             (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
+          matched = if short_words
+                      same5?(raw, reference, position)
+                    else
+                      reference >= 0 && position &- reference <= LZ4_MAX_DISTANCE && same8?(raw, reference, position)
+                    end
+          if matched
             match_length = extend_match(raw, reference, position, match_limit, short_words ? 5 : LZ4_MIN_MATCH)
             match_length &= ~7 if sizes
             # Probes can land inside a match. Extend only across

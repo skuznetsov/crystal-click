@@ -301,3 +301,19 @@ Measure String frame construction separately from nested checksums and
 staged decoding. Use the frozen four-projection suite and native ClickHouse
 27.1 with two balanced uninstrumented series on each host. A replay win
 alone cannot establish faster insertion.
+
+### Ordered LZ4 search and match extension
+
+Compare with `a225137`. Hashes may be calculated ahead of time, but a
+later probe must observe the preceding update and must never replace
+an entry after an earlier hit. Retain full prefix, history, overlap
+and backward-extension checks. Compare only readable bytes, stop at
+the first difference and leave at least five final literals. Exercise
+misaligned sources with the last readable byte against a guard page.
+Reject any frame difference, including changes to the last match or its
+offset. In particular, a zero tag at position zero must not turn the
+empty slot into distance one. Widen both packed words before unsigned
+subtraction. Recheck the distance proof if the 22-bit position field,
+the block cap or the order of table updates changes. Measure search
+and extension separately on replay, then check the selected change in
+both full insert series on each host.

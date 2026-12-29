@@ -1732,3 +1732,162 @@ swap. The Mac and Graviton were shared. EPYC timing used CPUs 8–16.
 The same four projections informed candidate selection. Remeasure for
 different data, larger parts, concurrent readers, codecs, compilers or
 validation policies.
+
+## WidePart LZ4 match search and insert time
+
+The reference commit is `a225137`. It checked short-word tags with XOR
+and tested the 65,535-byte history limit later. A correct tag can
+still point too far back. The new test subtracts the two packed
+entries after zero-extending them from 32 to 64 bits. It accepts only
+distances 1 through 65,535 and still checks all five source bytes.
+This includes the short-word search over nested T64 planes. The
+eight-byte searches keep their original distance and equality checks.
+
+Three properties keep the combined test valid.
+
+- Every occupied entry was written at a strictly earlier position.
+  The end-minus-two seed is also earlier than the resumed search.
+  The 4 MiB block cap makes the offset difference at most 2^22 − 1.
+- Each tag step contributes a multiple of 2^22. A different tag moves
+  the result above the window or below zero. The latter wraps high
+  in unsigned 64-bit arithmetic. An empty entry is UInt32::MAX, above
+  every legal packed position. Subtracting in 32 bits instead would
+  accept the empty slot for a zero tag at positions below 65,535.
+- Probe order, the full prefix check, overlapping matches, backward
+  extension, tail handling, output bounds and publication are unchanged.
+  Revisit the proof if the offset width, block cap, seeding, or order
+  of table updates changes.
+
+In an exploratory M2 Max replay, processing groups of four probes
+required undoing later table writes after an early match. It was costly
+on MusicBrainz and MTA. Comparing sixteen bytes with NEON or a pair
+of words gave no consistent gain across projections. The writer
+comparison changes only candidate filtering.
+
+An untimed counter in the reference short-word search classified
+earlier entries with a matching tag. On GEOROC 87,414 of 648,641
+were outside the history window. On ChEMBL it was 35,980 of 354,569.
+The corresponding counts were only 675 of 53,773 on MTA and 486 of
+108,675 on MusicBrainz. These are probe counts on the 32 input String
+frames. They do not measure hardware branch misses.
+
+### Insertion results
+
+Two separate uninstrumented series used the same binaries on each
+host. Each included one excluded warmup and all six launch orders
+twice per projection, in fresh processes. The paired SDK profile ran
+between them. Every timed operation inserted four parts without readers.
+The public UInt64/String projections, 8,192-row marks and boundaries
+match the catalog study. The ClickHouse 27.1 comparator is the native
+C++ writer at `5990dbac`, including finalize, commit and prewarm.
+CrystalClick includes input and catalog checks, staged verification and
+publication. Both prepare inputs beforehand and check the merge outside
+the insert timer.
+
+The first three times sum four primary p50 values in milliseconds.
+Each saving is one minus the updated sum divided by its baseline sum
+within that series. The last column divides the updated primary sum
+by the ClickHouse sum. Values above one mean CrystalClick took longer.
+The Mac primary run had a large timing shift across all three writers.
+Keep it for audit, but use the three repeats for the magnitude of the
+Mac effect. They saved 1.08–2.39%, taking 2.21–2.27× the C++ time.
+
+| Host | Baseline | Updated | C++ | Saving | Repeat saving | Updated / C++ |
+|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | 186.80 | 171.98 | 88.05 | 7.93% | 1.80% | 1.95× |
+| Graviton 5 | 56.30 | 55.14 | 32.58 | 2.07% | 1.82% | 1.69× |
+| EPYC | 87.99 | 85.68 | 42.09 | 2.63% | 2.12% | 2.04× |
+
+The per-projection times are primary p50 in milliseconds. Savings and
+the last ratio are medians of per-round comparisons. A median of paired
+savings can differ in sign from a comparison of two separate p50 values.
+
+| Host | Projection | Baseline | Updated | C++ | Paired saving | Repeat | Updated / C++ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | MTA | 19.008 | 18.684 | 7.254 | +1.66% | +1.01% | 2.538× |
+| M2 Max | MusicBrainz | 42.744 | 37.096 | 18.834 | +3.52% | -3.44% | 2.268× |
+| M2 Max | GEOROC | 70.111 | 66.174 | 36.637 | +4.65% | +4.86% | 1.940× |
+| M2 Max | ChEMBL | 54.933 | 50.027 | 25.323 | +2.83% | +5.04% | 1.932× |
+| Graviton 5 | MTA | 7.320 | 7.228 | 4.342 | +0.09% | -3.69% | 1.676× |
+| Graviton 5 | MusicBrainz | 11.413 | 11.457 | 7.006 | -1.28% | -2.64% | 1.646× |
+| Graviton 5 | GEOROC | 24.176 | 23.460 | 13.349 | +3.03% | +4.06% | 1.760× |
+| Graviton 5 | ChEMBL | 13.395 | 12.993 | 7.880 | +3.26% | +2.76% | 1.651× |
+| EPYC | MTA | 12.160 | 11.780 | 5.812 | +1.41% | -0.37% | 2.034× |
+| EPYC | MusicBrainz | 17.723 | 17.719 | 8.978 | +0.20% | -0.72% | 1.959× |
+| EPYC | GEOROC | 36.401 | 35.006 | 17.060 | +3.88% | +4.34% | 2.048× |
+| EPYC | ChEMBL | 21.704 | 21.172 | 10.239 | +2.32% | +2.31% | 2.067× |
+
+The updated SDK won 103/144 primary rounds and 84/144 first repeats
+against the baseline. Its p50 fell in 11/12 primary cases and 7/12
+first repeats. GEOROC and ChEMBL improved on every host in both
+series. MTA and MusicBrainz were mixed. On Graviton, removing GEOROC
+changes the first repeat saving from 1.82% to −0.14%.
+
+All three Mac writers took roughly twice as long in the primary series
+as in the first repeat. The cause is unresolved. Keep the original
+results and use two additional balanced series with the same binaries
+to gauge sensitivity. Baseline, updated and C++ totals in milliseconds
+were 102.67, 101.57 and 46.04 in the third series, then 101.90, 99.46
+and 43.87 in the fourth. The three Mac repeats saved 1.80%, 1.08%
+and 2.39%. The primary 7.93% is a poor estimate of a typical gain.
+
+ClickHouse was faster in all 384 paired comparisons with the updated
+SDK across all series. Nearest-rank p95 is the maximum of twelve.
+In the first repeat, Mac ChEMBL rose from 33.99 to 81.49 ms and
+Graviton GEOROC from 25.19 to 41.10 ms. There is no tail-latency claim.
+
+### Encoder profiles
+
+The instrumented SDKs alternated for twelve pairs after warmup. Values
+sum four per-projection medians in milliseconds. Payload includes the
+String frame checksum. All streams include T64 and fallback paths where
+applicable. The last column subtracts all frame checksums within each
+sample before taking the median. File checksums have a separate clock.
+
+| Host | String payload | Saving | Keys | String lengths | All streams | Frame checksums | All less checksums |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M2 Max | 24.54 → 22.42 | 8.63% | 1.45 → 1.43 | 1.29 → 1.27 | 27.31 → 25.14 | 0.32 → 0.32 | 26.98 → 24.82 |
+| Graviton 5 | 23.83 → 22.44 | 5.85% | 1.28 → 1.29 | 0.84 → 0.87 | 26.06 → 24.56 | 0.30 → 0.30 | 25.75 → 24.26 |
+| EPYC | 31.97 → 29.72 | 7.04% | 1.73 → 1.69 | 1.10 → 1.09 | 34.84 → 32.53 | 0.35 → 0.35 | 34.48 → 32.18 |
+
+The payload median fell in all twelve profiles. Individual pairs
+favored the update in 119/144 cases. For Graviton MusicBrainz the
+difference was only 0.10%. Excluding GEOROC leaves payload savings
+of 5.86% on Mac, 4.64% on Graviton and 5.20% on EPYC. These diagnostic
+timings measure the encoder inside the writer. Use the separate
+uninstrumented runs for complete insert times.
+
+### Exact output and checks
+
+All SDK file trees, including merged controls, matched the baseline.
+Official ClickHouse 27.1.1.2425 on macOS checked 40 retained parts and
+reproduced their ordered RowBinary bytes. The SDK still validates file
+types and sizes, reopens streams and compares every key, row boundary
+and payload. This staged check does not rehash every frame. Replacing a
+cached key frame with a different valid frame of the same length, inode
+and mtime prevented publication and left no staging residue.
+
+To repeat the boundary checks, run this selection with and without `--release`.
+
+```sh
+crystal spec --release -Dcrystal_click_test_failpoints \
+  spec/wide_lz4_probe_order_spec.cr spec/wide_lz4_match_boundaries_spec.cr \
+  spec/wide_lz4_encoding_spec.cr spec/wide_lz4_guard_spec.cr \
+  spec/wide_lz4_numeric_packing_spec.cr spec/wide_lz4_variable_records_spec.cr
+```
+
+The two new examples passed on the baseline and the update. They
+exercise zero-tag empty slots, distance one, unaligned input ending
+at an inaccessible page, precise match lengths through 257 and the
+required final five literals. A separate copy subtracting before
+widening failed the bounds check. A release differential compared
+1,400 full frames and their decoded bytes across 139 input lengths,
+four distributions and the 4 MiB cutoff. The selected debug runs passed 367 examples
+on Mac and EPYC and 321 on Graviton. The Mac release selection
+passed 77 examples.
+
+The Mac and Graviton hosts were shared. Graviton used a 320 MiB
+cgroup limit with swap disabled. EPYC timing used CPUs 8–16.
+The same four projections informed candidate selection. Remeasure
+for larger parts, different data, concurrent readers, new compilers
+or changes to the validation policy.

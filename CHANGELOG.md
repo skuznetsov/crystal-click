@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Filter WidePart LZ4 short-word candidates by tag and history distance
+  in one comparison. Keep the exact prefix check and probe order.
+  [Insert measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-match-search-and-insert-time)
+  cover four public projections on Apple silicon, Graviton and EPYC.
+
 - Reduce WidePart LZ4 probe and match emission costs while preserving
   encoded bytes on the tested inputs. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-string-encoding-and-insert-time)
   show lower String frame time in all twelve cases and lower total
