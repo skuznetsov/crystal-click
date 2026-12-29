@@ -380,3 +380,31 @@ check. Compare String encoding and complete inserts separately. The
 [three-host runs](../../benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-backward-match-extension)
 support the Linux encoder change. They leave the existing sequence
 writer in place and do not establish a full insert improvement.
+
+## Overlap String encoding with ordinary insert admission
+
+The four-insert pilot at `6d94d1e` found simultaneous opportunities in
+catalog admission and caller wait for the String worker. Move only bounded
+in-memory work into that interval. Keep the full inventory under the same
+locks, before stage creation. No path may reach the worker until admission,
+destination checks and exclusive stage creation have succeeded. A pending
+writer may own one copy of the first encoded length frame because the next
+encode reuses its workspace. Do not retain or copy the whole column.
+
+The caller must cancel and drain every accepted job on admission failure.
+Catalog errors win over speculative errors. A released job uses normal
+key, String, metadata error order and joins before stage cleanup, checksums,
+independent readback, rename or commit. A busy lease and serial builds run
+the same inventory once. Never publish an inventory cache from the worker.
+Require a rendezvous during full admission, absence of a stage at that
+point, a failing catalog with worker faults, a working retry, exact file
+trees and ordered readback. Check the wall clock separately from nested
+lane durations, including time the worker may spend waiting for a path.
+
+The single worker lease ends at drain, before checksums and readback.
+If busy at the early decision point, the insert stays serial even if
+the slot becomes free during inventory. A rejected admission can waste
+bounded CPU work and one deferred length frame. The worker can open the
+payload file before the length file after handoff. Both close before
+readback. The [native runs](../../benchmarks/WIDE_MERGE_DATASETS.md#overlapping-widepart-string-encoding-and-catalog-checks)
+measure both the shorter wait and the additional inventory time.

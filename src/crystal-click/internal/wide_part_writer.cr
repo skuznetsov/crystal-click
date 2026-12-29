@@ -1,4 +1,7 @@
 module CrystalClick
+  # Keep application callbacks out of the borrow between validation and drain.
+  private record InsertDestination, resolve : Proc(String)
+
   # Bounded writer for two-column UInt64-key Wide-part slices.
   #
   # For UInt64 pairs each data granule is one LZ4 block in a ClickHouse frame.
@@ -425,6 +428,51 @@ module CrystalClick
     ) : String
       parallel_eligible = validate_string_inputs(destination, key_name, keys, value_name, values, rows_per_mark)
 
+      write_checked_pair(destination, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, nil)
+    end
+
+    # :nodoc:
+    # The caller holds the writer lock. Only a successful inventory supplies
+    # a destination. Until then the worker can encode, but cannot touch disk.
+    def self.write_embedded_string_pair(destination : InsertDestination, key_name : String, keys : Slice(UInt64), value_name : String,
+                                        values : Slice(String), rows_per_mark : Int32) : String
+      begin
+        eligible = validate_string_inputs(nil, key_name, keys, value_name, values, rows_per_mark)
+      rescue ex
+        # Preserve catalog error priority over writer-specific input errors.
+        destination.resolve.call
+        raise ex
+      end
+
+      {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        if eligible && @@string_worker_busy.compare_and_set(0, 1)[1]
+          accepted = nil
+          begin
+            if worker = string_worker
+              pending = PendingStage.new(worker)
+              if worker.dispatch(pending, value_name, values, rows_per_mark)
+                accepted = pending
+                return write_checked_pair(destination.resolve.call, key_name, keys, value_name, values, rows_per_mark, false, pending)
+              end
+            end
+          ensure
+            # Once released, write_packed_pair owns both drain and lease.
+            # Never clear another insert's lease on return from readback.
+            if !accepted || accepted.cancel
+              begin
+                accepted.try &.worker.drain
+              ensure
+                @@string_worker_busy.set(0)
+              end
+            end
+          end
+        end
+      {% end %}
+      write_checked_pair(destination.resolve.call, key_name, keys, value_name, values, rows_per_mark, false, nil)
+    end
+
+    private def self.write_checked_pair(destination, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, pending_stage)
+      raise ArgumentError.new("destination must not be empty") if destination.empty?
       target = File.expand_path(destination)
       parent = File.dirname(target)
       raise ArgumentError.new("destination parent must exist") unless Dir.exists?(parent)
@@ -432,7 +480,7 @@ module CrystalClick
 
       stage = create_stage(parent)
       begin
-        records = write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible)
+        records = write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, pending_stage)
         write_checksums(stage, records)
         validate_staged_string_part(stage, key_name, value_name, keys, values, rows_per_mark)
         publish_exclusively(stage, target)
@@ -445,25 +493,20 @@ module CrystalClick
     # Only the ordinary pair has disjoint physical names and no shared
     # mark schedule or transport budget. The caller owns keys and metadata.
     # The worker borrows values until both String streams have been closed.
-    private def self.write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible)
+    private def self.write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, pending_stage)
       {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        if pending_stage
+          pending_stage.release(stage)
+          begin
+            return write_parallel_pair(stage, key_name, keys, value_name, rows_per_mark, pending_stage.worker)
+          ensure
+            @@string_worker_busy.set(0)
+          end
+        end
         if parallel_eligible && @@string_worker_busy.compare_and_set(0, 1)[1]
           begin
             if (worker = string_worker) && worker.dispatch(stage, value_name, values, rows_per_mark)
-              begin
-                records = LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true)
-                metadata = begin
-                  write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark)
-                rescue ex
-                  ex
-                end
-              ensure
-                strings = worker.drain
-              end
-              # Preserve serial error precedence regardless of completion order.
-              raise strings if strings.is_a?(Exception)
-              raise metadata if metadata.is_a?(Exception)
-              return records.concat(strings).concat(metadata)
+              return write_parallel_pair(stage, key_name, keys, value_name, rows_per_mark, worker)
             end
           ensure
             @@string_worker_busy.set(0)
@@ -474,6 +517,23 @@ module CrystalClick
       records = LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true)
       records.concat(LeafStreamWriter.write_string_streams(stage, value_name, values, rows_per_mark, pack: true))
       records.concat(write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark))
+    end
+
+    private def self.write_parallel_pair(stage, key_name, keys, value_name, rows_per_mark, worker)
+      begin
+        records = LeafStreamWriter.write_uint64_stream(stage, key_name, keys, rows_per_mark, pack_keys: true)
+        metadata = begin
+          write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark)
+        rescue ex
+          ex
+        end
+      ensure
+        strings = worker.drain
+      end
+      # Preserve serial error precedence regardless of completion order.
+      raise strings if strings.is_a?(Exception)
+      raise metadata if metadata.is_a?(Exception)
+      records.concat(strings).concat(metadata)
     end
 
     private def self.write_pair_metadata(stage, key_name, keys, value_name, rows_per_mark)
@@ -11193,14 +11253,14 @@ module CrystalClick
     end
 
     private def self.validate_string_inputs(
-      destination : String,
+      destination : String?,
       key_name : String,
       keys : Slice(UInt64),
       value_name : String,
       values : Slice(String),
       rows_per_mark : Int32,
     ) : Bool
-      raise ArgumentError.new("destination must not be empty") if destination.empty?
+      raise ArgumentError.new("destination must not be empty") if destination.try(&.empty?)
       validate_column_name(key_name)
       validate_column_name(value_name)
       raise ArgumentError.new("column names must be distinct") if key_name == value_name

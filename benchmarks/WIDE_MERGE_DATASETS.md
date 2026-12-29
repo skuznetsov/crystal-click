@@ -2249,3 +2249,101 @@ memory fault in the guard test.
 crystal spec spec/wide_lz4_{sequence_output,match_boundaries,probe_order,density}_spec.cr
 crystal spec --release spec/wide_lz4_{sequence_output,match_boundaries,probe_order,density}_spec.cr
 ```
+
+## Overlapping WidePart String encoding and catalog checks
+
+The ordinary embedded UInt64 and String insert at `6d94d1e` ran catalog
+admission before dispatching its String worker. On the four projections
+the largest aggregate exposed wait was the join of that worker. In the
+new version one bounded String job can start during the same locked
+inventory. Only the caller can make the stage available. See the
+[handoff contract](../docs/sdd/09-mergetree-performance.md#overlap-string-encoding-with-ordinary-insert-admission).
+
+Two uninstrumented series per native machine used the same three binaries
+on that machine. Each series had one excluded warmup and 12 matched
+rounds per projection, with all six engine orders twice. Each engine ran
+in a fresh process. Time sums four inserts on one fresh table, after
+building inputs and before the subsequent merge and verification scans.
+The SDK includes admission, staged readback and publication. The C++
+control calls the native MergeTree writer at ClickHouse 27.1
+`5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. The engines have different
+validation and codec costs. These are local storage operations on the
+four frozen sorted two-column projections, with no concurrent readers.
+
+Times below are milliseconds. Pool the two runs before computing the
+median and the nearest-rank p95 (observation 23 of 24). Savings use the
+ratio of medians. Wins count matched rounds against the previous SDK.
+
+| Native host | Projection | Previous p50 / p95 | New p50 / p95 | CH p50 / p95 | Saved | Wins | New / CH p50 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | MTA | 15.366 / 17.183 | 14.595 / 16.306 | 6.479 / 7.009 | 5.0% | 21/24 | 2.25× |
+| M2 Max | MusicBrainz | 20.075 / 22.341 | 18.675 / 21.787 | 9.326 / 10.556 | 7.0% | 20/24 | 2.00× |
+| M2 Max | GEOROC | 30.093 / 32.733 | 24.611 / 28.153 | 16.399 / 18.275 | 18.2% | 24/24 | 1.50× |
+| M2 Max | ChEMBL | 20.524 / 23.776 | 15.981 / 17.258 | 10.899 / 12.255 | 22.1% | 24/24 | 1.47× |
+| Graviton 5 | MTA | 6.703 / 7.391 | 6.063 / 6.803 | 4.323 / 4.486 | 9.6% | 22/24 | 1.40× |
+| Graviton 5 | MusicBrainz | 10.259 / 10.602 | 9.886 / 10.606 | 6.872 / 9.097 | 3.6% | 19/24 | 1.44× |
+| Graviton 5 | GEOROC | 23.473 / 30.210 | 22.137 / 24.931 | 13.746 / 14.576 | 5.7% | 21/24 | 1.61× |
+| Graviton 5 | ChEMBL | 13.602 / 16.477 | 11.931 / 12.243 | 8.095 / 8.861 | 12.3% | 23/24 | 1.47× |
+| EPYC | MTA | 11.139 / 11.366 | 10.715 / 11.057 | 5.771 / 5.841 | 3.8% | 24/24 | 1.86× |
+| EPYC | MusicBrainz | 16.075 / 16.833 | 15.764 / 16.073 | 8.916 / 9.097 | 1.9% | 20/24 | 1.77× |
+| EPYC | GEOROC | 33.030 / 34.787 | 30.667 / 32.109 | 17.067 / 17.475 | 7.2% | 24/24 | 1.80× |
+| EPYC | ChEMBL | 20.796 / 21.090 | 17.681 / 18.111 | 10.246 / 10.428 | 15.0% | 24/24 | 1.73× |
+
+Summing the four projection medians gives 86.06 → 73.86 ms on M2 Max
+(−14.2%), 54.04 → 50.02 ms on Graviton 5 (−7.4%) and 81.04 → 74.83 ms
+on EPYC (−7.7%). Independently the primary and repeat reductions were
+14.9/13.8%, 7.6/7.3% and 8.0/7.4%. ClickHouse took 43.10, 33.04 and
+42.00 ms by the same measure. The candidate won 266/288 paired rounds
+against the SDK and 2/288 against C++. The sums describe this set of
+fixtures only. The small MusicBrainz p95 increase on Graviton (about
+4 µs) and the short series do not support a universal tail improvement.
+
+### Where the time went
+
+A separate instrumented series used 12 balanced rounds per projection.
+These are sums of medians of phase times for the four-insert batches.
+Wait is the caller's time in drain. Payload covers the String payload
+encoder. The worker may block awaiting its stage. Catalog and worker
+intervals overlap and the C++ LZ4 timer is nested, so adding the columns
+would double count time.
+
+| Host | SDK wait, old → new | Inventory | Staged readback | Payload | CH writeTempPart | CH LZ4 |
+|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | 23.53 → 11.22 | 17.98 → 21.34 | 20.19 → 20.03 | 22.54 → 22.47 | 37.95 | 18.47 |
+| Graviton 5 | 24.52 → 20.37 | 5.55 → 9.50 | 13.99 → 14.15 | 21.88 → 22.18 | 31.75 | 19.18 |
+| EPYC | 34.74 → 25.40 | 12.13 → 17.80 | 21.02 → 21.52 | 30.20 → 31.25 | 40.69 | 23.11 |
+
+The caller waits less even though inventory takes longer. For example,
+Graviton GEOROC inventory rose from 1.35 to 3.58 ms. The cause remains
+open. Compare GC pauses and per-thread minor faults during admission
+before attributing it to any specific source. Staged readback still costs
+more than the remaining wait for MTA and MusicBrainz on all three hosts.
+The C++ writer's LZ4 timing covers its own streams and cannot be subtracted
+from the SDK payload timing to estimate codec speed.
+
+The subsequent four-part merge is a separate interval in the same
+process. Its sum of medians changed by +0.16% on Mac, −0.96% on Graviton
+and +0.97% on EPYC. On EPYC, ChEMBL rose from 26.03 to 26.72 ms (slower
+in 20/24 rounds), GEOROC rose from 47.88 to 49.01 ms (17/24), while MTA
+and MusicBrainz fell by 3.0% and 2.0%. This does not isolate the cause
+of the merge regressions. The median of each round's insert plus merge
+time fell by 1.6–11.6% across the 12 cases.
+
+### Integrity checks
+
+Both SDK versions produced the same file trees for every input and
+merged output. The 16 inserted parts occupied 5,800,055 bytes for either
+SDK and 7,406,102 for C++. On Mac, official ClickHouse 27.1.1.2425
+repeated CHECK TABLE and ordered RowBinary comparisons on all 40 physical
+controls (32 inputs and eight merged parts). Native runs matched those
+trees. For every instrumented SDK batch the four inserts still did one
+inventory each, 0/1/2/3 prior-part admissions and 0/1/1/1 full prior-part
+validations. The readback of each new part remained inside the timer.
+
+The focused rendezvous test fails on the baseline. In a temporary build
+without the first length frame copy, changing the length of row 33 with
+32 rows per mark caused staged readback to reject the part. Identical
+length marks had masked that bug. The exercised suites passed 385 tests
+on Mac and EPYC each, 339 on Graviton and 49 focused release tests on
+Mac. Serial compatibility builds passed seven cases each. Repeat these
+checks after changes to admission, dispatch, worker lifetime or framing.

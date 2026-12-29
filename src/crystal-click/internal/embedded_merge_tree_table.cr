@@ -303,26 +303,21 @@ module CrystalClick
       validate_layout!
 
       with_writer_lock do
-        # Reuse only completed ordinary admissions. The new part must pass
-        # its first catalog admission after publication like any other part.
-        committed, _orphans, physical, physical_entry_count, marker_count, _covered = inventory(reuse_generations: true)
-        raise BoundsError.new("embedded table exceeds part limit") if committed.size >= MAX_PARTS
-        preflight_new_part!(physical_entry_count, marker_count)
+        destination = InsertDestination.new(-> {
+          # Reuse only completed ordinary admissions. The new part must pass
+          # its first catalog admission after publication like any other part.
+          committed, _orphans, physical, physical_entry_count, marker_count, _covered = inventory(reuse_generations: true)
+          raise BoundsError.new("embedded table exceeds part limit") if committed.size >= MAX_PARTS
+          preflight_new_part!(physical_entry_count, marker_count)
 
-        max_block = physical.reduce(0_i64) { |current, part| {current, part.info.max_block}.max }
-        raise BoundsError.new("embedded part block number is exhausted") if max_block == Int64::MAX
-        block = max_block + 1_i64
-        part_name = "all_#{block}_#{block}_0"
-        part_path = File.join(parts_path, part_name)
-
-        WidePartWriter.write_uint64_string_pair(
-          part_path,
-          @key_name,
-          keys,
-          @value_name,
-          values,
-          rows_per_mark
-        )
+          max_block = physical.reduce(0_i64) { |current, part| {current, part.info.max_block}.max }
+          raise BoundsError.new("embedded part block number is exhausted") if max_block == Int64::MAX
+          block = max_block + 1_i64
+          part_name = "all_#{block}_#{block}_0"
+          File.join(parts_path, part_name)
+        })
+        part_path = WidePartWriter.write_embedded_string_pair(destination, @key_name, keys, @value_name, values, rows_per_mark)
+        part_name = File.basename(part_path)
 
         # mkdir is the exclusive atomic visibility point. If this raises, the
         # already-published part deliberately remains an orphan.

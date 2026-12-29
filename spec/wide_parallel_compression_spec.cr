@@ -235,3 +235,182 @@ end
     {% end %}
   end
 {% end %}
+
+{% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+  module CrystalClick::WidePartWriter
+    class_property fail_pending_stage = false
+    class_property claim_after_drain = false
+
+    private def self.create_stage(parent : String) : String
+      raise IO::Error.new("stage fault") if fail_pending_stage
+      previous_def
+    end
+
+    private def self.validate_staged_string_part(
+      stage : String, key_name : String, value_name : String, keys : Slice(UInt64),
+      values : Slice(String), rows_per_mark : Int32,
+    ) : Nil
+      if claim_after_drain
+        raise "worker held past drain" unless @@string_worker_busy.compare_and_set(0, 1)[1]
+      end
+      previous_def
+    end
+
+    # Simulate a second writer claiming the slot during the first writer's
+    # readback. The first writer's outer ensure must leave that lease alone.
+    def self.check_lease_during_readback(&)
+      self.claim_after_drain = true
+      begin
+        yield
+        raise "second lease was cleared" unless @@string_worker_busy.get == 1
+      ensure
+        self.claim_after_drain = false
+        @@string_worker_busy.set(0)
+      end
+    end
+  end
+
+  private class OverlapAdmissionTable < CrystalClick::EmbeddedMergeTreeTable
+    property on_admission : Proc(Nil)?
+
+    def initialize(root : String)
+      super(root, "pk", "v")
+    end
+
+    private def read_part_metadata(part_path : String, name : String) : String
+      on_admission.try &.call if name == "columns.txt"
+      super(part_path, name)
+    end
+  end
+
+  describe "String encoding during catalog admission" do
+    it "can encode before admission finishes, without creating a stage" do
+      with_parallel_insert do |parent, keys, values|
+        root = File.join(parent, "table")
+        writer = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+        old = writer.insert(Slice[0_u64], Slice["old"])
+        table = OverlapAdmissionTable.new(root)
+        caller = Fiber.current
+        started = Atomic(Int32).new(0)
+        calls = 0
+        ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+          if lane == :strings
+            raise "missing worker" if caller == Fiber.current
+            started.set(1)
+          end
+          nil
+        }
+        table.on_admission = -> {
+          deadline = Time.instant + 2.seconds
+          while started.get == 0 && Time.instant < deadline
+            Thread.sleep(1.millisecond)
+          end
+          started.get.should eq(1)
+          Dir.children(File.join(root, "parts")).should eq([old])
+          Dir.children(File.join(root, "committed")).should eq([old])
+          calls += 1
+          nil
+        }
+        table.insert(keys, values).should eq("all_2_2_0")
+        calls.should eq(1)
+      end
+    end
+
+    it "drains cancelled jobs, preserves catalog errors, and lets a healthy retry dispatch" do
+      with_parallel_insert do |parent, keys, values|
+        root = File.join(parent, "catalog")
+        table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+        old = table.insert(Slice[0_u64], Slice["old"])
+        columns = File.join(root, "parts", old, "columns.txt")
+        original = File.read(columns)
+        File.write(columns, "broken")
+        caller = Fiber.current
+        {true, false}.each do |fail_worker|
+          entered = Atomic(Int32).new(0)
+          ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+            raise "unexpected key write" if lane == :key
+            raise "missing worker" if caller == Fiber.current
+            entered.add(1)
+            raise IO::Error.new("worker failed") if fail_worker
+            nil
+          }
+          expect_raises(CrystalClick::UnsupportedFormatError, "schema") { table.insert(keys, values) }
+          entered.get.should eq(1)
+          Dir.children(File.join(root, "parts")).should eq([old])
+          Dir.children(File.join(root, "committed")).should eq([old])
+        end
+        expect_raises(CrystalClick::UnsupportedFormatError, "schema") do
+          table.insert(keys, values, rows_per_mark: CrystalClick::WidePartWriter::MAX_ROWS_PER_MARK + 1)
+        end
+        File.write(columns, original)
+        calls = Atomic(Int32).new(0)
+        ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+          if lane == :strings
+            raise "lease lost" if caller == Fiber.current
+            calls.add(1)
+          end
+          nil
+        }
+        table.insert(keys, values).should eq("all_2_2_0")
+        calls.get.should eq(2)
+      end
+    end
+
+    it "keeps serial bytes for empty, one-row, and multi-mark deferred streams" do
+      with_parallel_insert do |parent, keys, values|
+        empty = Slice(String).new(keys.size, "")
+        first_empty = empty.dup
+        first_empty[8192] = "z"
+        {empty, first_empty, values, Slice["abc" * 65536]}.each_with_index do |input, i|
+          root = File.join(parent, "table-#{i}")
+          table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+          serial = CrystalClick::WidePartWriter.with_busy_string_worker do
+            table.insert(keys[0, input.size], input)
+          end
+          parallel = table.insert(keys[0, input.size], input)
+          a = File.join(root, "parts", serial)
+          b = File.join(root, "parts", parallel)
+          Dir.children(a).sort.should eq(Dir.children(b).sort)
+          Dir.children(a).each do |file|
+            File.read(File.join(a, file)).should eq(File.read(File.join(b, file)))
+          end
+        end
+      end
+    end
+
+    it "keeps a short length frame alive when the first payload reuses its storage" do
+      with_parallel_insert do |parent, keys, _|
+        table = CrystalClick::EmbeddedMergeTreeTable.create(File.join(parent, "tiny"), "pk", "v")
+        # The second length encode can mask a stale borrowed frame if
+        # both marks happen to have identical lengths.
+        values = Slice(String).new(keys.size, "x")
+        values[32] = "yy"
+        table.insert(keys, values, rows_per_mark: 32).should eq("all_1_1_0")
+      end
+    end
+
+    it "cancels before handoff when stage creation fails and releases the slot before readback" do
+      with_parallel_insert do |parent, keys, values|
+        root = File.join(parent, "lease")
+        table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+        writer = CrystalClick::WidePartWriter
+        writer.fail_pending_stage = true
+        begin
+          expect_raises(IO::Error, "stage fault") { table.insert(keys, values) }
+          Dir.children(File.join(root, "parts")).should be_empty
+          Dir.children(File.join(root, "committed")).should be_empty
+        ensure
+          writer.fail_pending_stage = false
+        end
+        caller = Fiber.current
+        ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+          raise "missed dispatch" if lane == :strings && Fiber.current == caller
+          nil
+        }
+        writer.check_lease_during_readback do
+          table.insert(keys, values).should eq("all_1_1_0")
+        end
+      end
+    end
+  end
+{% end %}

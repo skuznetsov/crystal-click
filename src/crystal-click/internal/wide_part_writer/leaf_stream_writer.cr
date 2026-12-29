@@ -124,8 +124,24 @@ module CrystalClick
         ]
       end
 
+      private def self.with_data_file(stage : String, name, lengths, &)
+        File.open(File.join(stage, name), "wb") { |file| yield file }
+      end
+
+      {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        private def self.with_data_file(stage : PendingStage, name, lengths, &)
+          file = PendingFile.new(stage, name, lengths)
+          begin
+            yield file
+            file.open_file
+          ensure
+            file.close
+          end
+        end
+      {% end %}
+
       def self.write_string_streams(
-        stage : String,
+        stage,
         column : String,
         values : Slice(T),
         rows_per_mark : Int32,
@@ -146,10 +162,6 @@ module CrystalClick
         size_marks_name = "#{size_base}.mrk2"
         value_data_name = "#{value_base}.bin"
         value_marks_name = "#{value_base}.mrk2"
-        size_data_path = File.join(stage, size_data_name)
-        size_mark_path = File.join(stage, size_marks_name)
-        value_data_path = File.join(stage, value_data_name)
-        value_mark_path = File.join(stage, value_marks_name)
         size_data_hash = CityHashV1::FileHasher.new
         size_raw_hash = CityHashV1::FileHasher.new
         value_data_hash = CityHashV1::FileHasher.new
@@ -162,8 +174,8 @@ module CrystalClick
         start_row = 0
         mark_index = 0
 
-        File.open(size_data_path, "wb") do |size_data_file|
-          File.open(value_data_path, "wb") do |value_data_file|
+        with_data_file(stage, size_data_name, true) do |size_data_file|
+          with_data_file(stage, value_data_name, false) do |value_data_file|
             while mark = TupleLeafMarkSchedule.scheduled_mark(
                     schedule, mark_index, start_row, values.size, rows_per_mark
                   )
@@ -236,8 +248,9 @@ module CrystalClick
         value_marks = value_mark_bytes.to_slice
         raise ArgumentError.new("mark stream exceeds reader limit") if size_marks.size.to_i64 > MAX_MARK_FILE_BYTES
         raise ArgumentError.new("mark stream exceeds reader limit") if value_marks.size.to_i64 > MAX_MARK_FILE_BYTES
-        File.write(size_mark_path, size_marks)
-        File.write(value_mark_path, value_marks)
+        directory = stage.is_a?(String) ? stage : stage.await_path
+        File.write(File.join(directory, size_marks_name), size_marks)
+        File.write(File.join(directory, value_marks_name), value_marks)
 
         [
           ChecksumRecord.new(size_data_name, size_data_size, size_data_hash.finish, true, values.size.to_u64 * 8_u64, size_raw_hash.finish),

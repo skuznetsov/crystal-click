@@ -18,6 +18,80 @@ module CrystalClick
         end
       end
 
+      # One-shot handoff. The worker only sees a path after the caller
+      # has admitted the live catalog and created the exclusive stage.
+      private class PendingStage
+        getter worker : StringStreamWorker
+        @lock = Thread::Mutex.new
+        @ready = Thread::ConditionVariable.new
+        @path : String?
+        @cancelled = false
+
+        def initialize(@worker : StringStreamWorker)
+        end
+
+        def release(path : String) : Nil
+          @lock.synchronize do
+            @path = path
+            @ready.signal
+          end
+        end
+
+        def cancel : Bool
+          @lock.synchronize do
+            return false if @path
+            @cancelled = true
+            @ready.signal
+            true
+          end
+        end
+
+        def await_path : String
+          @lock.synchronize do
+            until path = @path
+              raise IO::Error.new("String stage cancelled") if @cancelled
+              @ready.wait(@lock)
+            end
+            path
+          end
+        end
+      end
+
+      # Delay the first length write so the payload can be compressed
+      # before admission finishes. Own it across workspace reuse.
+      private class PendingFile
+        @file : File?
+        @first : Bytes?
+
+        def initialize(@stage : PendingStage, @name : String, @lengths : Bool)
+        end
+
+        def write(frame : Bytes) : Nil
+          if @lengths && !@first && !@file
+            @first = frame.dup
+          else
+            open_file.write(frame)
+          end
+        end
+
+        def open_file : File
+          if f = @file
+            return f
+          end
+          f = File.open(File.join(@stage.await_path, @name), "wb")
+          @file = f
+          if first = @first
+            f.write(first)
+            @first = nil
+          end
+          f
+        end
+
+        def close : Nil
+          @file.try &.close
+        end
+      end
+
       # An isolated context that opens files owns an event loop. Reuse it
       # across parts so its descriptors stay bounded even on long-lived tables.
       private class StringStreamWorker
@@ -25,7 +99,7 @@ module CrystalClick
         @lock = Thread::Mutex.new
         @ready = Thread::ConditionVariable.new
         @finished = Thread::ConditionVariable.new
-        @pending : Tuple(String, String, Slice(String), Int32)?
+        @pending : Tuple(String | PendingStage, String, Slice(String), Int32)?
         @stopped : Exception?
         @result : Array(ChecksumRecord) | Exception | Nil
 
