@@ -1029,3 +1029,107 @@ crystal spec --release spec/wide_string_lengths_simd_spec.cr spec/wide_string_pr
 
 Repeat the measurements when changing compiler flags, processor target,
 allocator, clocks, fixture contents, validation policy or reader lifetime.
+
+## LZ4 on short matches in public String columns
+
+The baseline is `6be56be`. Use the same `mergetree_merge.cr` harness
+and release flags in both builds. Use the reference and public projections
+above. The new encoder emits a short sequence with a fixed 16-byte copy
+only when both slices have room. It advances the checksum boundary by
+the actual sequence length. The disjoint decoder handles short literal
+runs and a single length extension together. It validates each distance
+against the logical output prefix, including the first eight bytes of a
+paired match when checking the second. Continued lengths still take the
+checked loop. The public exact and ordinary padded decoders are unchanged.
+
+For an isolated control, keep the **baseline** merged String payload files.
+Copy each `d6b6b392fd49dc78be23ac29482f718f.bin` from `all_1_4_1`
+to `streams/<table>-sdk.bin` or `streams/<table>-cpp.bin` according to its
+writer. Compile the same control in both environments. The output uses
+one CSV row per observation. A fixed stream hash in both arms is required.
+
+```bash
+export CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)"
+flags=(--release -Dwide_string_view -Dwide_compare_probe -Dwide_batch_compare)
+crystal build "${flags[@]}" benchmarks/mergetree_merge.cr -o runs/merge
+crystal build "${flags[@]}" benchmarks/wide_lz4_codec.cr -o runs/codec
+runs/codec new 3 8000000 streams/*-sdk.bin streams/*-cpp.bin
+crystal spec --release spec/{lz4,lz4_fast_decode,lz4_wide_fast_path,wide_lz4_guard,wide_lz4_encoding,wide_lz4_density,wide_lz4_variable_records,wide_lz4_numeric_packing}_spec.cr
+```
+
+Alternate the two executables in ABBA BAAB order. Each process checks the
+source frame checksum and reference output, warms up both paths, and takes
+three samples of at least eight million raw bytes per stream and operation.
+Divide baseline p50 by candidate p50. Decoding times the payload kernel
+with preallocated, disjoint padded buffers. Encoding uses the production
+record encoder, a reusable workspace, and includes frame construction and
+CityHash. The extra C++ streams probe sensitivity to a different block
+layout. Both codec binaries are CrystalClick. Only the whole-part tests
+below include native ClickHouse execution.
+
+Use 12 balanced rounds per platform and fixture after a separate warmup.
+Each round starts four fresh processes in varying order. The previous SDK,
+new SDK and ClickHouse each write four parts, merge them and read the
+result. A fourth process runs ClickHouse on the new SDK's four inputs,
+then reads its own merged output. This control has no write interval.
+Use zero background readers. The scan retains both columns and the
+independent row oracle checks the same retained buffers after timing.
+Report medians of within-round speed ratios, giving each of the 12
+platform/fixture combinations equal weight. A ratio above one favors
+the new SDK. The nearest-rank p95 is the maximum of twelve observations.
+
+### Measured speed ratios
+
+The first two columns replay the SDK String streams. The next three
+compare whole operations with the previous SDK, the last three with
+ClickHouse 27.1 on its own parts. Each whole-operation ratio is
+reference time divided by new SDK time. The native reader starts from
+an attached part. SDK catalog checks and staged merge readback remain
+enabled. The table describes these specific workflows on small parts.
+
+| Processor | Projection | Encode | Decode | Read / SDK | Write / SDK | Merge / SDK | Read / CH | Write / CH | Merge / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| EPYC | MTA | 1.324× | 1.213× | 0.990× | 1.040× | 1.055× | 0.449× | 0.300× | 0.618× |
+| EPYC | MusicBrainz | 1.311× | 1.722× | 1.014× | 1.075× | 1.159× | 0.334× | 0.284× | 0.572× |
+| EPYC | GEOROC | 1.295× | 1.824× | 1.312× | 1.142× | 1.241× | 0.944× | 0.293× | 0.477× |
+| EPYC | ChEMBL | 1.317× | 1.981× | 1.311× | 1.126× | 1.195× | 0.872× | 0.320× | 0.431× |
+| Graviton5 | MTA | 1.333× | 1.085× | 1.044× | 1.040× | 1.061× | 0.581× | 0.402× | 0.719× |
+| Graviton5 | MusicBrainz | 1.298× | 1.406× | 1.079× | 1.087× | 1.122× | 0.457× | 0.322× | 0.591× |
+| Graviton5 | GEOROC | 1.270× | 1.549× | 1.320× | 1.141× | 1.211× | 0.923× | 0.347× | 0.464× |
+| Graviton5 | ChEMBL | 1.307× | 1.521× | 1.317× | 1.139× | 1.220× | 0.696× | 0.387× | 0.458× |
+| M2 Max | MTA | 1.252× | 1.043× | 0.978× | 1.021× | 1.044× | 0.398× | 0.277× | 0.478× |
+| M2 Max | MusicBrainz | 1.377× | 1.370× | 1.054× | 1.002× | 1.097× | 0.302× | 0.255× | 0.405× |
+| M2 Max | GEOROC | 1.358× | 1.547× | 1.281× | 1.121× | 1.241× | 0.644× | 0.309× | 0.414× |
+| M2 Max | ChEMBL | 1.389× | 1.529× | 1.302× | 1.081× | 1.198× | 0.772× | 0.340× | 0.411× |
+
+The median across 12 cases was 1.314× for encoding and 1.525× for
+decoding. On the ClickHouse-produced String streams the same SDK tests
+gave 1.321× and 1.539×. For the whole operations the new SDK beat the
+previous SDK in 112/144 paired reads, 128/144 writes and 141/144 merges.
+The median speeds were 1.180×, 1.084× and 1.177×. Native ClickHouse
+was faster in every case by median time ratio.
+
+| Projection | SDK merged bytes | ClickHouse merged bytes | SDK space saved |
+| --- | ---: | ---: | ---: |
+| MTA | 308,351 | 316,836 | 2.68% |
+| MusicBrainz | 1,044,475 | 1,085,267 | 3.76% |
+| GEOROC | 2,996,363 | 3,357,945 | 10.77% |
+| ChEMBL | 1,428,722 | 1,581,530 | 9.66% |
+
+These are whole directory sizes. Both SDK builds produced identical
+files, including metadata, on all three machines. Official ClickHouse
+27.1.1.2425 checked 40 retained parts on macOS with `CHECK TABLE`
+and exact ordered RowBinary. The measured inventories matched those
+copies. All three release builds passed 76 focused tests including
+inaccessible guard pages. The macOS differential control used 8,000
+liblz4 blocks and 96,000 variations. Results or errors agreed with the
+previous decoder. liblz4 decoded 1,049 generated frames per build with
+identical aggregate encoded hashes.
+
+The Mac and Graviton5 hosts were shared. The Graviton5 group reached
+its 320 MiB limit with no group swap use or OOM kills. An additional
+12-round Mac run changed the MTA read ratio from 0.978× to 1.060×.
+The GEOROC and ChEMBL repeats measured 1.267× and 1.281×. The table
+keeps the first run for each platform. Small differences are inconclusive.
+Recheck after changing the compiler, allocator, CPU, block layout,
+fixtures, reader lifetime or validation policy.

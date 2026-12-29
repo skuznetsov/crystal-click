@@ -41,6 +41,11 @@ module CrystalClick
           # Reject it before clearing the table or recording any probes.
           storage = table.to_unsafe.to_slice(table.size).to_unsafe_bytes
           raise ArgumentError.new("LZ4 input overlaps position scratch") if LZ4.overlapping_buffers?(raw, storage)
+          # An internal borrower may have resized the Array. Only a full
+          # table covers every hash bucket. Replace it after the alias check.
+          if table.size != (1 << LZ4_HASH_BITS)
+            return @positions = Array(Int32).new(1 << LZ4_HASH_BITS, -1)
+          end
           table.fill(-1)
           table
         end
@@ -165,12 +170,24 @@ module CrystalClick
               position -= 1
               match_length += 1
             end
-            required = sequence_size(position - anchor, match_length - 4)
-            if required > frame.size - cursor
-              return write_literal_frame(raw, frame)
+            literals = position - anchor
+            # For short literal and match lengths, copy 16 bytes then place
+            # the offset over the speculative tail. These guards keep the
+            # fixed copy inside both slices. Only the actual sequence
+            # advances the cursor and contributes to the checksum.
+            if literals < 15 && match_length < 19 && frame.size - cursor >= 17 && raw.size - anchor >= 16
+              destination = frame.to_unsafe + cursor
+              destination.value = ((literals << 4) | (match_length - 4)).to_u8
+              (raw.to_unsafe + anchor).copy_to(destination + 1, 16)
+              distance = position - reference
+              destination[1 + literals] = (distance & 0xff).to_u8
+              destination[2 + literals] = (distance >> 8).to_u8
+              cursor += literals + 3
+            else
+              required = sequence_size(literals, match_length - 4)
+              return write_literal_frame(raw, frame) if required > frame.size - cursor
+              cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
             end
-
-            cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
             anchor = position + match_length
             position = anchor
             # The last two bytes of the match can prefix the next word.
@@ -274,12 +291,13 @@ module CrystalClick
         finish_lz4_frame(frame, cursor - CompressedBlock::FRAME_HEADER_SIZE, raw.size)
       end
 
-      # A checked slice followed by a fixed-size copy permits unaligned
-      # loads without a typed pointer into the input.
+      # Check the range before forming a pointer. Copy bytes into an
+      # aligned local word. The input may start at any byte offset.
       @[AlwaysInline]
       private def self.word_at(raw : Bytes, offset : Int32) : UInt64
+        raise IndexError.new("LZ4 word probe is out of bounds") if offset < 0 || offset > raw.size - 8
         value = 0_u64
-        raw[offset, 8].to_unsafe.copy_to(pointerof(value).as(UInt8*), 8)
+        (raw.to_unsafe + offset).copy_to(pointerof(value).as(UInt8*), 8)
         {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
           value
         {% else %}

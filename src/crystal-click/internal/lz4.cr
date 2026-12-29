@@ -117,39 +117,7 @@ module CrystalClick
               # The 16-byte literal load stays within the input slice.
               # The checked Int32 output limit and fast margin bound the cursor
               # difference to 0..expected_size throughout this loop.
-              if token < 15
-                distance = (input_cursor + 1).value.to_i | ((input_cursor + 2).value.to_i << 8)
-                input_cursor += 3
-                produced = (output_cursor - output_pointer).to_i32!
-                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
-                match_length = match_nibble.to_i32 &+ 4
-                if distance >= 16
-                  # History includes the entire 16-byte source. The fast
-                  # output margin also bounds this speculative store when
-                  # the logical match is shorter than 16 bytes.
-                  source = output_cursor - distance
-                  source.copy_to(output_cursor, 16)
-                  (source + 16).copy_to(output_cursor + 16, 8) if match_nibble > 12
-                elsif distance >= 8
-                  # Each eight byte load is initialized before its store:
-                  # the distance is at least one copy width. The last store
-                  # may extend by seven bytes within the fast output margin.
-                  source = output_cursor - distance
-                  source.copy_to(output_cursor, 8)
-                  if match_nibble > 4
-                    (source + 8).copy_to(output_cursor + 8, 8)
-                    (source + 16).copy_to(output_cursor + 16, 8) if match_nibble > 12
-                  end
-                elsif distance == 1
-                  # A single byte repeats for the whole match. The 32-byte
-                  # margin covers all 18 possible bytes. Only match_length
-                  # bytes become history for the next token.
-                  output_cursor.fill(18, (output_cursor - 1).value)
-                else
-                  copy_match_disjoint(output, produced, distance, match_length)
-                end
-                output_cursor += match_length
-              elsif token == 0x1b
+              if token == 0x1b
                 # One literal followed by a 15-byte match. Both fit the
                 # existing margins. The literal itself counts as history
                 # for distance one, and short distances can overlap.
@@ -181,41 +149,57 @@ module CrystalClick
                 copy_match_disjoint(output, produced, distance, 15)
                 input_cursor += 4
                 output_cursor += 16
-              elsif match_nibble == 15 && literal_length < 15
-                # The extension is at offset 3..17, inside the 18-byte input
-                # margin. Check the full output before moving either cursor.
-                # Leave continued lengths and overflow to the checked path.
-                extension = (input_cursor + 3 + literal_length).value.to_i32
-                match_length = 19 + extension
-                produced_before = (output_cursor - output_pointer).to_i32!
-                if extension == 255 || match_length + literal_length > expected_size.to_i32 - produced_before
-                  break
+              elsif (token.to_i | (input_cursor[3].to_i << 8)) == 0x0404
+                # Two zero-literal, eight-byte matches consume six input
+                # bytes and 16 output bytes. Load the two tokens together
+                # regardless of the first value to avoid a branch on the
+                # match length. The second may use the first as history.
+                first = input_cursor[1].to_i | (input_cursor[2].to_i << 8)
+                second = input_cursor[4].to_i | (input_cursor[5].to_i << 8)
+                history = (output_cursor - output_pointer).to_i32!
+                if first == 0 || first > history || second == 0 || second > (history &+ 8)
+                  raise CorruptPartError.new("invalid LZ4 match distance")
                 end
-                distance = (input_cursor + 1 + literal_length).value.to_i |
-                           ((input_cursor + 2 + literal_length).value.to_i << 8)
-                (input_cursor + 1).copy_to(output_cursor, 16) if literal_length != 0
-                input_cursor += 4 + literal_length
-                output_cursor += literal_length.to_i32
-                produced = (output_cursor - output_pointer).to_i32!
+                copy_match_disjoint(output, history, first, 8)
+                copy_match_disjoint(output, history &+ 8, second, 8)
+                input_cursor += 6
+                output_cursor += 16
+              elsif literal_length < 15
+                # A short literal run and its distance end at offset 3..17.
+                # Even a single extension byte fits the 18-byte input margin.
+                # Validate against logical history, never speculative stores.
+                next_input = input_cursor + 3 + literal_length
+                distance = next_input[-2].to_i | (next_input[-1].to_i << 8)
+                produced = (output_cursor - output_pointer).to_i32! &+ literal_length.to_i32
                 raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
-                if distance == 1
+                match_length = match_nibble.to_i32 &+ 4
+                if match_nibble == 15
+                  extension = next_input.value.to_i32
+                  match_length = 19 + extension
+                  # Leave continued or oversized lengths to the checked
+                  # loop with both cursors still at the original sequence.
+                  break if extension == 255 || match_length > expected_size.to_i32 - produced
+                  next_input += 1
+                end
+                (input_cursor + 1).copy_to(output_cursor, 16)
+                input_cursor = next_input
+                output_cursor += literal_length.to_i32
+                if distance >= 16
+                  if match_nibble == 15
+                    copy_match_wide(output, produced, distance, match_length)
+                  else
+                    # At distance >= 16 the first load is initialized and
+                    # disjoint. The optional two bytes can use that store.
+                    # Even 14 literals plus 18 bytes fit the output margin.
+                    source = output_cursor - distance
+                    source.copy_to(output_cursor, 16)
+                    (source + 16).copy_to(output_cursor + 16, 2) if match_nibble > 12
+                  end
+                elsif distance == 1
                   output_cursor.fill(match_length, (output_cursor - 1).value)
-                elsif distance >= 16
-                  copy_match_wide(output, produced, distance, match_length)
                 else
                   copy_match_disjoint(output, produced, distance, match_length)
                 end
-                output_cursor += match_length
-              elsif literal_length < 15 && match_nibble < 15
-                distance = (input_cursor + 1 + literal_length).value.to_i |
-                           ((input_cursor + 2 + literal_length).value.to_i << 8)
-                (input_cursor + 1).copy_to(output_cursor, 16)
-                input_cursor += 3 + literal_length
-                output_cursor += literal_length.to_i32
-                produced = (output_cursor - output_pointer).to_i32!
-                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
-                match_length = match_nibble.to_i32 &+ 4
-                copy_match_disjoint(output, produced, distance, match_length)
                 output_cursor += match_length
               else
                 # Leave extended literal lengths for the checked path.
