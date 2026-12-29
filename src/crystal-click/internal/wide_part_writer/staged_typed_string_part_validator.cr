@@ -27,17 +27,21 @@ module CrystalClick
         expected_mark_rows = Array(UInt64).new(mark_count)
         start = 0
         if value_part.sized_string?
-          value_part.each_packed_string_mark(value_name, WidePart::MAX_STRING_RANGE_BYTES) do |packed, mark_index|
+          # Read the staged files independently of the encoder. Borrow the
+          # decoded keys only for this mark, including the short last mark.
+          key_part.each_packed_string_pair_slices(key_name, value_part, value_name, WidePart::MAX_STRING_RANGE_BYTES) do |decoded_keys, packed, mark_index|
             rows = {rows_per_mark, keys.size - start}.min
             raise CorruptPartError.new("staged String marks do not match") unless rows > 0
             raise CorruptPartError.new("staged String marks do not match") unless mark_index == expected_mark_rows.size
-            expected_keys = key_part.read_uint64_mark_range(key_name, mark_index, 1)
-            unless expected_keys.size == rows && packed.size == rows
+            unless decoded_keys.size == rows && packed.size == rows
               raise CorruptPartError.new("staged String marks do not match")
             end
             expected_mark_rows << rows.to_u64
+            unless decoded_keys.to_unsafe_bytes == keys[start, rows].to_unsafe_bytes
+              raise CorruptPartError.new("staged String stream readback differs from input")
+            end
             rows.times do |offset|
-              unless expected_keys[offset] == keys[start + offset] && packed.read_only_string(offset).bytes_equal?(values[start + offset])
+              unless packed.read_only_string(offset).bytes_equal?(values[start + offset])
                 raise CorruptPartError.new("staged String stream readback differs from input")
               end
             end

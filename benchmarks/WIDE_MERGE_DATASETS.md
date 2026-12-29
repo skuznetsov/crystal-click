@@ -1203,3 +1203,57 @@ versions. Official ClickHouse 27.1.1.2425 on macOS verified 40 retained
 parts with `CHECK TABLE` and exact ordered RowBinary. These findings
 cover the four small projections above. Recheck after changing the
 writer, validators, fixtures, build, storage or host conditions.
+
+## Physical streams and paired staged readback
+
+Compare the previous SDK `0e62d03`, the physical stream changes and
+ClickHouse 27.1 `5990dbacadd0` in release builds. The SDK reuses an
+owned key buffer, builds nested T64 in one allocation, rejects LZ4 misses
+by a short tag and verifies staged keys and split strings in one paired
+scan. The changes were measured together.
+
+Each cell in the three time columns is the p50 in milliseconds for four
+sorted inserts into a fresh local table with no readers. The projections
+and timer boundaries are the same as in the preceding study. Each writer
+had one excluded warmup per projection. Twelve paired rounds covered all
+six launch orders twice. Saving is the median of `100 × (1 − new / old)`
+within rounds. The final column is the median of paired time ratios.
+A ratio above one favors ClickHouse.
+
+| Host | Projection | Previous | Updated | ClickHouse | Saving | Updated / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 21.28 | 20.75 | 7.04 | 3.3% | 3.097× |
+| M2 Max | MusicBrainz | 32.03 | 29.30 | 11.53 | 5.8% | 2.642× |
+| M2 Max | GEOROC | 45.05 | 41.13 | 17.09 | 10.5% | 2.384× |
+| M2 Max | ChEMBL | 32.54 | 27.70 | 11.75 | 10.1% | 2.338× |
+| Graviton5 | MTA | 8.37 | 7.99 | 4.20 | 5.3% | 1.906× |
+| Graviton5 | MusicBrainz | 16.07 | 12.39 | 6.84 | 23.6% | 1.793× |
+| Graviton5 | GEOROC | 33.16 | 27.50 | 13.59 | 16.5% | 2.012× |
+| Graviton5 | ChEMBL | 17.40 | 14.96 | 7.99 | 13.5% | 1.887× |
+| EPYC | MTA | 14.52 | 14.10 | 5.77 | 3.0% | 2.433× |
+| EPYC | MusicBrainz | 24.10 | 21.23 | 8.88 | 11.6% | 2.390× |
+| EPYC | GEOROC | 45.55 | 39.82 | 17.01 | 12.5% | 2.341× |
+| EPYC | ChEMBL | 25.58 | 23.54 | 10.26 | 7.8% | 2.300× |
+
+The updated SDK won 130 of 144 pairs against the previous SDK and one
+against ClickHouse. The latter was a Mac MTA round with a 59.99 ms C++
+sample. The SDK saved time by paired median in all twelve cases and
+ClickHouse led all twelve. The smallest Mac effect, MTA, won only seven
+of twelve pairs. Keep the first complete series on each host. Separate
+repeats on the shared ARM hosts saved 3.3–11.7% on M2 Max and 4.6–25.0%
+on Graviton5. Graviton5 timing ran separately from builds and specs
+under a 320 MiB limit with no swap, limit events or OOM kills.
+
+Nearest-rank p95 is the maximum of twelve. Graviton5 ChEMBL rose from
+21.96 to 26.66 ms, then fell from 20.99 to 18.23 ms in the repeat.
+These data do not establish a general tail latency improvement.
+
+Every SDK part file matched the previous version byte for byte. Each
+process checked the merged rows after timing. Official ClickHouse
+27.1.1.2425 on macOS checked 40 retained parts with `CHECK TABLE` and
+exact ordered RowBinary. A separate codec comparison matched 2,790
+records, including all T64 widths and the 4 MiB LZ4 boundary. Run
+`crystal spec -Dcrystal_click_test_failpoints spec/wide_staged_streams_spec.cr spec/wide_lz4_density_spec.cr`
+to exercise final-frame substitution, short marks and LZ4 collisions.
+Recheck after changing the writer, validator, fixtures, build or host.
+This comparison covers only these small local UInt64/String projections.

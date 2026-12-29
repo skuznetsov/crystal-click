@@ -627,9 +627,23 @@ disk format or persistent cache.
 
 ### Staged String verification
 
-Before exclusive publication the UInt64 and split String writer decodes
-one checked mark at a time. It compares keys directly and checks each
-length-delimited value against its input through a mark-local
+The scalar writer reuses an owned key buffer, passing only the populated
+prefix to the codec and raw hasher. The file write and both hash updates
+finish before that buffer can be reused. The T64 trial writes its nested
+header and matrices into one allocation. Bare T64 uses the same matrices.
+
+For short LZ4 words the 4 MiB block limit leaves ten high bits free in a
+32-bit position. The encoder uses those bits to reject unequal hash tags.
+Each live entry replaces the same bucket as before, even on a miss. Only
+the empty sentinel is special. A matching tag still requires the distance
+test and comparison of all five bytes before extending the match.
+
+Before exclusive publication the UInt64 and split String writer reopens
+the staged files and decodes paired marks. It checks both row counts,
+then compares the entire native UInt64 slice with the corresponding input
+slice. The reader handles alignment and little-endian decoding. A pending
+frame can be reused only if its full encoded snapshot matches the live
+bytes. The validator checks each length-delimited value through a mark-local
 `ReadOnlyString`. This includes empty strings, embedded zero bytes and
 non-UTF-8 payloads. The final short mark, stream bounds, mark row counts,
 checksum policy and primary index are checked before publication.

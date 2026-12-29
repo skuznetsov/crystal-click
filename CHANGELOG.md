@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reduce [WidePart insertion time](benchmarks/WIDE_MERGE_DATASETS.md#physical-streams-and-paired-staged-readback)
+  by reusing the key buffer, packing nested T64 directly, filtering LZ4
+  misses and validating staged UInt64/String marks together. The retained
+  tag never replaces a byte comparison.
+
 - Verify staged split String marks through `ReadOnlyString` and reuse
   [validated part generations](docs/mergetree-wide-merge.md#reusing-an-admitted-catalog-generation)
   across ordinary UInt64/String inserts. The API and disk format are unchanged.

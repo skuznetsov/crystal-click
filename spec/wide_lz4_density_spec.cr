@@ -113,6 +113,21 @@ describe "Wide LZ4 density and wire boundaries" do
     expect_raises(Exception, /last match too close/) { density_wire_decode(valid, 10) }
   end
 
+  it "proves the bytes even when two different words share the bucket and tag" do
+    workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    # These two five-byte words share all 24 retained hash bits (0x5effb5).
+    # The first ten bytes must remain literals despite the collision.
+    prefix = Bytes[0xdf, 0xb6, 0x0c, 0xd1, 0xe0, 0xaa, 0xce, 0x98, 0x4c, 0xa8]
+    {4096, 4 * 1024 * 1024}.each do |size|
+      raw = Bytes.new(size + 1, 0x42_u8)[1..]
+      prefix.copy_to(raw)
+      # Force probes near the largest position in the table as well.
+      prefix.copy_to(raw[-96, 10])
+      prefix.copy_to(raw[-48, 10])
+      density_check(raw, workspace).should be < size
+    end
+  end
+
   it "compresses short repeated words with independently varying tails" do
     workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
     {5, 6, 7}.each do |length|

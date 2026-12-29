@@ -36,13 +36,18 @@ module CrystalClick
         start_row = 0
         mark_index = 0
 
+        # Keep the mark snapshot stable through the file write and both
+        # hash updates. Only its populated prefix belongs to this frame.
+        key_buffer = Bytes.empty
         key_workspace = StreamEncoding::LZ4Workspace.new if pack_keys
         File.open(data_path, "wb") do |data_file|
           while mark = TupleLeafMarkSchedule.scheduled_mark(
                   schedule, mark_index, start_row, values.size, rows_per_mark, axis
                 )
             rows = mark.leaf_count
-            raw = Bytes.new(rows * 8)
+            byte_count = rows * 8
+            key_buffer = Bytes.new(byte_count) if key_buffer.size < byte_count
+            raw = key_buffer[0, byte_count]
             {% if IO::ByteFormat::SystemEndian == IO::ByteFormat::LittleEndian %}
               if encode_matches || pack_keys
                 values[mark.leaf_start, rows].to_unsafe_bytes.copy_to(raw)

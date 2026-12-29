@@ -217,3 +217,24 @@ marker damage, reader-to-writer reuse, cold and oversized parts, failed
 admissions and a second writer. Measure all four inserts on fresh tables
 with the same frozen projections and a native ClickHouse 27.1 control.
 Require identical SDK part trees and ordered readback outside the clock.
+
+### Physical streams and paired staged readback
+
+For the scalar UInt64/String writer, keep an owned snapshot per key mark
+until encoding, file I/O and both hashes have consumed it. Bound scratch by
+the largest mark and never include stale tail bytes. Preserve the exact
+frame, mark and checksum bytes. Keep the raw and encoded inputs disjoint.
+Use a short hash tag only to reject misses. Exercise colliding five-byte
+words at the upper block limit. A matching bucket and tag must still pass
+the exact distance and byte checks before a match can be emitted.
+
+Reopen the staged data. Compare every decoded key, String boundary and
+payload byte with the caller's input, including the short last mark. Reuse
+the existing checked paired scan without retaining a borrowed view beyond
+its callback. Fail before exclusive publication on damage to any lane or
+a valid replacement frame with different values. Keep nullable and legacy
+readers, type checks, row limits, mark schedules and primary index checks.
+
+Compare against 0e62d03 and native ClickHouse 27.1 on the four frozen
+projections. Require matching complete SDK trees, exact ordered readback
+and a paired, balanced insertion timer on all three hosts.

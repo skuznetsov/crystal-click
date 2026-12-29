@@ -34,6 +34,16 @@ module CrystalClick
     end
 
     def self.encode(raw : Bytes) : Bytes
+      encode_block(raw, false)
+    end
+
+    # The LZ4 trial consumes the T64 header and matrices together. Keep
+    # one allocation even when the writer ultimately selects bare T64.
+    def self.encode_nested(raw : Bytes) : Bytes
+      encode_block(raw, true)
+    end
+
+    private def self.encode_block(raw : Bytes, nested : Bool) : Bytes
       raise ArgumentError.new("invalid T64 UInt64 input") unless 0 < raw.size <= 4 * 1024 * 1024 && raw.size % 8 == 0
       lo = UInt64::MAX
       hi = 0_u64
@@ -46,11 +56,18 @@ module CrystalClick
       end
       bits = 64 - (lo ^ hi).leading_zeros_count.to_i
       count = raw.size // 8
-      output = Bytes.new(HEADER + ((count + 63) // 64) * bits * 8)
+      prefix = nested ? CompressedBlock::HEADER_SIZE : 0
+      block = Bytes.new(prefix + HEADER + ((count + 63) // 64) * bits * 8)
+      if nested
+        block[0] = CompressedBlock::METHOD_T64
+        IO::ByteFormat::LittleEndian.encode(block.size.to_u32, block[1, 4])
+        IO::ByteFormat::LittleEndian.encode(raw.size.to_u32, block[5, 4])
+      end
+      output = block[prefix..]
       output[0] = COOKIE
       IO::ByteFormat::LittleEndian.encode(lo, output[1, 8])
       IO::ByteFormat::LittleEndian.encode(hi, output[9, 8])
-      return output if bits == 0
+      return block if bits == 0
 
       full = bits // 8
       extra = bits & 7
@@ -89,7 +106,7 @@ module CrystalClick
         base += bits * 8
         first += 64
       end
-      output
+      block
     end
 
     def self.decode(input : Bytes, size : Int32, workspace : CompressedBlock::DecodeWorkspace, limit : Int64 = CompressedBlock::DEFAULT_MAX_FRAME) : Bytes

@@ -4,7 +4,9 @@ module CrystalClick
     # The literal path stays byte-for-byte aligned with the legacy Wide helper.
     class StreamEncoding
       private LZ4_MIN_RAW_BYTES = 4 * 1024
-      private LZ4_MAX_RAW_BYTES = 4 * 1024 * 1024
+      # Only 22 bits are needed for positions in a 4 MiB raw block.
+      private LZ4_MAX_RAW_BYTES = 1 << 22
+      private LZ4_OFFSET_MASK   = LZ4_MAX_RAW_BYTES - 1
       private LZ4_MIN_MATCH     =      8
       private LZ4_LAST_LITERALS =      5
       private LZ4_MFLIMIT       =     12
@@ -82,12 +84,8 @@ module CrystalClick
         raise ArgumentError.new("unaligned UInt64 stream") unless raw.size % 8 == 0
         workspace.check_source!(raw)
         if 512 <= raw.size <= LZ4_MAX_RAW_BYTES
-          packed = T64.encode(raw)
-          nested = Bytes.new(CompressedBlock::HEADER_SIZE + packed.size)
-          nested[0] = CompressedBlock::METHOD_T64
-          write_uint32_le(nested, 1, nested.size.to_u32)
-          write_uint32_le(nested, 5, raw.size.to_u32)
-          packed.copy_to(nested[CompressedBlock::HEADER_SIZE..])
+          nested = T64.encode_nested(raw)
+          packed = nested[CompressedBlock::HEADER_SIZE..]
           compressed = encode_matches(nested, workspace, sizes: false, short_words: true, planes: true)
           block = compressed[CompressedBlock::CHECKSUM_SIZE..]
           chain = 3 + block.size < packed.size
@@ -136,7 +134,19 @@ module CrystalClick
         position = 0
 
         while position <= match_start_limit
-          if sizes
+          if short_words
+            # The sample table was cleared before this loop. Tagged entries
+            # can be negative. Only -1 is empty, since the last possible
+            # probe precedes the all-ones offset by at least MFLIMIT - 1.
+            hash, tag = tagged_hash5(raw, position)
+            entry = positions[hash]
+            positions[hash] = position | tag
+            reference = entry & LZ4_OFFSET_MASK
+            if (entry & ~LZ4_OFFSET_MASK) != tag || entry == -1
+              position += 1
+              next
+            end
+          elsif sizes
             # The two halves of the same bounded table index single
             # lengths and consecutive pairs. Prefer a proven pair over
             # the most recent isolated length. Keep all probes aligned.
@@ -153,7 +163,7 @@ module CrystalClick
               end
             end
           else
-            hash = short_words ? hash5(raw, position) : hash8(raw, position)
+            hash = hash8(raw, position)
             reference = positions[hash]
             positions[hash] = position
           end
@@ -192,7 +202,8 @@ module CrystalClick
             position = anchor
             # The last two bytes of the match can prefix the next word.
             if short_words && position <= match_start_limit
-              positions[hash5(raw, position - 2)] = position - 2
+              hash, tag = tagged_hash5(raw, position - 2)
+              positions[hash] = (position - 2) | tag
             end
             next
           end
@@ -374,10 +385,20 @@ module CrystalClick
           (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
       end
 
+      # Keep the same bucket and use the next ten hash bits to reject
+      # misses without another load from the input. A tag match is only
+      # a candidate. Distance and all five source bytes are still checked.
+      @[AlwaysInline]
+      private def self.tagged_hash5(raw : Bytes, position : Int32) : {Int32, Int32}
+        mixed = (word_at(raw, position) << 24) &* 11_400_714_785_074_694_791_u64
+        bucket = (mixed >> (64 - LZ4_HASH_BITS)).to_i
+        tag = (mixed >> (32 - LZ4_HASH_BITS)).to_i! & ~LZ4_OFFSET_MASK
+        {bucket, tag}
+      end
+
       @[AlwaysInline]
       private def self.hash5(raw : Bytes, position : Int32) : Int32
-        value = word_at(raw, position) << 24
-        ((value &* 11_400_714_785_074_694_791_u64) >> (64 - LZ4_HASH_BITS)).to_i
+        tagged_hash5(raw, position)[0]
       end
 
       @[AlwaysInline]
