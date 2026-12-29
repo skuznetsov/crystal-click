@@ -92,6 +92,10 @@ end
 private def t64_expect_rejection(frame : Bytes)
   error = expect_raises(Exception) { CrystalClick::CompressedBlock.decode_all(frame) }
   (error.is_a?(CrystalClick::Error) || error.is_a?(ArgumentError)).should be_true
+  workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new(padded_lz4: true)
+  expect_raises(error.class) do
+    CrystalClick::CompressedBlock.decode_frame_into(frame, 0_i64, workspace)
+  end
 end
 
 # Slow, bit-addressed reference encoder. The checked-in ClickHouse frames
@@ -171,6 +175,85 @@ describe "ClickHouse 27.1 UInt64 T64 byte transpose" do
         end
       end
     end
+  end
+
+  it "checks both extrema in every narrow lane including the last full group before a tail" do
+    # Only one lane holds the true minimum or maximum. Move the declared
+    # bound inwards without changing the shared prefix or matrix geometry.
+    {3, 7, 8, 9, 15, 16, 17, 23}.each do |width|
+      prefix = 0xfedcba9800000000_u64
+      mask = (1_u64 << width) - 1
+      8.times do |lane|
+        values = Array(UInt64).new(75, prefix | (mask >> 1))
+        values[64 + lane] = prefix
+        values[64 + (lane + 1) % 8] = prefix | mask
+        frame = t64_reference_frame(values)
+        CrystalClick::CompressedBlock.decode_all(frame).should eq(t64_u64_bytes(values))
+        { {26, prefix + 1}, {34, prefix | (mask - 1)} }.each do |offset, changed|
+          bad = frame.dup
+          IO::ByteFormat::LittleEndian.encode(changed, bad[offset, 8])
+          t64_rechecksum(bad)
+          {bad, t64_literal_chain(bad)}.each do |encoded|
+            expect_raises(CrystalClick::CorruptPartError, "T64 extrema mismatch") do
+              CrystalClick::CompressedBlock.decode_all(encoded)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  it "uses private LZ4 padding only within the nested stage limit and accounts for it" do
+    values = [0_u64, 0x7fff_u64]
+    plain = t64_reference_frame(values)
+    nested = t64_literal_chain(plain)
+    raw = t64_u64_bytes(values)
+    stage = plain.size - CrystalClick::CompressedBlock::CHECKSUM_SIZE
+    pad = CrystalClick::LZ4::PADDING_SIZE
+    {0, pad - 1, pad}.each do |spare|
+      limit = (stage + spare).to_i64
+      workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new(padded_lz4: true)
+      frame = workspace.decode_owned(nested, 65536_i64, limit)
+      frame.output.should eq(raw)
+      workspace.buffer_capacity.should eq(stage + (spare == pad ? pad : 0))
+      # Reusing the private stage may not overwrite a transferred result.
+      changed = t64_literal_chain(t64_reference_frame([1_u64, 0x7ffe_u64]))
+      workspace.decode_owned(changed, 65536_i64, limit).output.should_not eq(raw)
+      frame.output.should eq(raw)
+      expect_raises(CrystalClick::CorruptPartError) do
+        workspace.decode_owned(nested, 65536_i64, stage.to_i64 - 1)
+      end
+    end
+    exact = CrystalClick::CompressedBlock::DecodeWorkspace.new
+    exact.decode_owned(nested, 65536_i64, 65536_i64).output.should eq(raw)
+    exact.buffer_capacity.should eq(stage)
+  end
+
+  it "keeps transferred frames intact across smaller, exact and malformed nested stages" do
+    workspace = CrystalClick::CompressedBlock::DecodeWorkspace.new(padded_lz4: true)
+    # The independent ClickHouse vectors contain LZ4 matches.
+    full = workspace.decode_owned(t64_ch27_frame("full_chain"), 65536_i64, 65536_i64)
+    capacity = workspace.buffer_capacity
+    nine = workspace.decode_owned(t64_ch27_frame("nine_bits_chain"), 65536_i64, 65536_i64)
+    small = t64_reference_frame([0_u64, 0x7fff_u64])
+    limit = small.size.to_i64 - CrystalClick::CompressedBlock::CHECKSUM_SIZE
+    chain = t64_literal_chain(small)
+    expected = t64_u64_bytes([0_u64, 0x7fff_u64])
+    workspace.decode_owned(chain, 65536_i64, 65536_i64).output.should eq(expected)
+    workspace.decode_owned(chain, 65536_i64, limit).output.should eq(expected)
+    capacity.should be > limit
+    workspace.buffer_capacity.should eq(capacity)
+
+    broken = t64_ch27_frame("full_chain")
+    # The first token has eleven literals. Its match cannot use distance zero.
+    broken[37].should eq(0xb3_u8)
+    broken[49, 2].fill(0_u8)
+    expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+      workspace.decode_owned(t64_rechecksum(broken), 65536_i64, 65536_i64)
+    end
+    workspace.decode_owned(chain, 65536_i64, limit).output.should eq(expected)
+    full.output.should eq(t64_u64_bytes(t64_ch27_values("full")))
+    nine.output.should eq(t64_u64_bytes(t64_ch27_values("nine_bits")))
   end
 
   it "decodes individual frames with offsets and a reused workspace" do

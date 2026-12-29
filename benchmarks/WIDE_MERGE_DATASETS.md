@@ -1479,3 +1479,130 @@ policy and immutable-part assumptions. Run
 for dispatch, boundary, byte-change and guard-page cases. Repeat the
 comparison after changes to the writer, validation, fixtures, compiler,
 storage or host conditions.
+
+## WidePart decompression during staged readback
+
+Compared with `dcfaf32`, the disjoint padded LZ4 loop now handles
+15–269 literals with a single extension byte when both cursor margins
+still fit after the run. The loop checks the match distance against
+logical history. Longer extensions and tails retain the checked path.
+A private intermediate for T64 + LZ4 can use the same loop if the
+seven spare bytes fit the stage limit and Int32 slice size. The workspace
+charges the whole allocation. A transferred frame stays independently
+owned. Padded numeric readers also use this intermediate.
+
+T64 specializes complete groups of eight UInt64 values with zero to
+two whole byte columns and expands up to seven extra bit planes.
+The extrema and final padding checks remain in place. Of 402,856 keys
+and lengths in the four projections, 400,808 have 1–23 varying bits.
+The measurements cover the combined changes. They do not isolate the
+contribution of each code change.
+
+### Insert time on the four frozen projections
+
+The control, updated SDK and ClickHouse 27.1 C++ writer at `5990dbac`
+ran in fresh processes, with one excluded warmup per writer and all six
+orders twice. Each case writes four parts without concurrent readers.
+The local UInt64/String data, 8,192-row marks and clock boundaries match
+the catalog study above. Each host ran an uninstrumented primary series,
+a separate instrumented SDK comparison, then an uninstrumented repeat
+with the same binaries. Compare results within a host and series.
+
+Host times in ms sum one p50 per projection. Savings use one minus the
+ratio of the updated and previous sums. The last column divides the
+updated sum by the ClickHouse sum. Both ratios use unrounded inputs.
+
+| Host | Previous | Updated | ClickHouse | Saving | Repeat saving | Updated / CH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 102.68 | 100.10 | 43.60 | 2.52% | 2.08% | 2.30× |
+| Graviton 5 | 57.72 | 57.29 | 32.52 | 0.74% | 0.31% | 1.76× |
+| EPYC | 93.41 | 92.80 | 42.23 | 0.65% | 0.59% | 2.20× |
+
+Per projection, the three times are primary p50 in ms. The last three
+columns use medians of matched round savings and ratios. These can
+differ in sign from a comparison of the two independent medians.
+
+| Host | Projection | Previous | Updated | ClickHouse | Paired saving | Repeat paired saving | Updated / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 17.837 | 17.823 | 6.450 | -1.07% | +3.22% | 2.745× |
+| M2 Max | MusicBrainz | 23.940 | 22.248 | 8.970 | +4.58% | +0.71% | 2.468× |
+| M2 Max | GEOROC | 36.885 | 36.062 | 16.835 | +0.67% | +1.98% | 2.175× |
+| M2 Max | ChEMBL | 24.023 | 23.967 | 11.341 | +1.48% | +2.21% | 2.106× |
+| Graviton 5 | MTA | 7.145 | 7.131 | 4.170 | -0.14% | +0.51% | 1.716× |
+| Graviton 5 | MusicBrainz | 11.494 | 11.514 | 6.915 | -2.54% | +1.28% | 1.701× |
+| Graviton 5 | GEOROC | 24.938 | 24.853 | 13.359 | +1.19% | -0.60% | 1.866× |
+| Graviton 5 | ChEMBL | 14.142 | 13.792 | 8.080 | +1.50% | +0.18% | 1.712× |
+| EPYC | MTA | 12.436 | 12.036 | 5.842 | +3.54% | +0.20% | 2.043× |
+| EPYC | MusicBrainz | 19.976 | 20.021 | 9.003 | +0.50% | +1.12% | 2.195× |
+| EPYC | GEOROC | 38.367 | 38.222 | 17.092 | +0.81% | +0.15% | 2.223× |
+| EPYC | ChEMBL | 22.630 | 22.518 | 10.298 | +0.31% | -0.07% | 2.194× |
+
+The update beat the control in 87/144 primary and 90/144 repeat rounds.
+ClickHouse won every matched round against the update in both series.
+The updated SDK had a lower p50 in 10/12 primary and 9/12 repeat cases.
+The Linux differences are small and several paired savings changed sign.
+Nearest-rank p95 is the maximum of twelve. On Graviton MusicBrainz it
+rose from 12.80 to 17.47 ms in the primary series. On Mac ChEMBL it rose
+from 25.13 to 32.28 ms in the repeat. This study makes no claim about
+tail latency, full SQL ingestion, concurrent loads or large parts.
+
+### Staged decoder profiles
+
+Separate instrumented SDK builds alternated the starting writer in
+twelve pairs per projection after a warmup. The figures sum four
+projection medians in ms, previous → updated. The combined decoder
+interval adds the inner LZ4 and T64 loops in each sample before taking
+medians. It excludes allocation and includes both stages of each
+chained frame. The outer recheck includes opening, decoding, comparison
+and validation. Nested medians need not sum to their parent.
+
+| Host | LZ4 | T64 | Both | Decoder saving | Full recheck |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 4.66 → 4.06 | 0.82 → 0.78 | 5.48 → 4.84 | 11.67% | 21.78 → 21.81 |
+| Graviton 5 | 3.92 → 3.74 | 0.65 → 0.60 | 4.60 → 4.35 | 5.30% | 14.24 → 14.13 |
+| EPYC | 4.38 → 4.28 | 1.21 → 1.05 | 5.60 → 5.34 | 4.59% | 22.63 → 22.22 |
+
+The physical inventory across all four inputs per projection gave
+32 LZ4, 61 T64 + LZ4 and 3 T64 frames. Each profile agreed on call and
+byte counts, including 48 lookahead hits requiring an exact match of
+the encoded frame. Reuse was excluded from the decoder timers.
+The two loops accounted for only 5–8% of baseline instrumented writes.
+On EPYC the combined decoder time increased on GEOROC and ChEMBL.
+On Graviton the wider key-frame interval for MusicBrainz, including
+allocation and snapshots, rose from 0.43 to 0.69 ms. The full Mac recheck
+was flat and its instrumented write went from 103.69 to 104.70 ms.
+Only the uninstrumented series supports the end-to-end comparison.
+It cannot attribute the entire observed difference to decoder savings.
+
+In the updated profiles the String payload encoder took 26.25 ms on
+M2 Max, 24.63 ms on Graviton and 36.10 ms on EPYC. These are about
+25%, 43% and 39% of instrumented insert time respectively. The interval
+includes construction of the LZ4 frame and its checksum. It is a useful
+target for a separate study.
+
+### Controls and limits
+
+All SDK part trees matched the control byte for byte. Official ClickHouse
+27.1.1.2425 on Mac checked 40 retained parts and reproduced their ordered
+RowBinary. The SDK still reopens staged files, checks types and sizes
+and compares keys, string boundaries and payloads. It does not rehash
+every staged frame. Replacing a lookahead key frame with a different
+valid frame of the same size, inode and mtime prevented publication
+and left no staging residue.
+
+Run the following focused selection in debug and release modes.
+
+```sh
+crystal spec --release -Dcrystal_click_test_failpoints \
+  spec/lz4_long_literal_fast_path_spec.cr spec/wide_lz4_guard_spec.cr \
+  spec/wide_t64_compatibility_spec.cr spec/wide_staged_streams_spec.cr
+```
+
+Selected debug runs passed 363 examples on Mac and EPYC and 317 on
+Graviton. The Mac release selection passed 55. One earlier Mac run
+raised the thread-identity guard in `wide_catalog_live_spec.cr` before
+a second scan. Two subsequent 363-example runs and 30 focused processes
+per revision passed. The cause remains unresolved. The Mac and Graviton
+were shared. Graviton used native execution in 320 MiB scopes without
+swap. EPYC measurements used CPUs 8–16. Remeasure after changing the
+codecs, validation policy, compiler, fixture geometry or host conditions.

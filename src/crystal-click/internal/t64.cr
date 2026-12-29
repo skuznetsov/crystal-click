@@ -142,25 +142,38 @@ module CrystalClick
           x = 0_u64
           if extra > 0
             pos = base + full * 64 + group // 8
-            extra.times do |plane|
-              x |= input[pos + plane * 8].to_u64 << (plane * 8)
-            end
+            x = input[pos].to_u64
+            {% for plane in 1...7 %}
+              x |= input[pos + {{plane * 8}}].to_u64 << {{plane * 8}} if extra > {{plane}}
+            {% end %}
             x = transpose(x)
           end
-          # The common narrow case reads two contiguous byte columns at
-          # most. Check each slice once, then expand eight complete rows.
-          # Partial groups still go through the padding checks below.
+          # Resolve the number of whole byte columns once per eight rows.
+          # Each specialization uses fixed shifts for the transposed bits.
+          # Incomplete groups still check every padding row below.
           if full <= 2 && group + 8 <= rows
-            a = full >= 1 ? read_word(input, base + group) : 0_u64
-            b = full >= 2 ? read_word(input, base + group + 64) : 0_u64
             out_group = dest[(first + group) * 8, 64]
-            {% for j in 0...8 %}
-              v = common | ((a >> {{j * 8}}) & 255_u64) |
-                  (((b >> {{j * 8}}) & 255_u64) << 8) |
-                  (((x >> {{j * 8}}) & 255_u64) << (full * 8))
-              actual_lo = v if v < actual_lo
-              actual_hi = v if v > actual_hi
-              IO::ByteFormat::LittleEndian.encode(v, out_group[{{j * 8}}, 8])
+            {% for width in 0..2 %}
+              if full == {{width}}
+                {% if width >= 1 %}
+                  a = read_word(input, base + group)
+                {% end %}
+                {% if width >= 2 %}
+                  b = read_word(input, base + group + 64)
+                {% end %}
+                {% for j in 0...8 %}
+                  v = common | (((x >> {{j * 8}}) & 255_u64) << {{width * 8}})
+                  {% if width >= 1 %}
+                    v |= (a >> {{j * 8}}) & 255_u64
+                  {% end %}
+                  {% if width >= 2 %}
+                    v |= ((b >> {{j * 8}}) & 255_u64) << 8
+                  {% end %}
+                  actual_lo = v if v < actual_lo
+                  actual_hi = v if v > actual_hi
+                  IO::ByteFormat::LittleEndian.encode(v, out_group[{{j * 8}}, 8])
+                {% end %}
+              end
             {% end %}
             group += 8
             next

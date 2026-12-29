@@ -62,8 +62,17 @@ module CrystalClick
       def decode_t64_chain(payload : Bytes, stage_size : Int32, expected : Int32, limit : Int64) : Bytes
         raise CorruptPartError.new("T64 output over limit") if expected > limit
         T64.check_nested_size!(stage_size.to_i64, expected.to_i64, limit)
-        @t64_stage = Bytes.new(stage_size) if @t64_stage.size < stage_size
-        stage = LZ4.decode_into(payload, @t64_stage, stage_size)
+        # Only private stage storage can absorb rounded LZ4 stores. Keep
+        # the padding inside the caller's limit and the Slice size range.
+        padded = @padded_lz4 && stage_size <= Int32::MAX - LZ4::PADDING_SIZE &&
+                 stage_size.to_i64 + LZ4::PADDING_SIZE <= limit
+        capacity = padded ? stage_size + LZ4::PADDING_SIZE : stage_size
+        @t64_stage = Bytes.new(capacity) if @t64_stage.size < capacity
+        stage = if padded
+                  LZ4.decode_into_disjoint_padded(payload, @t64_stage, stage_size)
+                else
+                  LZ4.decode_into(payload, @t64_stage, stage_size)
+                end
         raise UnsupportedFormatError.new("expected nested T64 block") unless stage[0] == METHOD_T64
         unless IO::ByteFormat::LittleEndian.decode(UInt32, stage[1, 4]) == stage_size &&
                IO::ByteFormat::LittleEndian.decode(UInt32, stage[5, 4]) == expected

@@ -47,6 +47,39 @@ require "./spec_helper"
       end
     end
 
+    it "bounds extended literals by the readable input and the logical output" do
+      with_lz4_guard do |input_end|
+        with_lz4_guard do |output_end|
+          {15, 16, 31, 32, 33, 47, 48, 49, 268, 269}.each do |n|
+            literals = Bytes.new(n) { |i| (i &* 31).to_u8! }
+            # Exactly 18 input bytes after the run, then exactly 32
+            # output bytes after the run. Both use the last legal byte.
+            { {0xff_u8, Bytes[1, 0, 0, 0xe0] + Bytes.new(14, 0x5a_u8), 33},
+             {0xf0_u8, Bytes[15, 0, 0xf0, 13] + Bytes.new(28, 0x5a_u8), 32} }.each do |token, rest, produced|
+              block = Bytes[token, (n - 15).to_u8] + literals + rest
+              input = Slice.new(input_end - block.size, block.size)
+              block.copy_to(input)
+              raw = n + produced
+              size = raw + CrystalClick::LZ4::PADDING_SIZE
+              output = Slice.new(output_end - size, size)
+              expected = CrystalClick::LZ4.decode(block, raw)
+              CrystalClick::LZ4.decode_into_disjoint_padded(input, output, raw).should eq(expected)
+              input.should eq(block)
+              expect_raises(CrystalClick::CorruptPartError) do
+                CrystalClick::LZ4.decode_into_disjoint_padded(input, output[1..], raw - 1)
+              end
+              # One byte short, still ending at the inaccessible page.
+              short = input[1..]
+              block[0, short.size].copy_to(short)
+              expect_raises(CrystalClick::CorruptPartError) do
+                CrystalClick::LZ4.decode_into_disjoint_padded(short, output, raw)
+              end
+            end
+          end
+        end
+      end
+    end
+
     it "packs unaligned high-entropy and repeating input slices up to an inaccessible page" do
       workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
       with_lz4_guard do |input_end|

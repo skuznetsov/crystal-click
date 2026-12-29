@@ -84,7 +84,7 @@ module CrystalClick
                     CompressedBlock.decode_frame_into_disjoint_padded_destination(
                       encoded, 0_i64, buffer, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
                   else
-                    workspace = @workspace ||= CompressedBlock::DecodeWorkspace.new
+                    workspace = @workspace ||= CompressedBlock::DecodeWorkspace.new(padded_lz4: true)
                     workspace.decode_owned(encoded, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
                   end
         frame = CompressedBlock::Frame.new(offset + decoded.end_offset, decoded.output)

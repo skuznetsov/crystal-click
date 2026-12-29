@@ -202,8 +202,39 @@ module CrystalClick
                 end
                 output_cursor += match_length
               else
-                # Leave extended literal lengths for the checked path.
-                break
+                # One extension byte covers runs of 15..269 literals. Stay
+                # here only if both cursors are still within their limits
+                # after the run. The distance, a match extension and the
+                # rounded copies then fit the same margins as a short run.
+                # Leave longer runs and the final one to the checked loop.
+                extension = input_cursor[1]
+                literals = 15 + extension.to_i32
+                break if extension == 255 || literals > (input_limit - input_cursor) - 2 || literals > output_limit - output_cursor
+                literal_source = input_cursor + 2
+                next_input = literal_source + literals + 2
+                distance = next_input[-2].to_i | (next_input[-1].to_i << 8)
+                produced = (output_cursor - output_pointer).to_i32! &+ literals
+                raise CorruptPartError.new("invalid LZ4 match distance") if distance == 0 || distance > produced
+                match_length = match_nibble.to_i32 &+ 4
+                if match_nibble == 15
+                  extension = next_input.value.to_i32
+                  match_length = 19 + extension
+                  break if extension == 255 || match_length > expected_size.to_i32 - produced
+                  next_input += 1
+                end
+                literal_source.copy_to(output_cursor, 32)
+                copied = 32
+                while copied < literals
+                  (literal_source + copied).copy_to(output_cursor + copied, 16)
+                  copied += 16
+                end
+                if distance >= 16
+                  copy_match_wide(output, produced, distance, match_length)
+                else
+                  copy_match_disjoint(output, produced, distance, match_length)
+                end
+                input_cursor = next_input
+                output_cursor += literals + match_length
               end
             end
             input_index = (input_cursor - input_pointer).to_i32

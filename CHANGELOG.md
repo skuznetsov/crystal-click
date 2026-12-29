@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Speed up bounded LZ4 literal copies and narrow T64 groups during WidePart
+  readback. Keep independent staged comparisons and exact decoding when
+  the private intermediate cannot fit padding.
+  [Paired write measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-decompression-during-staged-readback)
+  show lower combined decoder time on three hosts. The full Mac recheck
+  was flat and Linux insert savings were below one percent.
+
 - Reduce repeated WidePart catalog checks for ordinary typed columns and
   compare staged split String marks directly with their input slices.
   [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#catalog-admission-and-staged-string-verification)

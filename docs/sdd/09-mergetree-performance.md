@@ -271,3 +271,18 @@ Keep the controls and checks inside each writer's existing clock. Accept
 a faster path only with matched physical output, ordered readback and
 native paired timings on the four frozen projections. If the change
 weakens admission or revalidation, retain the previous path.
+
+### Decompression during staged readback
+
+Use `dcfaf32` as the control. Time actual frame decoding separately for
+keys, lengths and payloads. Account for lookahead reuse separately from
+decoding. Compare insert time with uninstrumented writers on the same
+four inputs. A faster decoder alone does not establish faster inserts.
+
+Preserve independent decoding of the staged streams, all byte and row
+checks, frame and workspace limits, exact lookahead comparison and
+pre-publication cleanup. Require identical bytes for valid input and the
+same rejection of malformed frames, padding, extrema and overlapping
+storage. Reject any change that leaks a borrowed buffer into the next
+mark. Check against an independent decoder and the official ClickHouse
+readback controls before retaining a measured improvement.
