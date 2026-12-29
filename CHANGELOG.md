@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reduce WidePart LZ4 probe and match emission costs while preserving
+  encoded bytes on the tested inputs. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-string-encoding-and-insert-time)
+  show lower String frame time in all twelve cases and lower total
+  insertion time in both series on each host. Individual insert times
+  varied, especially on the shared Mac.
+
 - Speed up bounded LZ4 literal copies and narrow T64 groups during WidePart
   readback. Keep independent staged comparisons and exact decoding when
   the private intermediate cannot fit padding.

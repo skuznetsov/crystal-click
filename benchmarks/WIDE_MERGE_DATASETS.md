@@ -1606,3 +1606,129 @@ per revision passed. The cause remains unresolved. The Mac and Graviton
 were shared. Graviton used native execution in 320 MiB scopes without
 swap. EPYC measurements used CPUs 8–16. Remeasure after changing the
 codecs, validation policy, compiler, fixture geometry or host conditions.
+
+## WidePart String encoding and insert time
+
+The baseline is `f241c86`. The update keeps the order of all LZ4
+probes. It borrows a fixed, bounds-checked slice of the cleared position
+table for one encode. The high ten bits of a short-word entry hold its
+tag. XOR cancels equal tags. A mismatch leaves a bit above the 22-bit
+offset. The empty entry retains all 22 offset bits, beyond the final
+probe even at the 4 MiB input cap. An unsigned comparison rejects both.
+Distances and the actual bytes are still checked, including on collisions.
+
+The short emitter now accepts a single match extension for lengths
+19 through 273. The largest sequence takes 18 bytes with 14 literals,
+including the token, distance and extension. The speculative copy needs
+16 readable source bytes and writes at most through destination byte 16,
+counting from zero. The extension can reach byte 17. A shorter buffer,
+a longer match or 15 or more literals uses the exact path. Only the
+logical sequence advances the cursor. The shared code also handles
+numeric and nested frames. These timings cover the combined change.
+
+### Insertion results
+
+Two separate uninstrumented series used the same binaries on each
+host. Each included one excluded warmup and all six launch orders
+twice per projection, in fresh processes. The paired SDK profile ran
+between them. Every timed operation inserted four parts without readers.
+The public UInt64/String projections, 8,192-row marks and boundaries
+match the catalog study. The ClickHouse 27.1 comparator is the native
+C++ writer at `5990dbac`, including finalize, commit and prewarm.
+CrystalClick includes input and catalog checks, staged verification and
+publication. Both prepare inputs beforehand and check the merge outside
+the insert timer.
+
+The first three times sum four primary p50 values in milliseconds.
+Each saving is one minus the updated sum divided by its baseline sum
+within that series. The last column divides the updated primary sum
+by the ClickHouse sum. Values above one mean CrystalClick took longer.
+
+| Host | Baseline | Updated | C++ | Saving | Repeat saving | Updated / C++ |
+|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | 100.14 | 99.53 | 45.04 | 0.60% | 4.20% | 2.21× |
+| Graviton 5 | 58.43 | 56.72 | 33.05 | 2.93% | 1.86% | 1.72× |
+| EPYC | 92.13 | 88.17 | 42.15 | 4.31% | 4.08% | 2.09× |
+
+The per-projection times are primary p50 in milliseconds. Savings and
+the last ratio are medians of per-round comparisons. A median of paired
+savings can differ in sign from a comparison of two separate p50 values.
+
+| Host | Projection | Baseline | Updated | C++ | Paired saving | Repeat | Updated / C++ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | MTA | 17.546 | 17.599 | 6.752 | +1.39% | +2.00% | 2.534× |
+| M2 Max | MusicBrainz | 22.371 | 21.668 | 9.483 | +3.06% | +7.79% | 2.310× |
+| M2 Max | GEOROC | 35.913 | 35.535 | 17.168 | +0.65% | +1.13% | 2.033× |
+| M2 Max | ChEMBL | 24.307 | 24.731 | 11.640 | -1.36% | +0.70% | 2.146× |
+| Graviton 5 | MTA | 7.183 | 7.014 | 4.314 | +2.22% | +2.14% | 1.655× |
+| Graviton 5 | MusicBrainz | 11.361 | 11.392 | 6.852 | +0.18% | +3.66% | 1.640× |
+| Graviton 5 | GEOROC | 25.971 | 24.834 | 13.751 | +3.24% | +1.85% | 1.786× |
+| Graviton 5 | ChEMBL | 13.914 | 13.477 | 8.137 | +2.62% | +2.46% | 1.669× |
+| EPYC | MTA | 12.052 | 12.023 | 5.782 | +0.32% | +0.51% | 2.059× |
+| EPYC | MusicBrainz | 19.785 | 17.921 | 9.003 | +9.72% | +8.65% | 1.968× |
+| EPYC | GEOROC | 37.979 | 36.426 | 17.115 | +4.32% | +4.08% | 2.128× |
+| EPYC | ChEMBL | 22.316 | 21.795 | 10.253 | +2.55% | +2.27% | 2.124× |
+
+The new SDK won 108/144 primary and 110/144 repeat insert rounds against
+the baseline. ClickHouse was faster in all 288 comparisons with the new
+SDK. The new p50 was lower in 9/12 primary cases and 12/12 repeats.
+Primary p50 rose on Mac MTA and ChEMBL and Graviton MusicBrainz.
+Mac ChEMBL also lost on paired savings in the primary series. The
+Mac totals vary enough to make the size of the effect uncertain.
+Nearest-rank p95 is the maximum of twelve. On Graviton MusicBrainz
+it rose from 12.03 to 17.30 ms in the primary series. There is no
+general tail-latency claim.
+
+### Encoder profiles
+
+The instrumented SDKs alternated for twelve pairs after warmup. Values
+sum four per-projection medians in milliseconds. Payload includes the
+String frame checksum. All streams include T64 and fallback paths where
+applicable. The last column subtracts all frame checksums within each
+sample before taking the median. File checksums have a separate clock.
+
+| Host | String payload | Saving | Keys | String lengths | All streams | Frame checksums | All less checksums |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M2 Max | 26.19 → 24.55 | 6.27% | 1.69 → 1.62 | 1.49 → 1.47 | 29.48 → 27.65 | 0.33 → 0.33 | 29.15 → 27.32 |
+| Graviton 5 | 24.83 → 23.48 | 5.41% | 1.35 → 1.26 | 0.85 → 0.83 | 27.02 → 25.63 | 0.29 → 0.29 | 26.73 → 25.33 |
+| EPYC | 36.20 → 32.13 | 11.24% | 1.95 → 1.69 | 1.30 → 1.09 | 39.44 → 34.92 | 0.35 → 0.35 | 39.09 → 34.57 |
+
+String frame time fell in all twelve medians and in 138/144 pairs.
+EPYC MusicBrainz had the largest reduction at 34.44%, with all twelve
+pairs improving. Excluding it as a sensitivity check leaves 7.72% lower
+String frame time on the other three EPYC projections. The unchanged
+recheck went from 22.25 to 22.18 ms on Mac, 14.02 to 13.81 ms on
+Graviton and 22.22 to 22.02 ms on EPYC. These are diagnostic runs.
+Use the uninstrumented comparisons for complete insert times.
+
+### Exact output and checks
+
+All SDK file trees, including merged controls, matched the baseline.
+Official ClickHouse 27.1.1.2425 on macOS checked 40 retained parts and
+reproduced their ordered RowBinary bytes. The SDK still validates file
+types and sizes, reopens streams and compares every key, row boundary
+and payload. This staged check does not rehash every frame. Replacing a
+cached key frame with a different valid frame of the same length, inode
+and mtime prevented publication and left no staging residue.
+
+Run the following focused selection with and without `--release`.
+
+```sh
+crystal spec --release -Dcrystal_click_test_failpoints \
+  spec/wide_lz4_probe_order_spec.cr spec/wide_lz4_density_spec.cr \
+  spec/wide_lz4_encoding_spec.cr spec/wide_lz4_guard_spec.cr \
+  spec/wide_lz4_numeric_packing_spec.cr spec/wide_lz4_variable_records_spec.cr
+```
+
+The new vectors passed against the baseline and the update. Suppressing
+the required zero extension at length 19 in an isolated copy failed
+the byte check. The length vectors use the standard output allocation.
+They do not force a short workspace. A Mac release differential checked
+1,400 exact frames and their decoded bytes across 139 input lengths,
+four distributions and the 4 MiB cutoff. Selected debug runs passed
+365 examples on Mac and EPYC and 319 on Graviton. The Mac release
+selection passed 75. Graviton ran natively in 320 MiB scopes without
+swap. The Mac and Graviton were shared. EPYC timing used CPUs 8–16.
+The same four projections informed candidate selection. Remeasure for
+different data, larger parts, concurrent readers, codecs, compilers or
+validation policies.

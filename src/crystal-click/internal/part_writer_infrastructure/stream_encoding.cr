@@ -133,17 +133,24 @@ module CrystalClick
         anchor = 0
         position = 0
 
+        # The cleared table is never resized during this encode. Borrow
+        # its fixed extent once and keep bounds checks on every bucket.
+        table = positions.to_unsafe.to_slice(positions.size)
+        # The raw block is at most 4 MiB. Probe and match indices stay
+        # within it, and the output cursor advances only after a capacity
+        # check against the literal frame. These sums fit in Int32.
         while position <= match_start_limit
           if short_words
-            # The sample table was cleared before this loop. Tagged entries
-            # can be negative. Only -1 is empty, since the last possible
-            # probe precedes the all-ones offset by at least MFLIMIT - 1.
             hash, tag = tagged_hash5(raw, position)
-            entry = positions[hash]
-            positions[hash] = position | tag
-            reference = entry & LZ4_OFFSET_MASK
-            if (entry & ~LZ4_OFFSET_MASK) != tag || entry == -1
-              position += 1
+            entry = table[hash]
+            table[hash] = position | tag
+            # XOR cancels equal tags. A mismatch leaves a high bit set
+            # in the unsigned result. Empty (-1) keeps all 22 offset
+            # bits set, beyond the last legal match start. Only earlier
+            # offsets survive, still subject to distance and byte checks.
+            reference = entry ^ tag
+            if reference.to_u32! >= position.to_u32!
+              position &+= 1
               next
             end
           elsif sizes
@@ -151,12 +158,12 @@ module CrystalClick
             # lengths and consecutive pairs. Prefer a proven pair over
             # the most recent isolated length. Keep all probes aligned.
             hash = hash8(raw, position) & LZ4_SIZE_MASK
-            reference = positions[hash]
-            positions[hash] = position
+            reference = table[hash]
+            table[hash] = position
             if position + 16 <= match_limit
               pair_hash = (hash ^ (hash8(raw, position + 8) >> 1)) + LZ4_SIZE_MASK + 1
-              pair = positions[pair_hash]
-              positions[pair_hash] = position
+              pair = table[pair_hash]
+              table[pair_hash] = position
               if pair >= 0 && position - pair <= LZ4_MAX_DISTANCE &&
                  same8?(raw, pair, position) && same8?(raw, pair + 8, position + 8)
                 reference = pair
@@ -164,11 +171,11 @@ module CrystalClick
             end
           else
             hash = hash8(raw, position)
-            reference = positions[hash]
-            positions[hash] = position
+            reference = table[hash]
+            table[hash] = position
           end
 
-          if reference >= 0 && position - reference <= LZ4_MAX_DISTANCE &&
+          if reference >= 0 && position &- reference <= LZ4_MAX_DISTANCE &&
              (short_words ? same5?(raw, reference, position) : same8?(raw, reference, position))
             match_length = extend_match(raw, reference, position, match_limit, short_words ? 5 : LZ4_MIN_MATCH)
             match_length &= ~7 if sizes
@@ -176,34 +183,39 @@ module CrystalClick
             # equal bytes in the pending literals. The distance and end of
             # the proven match stay fixed, including for overlapping copies.
             while position > anchor && reference > 0 && raw[position - 1] == raw[reference - 1]
-              reference -= 1
-              position -= 1
-              match_length += 1
+              reference &-= 1
+              position &-= 1
+              match_length &+= 1
             end
-            literals = position - anchor
-            # For short literal and match lengths, copy 16 bytes then place
-            # the offset over the speculative tail. These guards keep the
-            # fixed copy inside both slices. Only the actual sequence
-            # advances the cursor and contributes to the checksum.
-            if literals < 15 && match_length < 19 && frame.size - cursor >= 17 && raw.size - anchor >= 16
+            literals = position &- anchor
+            # A token, at most 14 literals, a two-byte distance and at
+            # most one match extension fit in 18 bytes. Both the source
+            # and the destination also cover the 16-byte literal copy.
+            # With less space the exact path decides whether it fits.
+            if literals < 15 && match_length < 274 && frame.size - cursor >= 18 && raw.size - anchor >= 16
               destination = frame.to_unsafe + cursor
-              destination.value = ((literals << 4) | (match_length - 4)).to_u8
+              code = {match_length - 4, 15}.min
+              destination.value = ((literals << 4) | code).to_u8
               (raw.to_unsafe + anchor).copy_to(destination + 1, 16)
-              distance = position - reference
+              distance = position &- reference
               destination[1 + literals] = (distance & 0xff).to_u8
               destination[2 + literals] = (distance >> 8).to_u8
-              cursor += literals + 3
+              cursor &+= literals &+ 3
+              if match_length >= 19
+                destination[3 + literals] = (match_length - 19).to_u8
+                cursor += 1
+              end
             else
               required = sequence_size(literals, match_length - 4)
               return write_literal_frame(raw, frame) if required > frame.size - cursor
               cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
             end
-            anchor = position + match_length
+            anchor = position &+ match_length
             position = anchor
             # The last two bytes of the match can prefix the next word.
             if short_words && position <= match_start_limit
-              hash, tag = tagged_hash5(raw, position - 2)
-              positions[hash] = (position - 2) | tag
+              hash, tag = tagged_hash5(raw, position &- 2)
+              table[hash] = (position &- 2) | tag
             end
             next
           end

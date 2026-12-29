@@ -286,3 +286,18 @@ same rejection of malformed frames, padding, extrema and overlapping
 storage. Reject any change that leaks a borrowed buffer into the next
 mark. Check against an independent decoder and the official ClickHouse
 readback controls before retaining a measured improvement.
+
+### String payload LZ4 encoding
+
+Compare with `f241c86`. Retain the exact frame bytes, match choices,
+checksum, workspace and frame limits. A tag hit alone is insufficient.
+Verify the full prefix within the 65,535-byte history window. A miss must
+leave the same table updates as ordered scalar probes, including repeated
+buckets and the final legal probe. Do not widen the readable input or
+writable output. Reject a shortcut on any alias, boundary, round-trip
+or physical output discrepancy.
+
+Measure String frame construction separately from nested checksums and
+staged decoding. Use the frozen four-projection suite and native ClickHouse
+27.1 with two balanced uninstrumented series on each host. A replay win
+alone cannot establish faster insertion.
