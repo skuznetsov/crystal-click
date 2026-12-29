@@ -593,14 +593,14 @@ reader lifetime, codecs, verification policy, build, machine or storage.
 ### Reusing an admitted catalog generation
 
 A table handle may reuse ordinary UInt64 and sized String part admissions
-between path inventories and canonical scans. Every lookup must first
-validate the table layout, manifest, marker set and physical namespace
-under the existing locks. The active generation is identified by the
-part name, directory identity, complete file roster, regular-file
-identities, sizes and modification times, and exact metadata, index
-and mark bytes. Equal timestamps alone cannot authorize a hit. Each scan
-still opens live data streams and applies the same bounds and checksum
-policy.
+across path inventories, canonical scans and ordinary pair inserts.
+Every lookup must first validate the table layout, manifest, marker set
+and physical namespace under the existing locks. The active generation
+is identified by the part name, directory identity, complete file roster,
+regular-file identities, sizes, modification times and exact bytes of
+metadata, indexes and marks. Equal timestamps alone cannot authorize a
+hit. Each scan still opens live data streams and applies the same bounds
+and checksum policy.
 
 Up to eight ordinary admissions per handle retain at most 256 KiB of
 raw metadata each, plus the parsed reader objects. Process memory also
@@ -610,13 +610,31 @@ admission. The cache mutex protects just the reader-set reference.
 
 Only completed inventories can publish an immutable reader set. A miss,
 replacement or oversized snapshot must take the ordinary validation
-path. A failed inventory cannot authorize a subsequent scan. No data
+path. A failed inventory publishes no partial admissions. No data
 mapping, decoded frame, cursor, mutable output or catalog lock may
-survive as part of the cached generation. Writers and merge admission
-continue to validate independently. Multi-part scans must preserve
+survive as part of the cached generation.
+
+An ordinary insert under the writer lock rechecks earlier admissions
+inside the shared catalog lock. On a fresh handle, the first four inserts
+fully admit zero, one, one and one prior parts respectively when all fit
+the cache. Staging never seeds the cache. The next inventory must admit
+each newly published part. Orphans still reserve their block numbers.
+JSON inserts, merge input admission, large stream validation and
+reclamation retain their existing paths. Multi-part scans must preserve
 aggregate checks. This is a local optimization under the existing
 immutable-file and cooperating-process contract. It adds no marker,
 disk format or persistent cache.
+
+### Staged String verification
+
+Before exclusive publication the UInt64 and split String writer decodes
+one checked mark at a time. It compares keys directly and checks each
+length-delimited value against its input through a mark-local
+`ReadOnlyString`. This includes empty strings, embedded zero bytes and
+non-UTF-8 payloads. The final short mark, stream bounds, mark row counts,
+checksum policy and primary index are checked before publication.
+Single-stream and nullable strings retain their existing readback paths.
+No view enters the generation cache.
 
 ### Owning decoded output in the paired scan
 

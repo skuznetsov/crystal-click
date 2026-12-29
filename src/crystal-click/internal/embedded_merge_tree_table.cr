@@ -36,7 +36,7 @@ module CrystalClick
       end
     end
 
-    # Only immutable admissions cross scan boundaries. Every lookup still
+    # Only immutable admissions cross inventory boundaries. Every lookup still
     # resolves the active marker intervals and validates the live namespace.
     private class CatalogGeneration
       MAX_PARTS    = 8
@@ -303,7 +303,9 @@ module CrystalClick
       validate_layout!
 
       with_writer_lock do
-        committed, _orphans, physical, physical_entry_count, marker_count, _covered = inventory
+        # Reuse only completed ordinary admissions. The new part must pass
+        # its first catalog admission after publication like any other part.
+        committed, _orphans, physical, physical_entry_count, marker_count, _covered = inventory(reuse_generations: true)
         raise BoundsError.new("embedded table exceeds part limit") if committed.size >= MAX_PARTS
         preflight_new_part!(physical_entry_count, marker_count)
 
@@ -548,11 +550,16 @@ module CrystalClick
       nil
     end
 
-    private def inventory
-      with_catalog_lock(LibC::FlockOp::SH) { inventory_unlocked }
+    private def inventory(*, reuse_generations : Bool = false)
+      with_catalog_lock(LibC::FlockOp::SH) { inventory_unlocked(reuse_generations: reuse_generations) }
     end
 
-    private def inventory_unlocked(*, merge_sources : NamedTuple(names: Array(String), schema: WideMergeCursor::Schema)? = nil, scan_reader : Array(WidePartTable)? = nil) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
+    private def inventory_unlocked(
+      *,
+      merge_sources : NamedTuple(names: Array(String), schema: WideMergeCursor::Schema)? = nil,
+      scan_reader : Array(WidePartTable)? = nil,
+      reuse_generations : Bool = false,
+    ) : {Array(PhysicalPart), Array(String), Array(PhysicalPart), Int32, Int32, Array(PhysicalPart)}
       validate_layout!
 
       physical = [] of PhysicalPart
@@ -597,7 +604,7 @@ module CrystalClick
 
       physical_by_name = physical.to_h { |part| {part.name, part} }
       committed = [] of PhysicalPart
-      if scan_reader
+      if scan_reader || reuse_generations
         previous = @catalog_mutex.synchronize { @catalog_generations }
         generations = {} of String => CatalogGeneration
       end

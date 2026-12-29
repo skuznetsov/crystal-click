@@ -1133,3 +1133,73 @@ The GEOROC and ChEMBL repeats measured 1.267× and 1.281×. The table
 keeps the first run for each platform. Small differences are inconclusive.
 Recheck after changing the compiler, allocator, CPU, block layout,
 fixtures, reader lifetime or validation policy.
+
+## Read-only staged strings and insert generations
+
+The previous SDK at `2cfe515` allocated a String for each staged value
+and fully admitted six prior parts over four consecutive inserts. The
+updated SDK compares each decoded value through `ReadOnlyString` and
+fully admits three prior parts when they fit the generation cache.
+See [catalog validation](../docs/mergetree-wide-merge.md#reusing-an-admitted-catalog-generation)
+for the checks that still run on every insert.
+
+Each observation sums four inserts into a fresh local table without
+readers. Both SDK builds used Crystal 1.22.3 with `--release`,
+`-Dwide_string_view`, `-Dwide_compare_probe` and `-Dwide_batch_compare`.
+The C++ control used the unprofiled ClickHouse 27.1 Release build at
+`5990dbac`. All probes executed natively. Input sorting and block
+preparation were outside the timers. The SDK included catalog validation,
+staged readback and publication. C++ included temporary part writing,
+finalization, commit, publication, transaction commit and prewarming.
+The workflows perform different internal checks.
+
+After one excluded warmup per binary, each of the six possible orders
+ran twice per machine and dataset in fresh processes. The three times
+are separate p50s in milliseconds. Time saved is the median of
+`100 × (1 − updated / previous)` across paired rounds. The final column
+uses **updated time divided by ClickHouse time** for each pair and then
+takes the median. Values above one favor ClickHouse.
+
+| Machine | Projection | Previous ms | Updated ms | CH ms | Time saved | Updated / CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 26.72 | 22.33 | 7.49 | 15.8% | 3.008× |
+| M2 Max | MusicBrainz | 37.70 | 28.46 | 10.02 | 20.1% | 2.913× |
+| M2 Max | GEOROC | 53.28 | 44.78 | 16.99 | 15.8% | 2.616× |
+| M2 Max | ChEMBL | 34.54 | 27.93 | 12.62 | 17.7% | 2.270× |
+| Graviton5 | MTA | 10.25 | 8.54 | 4.24 | 16.6% | 2.004× |
+| Graviton5 | MusicBrainz | 20.77 | 16.02 | 6.87 | 23.0% | 2.346× |
+| Graviton5 | GEOROC | 38.88 | 31.86 | 13.49 | 18.0% | 2.342× |
+| Graviton5 | ChEMBL | 20.68 | 16.86 | 7.95 | 18.1% | 2.117× |
+| EPYC | MTA | 19.24 | 14.59 | 5.83 | 24.2% | 2.520× |
+| EPYC | MusicBrainz | 31.62 | 24.09 | 9.03 | 24.1% | 2.691× |
+| EPYC | GEOROC | 58.36 | 45.46 | 17.01 | 22.3% | 2.671× |
+| EPYC | ChEMBL | 32.15 | 25.59 | 10.24 | 19.9% | 2.492× |
+
+The updated SDK won 140 of 144 individual rounds against the previous
+build and 0 against ClickHouse. In the first series it saved time in
+all twelve cases by paired median. ClickHouse was faster in all twelve.
+This does not establish better tail latency. On the Mac the updated MTA
+and GEOROC maxima rose. Nearest-rank p95 is the maximum of twelve.
+
+Two supplementary M2 Max experiments tested the previous SDK, each
+change alone and both together in twelve balanced orders per dataset.
+In the repeat, staged views alone saved 10.8–16.4% and enabling reuse
+on top of views saved another 4.0–8.0% by paired median. The isolated
+cache effect was small and variable. In the noisier first ChEMBL series,
+the updated build won nine pairs despite its higher unpaired p50.
+Do not add the individual effects or transfer them to other machines.
+
+The Mac and Graviton5 hosts were shared. The first Graviton5 group
+included linking and tests and reached its 320 MiB limit with zero swap
+and no OOM kills. A separate group running the same binaries peaked at
+220.35 MiB with no limit events. Savings ranged from 15.7% to 21.2%
+in that repeat and from 16.1% to 22.9% in a second Mac run. The latter
+won one individual pair against ClickHouse. The table keeps the first
+complete series per machine.
+
+Every run reproduced its expected part trees and checked the merged
+rows after timing. The SDK files were byte-identical across both
+versions. Official ClickHouse 27.1.1.2425 on macOS verified 40 retained
+parts with `CHECK TABLE` and exact ordered RowBinary. These findings
+cover the four small projections above. Recheck after changing the
+writer, validators, fixtures, build, storage or host conditions.

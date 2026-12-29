@@ -192,3 +192,28 @@ marks, indexes and metadata. Enforce `memory.max=8000000000` with
 `memory.swap.max=0`, record cgroup events and RSS, reopen and compare every
 key and payload. Small timings or extrapolations cannot qualify it.
 See the [merge guide](../mergetree-wide-merge.md) for the measured scope.
+
+## Four inserts into an ordinary embedded table
+
+The target is a sorted UInt64 and split String pair. Allow an insert to
+reuse the same bounded, completed ordinary admission as a canonical scan.
+Resolve the live layout, marker intervals, physical population, orphan
+allocation and limits under the existing locks every time. Recheck the
+directory, complete roster, file identities, sizes, timestamps and exact
+non-data bytes. A miss must validate the part normally. A failed inventory
+must not publish partial admissions. Never infer a catalog admission from
+the writer's staged verification alone. Keep JSON, large streams, merge
+inputs and reclamation on their existing paths.
+
+During staged readback, compare every key and String byte against the
+input before publication. A read-only view may replace an allocated
+String only within the decoded mark's lifetime. Reject shifted boundaries,
+embedded-zero mismatches and malformed metadata. Preserve the final
+mark, index and checksum checks and the exclusive publication sequence.
+
+Count ordinary admissions across four inserts and compare against the
+unmodified writer. Test changes with restored timestamps, replacements,
+marker damage, reader-to-writer reuse, cold and oversized parts, failed
+admissions and a second writer. Measure all four inserts on fresh tables
+with the same frozen projections and a native ClickHouse 27.1 control.
+Require identical SDK part trees and ordered readback outside the clock.

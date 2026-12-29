@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Verify staged split String marks through `ReadOnlyString` and reuse
+  [validated part generations](docs/mergetree-wide-merge.md#reusing-an-admitted-catalog-generation)
+  across ordinary UInt64/String inserts. The API and disk format are unchanged.
+
 - Decode split WidePart String lengths and build byte offsets in groups of
   eight with SSE2 or NEON. Keep scalar validation for long strings, partial
   groups and exceptional inputs. See the [full-read comparison with

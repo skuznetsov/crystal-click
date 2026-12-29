@@ -2,8 +2,8 @@ require "./spec_helper"
 require "file_utils"
 
 # These hooks are inert unless one of the W165 examples explicitly enables
-# them. String validation currently dispatches directly through WidePart's
-# virtual readers, so the probe sits on those exact public methods.
+# them. Scalar String validation uses the packed-mark callback; Nullable(String)
+# validation still uses its materializing reader.
 class CrystalClick::WidePart
   class_property w165_string_probe_enabled = false
   class_property w165_string_probe_calls = [] of Tuple(String, Int32, Int32, Array(String))
@@ -33,21 +33,27 @@ class CrystalClick::WidePart
     self.w165_nullable_string_probe_mismatch_mark = -1
   end
 
-  def read_string_mark_range(column : String, first_mark : Int, mark_count : Int) : Array(String)
-    observed = previous_def
-    if CrystalClick::WidePart.w165_string_probe_enabled
-      if first_mark == CrystalClick::WidePart.w165_string_probe_mismatch_mark
-        raise CorruptPartError.new("W165 mismatch injection requires a nonempty String mark") if observed.empty?
-        observed[0] = observed[0] + "!"
+  def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
+    previous_def do |mark, mark_index|
+      if CrystalClick::WidePart.w165_string_probe_enabled
+        observed = Array(String).new(mark.size) do |offset|
+          mark.read_only_string(offset).to_s
+        end
+        if mark_index == CrystalClick::WidePart.w165_string_probe_mismatch_mark
+          raise CorruptPartError.new("W165 mismatch injection requires a nonempty String mark") if observed.empty?
+          observed[0] = w165_changed_last_byte(observed[0])
+          mark = w165_packed_string_mark(observed)
+        end
+        CrystalClick::WidePart.w165_string_probe_calls << {
+          column,
+          mark_index,
+          1_i32,
+          observed,
+        }
       end
-      CrystalClick::WidePart.w165_string_probe_calls << {
-        column,
-        first_mark.to_i32,
-        mark_count.to_i32,
-        observed.dup,
-      }
+      yield mark, mark_index
     end
-    observed
+    nil
   end
 
   def read_nullable_string_mark_range(column : String, first_mark : Int, mark_count : Int) : Array(String?)
@@ -126,6 +132,32 @@ private def w165_keys : Array(UInt64)
   [1_u64, 2_u64, 3_u64, 4_u64, 5_u64]
 end
 
+private def w165_changed_last_byte(value : String) : String
+  raise "W165 cannot change the last byte of an empty String" if value.empty?
+  bytes = value.to_slice.dup
+  last = bytes.size - 1
+  bytes[last] = bytes[last] ^ 1_u8
+  String.new(bytes)
+end
+
+private def w165_packed_string_mark(values : Array(String)) : CrystalClick::WidePart::PackedStringMark
+  lengths = Bytes.new(values.size * 8)
+  total_bytes = values.sum(&.bytesize)
+  payload = Bytes.new(total_bytes)
+  cursor = 0
+  values.each_with_index do |value, index|
+    IO::ByteFormat::LittleEndian.encode(value.bytesize.to_u64, lengths[index * 8, 8])
+    unless value.empty?
+      value.to_slice.copy_to(payload[cursor, value.bytesize])
+      cursor += value.bytesize
+    end
+  end
+  CrystalClick::WidePart::PackedStringMark.read(
+    lengths,
+    CrystalClick::WidePart::MAX_STRING_RANGE_BYTES
+  ) { payload }
+end
+
 private def w165_string_mark_trace(values : Array(String)) : Array(Tuple(String, Int32, Int32, Array(String)))
   [
     {"value", 0_i32, 1_i32, values[0, 2]},
@@ -144,8 +176,8 @@ end
 
 private def w165_string_mark_trace_with_mismatch(values : Array(String)) : Array(Tuple(String, Int32, Int32, Array(String)))
   expected = w165_string_mark_trace(values)
-  expected[1][3][0] = expected[1][3][0] + "!"
-  expected[0, 2]
+  expected[2][3][0] = w165_changed_last_byte(expected[2][3][0])
+  expected
 end
 
 private def w165_nullable_string_mark_trace_with_mismatch(values : Array(String?)) : Array(Tuple(String, Int32, Int32, Array(String?)))
@@ -207,7 +239,7 @@ describe "W165 staged String validator characterization" do
       bad_table = File.join(parent, "scalar-failed-table")
       Dir.mkdir(bad_table)
       bad_destination = File.join(bad_table, "all_1_1_0")
-      CrystalClick::WidePart.w165_begin_string_probe(mismatch_mark: 1)
+      CrystalClick::WidePart.w165_begin_string_probe(mismatch_mark: 2)
       begin
         error = expect_raises(CrystalClick::CorruptPartError) do
           CrystalClick::WidePartWriter.write_uint64_string_pair(
