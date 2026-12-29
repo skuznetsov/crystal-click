@@ -2099,3 +2099,117 @@ uses SDK block cuts. It excludes file I/O, other streams and validation.
 Native part sizes and full insert times require their own measurements.
 The replay preceded the final worker changes. The encoder sources and
 extracted inputs matched byte for byte after those changes.
+
+## Adaptive LZ4 search on four public projections
+
+This experiment starts at CrystalClick `23f8174`, with parallel stream
+compression and the tagged scalar dictionary. It bypasses the earlier
+compact-table and batched-probe experiment. The timed baseline and
+candidate use the same persistent API and the same staged verification.
+The third writer is the native 27.1 C++ harness at ClickHouse
+`5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. The official 27.1.1.2425
+binary is a separate compatibility check.
+
+The candidate probes every byte in the first 64 KiB of a String block.
+After a rejected tag or distance, it alternates 16 bytes of dense probes
+with 16 bytes at stride two, measured from the last match end. A match
+restarts dense search. Failed exact prefix checks advance one byte.
+The last 16 legal starts stay dense. Skipped positions never enter the
+dictionary. No reader or file validation code changes.
+
+### Physical input bytes
+
+Each row counts the complete files in four input parts, including marks,
+indexes and metadata. The same counts and tree digests were required
+for each writer across both series and all hosts. A separate control
+allows the adaptive encoder to choose different compressed bytes while
+requiring equal row counts and ordered RowBinary. The two SDK versions
+and C++ use identical input rows.
+
+| Projection | Dense SDK | Adaptive SDK | Change, B | C++ | Smaller than C++ |
+|---|---:|---:|---:|---:|---:|
+| MTA | 316,362 | 316,363 | +1 | 543,158 | 41.75% |
+| MusicBrainz | 1,072,059 | 1,072,745 | +686 | 1,786,510 | 39.95% |
+| GEOROC | 2,971,550 | 2,974,755 | +3,205 | 3,446,127 | 13.68% |
+| ChEMBL | 1,440,084 | 1,440,731 | +647 | 1,630,307 | 11.63% |
+| Total | 5,800,055 | 5,804,594 | +4,539 | 7,406,102 | 21.62% |
+
+The adaptive parts grew 0.078% against the SDK baseline. The .bin totals
+were 5,782,293, 5,786,832 and 7,386,790 bytes for dense, adaptive and C++.
+The SDK already had its size advantage before the experiment.
+
+### Time to insert four parts
+
+Each series used one excluded warmup and twelve measured triples per
+projection. All six execution orders occurred twice. Each role ran in a
+fresh process. Timing includes SDK staged readback and publication, and
+C++ finalize, commit and prewarm. Fixture preparation, the subsequent
+merge and the independent official checks are outside the insert timer.
+The workflows have different internal validation and file layouts.
+These are local writes of two-column projections with no concurrent
+readers. The Mac and Graviton were shared.
+
+The first three time columns are primary p50 in milliseconds. Positive
+savings mean less time. The savings columns report the median of
+`100 × (1 − adaptive / dense)` within matched rounds of each series.
+The last column uses the primary median paired time ratio to C++.
+
+| Host | Projection | Dense | Adaptive | C++ | Saving | Repeat saving | Adaptive / C++ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | MTA | 22.914 | 22.568 | 8.768 | -1.12% | -14.51% | 2.581× |
+| M2 Max | MusicBrainz | 29.029 | 32.830 | 10.184 | -11.39% | -8.42% | 2.954× |
+| M2 Max | GEOROC | 46.211 | 49.023 | 18.112 | -10.03% | -13.83% | 2.401× |
+| M2 Max | ChEMBL | 27.260 | 29.285 | 11.469 | -11.51% | -4.68% | 2.479× |
+| Graviton 5 | MTA | 6.756 | 6.726 | 4.267 | -0.08% | -1.60% | 1.600× |
+| Graviton 5 | MusicBrainz | 10.600 | 11.130 | 6.899 | -5.51% | -8.99% | 1.621× |
+| Graviton 5 | GEOROC | 24.034 | 25.948 | 13.853 | -7.84% | -5.54% | 1.885× |
+| Graviton 5 | ChEMBL | 13.672 | 14.256 | 8.139 | -4.30% | -3.61% | 1.762× |
+| EPYC | MTA | 11.086 | 11.168 | 5.772 | -0.26% | -1.23% | 1.927× |
+| EPYC | MusicBrainz | 16.157 | 18.452 | 9.001 | -11.86% | -13.50% | 2.056× |
+| EPYC | GEOROC | 32.825 | 37.599 | 17.017 | -13.58% | -12.56% | 2.210× |
+| EPYC | ChEMBL | 20.727 | 22.496 | 10.212 | -8.82% | -8.05% | 2.205× |
+
+The sum of the four medians grew on every host. The margin varied
+between runs, especially on the shared Mac.
+
+| Host | Dense, ms | Adaptive, ms | C++, ms | Extra time | Repeat extra | Adaptive / C++ |
+|---|---:|---:|---:|---:|---:|---:|
+| M2 Max | 125.41 | 133.71 | 48.53 | 6.61% | 9.90% | 2.75× |
+| Graviton 5 | 55.06 | 58.06 | 33.16 | 5.44% | 4.94% | 1.75× |
+| EPYC | 80.80 | 89.72 | 42.00 | 11.04% | 10.31% | 2.14× |
+
+The table above uses ratios of summed p50 times. The individual paired
+median savings were negative in all 24 cells. Two primary MTA p50 values
+favored adaptive search, but neither result repeated. The candidate won
+54 of 288 insert rounds against the dense SDK and none against C++.
+
+### Why the change stays experimental
+
+Counters outside the timer reproduced the respective encoder outputs
+for all 32 String frames. Only 191,399 of 3,459,864 baseline probes
+(5.53%) were at least 16 bytes from the previous match end or block
+start. The candidate reduced total probes to 3,437,167 (down 0.66%).
+It changes the hot loop even when skips are rare. These measurements
+do not isolate branch costs from code layout or changed match choices.
+
+| Projection | Dense probes | Adaptive probes | Changed String frames |
+|---|---:|---:|---:|
+| MTA | 74,080 | 74,009 | 5 / 8 |
+| MusicBrainz | 706,323 | 700,116 | 13 / 16 |
+| GEOROC | 1,848,997 | 1,836,108 | 4 / 4 |
+| ChEMBL | 830,464 | 826,934 | 3 / 4 |
+
+The official binary checked the 40 retained adaptive and C++ part trees
+and their ordered RowBinary. Independent liblz4 decoding agreed across
+all 32 String frame pairs. A release differential test decoded 1,880
+frame pairs over five distributions, with changes confined to 37 String
+pairs. The original probe-order goldens remained unchanged.
+
+The focused suites passed 378 debug examples each on Mac and EPYC,
+332 on Graviton and 88 release examples on Mac. Two additional Mac
+examples rejected separate mutants that skipped the last legal start
+or stayed at stride two and missed odd-distance repeats. Revisit this
+decision if a different workload has substantially longer literal runs
+or a different implementation wins full writes on matched inputs without
+an unacceptable density loss. Retain the dense writer on the main S9
+branch.

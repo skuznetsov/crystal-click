@@ -270,3 +270,26 @@ describe "Wide LZ4 match extension" do
     end
   end
 end
+
+describe "Adaptive String LZ4 wire format" do
+  it "recovers short words after sparse literals across shifts and workspace reuse" do
+    encoding = CrystalClick::PartWriterInfrastructure::StreamEncoding
+    workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+    {5, 6, 7}.each do |length|
+      words = density_short_records(length)
+      8.times do |shift|
+        # Force a sampled match, then cross a long high-entropy gap.
+        prefix = 80 * 1024 + shift
+        raw = density_noise(shift + prefix + words.size)[shift..]
+        raw[0, 512].fill(0xff_u8)
+        words.copy_to(raw[prefix..])
+        original = raw.dup
+        size = density_check(raw, workspace)
+        size.should be < raw.size - words.size // 10
+        frame = encoding.encode_lz4_record_frame(raw, workspace).dup
+        encoding.encode_lz4_record_frame(raw, CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new).should eq(frame)
+        raw.should eq(original)
+      end
+    end
+  end
+end

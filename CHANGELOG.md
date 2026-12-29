@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Experiment with bounded adaptive LZ4 search on WidePart String blocks.
+  [Full insert measurements](benchmarks/WIDE_MERGE_DATASETS.md#adaptive-lz4-search-on-four-public-projections)
+  showed slightly larger parts and slower writes on all three hosts.
+  Keep the experiment on its own branch.
+
 - Compress independent key and String streams concurrently for eligible
   WidePart inserts. Reuse one worker per process and keep the serial path
   under contention. [Write measurements](benchmarks/WIDE_MERGE_DATASETS.md#parallel-widepart-stream-compression)

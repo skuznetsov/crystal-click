@@ -130,6 +130,10 @@ module CrystalClick
         match_limit = raw.size - LZ4_LAST_LITERALS
         final_match_limit = {LZ4_MFLIMIT, LZ4_MIN_MATCH + LZ4_LAST_LITERALS}.max
         match_start_limit = raw.size - final_match_limit
+        # Build one full history densely. Leave the final 16 legal
+        # starts dense too, including the last possible match. T64 bit
+        # planes share the short-word loop but always probe every byte.
+        sparse_end = planes ? 0 : match_start_limit - 16
         anchor = 0
         position = 0
 
@@ -153,6 +157,12 @@ module CrystalClick
             # and a gap in 1..65535 can reach the full five-byte check.
             gap = current.to_u32!.to_u64 &- entry.to_u32!.to_u64
             if gap &- 1_u64 >= LZ4_MAX_DISTANCE
+              # Alternate 16 dense bytes with 16 at stride two while
+              # literals accumulate. A match resets anchor and hence
+              # the stride. No skipped position can authorize a copy.
+              if position > LZ4_MAX_DISTANCE && position < sparse_end
+                position &+= ((position &- anchor) >> 4) & 1
+              end
               position &+= 1
               next
             end
@@ -228,7 +238,7 @@ module CrystalClick
             next
           end
 
-          # Length streams advance one UInt64. Text probes every byte.
+          # Length streams advance one UInt64. A tag collision advances one byte.
           # Numeric misses still probe residues 0..4 modulo eight, which
           # intersect every shift of themselves, including odd distances.
           position += if sizes

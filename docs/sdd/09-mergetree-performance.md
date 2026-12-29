@@ -357,3 +357,32 @@ Observe actual dispatch and weak references after collection. A dropped
 Array object alone is insufficient if a pointer to its backing buffer
 still keeps every sampled String alive. Keep this diagnostic separate
 from the timed workload and the correctness tests.
+
+## Adaptive LZ4 probe spacing
+
+Use the tagged scalar writer at `23f8174` as the reference. Vary the
+spacing of String probes only after misses. A skip changes dictionary
+coverage and can change compressed bytes. It must never certify a match.
+Retain the complete distance, prefix, tail and literal-cap checks.
+Restart dense probing after each accepted match, keep the end-minus-two
+seed and never carry search state between frames. Keep numeric, length,
+T64, record, short-block and sampling behavior intact.
+
+Reject out-of-bounds tail reads, invalid offsets, source aliases and
+nondeterministic output. Keep the original golden frames and exercise
+sparse large blocks with shifted repeats, short matches after a gap,
+overlap, offset boundaries and unaligned buffers. Check both the wire
+format and the original input independently. Pin each writer's physical
+trees to its own verified controls and compare ordered RowBinary across
+writers. Measure changes in whole parts and full insert time separately
+on four projections and three native hosts before choosing a default.
+
+**Experimental decision.** The first 64 KiB, the first 16 bytes after
+a match and the final 16 legal starts stay dense. In the interior of a
+long literal run, alternating 16-byte spans permit stride two on tag or
+distance rejection. Exact prefix collisions still advance by one. This
+policy saved 0.66% of String probes and added 4,539 bytes to the four
+projections. Both full insert series were slower on every host. Keep
+the scalar search at `23f8174` as the reference. The
+[measurements and limits](../../benchmarks/WIDE_MERGE_DATASETS.md#adaptive-lz4-search-on-four-public-projections)
+apply to these inputs, encoder sources and native writer builds.
