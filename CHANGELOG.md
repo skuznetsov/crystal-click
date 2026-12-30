@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reserve the String output once when all decoded inputs fit a single
+  Wide merge mark. On EPYC, [four-part ChEMBL merges](benchmarks/WIDE_MERGE_DATASETS.md#single-mark-string-reservation-on-epyc)
+  took 6.04% less time than `aa33b283` and 2.47% less than `7e96cc8c`
+  across 144 paired runs. The full process improved against both.
+  Subsequent scan times varied by host and part count.
+
 - Shorten the lifetime of one large LZ4 decode buffer during staged
   single-mark String verification. In [180 matched M2 Max runs](benchmarks/WIDE_MERGE_DATASETS.md#staged-string-buffer-lifetime)
   eight GEOROC inserts took 4.15% less time at the paired median.

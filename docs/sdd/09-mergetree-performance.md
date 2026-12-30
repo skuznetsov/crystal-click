@@ -661,3 +661,38 @@ the allocator. To roll back, pass no owner to the staged scan. No
 file migration or recovery action is needed. Re-run the [lifetime
 experiment](../../benchmarks/WIDE_MERGE_DATASETS.md#staged-string-buffer-lifetime)
 and the retained-view and damaged-frame tests after any such change.
+
+## Single-mark merge capacity
+
+`merge_sorted` may reserve the output String lane once on a fresh
+`MergeSink`. All input cursors have opened and decoded their first
+marks. No cursor has advanced and no batch has borrowed a writable
+tail. The staged comparison has a separate output type and never
+takes this path.
+
+Each cursor must have `mark_rows == rows`. Its decoded value slice
+has exactly the byte length checked against that mark's String sizes.
+The stable merge copies each row once without filtering, converting or
+deduplicating it. Permutations, duplicate keys and empty strings preserve
+the total. After adding each source, require the running totals to fit
+the remaining row and String budgets. The prior totals and the next
+decoded mark are each at most 65,536 rows and 16 MiB, so the additions
+fit Int32 even on the rejecting step. A failed check leaves the output
+untouched. The ordinary allocator retains its 64 KiB minimum and needs
+no allocation for an empty lane.
+
+This is a capacity hint only. It grants no permission to consume a
+row, skip an ordering check, trust metadata, release a buffer, or
+publish a stage. Invalid input may cause a bounded allocation earlier
+than before. The existing append limits, final cursor checks, complete
+staged comparison, locked inventory recheck, publication and cleanup
+still apply. No buffer escapes or crosses a merge.
+
+Run `crystal spec spec/wide_merge_reservation_spec.cr` and the merge,
+catalog, retained-view and failure-injection suites. Revisit the proof
+if cursors gain spare capacity in their exposed slices, conversions
+change output lengths, batches can outlive a call, or any bounds change.
+Repeat the [paired study](../../benchmarks/WIDE_MERGE_DATASETS.md#single-mark-string-reservation-on-epyc)
+including full process time and scan after a merge. Removing the
+reservation call and its two private-class helpers restores incremental
+growth without a format migration.

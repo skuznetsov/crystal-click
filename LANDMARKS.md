@@ -120,6 +120,18 @@
   Recheck timing, peak memory, fault injection and retained views on
   decoder, collector, compiler, mark-size or concurrency changes.
 
+## Single-mark Wide merge capacity
+
+- The [EPYC ChEMBL recovery](benchmarks/WIDE_MERGE_DATASETS.md#single-mark-string-reservation-on-epyc)
+  preserves the staged decode lifetime from `aa33b283`. Shortening it
+  shifted collections and minor faults into later work. Reserve the decoded
+  String total once only before a batch borrows the output and only if every
+  cursor holds its entire run and the combined mark fits both limits.
+  See the [capacity proof](docs/sdd/09-mergetree-performance.md#single-mark-merge-capacity)
+  and `spec/wide_merge_reservation_spec.cr`. Recheck merge, subsequent scan
+  and process wall time on allocator, decoder, workload or host changes.
+  The four-part recovery does not imply an independent reader speedup.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

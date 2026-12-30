@@ -3698,3 +3698,279 @@ buffer is exercised by the large-string cases above.
 Recheck on runtime, GC, allocator, compiler, decoder, layout, host,
 compression, scheduling or workload changes. Preserve both the
 independent input oracle and the engine-specific physical references.
+
+## Single-mark String reservation on EPYC
+
+Four-part ChEMBL merge time fell **6.04%** from `aa33b283` and
+**2.47%** from `7e96cc8c`, the revision before the [staged buffer
+change](#staged-string-buffer-lifetime). The new code retains that
+change. Full fresh-process time fell 5.97% and 5.19%, respectively.
+ClickHouse 27.1 remained faster at both merge and insert in all 36
+cells. The first scan after merging sometimes got slower.
+
+### Primary comparison
+
+On December 30, 2026, we ran a separate EPYC series of 144 matched
+triples on ChEMBL and 144 on MTA, each after one warmup triple. Every
+six rounds contain all six SDK execution orders. Each sample uses a
+new process and directory. Baseline is `7e96cc8c`, current is
+`aa33b283` and candidate adds only the reservation to current.
+The source diff SHA-256 with eight-digit Git object abbreviations is
+`81aff94cafe2e8439ab1e4589d6983f3993cd8de95232f621151562405a7ddf5`.
+
+Times are p50/p95 in ms. Savings are the median of
+`100 * (1 - candidate / reference)` within rounds. Positive means less
+time. Brackets show percentile 95% intervals from 20,000 bootstrap
+draws of entire six-order blocks. We required positive lower bounds
+for both merge and process wall time against **both** references.
+The phase sums are formed within each process. Wall time also covers
+startup, fixture loading, the inventory gap between insert and merge,
+reopen, verification, the comparison probe and exit. External tree
+hashing is outside wall time.
+
+| Phase | Baseline | Current | Candidate | vs current | vs baseline |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| merge | 26.104/26.782 | 27.128/28.108 | 25.512/25.935 | +6.04% [+5.62, +6.66] | +2.47% [+2.11, +2.68] |
+| insert | 15.239/15.487 | 14.298/15.391 | 14.284/15.360 | -0.13% [-0.43, +0.28] | +6.00% [+5.30, +6.38] |
+| insert+merge | 41.388/42.168 | 41.550/42.640 | 39.934/40.630 | +3.98% [+3.66, +4.19] | +3.65% [+3.42, +3.88] |
+| insert+merge+scan | 44.257/45.002 | 44.410/45.531 | 42.045/42.917 | +5.31% [+5.08, +5.59] | +5.12% [+4.85, +5.32] |
+| wall | 62.283/63.577 | 62.894/64.560 | 59.097/60.639 | +5.97% [+5.67, +6.31] | +5.19% [+4.91, +5.45] |
+| scan | 2.909/3.108 | 2.883/3.001 | 2.140/2.346 | +26.03% [+25.34, +26.61] | +26.50% [+25.90, +27.19] |
+
+The incoming regression reproduced in this series. Current took
+3.95% longer than baseline to merge, a paired median cost of 1.028 ms.
+The candidate beat current in 144/144 merges and baseline in 137/144.
+It won 144/144 wall comparisons against each reference. Savings held
+in every third of the run and in each candidate position. When current
+ran first relative to the candidate, merge saved 6.11%. In the opposite
+order it saved 5.83%. Wall time outside the four measured phases and
+extra comparison fell by 1.27 ms against current and 0.95 ms against
+baseline. The improvement survived the time outside the merge timer.
+
+### What changed between insert and merge
+
+In the separate EPYC diagnostic, a single instrumented executable
+crossed two staged verification lifetimes with two merge growth
+policies. It ran 36 matched rounds on ChEMBL/4 and 12 on each of
+MTA/4 and GEOROC/8 after warmup. The keep arm left the temporary to
+GC. It isolated the lifetime decision inside this binary, with different
+code generation from the historical executable. Original release
+binaries ran alongside the diagnostic. Pilot samples are excluded from
+all release estimates.
+
+With incremental growth, clearing and releasing 2,917,890 bytes of
+private decode storage saved 0.980 ms and 292 minor faults in insert.
+Median GC heap size at the end of the gap fell from 13.103 to 8.774 MB.
+The gap gained 0.479 ms, including 0.461 ms in GC. A collection occurred
+there in 35/36 runs after release and 0/36 with keep. Merge itself
+took 0.893 ms longer [0.745, 1.095], including one extra collection
+and 0.300 ms more GC time. It also incurred 291.5 more minor faults.
+Opening inputs cost an extra 0.547 ms before any output was produced.
+These observations support a change in heap and page reuse. The
+counters cannot price each fault or assign the entire regression to GC.
+
+Forcing a collection immediately before the inner merge interval left
+a 1.296 ms difference and two extra collections. This rules out the
+simple explanation that one pending collection accounts for the loss.
+Only inner snapshots 2 through 8 exclude that forced collection.
+Diagnostic intervals use 6,000 draws of four-round blocks.
+
+### Bounded change
+
+ChEMBL has 8,192 rows and 2,939,333 decoded String bytes in the
+fixture. In the four-part case the first source ends at `UInt64::MAX`,
+so copying its whole first mark as a winning prefix would violate
+order. The former sink grew seven times from 65,536 to 4,194,304
+bytes. All first marks already contain their complete sources.
+Reserving their total once avoids 5,383,739 bytes of allocation
+requests and 4,127,837 bytes of copying. Only ChEMBL fits this
+one-output-mark condition in the matrix.
+
+Inside the release-lifetime diagnostic arm the merge loop saved
+2.541 ms, staged checking cost 1.065 ms more and the net merge saved
+1.561 ms. A lifetime cost of 0.646 ms remained when both arms reserved
+capacity. The change compensates for that cost by doing less work.
+The [capacity proof](../docs/sdd/09-mergetree-performance.md#single-mark-merge-capacity)
+requires complete inputs and both existing output limits. There is
+no new GC operation, shared buffer, lookahead or metadata shortcut.
+
+### Transfer and counterexamples
+
+Each host also ran a separate 36-triple series for eight cells after
+one warmup per role. These six-block intervals are exploratory and
+are not adjusted for multiple comparisons. All percentages in the
+next table are against current. Scan is the first retained-column
+scan after reopen. IMS sums insert, merge and scan.
+
+| Host | Parts | ChEMBL merge | Wins of 36 | Scan | IMS | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 4 | +6.03% [+4.22, +6.81] | 33 | -11.43% | +2.41% | +4.22% [+4.03, +5.21] |
+| M2 Max | 8 | +2.71% [+1.64, +3.49] | 29 | +5.10% | +1.41% | +1.47% [+0.56, +1.95] |
+| M2 Max | 16 | +1.63% [+0.24, +2.19] | 25 | +10.33% | +0.80% | +0.65% [-0.06, +1.50] |
+| Graviton | 4 | +5.25% [+4.33, +5.50] | 34 | +19.58% | +4.10% | +5.06% [+4.68, +5.23] |
+| Graviton | 8 | +3.50% [+2.52, +4.10] | 32 | -9.53% | +1.77% | +0.67% [+0.28, +1.34] |
+| Graviton | 16 | +4.63% [+2.59, +6.80] | 25 | -9.30% | +3.10% | +2.46% [+0.76, +3.96] |
+| EPYC | 4 | +5.86% [+4.86, +6.43] | 35 | +26.60% | +5.23% | +5.72% [+5.05, +6.11] |
+| EPYC | 8 | +7.68% [+6.96, +8.30] | 36 | -22.52% | +4.01% | +2.59% [+1.36, +3.49] |
+| EPYC | 16 | +6.91% [+5.89, +8.72] | 30 | +1.33% | +3.43% | +2.11% [+1.61, +2.88] |
+
+The EPYC eight-part scan rose from 2.238 to 2.809 ms. Scans over
+2.5 ms occurred in 12, 6 and 23 of 36 baseline, current and candidate
+runs. The four-part M2 Max scan rose from 1.663 to 1.895 ms. Both
+Graviton scans at 8 and 16 parts also slowed. The sums and wall times
+give the costs in context. The M2 Max 16-part wall interval includes
+zero. Against baseline the Graviton 16-part wall result was +0.10%
+[-0.60, +0.74].
+
+Among 216 instrumented ChEMBL/4 observations on EPYC, 71 with at
+most 400 minor faults during scan plus checking had a median scan of
+1.958 ms. The 144 above 900 faults had a median of 2.712 ms. One
+observation fell between the cutoffs. This exploratory association
+does not establish a cause on other workloads. The reader is unchanged.
+
+The 144-triple MTA/4 negative control gave -0.09% [-0.44, +0.09]
+for wall and -0.35% [-0.68, -0.07] for merge, about 0.05 ms slower.
+In the shorter series the Graviton MTA/4 wall result crossed the
+prespecified 0.5% warning threshold at -0.86% [-2.28, -0.29].
+Splitting by relative order gave +1.21% and -2.34%. M2 Max GEOROC/8
+wall was -0.84% [-1.94, -0.13]. EPYC GEOROC/16 merge was +2.17%
+and GEOROC/8 wall +1.78% despite ineligible shapes. We do not credit
+these gains, subtract a control or interpret isolated small changes
+as general improvements.
+
+GEOROC/8 insert differences against current were +0.01% on M2 Max,
++0.16% on Graviton and -0.22% on EPYC, all spanning zero. Against
+baseline the corresponding savings were 4.43%, 4.42% and 6.58%.
+
+### Native four-engine comparison
+
+The same frozen UInt64/String inputs contain 49,504 MTA, 120,208
+MusicBrainz, 23,504 GEOROC and 8,192 ChEMBL rows. Split each into
+4, 8 and 16 sources with unchanged total rows and payload. Hosts
+were M2 Max on macOS ARM64, Graviton on Linux ARM64 with two visible
+CPUs and EPYC on Linux x86-64 with CPUs 8 through 16. The Graviton
+timing group peaked at 289,112,064 bytes within 320 MiB with swap
+disabled and no OOM. This is a group peak, not per-operation RSS.
+
+Native ClickHouse 27.1 at `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`
+completed `StorageMergeTree::optimize(final=true)` with no concurrent
+readers. The SDK timer includes its stage checks and publication.
+These are end-to-end engine operations with different formats and
+validation work. The 12 balanced rounds per cell followed one warmup
+per engine, with 1,728 measured processes across the matrix. Report
+their p95 as descriptive. The median across cells of paired candidate
+time divided by ClickHouse time was 2.03 for merge and 1.60 for insert.
+
+All four probes checked ordered keys and exact retained String bytes.
+All SDK trees matched their frozen input and output references. The
+ClickHouse trees matched across hosts independently. Nine altered
+records or controls were rejected, including wrong timing, missing
+ordered-row verification, wrong physical trees and changed source
+identity. The matrix, 36-triple series, 144-triple series and pilot
+are separate. Parentheses count candidate wins among paired rounds.
+
+### Merge
+
+| Host | Dataset | Parts | Baseline p50/p95 ms | Current p50/p95 ms | Candidate p50/p95 ms | CH 27.1 p50/p95 ms | Candidate vs baseline | Candidate vs current | Candidate vs CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 12.88/13.50 | 12.85/13.72 | 12.99/14.04 | 6.28/6.58 | -1.81% (3/12) | -1.60% (3/12) | -107.75% (0/12) |
+| M2 Max | MTA | 8 | 17.63/18.70 | 17.44/18.66 | 17.63/18.93 | 6.80/7.29 | +0.03% (6/12) | -0.25% (6/12) | -158.95% (0/12) |
+| M2 Max | MTA | 16 | 25.50/27.49 | 25.16/26.13 | 25.53/26.82 | 7.73/8.13 | +1.16% (7/12) | -2.74% (5/12) | -229.27% (0/12) |
+| M2 Max | MusicBrainz | 4 | 18.88/19.84 | 18.90/19.77 | 19.11/20.41 | 8.98/9.52 | -0.50% (4/12) | -0.97% (4/12) | -112.15% (0/12) |
+| M2 Max | MusicBrainz | 8 | 24.24/25.89 | 24.21/33.77 | 24.74/26.55 | 9.71/10.23 | -3.50% (5/12) | -0.83% (4/12) | -150.83% (0/12) |
+| M2 Max | MusicBrainz | 16 | 32.03/33.06 | 31.91/33.49 | 32.36/34.61 | 10.24/10.86 | -2.07% (4/12) | -0.87% (5/12) | -213.64% (0/12) |
+| M2 Max | GEOROC | 4 | 33.06/34.13 | 32.55/33.28 | 32.76/33.87 | 17.37/18.79 | +1.21% (9/12) | -0.43% (2/12) | -87.31% (0/12) |
+| M2 Max | GEOROC | 8 | 37.83/39.19 | 37.53/43.61 | 37.72/40.49 | 17.88/19.48 | +0.80% (7/12) | +0.78% (7/12) | -108.85% (0/12) |
+| M2 Max | GEOROC | 16 | 43.74/47.87 | 44.09/46.17 | 43.97/46.14 | 18.65/19.68 | -0.71% (5/12) | +0.07% (6/12) | -136.78% (0/12) |
+| M2 Max | ChEMBL | 4 | 19.06/19.97 | 19.39/19.74 | 18.50/19.39 | 9.25/10.80 | +3.14% (10/12) | +4.79% (11/12) | -99.66% (0/12) |
+| M2 Max | ChEMBL | 8 | 23.21/24.49 | 22.80/23.99 | 22.07/24.23 | 9.74/10.12 | +5.07% (10/12) | +3.09% (10/12) | -124.02% (0/12) |
+| M2 Max | ChEMBL | 16 | 31.12/32.87 | 30.44/31.74 | 30.15/31.49 | 10.93/11.48 | +1.59% (8/12) | +1.21% (7/12) | -173.43% (0/12) |
+| Graviton | MTA | 4 | 8.30/8.48 | 8.20/8.56 | 8.27/8.54 | 6.39/6.74 | +0.68% (9/12) | +1.14% (7/12) | -27.93% (0/12) |
+| Graviton | MTA | 8 | 10.36/10.67 | 10.40/10.97 | 10.31/10.77 | 6.66/7.12 | -0.36% (6/12) | -0.02% (6/12) | -56.40% (0/12) |
+| Graviton | MTA | 16 | 16.07/19.29 | 16.21/16.75 | 16.73/17.98 | 7.37/10.40 | -2.77% (5/12) | -3.32% (3/12) | -119.45% (0/12) |
+| Graviton | MusicBrainz | 4 | 13.31/14.57 | 13.57/13.98 | 13.53/14.09 | 9.71/10.17 | -0.70% (2/12) | -1.29% (5/12) | -38.61% (0/12) |
+| Graviton | MusicBrainz | 8 | 15.61/18.50 | 15.98/17.55 | 15.69/18.64 | 10.64/11.27 | -0.62% (4/12) | +0.79% (7/12) | -48.61% (0/12) |
+| Graviton | MusicBrainz | 16 | 22.15/25.20 | 22.54/26.90 | 21.46/23.06 | 10.64/11.69 | +4.58% (8/12) | +4.31% (8/12) | -93.03% (0/12) |
+| Graviton | GEOROC | 4 | 32.31/33.93 | 32.51/34.08 | 32.52/33.82 | 18.71/19.47 | -0.57% (5/12) | +1.03% (7/12) | -72.62% (0/12) |
+| Graviton | GEOROC | 8 | 34.31/37.43 | 34.48/36.90 | 34.22/34.72 | 19.18/19.90 | +0.28% (7/12) | +1.06% (10/12) | -76.90% (0/12) |
+| Graviton | GEOROC | 16 | 39.96/43.53 | 39.83/44.18 | 38.90/40.79 | 20.10/23.50 | +3.42% (9/12) | +3.12% (9/12) | -89.42% (0/12) |
+| Graviton | ChEMBL | 4 | 16.99/17.45 | 17.41/18.26 | 16.36/18.00 | 8.80/9.53 | +3.09% (9/12) | +5.98% (11/12) | -83.15% (0/12) |
+| Graviton | ChEMBL | 8 | 18.34/18.76 | 18.12/18.89 | 17.50/18.52 | 9.19/9.94 | +3.99% (11/12) | +3.75% (10/12) | -87.33% (0/12) |
+| Graviton | ChEMBL | 16 | 23.46/24.64 | 24.33/27.66 | 22.61/24.94 | 10.13/11.83 | +2.95% (7/12) | +5.12% (9/12) | -122.76% (0/12) |
+| EPYC | MTA | 4 | 13.37/13.48 | 13.36/13.46 | 13.33/13.62 | 8.61/8.91 | +0.03% (6/12) | +0.09% (6/12) | -55.25% (0/12) |
+| EPYC | MTA | 8 | 17.59/17.70 | 17.44/17.80 | 17.48/17.77 | 9.15/9.45 | +0.63% (8/12) | +0.11% (6/12) | -90.77% (0/12) |
+| EPYC | MTA | 16 | 28.70/32.32 | 28.43/29.24 | 28.68/33.34 | 10.21/10.39 | +1.69% (7/12) | -1.20% (4/12) | -177.51% (0/12) |
+| EPYC | MusicBrainz | 4 | 19.97/20.51 | 20.17/21.28 | 20.11/21.10 | 13.02/13.34 | -0.68% (6/12) | -0.60% (5/12) | -53.95% (0/12) |
+| EPYC | MusicBrainz | 8 | 24.83/25.08 | 24.91/25.23 | 24.84/25.96 | 14.46/14.85 | -0.01% (6/12) | +0.54% (8/12) | -71.42% (0/12) |
+| EPYC | MusicBrainz | 16 | 36.62/39.56 | 36.47/39.02 | 35.99/36.42 | 14.65/14.94 | +1.38% (7/12) | +1.68% (10/12) | -144.40% (0/12) |
+| EPYC | GEOROC | 4 | 47.82/48.46 | 48.05/48.97 | 48.17/50.05 | 25.17/25.84 | -1.09% (3/12) | -0.38% (5/12) | -90.88% (0/12) |
+| EPYC | GEOROC | 8 | 50.84/52.36 | 49.60/51.85 | 49.67/50.29 | 27.92/28.39 | +3.56% (9/12) | +0.37% (7/12) | -78.07% (0/12) |
+| EPYC | GEOROC | 16 | 60.55/62.61 | 60.10/61.12 | 59.05/62.80 | 26.99/29.68 | +2.40% (9/12) | +1.37% (9/12) | -119.35% (0/12) |
+| EPYC | ChEMBL | 4 | 26.16/26.47 | 27.12/27.95 | 25.50/25.91 | 12.46/12.64 | +2.77% (11/12) | +6.07% (12/12) | -105.82% (0/12) |
+| EPYC | ChEMBL | 8 | 28.39/30.07 | 29.04/29.94 | 26.67/27.72 | 12.50/12.69 | +6.96% (12/12) | +8.24% (12/12) | -114.98% (0/12) |
+| EPYC | ChEMBL | 16 | 40.17/43.19 | 40.65/43.06 | 36.99/40.03 | 12.97/13.14 | +6.29% (12/12) | +8.58% (11/12) | -186.63% (0/12) |
+
+### Insert
+
+| Host | Dataset | Parts | Baseline p50/p95 ms | Current p50/p95 ms | Candidate p50/p95 ms | CH 27.1 p50/p95 ms | Candidate vs baseline | Candidate vs current | Candidate vs CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 12.12/12.52 | 11.98/12.81 | 11.97/15.68 | 6.24/6.67 | +0.66% (8/12) | +0.61% (6/12) | -91.99% (0/12) |
+| M2 Max | MTA | 8 | 28.36/30.78 | 28.81/31.63 | 29.18/30.78 | 10.04/15.31 | -1.02% (5/12) | -0.56% (6/12) | -189.26% (0/12) |
+| M2 Max | MTA | 16 | 70.47/99.94 | 69.55/71.56 | 70.21/73.09 | 17.47/18.36 | +0.34% (6/12) | -0.93% (5/12) | -302.19% (0/12) |
+| M2 Max | MusicBrainz | 4 | 14.80/15.59 | 14.87/15.75 | 14.78/15.76 | 8.47/8.87 | +0.01% (6/12) | +0.02% (6/12) | -74.39% (0/12) |
+| M2 Max | MusicBrainz | 8 | 25.46/28.20 | 25.50/31.88 | 26.00/30.09 | 12.40/13.92 | -2.12% (5/12) | +0.14% (6/12) | -108.10% (0/12) |
+| M2 Max | MusicBrainz | 16 | 71.94/84.43 | 70.68/76.06 | 72.05/77.37 | 19.67/21.26 | -0.47% (5/12) | -0.73% (3/12) | -267.69% (0/12) |
+| M2 Max | GEOROC | 4 | 21.88/22.38 | 20.99/22.34 | 21.03/22.04 | 15.21/16.63 | +2.22% (12/12) | -0.66% (2/12) | -38.64% (0/12) |
+| M2 Max | GEOROC | 8 | 26.49/28.91 | 25.13/45.97 | 25.54/27.95 | 19.32/20.84 | +4.10% (12/12) | -0.55% (5/12) | -33.17% (0/12) |
+| M2 Max | GEOROC | 16 | 61.61/68.70 | 60.54/66.43 | 60.82/66.18 | 28.87/32.29 | +0.77% (8/12) | -0.55% (6/12) | -111.77% (0/12) |
+| M2 Max | ChEMBL | 4 | 13.34/15.76 | 12.87/14.14 | 12.99/14.11 | 10.22/11.15 | +1.91% (8/12) | -0.60% (4/12) | -27.10% (0/12) |
+| M2 Max | ChEMBL | 8 | 23.74/24.30 | 23.12/24.17 | 23.28/27.27 | 14.37/16.01 | +0.98% (7/12) | -0.17% (5/12) | -61.97% (0/12) |
+| M2 Max | ChEMBL | 16 | 61.33/65.25 | 61.36/63.53 | 60.92/64.54 | 21.18/22.48 | -0.13% (6/12) | +0.35% (7/12) | -186.58% (0/12) |
+| Graviton | MTA | 4 | 5.34/5.55 | 5.31/5.77 | 5.32/5.74 | 4.46/4.86 | -0.68% (6/12) | -1.16% (4/12) | -21.20% (0/12) |
+| Graviton | MTA | 8 | 10.92/11.20 | 10.78/11.29 | 11.02/11.72 | 6.01/7.57 | -1.32% (4/12) | -2.79% (1/12) | -82.66% (0/12) |
+| Graviton | MTA | 16 | 23.67/25.39 | 23.87/26.29 | 23.74/26.20 | 9.57/17.92 | +0.35% (6/12) | +0.73% (7/12) | -146.78% (1/12) |
+| Graviton | MusicBrainz | 4 | 8.81/10.95 | 8.52/10.65 | 8.87/10.46 | 6.90/7.12 | -0.27% (6/12) | -1.21% (4/12) | -26.57% (0/12) |
+| Graviton | MusicBrainz | 8 | 12.29/18.46 | 12.03/14.73 | 11.93/12.36 | 8.77/9.33 | +2.65% (8/12) | -0.43% (5/12) | -35.76% (0/12) |
+| Graviton | MusicBrainz | 16 | 28.94/30.14 | 28.40/30.18 | 28.93/31.47 | 12.52/14.75 | -0.49% (4/12) | -2.14% (3/12) | -131.21% (0/12) |
+| Graviton | GEOROC | 4 | 20.34/23.53 | 19.58/25.85 | 19.73/22.74 | 13.47/14.11 | +4.01% (10/12) | -0.05% (6/12) | -45.25% (0/12) |
+| Graviton | GEOROC | 8 | 21.56/24.57 | 20.77/23.02 | 20.92/21.29 | 15.46/15.91 | +2.68% (12/12) | -0.11% (6/12) | -34.03% (0/12) |
+| Graviton | GEOROC | 16 | 29.08/40.25 | 27.36/31.85 | 27.48/33.91 | 19.32/21.60 | +4.24% (11/12) | -1.26% (5/12) | -42.57% (0/12) |
+| Graviton | ChEMBL | 4 | 10.94/11.47 | 10.47/10.86 | 10.55/13.54 | 8.04/8.44 | +3.89% (11/12) | +0.03% (6/12) | -31.20% (0/12) |
+| Graviton | ChEMBL | 8 | 12.89/14.07 | 12.59/15.73 | 12.59/12.86 | 9.76/10.35 | +2.51% (10/12) | -0.21% (6/12) | -28.00% (0/12) |
+| Graviton | ChEMBL | 16 | 23.58/24.85 | 24.06/28.26 | 23.75/24.52 | 13.69/14.82 | -0.89% (5/12) | +0.98% (9/12) | -74.09% (0/12) |
+| EPYC | MTA | 4 | 8.91/9.57 | 8.82/9.00 | 8.89/8.99 | 5.81/5.95 | +0.23% (7/12) | -1.02% (3/12) | -53.00% (0/12) |
+| EPYC | MTA | 8 | 19.62/20.28 | 19.44/20.13 | 19.59/20.22 | 8.38/8.45 | +0.26% (9/12) | -0.46% (5/12) | -133.32% (0/12) |
+| EPYC | MTA | 16 | 45.99/47.25 | 46.46/47.02 | 46.59/47.33 | 14.06/14.15 | -0.83% (5/12) | -0.44% (3/12) | -231.64% (0/12) |
+| EPYC | MusicBrainz | 4 | 13.04/13.93 | 12.99/13.79 | 12.96/13.73 | 8.91/9.19 | +0.71% (9/12) | -0.31% (6/12) | -45.57% (0/12) |
+| EPYC | MusicBrainz | 8 | 18.76/19.09 | 18.77/19.09 | 18.68/19.16 | 11.91/12.13 | +0.21% (7/12) | +0.69% (7/12) | -58.05% (0/12) |
+| EPYC | MusicBrainz | 16 | 53.00/53.26 | 52.74/55.78 | 52.71/54.01 | 17.47/17.59 | +0.56% (8/12) | -0.09% (6/12) | -201.94% (0/12) |
+| EPYC | GEOROC | 4 | 26.85/27.11 | 25.66/25.84 | 25.45/25.74 | 17.00/17.23 | +4.76% (12/12) | +0.18% (8/12) | -49.37% (0/12) |
+| EPYC | GEOROC | 8 | 29.28/29.58 | 27.50/28.00 | 27.42/28.37 | 20.17/20.37 | +5.78% (12/12) | -0.12% (5/12) | -36.23% (0/12) |
+| EPYC | GEOROC | 16 | 43.64/44.89 | 41.87/42.09 | 41.93/42.32 | 25.82/25.98 | +3.84% (12/12) | -0.31% (3/12) | -62.79% (0/12) |
+| EPYC | ChEMBL | 4 | 15.17/15.43 | 14.28/14.82 | 14.36/14.81 | 10.26/10.40 | +5.54% (12/12) | -0.13% (6/12) | -40.81% (0/12) |
+| EPYC | ChEMBL | 8 | 19.04/19.57 | 18.67/18.91 | 18.59/18.82 | 13.32/13.39 | +2.24% (11/12) | +0.13% (8/12) | -40.16% (0/12) |
+| EPYC | ChEMBL | 16 | 42.24/42.94 | 42.34/43.08 | 42.30/43.25 | 18.83/19.05 | -0.23% (6/12) | -0.00% (6/12) | -124.52% (0/12) |
+
+### Safety and reproduction
+
+Run `crystal spec spec/wide_merge_reservation_spec.cr`. It observes
+capacity changes only in the test binary. The old implementation
+grew four times for the 320,000-byte case. Mutants that ignored the
+byte cap or checked only the first input each failed their intended
+test. A separate 13-case comparison against current matched every file
+and ordered value for 2, 3, 4, 8 and 16 sources, complete and fallback
+paths, an exact 16 MiB mark, a one-byte excess and recovery after late
+input corruption. The extra byte changed the mark split from [4] to
+[3, 1]. A rejected merge left no stage or publication and retry passed.
+
+The selected macOS suite passed 425 examples with failpoints enabled.
+The release subset passed 90 examples and the serial and preview
+threading subsets passed 57 each. The Linux guard ran 111 examples
+on Graviton and 111, 110 and 111 on EPYC with nine, one and two CPUs
+respectively. A CPU-dependent test accounts for the count difference.
+
+The accompanying offline bundle contains the raw probes, fixtures,
+source patches, guard logs, `plan`, `scan.py`, `causes.py` and
+`final/validate-all`. Re-run `bash replay` from an extracted copy.
+Refresh the evidence after changing the workload, allocator, compiler,
+host, scheduling, cursor representation, file format or check paths.

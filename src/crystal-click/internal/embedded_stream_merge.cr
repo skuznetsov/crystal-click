@@ -98,6 +98,21 @@ module CrystalClick
         end
       end
 
+      # Only the first mark of each source is decoded here. When these
+      # marks cover all rows and fit together, their decoded String lanes
+      # give the complete output size before any batch borrows the buffer.
+      def reserve_single_mark(inputs : Array(MergeSourceCursor)) : Nil
+        rows = 0
+        bytes = 0
+        inputs.each do |input|
+          return unless input.mark_rows.to_u64 == input.rows
+          rows += input.mark_rows
+          bytes += input.mark_value_bytes
+          return unless fits_mark?(rows, bytes)
+        end
+        ensure_value_capacity(bytes)
+      end
+
       def batch : Batch
         ensure_writable!
         offset = @rows_in_mark * sizeof(UInt64)
@@ -302,6 +317,10 @@ module CrystalClick
     # A window borrows the three already decoded lanes. It never reads ahead,
     # stores a row across a refill or treats any UInt64 key as a sentinel.
     private class MergeSourceCursor < WideMergeCursor
+      def mark_value_bytes : Int32
+        @value_raw.size
+      end
+
       # Only consume a prefix of whole winning marks. The first input
       # wins ties. A partial overlap or an output mark boundary
       # hands both streams to the normal stable merge at the exact heads.
@@ -403,6 +422,7 @@ module CrystalClick
       cursors = [] of MergeSourceCursor
       begin
         paths.each { |path| cursors << MergeSourceCursor.new(path, schema) }
+        output.reserve_single_mark(cursors) if output.is_a?(MergeSink)
         if cursors.size == 4 || output.is_a?(StagedComparison)
           MergeSourceCursor.consume_prefix(cursors, output)
         end
