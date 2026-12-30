@@ -140,6 +140,66 @@ module CrystalClick
         end
       {% end %}
 
+      # One per leased String worker, never shared with the key writer.
+      # Grow geometrically only when a job needs the space. A large
+      # mark may use its own ordinary buffer without raising the idle bound.
+      class Scratch < StreamEncoding::LZ4Workspace
+        private class Buffer
+          @backing = Bytes.empty
+          @used = 0
+
+          def initialize(@limit : Int32)
+          end
+
+          def borrow(size : Int32) : Bytes
+            return Bytes.new(size) if size > @limit
+            if size > @backing.size
+              clear
+              capacity = 65536
+              while capacity < size
+                capacity *= 2
+              end
+              @backing = Bytes.new(Math.min(@limit, capacity))
+            end
+            @used = size if size > @used
+            @backing[0, size]
+          end
+
+          def clear : Nil
+            @backing[0, @used].fill(0_u8)
+            @used = 0
+          end
+        end
+
+        # Keep at most 256 KiB of payload, plus literal expansion and
+        # the frame header for its compressed counterpart.
+        private LIMIT = 256 << 10
+        @payload = Buffer.new(LIMIT)
+        @frames = Buffer.new(LIMIT + LIMIT // 255 + 2 + CompressedBlock::FRAME_HEADER_SIZE)
+        getter sizes = Bytes.new(8192 * sizeof(UInt64))
+
+        def raw(size : Int32) : Bytes
+          @payload.borrow(size)
+        end
+
+        def frame(raw : Bytes, size : Int32) : Bytes
+          if @storage.size < size
+            # Growth may scrub the old storage before the parent can check it.
+            check_source!(raw)
+            @storage = @frames.borrow(size)
+          end
+          super
+        end
+
+        def clear : Nil
+          @payload.clear
+          @frames.clear
+          @storage = Bytes.empty
+          @sizes.fill(0_u8)
+          @positions.try &.fill(-1)
+        end
+      end
+
       def self.write_string_streams(
         stage,
         column : String,
@@ -147,11 +207,12 @@ module CrystalClick
         rows_per_mark : Int32,
         schedule : TupleLeafMarkSchedule? = nil,
         pack : Bool = false,
+        scratch : Scratch? = nil,
       ) : Array(ChecksumRecord) forall T
-        workspace = StreamEncoding::LZ4Workspace.new if pack
+        workspace = (scratch || StreamEncoding::LZ4Workspace.new) if pack
         # Own just the largest mark seen in this column. The encoder,
         # file writes and both hashers consume each slice synchronously.
-        sizes_buffer = Bytes.empty
+        sizes_buffer = scratch.try(&.sizes) || Bytes.empty
         string_buffer = Bytes.empty
         if schedule && schedule.not_nil!.leaf_count != values.size
           raise ArgumentError.new("Tuple String stream differs from its mark schedule")
@@ -194,7 +255,7 @@ module CrystalClick
               end
               raise ArgumentError.new("String payload exceeds reader limit") if string_raw_size.to_u64 > MAX_DATA_FILE_BYTES.to_u64 - total_raw_size
 
-              string_buffer = Bytes.new(string_raw_size.to_i) if string_buffer.size < string_raw_size
+              string_buffer = (scratch.try(&.raw(string_raw_size.to_i)) || Bytes.new(string_raw_size.to_i)) if string_buffer.size < string_raw_size
               string_raw = string_buffer[0, string_raw_size.to_i]
               string_offset = 0
               rows.times do |row|

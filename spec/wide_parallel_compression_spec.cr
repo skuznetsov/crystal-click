@@ -161,6 +161,34 @@ end
       end
     end
 
+    it "reuses the worker after a fault following a fully encoded mark" do
+      with_parallel_insert do |parent, keys, values|
+        calls = 0
+        caller = Fiber.current
+        ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+          if lane == :strings
+            raise "missed worker" if Fiber.current == caller
+            calls += 1
+            raise IO::Error.new("second mark") if calls == 2
+          end
+          nil
+        }
+        expect_raises(IO::Error, "second mark") { write_parallel_fixture(parent, keys, values) }
+        Dir.children(parent).should be_empty
+        values[0] = "new first row"
+        retried = write_parallel_fixture(parent, keys, values)
+        calls.should eq(4)
+        ParallelEncoder.parallel_probe = nil
+        serial = CrystalClick::WidePartWriter.with_busy_string_worker do
+          write_parallel_fixture(parent, keys, values, "serial")
+        end
+        Dir.children(retried).sort.should eq(Dir.children(serial).sort)
+        Dir.children(serial).each do |file|
+          File.read(File.join(retried, file)).should eq(File.read(File.join(serial, file)))
+        end
+      end
+    end
+
     it "reuses one worker and keeps its event descriptors bounded" do
       with_parallel_insert do |parent, keys, values|
         workers = Set(UInt64).new
@@ -414,3 +442,67 @@ end
     end
   end
 {% end %}
+
+# Exercise the exact leased implementation without exposing it in the SDK.
+module CrystalClick::WidePartWriter
+  def self.test_worker_scratch(&)
+    scratch = LeafStreamWriter::Scratch.new
+    yield scratch
+  ensure
+    scratch.try &.clear
+  end
+end
+
+describe "private String worker buffers" do
+  it "clears payloads, sizes and compressed output before the next borrow" do
+    CrystalClick::WidePartWriter.test_worker_scratch do |scratch|
+      sizes = scratch.sizes
+      raw = scratch.raw(8192)
+      frame = scratch.frame(raw, 9000)
+      raw.all?(&.zero?).should be_true
+      frame.all?(&.zero?).should be_true
+      raw.fill(0xa5_u8)
+      sizes.fill(0xe2_u8)
+      frame.fill(0x49_u8)
+      expect_raises(ArgumentError, /overlaps/) { scratch.frame(frame, 256) }
+      scratch.clear
+      raw.all?(&.zero?).should be_true
+      sizes.all?(&.zero?).should be_true
+      frame.all?(&.zero?).should be_true
+      scratch.raw(17).to_unsafe.should eq(raw.to_unsafe)
+      scratch.frame(raw, 20).to_unsafe.should eq(frame.to_unsafe)
+      scratch.raw(17).fill(0xee_u8)
+      scratch.clear
+      scratch.raw(16384).all?(&.zero?).should be_true
+      scratch.frame(raw, 18000).all?(&.zero?).should be_true
+    end
+  end
+
+  it "clears replaced buffers and never retains oversized requests" do
+    CrystalClick::WidePartWriter.test_worker_scratch do |scratch|
+      raw = scratch.raw(1024)
+      frame = scratch.frame(raw, 1200)
+      raw.fill(0xa5_u8)
+      frame.fill(0x49_u8)
+      expect_raises(ArgumentError, /overlaps/) { scratch.frame(frame, 140000) }
+      frame.all? { |b| b == 0x49_u8 }.should be_true
+      bigger = scratch.raw(131072)
+      output = scratch.frame(bigger, 140000)
+      raw.all?(&.zero?).should be_true
+      frame.all?(&.zero?).should be_true
+      bigger.all?(&.zero?).should be_true
+      output.all?(&.zero?).should be_true
+      limit = 256 << 10
+      bigger = scratch.raw(limit)
+      bigger.fill(0xfe_u8)
+      huge = scratch.raw(limit + 1)
+      huge_frame = scratch.frame(huge, (3 << 20) + 9000)
+      huge.to_unsafe.should_not eq(bigger.to_unsafe)
+      huge_frame.to_unsafe.should_not eq(output.to_unsafe)
+      scratch.clear
+      bigger.all?(&.zero?).should be_true
+      scratch.raw(1).to_unsafe.should eq(bigger.to_unsafe)
+      scratch.frame(bigger, 1).to_unsafe.should eq(output.to_unsafe)
+    end
+  end
+end

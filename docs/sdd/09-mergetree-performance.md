@@ -431,3 +431,23 @@ Retry interrupted reads, allow short progress and reject missing or
 trailing data. Retain the existing aggregate 256 KiB metadata budget
 per part and the eight-part cache limit. A failed snapshot prevents
 reuse or admission into the cache. It never authorizes a part.
+
+The isolated String worker owns its scratch until the job completes.
+Grow payload and frame storage independently from 64 KiB, up to 256 KiB
+of payload and its worst-case frame. Larger requests remain temporary.
+With lengths and LZ4 positions the retained capacity is about 0.63 MiB
+per process, excluding allocator overhead and the worker itself. It is
+not a bound on transient memory or RSS. Clear every borrowed prefix
+before replacing retained backing or handing back the job, even after
+failure. Reject frame aliasing before growth. Keep the first pending
+length frame independently owned and leave staged readback in place.
+
+Compare separate release and instrumented builds. Count GC intersections
+and process faults during inventory and whole inserts. On Linux also
+measure worker and caller faults in their own windows. Neither concurrent
+intervals nor process and thread counts are additive. Include the cost
+of startup and growth. Check the
+[matched runs](../../benchmarks/WIDE_MERGE_DATASETS.md#catalog-validation-during-parallel-compression)
+for changes to total insert time, including any increase at drain.
+Rollback can restore the former metadata reader and per-job allocations
+independently of the lock fix. No persisted bytes or format change.

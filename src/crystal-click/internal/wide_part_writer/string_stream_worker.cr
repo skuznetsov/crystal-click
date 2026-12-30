@@ -96,6 +96,7 @@ module CrystalClick
       # across parts so its descriptors stay bounded even on long-lived tables.
       private class StringStreamWorker
         getter pid = Process.pid
+        @scratch = LeafStreamWriter::Scratch.new
         @lock = Thread::Mutex.new
         @ready = Thread::ConditionVariable.new
         @finished = Thread::ConditionVariable.new
@@ -152,9 +153,11 @@ module CrystalClick
         private def run_one : Array(ChecksumRecord) | Exception
           input = @pending.not_nil!
           begin
-            LeafStreamWriter.write_string_streams(*input, pack: true)
+            LeafStreamWriter.write_string_streams(*input, pack: true, scratch: @scratch)
           rescue ex
             ex
+          ensure
+            @scratch.clear
           end
         end
 
@@ -167,8 +170,8 @@ module CrystalClick
           end
         end
 
-        # An embedded insert can hold a blocking flock. Suspending its
-        # fiber here could let a sibling block the same thread on that lock.
+        # The isolated worker can finish without running the caller's
+        # scheduler. Keep the result and the lease until that handoff.
         def drain : Array(ChecksumRecord) | Exception
           @lock.synchronize do
             until result = @result || @stopped

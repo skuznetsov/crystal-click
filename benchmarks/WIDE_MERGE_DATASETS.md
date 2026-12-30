@@ -2347,3 +2347,162 @@ length marks had masked that bug. The exercised suites passed 385 tests
 on Mac and EPYC each, 339 on Graviton and 49 focused release tests on
 Mac. Serial compatibility builds passed seven cases each. Repeat these
 checks after changes to admission, dispatch, worker lifetime or framing.
+
+## Catalog validation during parallel compression
+
+The previous SDK at `f9d883d` starts String compression before catalog
+inventory. This comparison keeps that overlap, checks metadata through
+bounded descriptor reads and reuses private, cleared worker buffers.
+It includes the scheduler-aware lock fix described below. It uses
+Crystal 1.22.3 and native ClickHouse 27.1 at `5990dbacadd0` on macOS
+ARM64, Linux ARM64 and Linux x86-64. The four frozen projections above
+have a UInt64 key and a binary String. These results do not estimate the
+cost of ingesting every column of the source tables.
+
+### Release insert times
+
+Each fresh process inserts four parts. Their summed elapsed time includes
+startup of the worker, catalog checks, compression, staged readback and
+publication in the SDK. The C++ timer covers its native part writer and
+publication. Input preparation, the subsequent four-part merge, scans and
+external checks are outside these timers. Each of two series per host and
+projection discarded one warmup and used every permutation of the three
+engines twice. Each cell below shows pooled p50 and nearest-rank p95 in
+milliseconds over 24 measured rounds. Change compares SDK medians. Wins
+count matched rounds where the new SDK finished sooner than the previous
+one. No measured outliers were discarded.
+
+| Native host | Projection | Previous p50 / p95 | New p50 / p95 | CH p50 / p95 | Change | Wins vs SDK |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 15.959 / 17.926 | 15.337 / 18.177 | 7.149 / 8.718 | -3.9% | 17/24 |
+| M2 Max | MusicBrainz | 20.463 / 25.821 | 19.079 / 26.228 | 10.268 / 13.838 | -6.8% | 19/24 |
+| M2 Max | GEOROC | 26.332 / 27.420 | 26.843 / 28.006 | 16.976 / 17.350 | +1.9% | 7/24 |
+| M2 Max | ChEMBL | 16.360 / 17.439 | 16.364 / 17.872 | 10.806 / 11.562 | +0.0% | 14/24 |
+| Graviton 5 | MTA | 5.935 / 6.280 | 5.862 / 7.052 | 4.167 / 4.309 | -1.2% | 15/24 |
+| Graviton 5 | MusicBrainz | 9.728 / 10.364 | 9.337 / 14.801 | 6.700 / 8.901 | -4.0% | 20/24 |
+| Graviton 5 | GEOROC | 22.026 / 22.734 | 22.136 / 22.993 | 13.343 / 13.784 | +0.5% | 10/24 |
+| Graviton 5 | ChEMBL | 11.793 / 12.117 | 11.930 / 13.462 | 7.918 / 10.460 | +1.2% | 8/24 |
+| EPYC | MTA | 10.709 / 10.984 | 10.065 / 10.274 | 5.775 / 5.854 | -6.0% | 24/24 |
+| EPYC | MusicBrainz | 15.813 / 16.254 | 15.060 / 15.332 | 8.977 / 9.344 | -4.8% | 23/24 |
+| EPYC | GEOROC | 30.786 / 32.214 | 30.556 / 31.004 | 17.042 / 17.197 | -0.7% | 16/24 |
+| EPYC | ChEMBL | 17.690 / 17.957 | 17.679 / 18.302 | 10.231 / 10.343 | -0.1% | 13/24 |
+
+The sum of the four insert medians fell from 79.114 to 77.624 ms on M2
+Max (−1.88%), 49.482 to 49.265 on Graviton (−0.44%) and 74.998 to 73.360
+on EPYC (−2.18%). Separately the series changed by −1.19/−1.72%,
+−0.23/−0.35% and −2.42/−2.15%. The C++ sums were 45.199, 32.129 and
+42.024 ms. The new SDK won 186 of 288 matches against the previous SDK
+and one against C++. C++ had the lowest median in all 12 cases.
+
+Resampling matched rounds independently within each projection and
+series (20,000 bootstrap draws, seed 27147) gave descriptive 95%
+percentile intervals of [−3.19%, −0.32%], [−1.22%, +0.44%] and
+[−2.85%, −1.60%] for the change in the sum of medians. As a sensitivity
+check, sum times across projections at each round index and take the
+median paired percentage change instead. The corresponding intervals
+were [−2.59%, +0.36%], [−1.47%, +1.86%] and [−2.86%, −1.81%].
+Equal indices across projections do not imply simultaneous measurements.
+Neither approach accounts for variation between machines or correlated
+host load. Only EPYC shows a clear reduction under both summaries.
+
+MTA and MusicBrainz improved on all hosts. GEOROC on Mac regressed in 17
+of 24 rounds. On Graviton, MusicBrainz's two slowest candidate rounds in
+the repeat lifted pooled p95 by 43%. With 24 rounds this is the second
+largest observation. During the same three consecutive rounds, the
+baseline reached 13.263 ms and C++ reached 10.825 ms. Shared host
+interference is plausible. The tail effect needs more samples.
+Summed four-part merge medians changed by −0.03%, −0.02% and −0.25% in
+the same host order. The EPYC MusicBrainz merge was slower in 19/24
+matches. The sum of medians of paired insert plus merge times
+fell by 0.52%, 0.04% and 0.96%. GEOROC and ChEMBL combined times rose
+on both ARM hosts.
+
+### Where the time went
+
+Separate diagnostic builds used 12 balanced rounds per projection, or
+192 individual inserts per SDK per host. Elapsed times and resource deltas
+below sum four projection medians of four-insert batches. Each metric
+is reduced independently. Hit checks are part of inventory. GC time is
+the intersection of collection intervals with the scope being timed.
+Worker time overlaps the caller and a collection can start on the worker
+while the caller makes progress. These times cannot be added or treated
+as stop-the-world durations.
+
+| Native host | Hit checks, ms | Inventory, ms | GC in inventory, ms | GC in inserts, ms | Allocated in inserts, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 4.077 → 3.432 | 23.994 → 23.763 | 3.015 → 3.699 | 6.184 → 5.951 | 50.23 → 47.35 |
+| Graviton 5 | 1.265 → 0.943 | 8.599 → 8.367 | 2.513 → 2.549 | 5.371 → 4.821 | 50.13 → 47.29 |
+| EPYC | 2.064 → 1.262 | 18.514 → 17.166 | 5.815 → 5.227 | 9.349 → 9.753 | 50.13 → 47.27 |
+
+| Native host | Inventory minor faults | Insert minor faults | Collections overlapping inventory | Of those, started on worker | Collections overlapping inserts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 532.5 → 607 | 1,790 → 1,913 | 102 → 101 | 99 → 101 | 205 → 188 |
+| Graviton 5 | 1,541.5 → 1,537 | 4,298.5 → 4,221 | 103 → 99 | 93 → 79 | 199 → 192 |
+| EPYC | 1,572.5 → 1,489 | 4,957.5 → 3,933 | 126 → 108 | 113 → 100 | 198 → 196 |
+
+The last three columns count events over all 192 inserts, without taking
+medians. A preallocated Boehm callback was checked against the collector
+count. A separate positive control touched 8 MiB and forced collection.
+Process counters include both threads. No major faults occurred in the
+measured SDK inserts. A minor fault does not imply a disk read. Linux
+also supplied per-thread deltas. Caller samples spanning a migration
+were excluded from thread-specific estimates. Darwin lacks the fault
+split here and its pilot caller CPU deltas were unreliable. The C++ probe
+records native write phases only.
+
+Hit checks took 16–39% less time. Full validations still ran, and their
+measured time increased on all three hosts. On Mac both inventory GC
+time and minor faults increased despite fewer allocated bytes. These
+data do not establish GC as the sole cause of the earlier inventory
+increase. The worker can still run during inventory. Time waiting for
+it after other work measured 11.88, 20.23 and 25.77 ms respectively.
+
+### Alternative explanations and controls
+
+A separate SDK experiment ran all 24 orders of four programs per case.
+Two labels used the same baseline binary. Their median paired differences
+ranged from −0.94% to +1.47%, so the small Graviton aggregate is within
+the scale of control variation. With metadata reads alone, Mac medians
+of paired differences against baseline ranged from −4.47% to −0.58%.
+Adding the worker buffers and lock change together cost 1.25–4.47%
+against that variant on Mac. On EPYC the same contrast saved 3.31%
+on MTA and 3.62% on MusicBrainz. Graviton MusicBrainz gained 5.19%
+while ChEMBL lost 2.22%. These contrasts cannot separate the effects
+of the lock and the buffers. The bounded worker storage trades retained
+memory for fewer allocations. Eager allocation and a larger 2 MiB
+payload cache regressed individual workloads and were discarded.
+
+A forced yield while holding the table or manifest lock exposed a
+scheduler stall. The original lock and a build restoring only the old
+manifest lock both exceeded the 10 s child deadline. The corrected
+two-writer probe published 8,193 rows in two parts in 32 runs. In a
+separate Mac test a process held the lock for at least 2 ms and wrote
+12 tiny parts. Another process tried one insert. Across 42 matched
+triplets, acquisition p50/p95 was 4.881/5.269 ms with the original
+blocking call, 4.896/5.427 with Crystal's file lock and 37.158/70.477
+with a rejected polling loop. Polling waited for all 12 parts 14 times.
+The other waiters always acquired after one. This test gives no
+general bound on wait time or fairness.
+
+### Validation and repeat conditions
+
+Every diagnostic SDK batch retained four inventories, 0/1/2/3 earlier
+part admissions, 0/1/1/1 full prior-part validations and staged readback
+of every new part. Both SDKs produced identical file trees including
+merged parts. Their 16 inserted parts totaled 5,800,055 bytes compared
+with 7,406,102 for C++. Official ClickHouse 27.1.1.2425 on Mac repeated
+CHECK TABLE and ordered RowBinary comparisons for all 40 controls
+(32 inputs and eight merged outputs). All three hosts matched those
+physical controls.
+
+Selected suites passed 391 cases on Mac and EPYC each and 345 on
+Graviton with a 320 MiB limit and swap disabled. Mac also passed 26
+release tests and 12 cases in each serial compatibility build. After
+changing only the test watchdog's timeout cleanup, all nine affected
+tests passed again on each host. Metadata tests cover replaced leaves,
+symlinks, time and length changes, short and trailing data and the size
+limit. A probe alternating 1,000 rejections with 1,000 hits left the
+descriptor count unchanged. Worker cases check aliasing, initialization,
+growth, cleanup after failure, reuse and byte identity with serial output.
+Repeat these checks and the matched runs after changes to the runtime,
+locks, metadata admission, scratch limits, workload or codec.
