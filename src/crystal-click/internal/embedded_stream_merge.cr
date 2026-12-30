@@ -317,6 +317,13 @@ module CrystalClick
     # A window borrows the three already decoded lanes. It never reads ahead,
     # stores a row across a refill or treats any UInt64 key as a sentinel.
     private class MergeSourceCursor < WideMergeCursor
+      # A single mark already owns all decoded bytes. Keep the File objects
+      # for the path size checks at EOF, along with the ordinary hashes,
+      # mark and primary index checks when the last row is consumed.
+      def release_single_mark_files : Nil
+        @data_files.each(&.close) if @layout.mark_count == 1_u64
+      end
+
       def mark_value_bytes : Int32
         @value_raw.size
       end
@@ -421,7 +428,11 @@ module CrystalClick
     private def merge_sorted(paths : Array(String), schema : WideMergeCursor::Schema, output) : Nil
       cursors = [] of MergeSourceCursor
       begin
-        paths.each { |path| cursors << MergeSourceCursor.new(path, schema) }
+        paths.each do |path|
+          cursor = MergeSourceCursor.new(path, schema)
+          cursors << cursor
+          cursor.release_single_mark_files
+        end
         output.reserve_single_mark(cursors) if output.is_a?(MergeSink)
         if cursors.size == 4 || output.is_a?(StagedComparison)
           MergeSourceCursor.consume_prefix(cursors, output)
