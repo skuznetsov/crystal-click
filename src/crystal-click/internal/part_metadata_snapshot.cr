@@ -10,15 +10,17 @@ module CrystalClick
     def self.read?(path : String, stamp : File::Info, limit : Int64) : Bytes?
       return unless stamp.file? && 0 <= stamp.size <= limit && stamp.size < Int32::MAX
       {% if flag?(:linux) || flag?(:darwin) %}
-        # The event loop handles syscall scheduling and close-on-exec.
-        # Keep O_NONBLOCK even for a FIFO substituted after the path check.
-        flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK
-        file = case result = Crystal::EventLoop.current.open(path, flags, File::Permissions.new(0), true)
-               in Tuple(Crystal::System::FileDescriptor::Handle, Bool)
-                 MMapDataSource::ScopedDescriptor.new(result[0])
-               in Errno
-                 raise File::Error.from_os_error("Error opening file with mode 'r'", result, file: path)
-               end
+        # Catalog checks run on short-lived isolated workers. A blocking
+        # regular-file open must not create a per-worker event loop.
+        # Keep O_NONBLOCK for a FIFO substituted after the path check.
+        path.check_no_null_byte
+        flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
+        fd, error = Fiber.syscall do
+          result = LibC.open(path, flags)
+          {result, Errno.value}
+        end
+        raise File::Error.from_os_error("Error opening file with mode 'r'", error, file: path) if fd == -1
+        file = MMapDataSource::ScopedDescriptor.new(fd)
         begin
           info = file.info
           return unless info.file? && info.same_file?(stamp) && info.size == stamp.size &&
