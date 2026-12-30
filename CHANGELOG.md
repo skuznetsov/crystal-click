@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep live writer references visible to the garbage collector during
+  WidePart worker waits on Apple silicon. Under concurrent inserts a
+  lost path or checksum record could misdirect publication or abort
+  the writer. The regression test forces collection during a wait.
+
 - Reuse the checked LZ4 prefix bounds when extending a WidePart match
   backward. [Three-host measurements](benchmarks/WIDE_MERGE_DATASETS.md#widepart-lz4-backward-match-extension)
   show lower String encoding time on Linux with identical part bytes.

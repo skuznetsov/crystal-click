@@ -18,12 +18,28 @@ module CrystalClick
         end
       end
 
+      # Crystal 1.22.3 wraps condition waits in GC.syscall. On Apple
+      # silicon with Homebrew libgc 8.2.12, collection during that wait
+      # can miss live references in the caller's saved registers. Use
+      # the same atomic pthread wait while keeping this thread visible
+      # to the collector, including the writer's metadata and paths.
+      {% if flag?(:darwin) && flag?(:aarch64) %}
+        private class StringStreamCondition < Thread::ConditionVariable
+          def wait(mutex : Thread::Mutex) : Nil
+            result = LibC.pthread_cond_wait(self, mutex)
+            raise RuntimeError.from_os_error("pthread_cond_wait", Errno.new(result)) unless result == 0
+          end
+        end
+      {% else %}
+        private alias StringStreamCondition = Thread::ConditionVariable
+      {% end %}
+
       # One-shot handoff. The worker only sees a path after the caller
       # has admitted the live catalog and created the exclusive stage.
       private class PendingStage
         getter worker : StringStreamWorker
         @lock = Thread::Mutex.new
-        @ready = Thread::ConditionVariable.new
+        @ready = StringStreamCondition.new
         @path : String?
         @cancelled = false
 
@@ -98,8 +114,8 @@ module CrystalClick
         getter pid = Process.pid
         @scratch = LeafStreamWriter::Scratch.new
         @lock = Thread::Mutex.new
-        @ready = Thread::ConditionVariable.new
-        @finished = Thread::ConditionVariable.new
+        @ready = StringStreamCondition.new
+        @finished = StringStreamCondition.new
         @pending : Tuple(String | PendingStage, String, Slice(String), Int32)?
         @stopped : Exception?
         @result : Array(ChecksumRecord) | Exception | Nil

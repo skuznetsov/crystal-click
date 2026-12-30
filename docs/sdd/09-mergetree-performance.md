@@ -451,3 +451,22 @@ of startup and growth. Check the
 for changes to total insert time, including any increase at drain.
 Rollback can restore the former metadata reader and per-job allocations
 independently of the lock fix. No persisted bytes or format change.
+
+### Worker waits on Apple silicon
+
+Crystal 1.22.3 on macOS ARM64 with Homebrew libgc 8.2.12 lost live
+references during a thread condition wait. This affected the destination
+and checksum records even before parallel verification shipped. Use the
+same atomic pthread wait without entering GC.syscall on this target.
+Keep all three waits in their predicate loops under the original mutex.
+Collection remains enabled. Other targets use the runtime condition.
+No inference about Intel macOS or other libgc builds follows from this
+workaround.
+
+Run `crystal spec --release spec/wide_worker_wait_spec.cr` on Apple
+silicon. In a control with the standard wait, two of sixteen live
+references disappeared during a forced collection. Register allocation
+matters. A debug-only pass is insufficient. Recheck the release control,
+two-writer publication, error cleanup and retention after compiler,
+collector or worker changes. Remove the special case only when the
+standard wait passes the previously failing controls on affected builds.
