@@ -1,5 +1,25 @@
 module CrystalClick
   class WidePart
+    # Only the synchronous staged comparison can own this allocation.
+    # Remember one whole padded allocation, never a mark slice or mapping.
+    private class StagedStringBuffer
+      @bytes = Bytes.empty
+
+      def allocate(size : Int32) : Bytes
+        bytes = Bytes.new(size)
+        @bytes = bytes if @bytes.empty? && size > (256 << 10)
+        bytes
+      end
+
+      def release : Nil
+        bytes = @bytes
+        return if bytes.empty?
+        @bytes = Bytes.empty
+        Intrinsics.memset(bytes.to_unsafe.as(Void*), 0_u8, LibC::SizeT.new(bytes.size), true)
+        GC.free(bytes.to_unsafe.as(Void*))
+      end
+    end
+
     # An ordinary range also decodes the frame at the next mark, even
     # when none of its output belongs to this mark. Preserve that check.
     # Each stream owns one bounded lookahead for the duration of one part.
@@ -13,8 +33,11 @@ module CrystalClick
       @workspace : CompressedBlock::DecodeWorkspace?
       @mapping : CompactRetainedDataMappingCache?
 
-      def self.open(& : self -> Nil) : Nil
-        frames = new
+      def initialize(@staged : StagedStringBuffer? = nil)
+      end
+
+      def self.open(staged : StagedStringBuffer? = nil, & : self -> Nil) : Nil
+        frames = new(staged)
         callback_error = nil.as(Exception?)
         begin
           yield frames
@@ -80,7 +103,8 @@ module CrystalClick
         encoded = data[offset.to_i, length]
         encoded = encoded.dup if retain
         decoded = if lz4
-                    buffer = Bytes.new(size.to_i + LZ4::PADDING_SIZE)
+                    capacity = size.to_i + LZ4::PADDING_SIZE
+                    buffer = @staged.try(&.allocate(capacity)) || Bytes.new(capacity)
                     CompressedBlock.decode_frame_into_disjoint_padded_destination(
                       encoded, 0_i64, buffer, MAX_FRAME_COMPRESSED_BYTES, MAX_FRAME_DECOMPRESSED_BYTES)
                   else

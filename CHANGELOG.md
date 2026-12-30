@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Shorten the lifetime of one large LZ4 decode buffer during staged
+  single-mark String verification. In [180 matched M2 Max runs](benchmarks/WIDE_MERGE_DATASETS.md#staged-string-buffer-lifetime)
+  eight GEOROC inserts took 4.15% less time at the paired median.
+  The p95 did not improve. The EPYC replay saved 5.55% on eight
+  GEOROC inserts. With four ChEMBL parts on EPYC, merging took about
+  3.5% longer and the combined time leaned slightly slower with
+  uncertainty spanning zero. Public views keep their existing lifetime.
+
 - Avoid per-file output buffers for text metadata in the ordinary
   WidePart key and String pair and the profiles that share its helpers.
   The pair saves 192 KiB of allocations per part in Crystal 1.22.3.

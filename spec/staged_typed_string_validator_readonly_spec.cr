@@ -16,7 +16,7 @@ class CrystalClick::WidePart
     previous_def
   end
 
-  def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
+  private def scan_packed_string_marks(column : String, max_bytes : Int, staged : StagedStringBuffer?, & : PackedStringMark, Int32 -> Nil) : Nil
     if CrystalClick::WidePart.staged_string_readonly_probe_enabled
       CrystalClick::WidePart.staged_string_packed_probe_calls << {column, mark_count}
     end

@@ -3341,3 +3341,360 @@ only in the four-engine matrix.
 | EPYC | GEOROC | 16 | +0.33% | -2.05% to +1.51% | 19/36 | +0.83% |
 | EPYC | ChEMBL | 4 | +2.23% | +1.38% to +3.53% | 33/36 | +4.16% |
 | EPYC | ChEMBL | 8 | +2.67% | +1.93% to +2.93% | 34/36 | +3.47% |
+
+## Staged String buffer lifetime
+
+Eight GEOROC inserts on M2 Max saved **4.15%** at the median of
+180 paired comparisons against `7e96cc8c`. The 95% interval was
+**3.46% to 4.36%**. This is a single writer in a fresh process.
+The p95 did not improve. Native ClickHouse 27.1 remained faster
+in all 36 matrix cells.
+
+### Which lifetime mattered
+
+The previous [metadata experiment](#eight-georoc-parts-on-m2-max)
+reduced allocations without establishing a timing improvement. To
+separate lifetime from byte volume, two diagnostic binaries each ran
+36 balanced triples after one warmup. Within a triple the executable
+and inputs were identical. Only the selected policy changed. We did
+not pool diagnostic times with the release measurements.
+
+The worker requested the same 10.31 MB of temporary payload and
+compressed-frame buffers per eight inserts. Deferring the release of
+already wiped buffers from worker completion to the return from each
+insert raised the median number of collections in the eight timed
+windows from two to four. The worker retains its existing
+owner and cleanup in the production change.
+
+The second experiment varied ownership of **6,861,951 bytes** of
+padded LZ4 output decoded during closed-stage verification. Every
+run compared the original ordered values and checked the part trees.
+
+| Decoded buffer policy | Collections in 36 × 8 inserts | Runs with a collection at insert 8 |
+| --- | ---: | ---: |
+| Normal GC ownership | 95 | 36/36 |
+| Keep all eight allocations reachable | 76 | 33/36 |
+| Wipe and release after the comparison | 36 | 0/36 |
+
+All 36 collections in the last row fell on insert three or four.
+This discriminates an explicit release from simply changing how long
+a reference remains reachable. Allocator reuse and GC accounting can
+also change. The counters do not isolate a single cause inside the
+collector or show that later phases cannot pay some of the cost.
+
+The [ownership contract](../docs/sdd/09-mergetree-performance.md#staged-string-decode-storage)
+allows one fresh whole allocation over 256 KiB, only in a synchronous
+single-mark staged comparison after all checks and both mapping
+closes succeed. A separate M2 Max counter build matched the expected
+size including seven padding bytes for each release. It observed
+4/4, 8/8 and 16/16 eligible parts on GEOROC, 3/4, 5/8 and 3/16 on
+ChEMBL, and zero on MTA and MusicBrainz. Changes on those last two
+datasets cannot be attributed to a release. The threshold limits the
+scope of the change. These runs do not establish an optimal threshold.
+
+### Primary comparison on M2 Max
+
+The independent 48-pair pilot was excluded. The locked comparison
+used 23,504 rows, eight parts of 2,938 rows each, one warmup and
+180 fresh process pairs. Each consecutive pair of rounds used both
+launch orders with seed 541849. Before each six-pair block only the
+older compact control (`89dc7496`) was run six times. Its median had
+to be at most 30.5 ms with median absolute deviation at most 4% of
+that median and at least five runs within 32 ms. Thirty of 35 checks
+qualified. All admitted pairs were retained.
+
+| Insert time | Prior writer | New writer |
+| --- | ---: | ---: |
+| p50 | 26.560 ms | 25.538 ms |
+| p95 | 32.040 ms | 32.134 ms |
+
+The new version won 149/180 pairs. The median absolute saving was
+1.078 ms. Median paired savings were 3.51% with the prior version
+first and 4.29% in reverse order. Intervals use 20,000 bootstrap
+resamples of complete six-pair blocks. For merge alone the estimate
+was +0.15% (−0.45% to +0.70%). For the sum of insert and merge times
+it was +1.68% (+1.02% to +2.26%). A separate 36-round replay gave
++0.15% (−2.06% to +2.58%) for the same sum. These intervals describe
+variation within each run. They cannot account for different host loads.
+
+### Repeated use of one process
+
+A separate 18-pair experiment ran 12 complete write and merge
+cycles in each process, discarding only the first by position. The
+planned comparison of per-process median insert times gave +3.59%
+(−2.17% to +5.68%). A secondary comparison of per-process sums gave
++3.58% (+0.49% to +5.80%) when resampling two-pair blocks. The
+aggregate time across all retained inserts moved in the opposite
+direction (−0.25%). These results alone are inconclusive.
+
+A counter build over ten more pairs of 12 cycles reduced collections
+per eight inserts in all ten pairs. The median of process means was
+3.86 before and 1.59 after. For GC heap size after the eighth
+insert, the median of process means over cycles 2–12 increased from
+50.5 to 57.0 MB. Resident memory was measured separately.
+
+To check for collections moving to later work, two release builds
+with counters in the benchmark measured ten balanced process pairs
+on M2 Max per case. The SDK sources were unchanged. Each process
+ran twelve cycles. The table separates the first cycle from the next
+eleven and gives collection counts summed over the indicated cycles,
+prior → new. The cycle spans table creation through the final ordered
+comparison. It includes reopen and validation, excludes reporting and
+directory cleanup, and is wider than the three measured operations.
+
+| Case | Cycles | Insert | Merge probe | Scan | Cycle | Pairs with fewer / equal / more per cycle group |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GEOROC8 first | 10 | 29 → 10 | 56 → 49 | 27 → 16 | 143 → 88 | 8 / 1 / 1 |
+| GEOROC8 repeated | 110 | 281 → 170 | 756 → 658 | 224 → 237 | 1,647 → 1,460 | 7 / 0 / 3 |
+| ChEMBL4 first | 10 | 21 → 15 | 39 → 57 | 0 → 0 | 68 → 87 | 0 / 0 / 10 |
+| ChEMBL4 repeated | 110 | 174 → 152 | 449 → 424 | 51 → 33 | 870 → 802 | 8 / 0 / 2 |
+
+Repeated GEOROC8 insert counts fell in nine pairs and tied in one.
+The wider window also showed fewer collections in this run despite
+more during scans. With only seven of ten pairs favoring the new
+version, variation between processes could explain the wider result.
+
+For ChEMBL4, every pair had more collections around the first merge
+and more overall in that first cycle. An exploratory look at just
+cycle two gave 38 → 13. Across the first two cycles together the
+counts were 106 → 100, lower in only four pairs. The first-cycle
+increase is consistent with the slower merge on this Mac. Collection
+counts cannot measure pause duration or explain EPYC timings.
+
+A further test planned 48 pairs of six-cycle processes. The compact
+control qualified only eight of 24 blocks before the 900 s deadline.
+No timing estimate uses that incomplete run.
+
+A separate stability test verified all 23,504 output rows in each of
+800 cycles, four pairs of processes running 100 cycles apiece. Peak
+resident size across the four processes per version ranged from
+78.81 to 81.84 MB before and 79.28 to 80.61 MB after. This includes
+input data, merging and verification. Four pairs cannot establish a
+memory bound or a timing result. Insert wins split two apiece.
+Over cycles 2–100, aggregate insert time leaned slightly slower
+(0.47% more elapsed time).
+
+A final check under ambient load used 48 pairs of twelve-cycle
+processes with the primary release binaries. Seed 546518 randomized
+the order in each of 24 balanced two-pair blocks. There was no load
+filter. We kept every process, excluded its first cycle by position
+and summed the other eleven windows per process. Intervals resample
+intact blocks. The check looked for harm in either inserts or the
+sum of inserts and merges. Neither showed a loss in this run.
+
+| Window | Median paired saving [95%] | Wins | Grand total in ms, prior → new | Grand saving |
+| --- | ---: | ---: | ---: | ---: |
+| Insert | +3.46% [+2.68, +4.97] | 35/48 | 14,597 → 14,180 | +2.86% |
+| Merge | +1.84% [+0.47, +3.27] | 32/48 | 20,299 → 19,867 | +2.13% |
+| Sum | +2.19% [+1.29, +3.57] | 34/48 | 34,897 → 34,046 | +2.44% |
+
+Median peak resident size was 79.52 → 79.77 MB and the highest
+observed peak was 96.55 → 96.34 MB. The ambient result is encouraging
+for twelve cycles. Keep it separate from the earlier 18-pair result
+and the incomplete gated run. It cannot establish the effect on a
+long-running service.
+
+### Native four-engine matrix
+
+The matrix used the same frozen fixtures, trimming, layout and row
+oracle as the [previous study](#eight-georoc-parts-on-m2-max). Native
+hosts were macOS ARM64 M2 Max (unpinned), Linux ARM64 Graviton
+Neoverse-V3 (CPUs 0–1) and Linux x86-64 EPYC (CPUs 8–16). SDK
+controls were `89dc7496` and `7e96cc8c`. The new writer used source
+diff SHA-256 `ad848b0a14e78cec4301ed128c9f44ce7b177e1d1108649fc7fff50aa7bc2efa`
+against the latter. ClickHouse 27.1 was built from
+`5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. Each combination used
+one separate warmup and twelve fresh balanced rounds of four engines.
+Position and pairwise precedence were balanced. All 1,728 timed
+processes passed the ordered key and byte checks and matched the
+engine-specific reference file trees before and after merging. All
+three SDKs produced identical files across hosts. Native ClickHouse
+had separate physical references. Nine altered records or controls
+were rejected by the verifier.
+
+The table reports p50 times in milliseconds, summing calls to insert
+after input materialization. The SDK includes closed-stage readback.
+ClickHouse writes a temporary part, finalizes, commits, publishes
+and prewarms. This is a local storage comparison with one writer and
+no concurrent clients. It does not measure server throughput or
+power-loss durability. Positive savings mean less time, calculated
+as the median of `100 × (1 − new / prior)` within rounds. The last
+column is the median paired time ratio to ClickHouse. Neither is a
+ratio of the two displayed medians. With 12 rounds, the interpolated
+p95 depends on the two slowest observations.
+
+| Host | Dataset | Parts | 89dc7496 | 7e96cc8c | New | ClickHouse 27.1 | vs 7e96 | Wins | vs 89dc | New/CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 13.13 | 13.05 | 13.23 | 6.58 | +2.28% | 7/12 | +0.55% | 1.96× |
+| M2 Max | MTA | 8 | 31.34 | 30.55 | 29.98 | 11.12 | +2.97% | 9/12 | +4.13% | 2.82× |
+| M2 Max | MTA | 16 | 77.26 | 76.68 | 78.74 | 19.02 | -3.56% | 5/12 | +0.37% | 4.18× |
+| M2 Max | MusicBrainz | 4 | 17.12 | 16.29 | 16.00 | 9.04 | +3.16% | 7/12 | +4.00% | 1.74× |
+| M2 Max | MusicBrainz | 8 | 27.74 | 26.52 | 26.84 | 12.75 | -0.80% | 5/12 | +2.59% | 2.14× |
+| M2 Max | MusicBrainz | 16 | 77.23 | 80.02 | 77.70 | 21.74 | +1.79% | 7/12 | -1.82% | 3.80× |
+| M2 Max | GEOROC | 4 | 22.88 | 23.10 | 22.05 | 16.10 | +4.11% | 11/12 | +4.06% | 1.37× |
+| M2 Max | GEOROC | 8 | 27.43 | 27.87 | 26.32 | 20.11 | +6.98% | 10/12 | +6.00% | 1.33× |
+| M2 Max | GEOROC | 16 | 64.84 | 63.88 | 65.14 | 28.33 | -0.15% | 6/12 | -0.13% | 2.36× |
+| M2 Max | ChEMBL | 4 | 14.62 | 14.16 | 13.87 | 10.64 | +1.05% | 9/12 | +3.58% | 1.31× |
+| M2 Max | ChEMBL | 8 | 24.48 | 24.61 | 24.98 | 14.72 | -1.02% | 6/12 | -3.24% | 1.66× |
+| M2 Max | ChEMBL | 16 | 68.02 | 67.99 | 66.06 | 23.29 | +2.69% | 8/12 | -0.10% | 2.93× |
+| Graviton | MTA | 4 | 5.66 | 5.49 | 5.54 | 4.43 | -2.13% | 5/12 | +3.00% | 1.24× |
+| Graviton | MTA | 8 | 11.62 | 11.24 | 11.47 | 6.08 | -2.15% | 4/12 | +3.32% | 1.89× |
+| Graviton | MTA | 16 | 25.55 | 24.26 | 24.21 | 9.61 | -1.44% | 3/12 | +3.39% | 2.55× |
+| Graviton | MusicBrainz | 4 | 9.37 | 8.74 | 8.81 | 6.87 | -0.65% | 5/12 | +6.07% | 1.27× |
+| Graviton | MusicBrainz | 8 | 12.41 | 11.89 | 11.87 | 8.86 | +0.08% | 7/12 | +4.06% | 1.35× |
+| Graviton | MusicBrainz | 16 | 29.92 | 29.11 | 29.05 | 12.60 | +0.48% | 6/12 | +2.81% | 2.32× |
+| Graviton | GEOROC | 4 | 20.71 | 20.45 | 20.07 | 13.54 | +2.28% | 9/12 | +4.11% | 1.47× |
+| Graviton | GEOROC | 8 | 22.32 | 21.96 | 20.93 | 15.47 | +5.60% | 10/12 | +6.07% | 1.34× |
+| Graviton | GEOROC | 16 | 29.02 | 28.61 | 27.37 | 19.41 | +5.04% | 11/12 | +6.69% | 1.43× |
+| Graviton | ChEMBL | 4 | 11.25 | 11.41 | 10.53 | 8.03 | +6.36% | 11/12 | +5.98% | 1.32× |
+| Graviton | ChEMBL | 8 | 13.18 | 12.87 | 12.64 | 10.03 | +2.57% | 9/12 | +4.61% | 1.26× |
+| Graviton | ChEMBL | 16 | 24.07 | 23.66 | 23.98 | 13.69 | -0.44% | 3/12 | +1.44% | 1.78× |
+| EPYC | MTA | 4 | 8.99 | 8.84 | 8.85 | 5.81 | +0.04% | 6/12 | +0.07% | 1.54× |
+| EPYC | MTA | 8 | 20.08 | 19.39 | 19.57 | 8.35 | -1.10% | 3/12 | +3.62% | 2.35× |
+| EPYC | MTA | 16 | 48.89 | 45.97 | 46.27 | 13.94 | -0.64% | 3/12 | +5.36% | 3.33× |
+| EPYC | MusicBrainz | 4 | 13.76 | 13.61 | 13.60 | 8.92 | -0.94% | 4/12 | +0.99% | 1.53× |
+| EPYC | MusicBrainz | 8 | 19.20 | 18.60 | 18.69 | 11.79 | -0.38% | 6/12 | +2.92% | 1.59× |
+| EPYC | MusicBrainz | 16 | 53.35 | 52.39 | 52.52 | 17.42 | -0.11% | 5/12 | +1.70% | 3.01× |
+| EPYC | GEOROC | 4 | 26.88 | 27.06 | 25.79 | 16.95 | +4.51% | 12/12 | +4.38% | 1.52× |
+| EPYC | GEOROC | 8 | 29.40 | 29.44 | 27.76 | 20.04 | +6.10% | 12/12 | +6.51% | 1.38× |
+| EPYC | GEOROC | 16 | 44.88 | 43.98 | 41.84 | 25.74 | +4.75% | 12/12 | +6.84% | 1.63× |
+| EPYC | ChEMBL | 4 | 15.53 | 15.23 | 14.45 | 10.24 | +4.72% | 11/12 | +7.37% | 1.41× |
+| EPYC | ChEMBL | 8 | 19.60 | 19.12 | 18.57 | 13.21 | +2.85% | 10/12 | +5.30% | 1.41× |
+| EPYC | ChEMBL | 16 | 42.98 | 42.09 | 42.11 | 18.94 | -0.19% | 5/12 | +2.17% | 2.23× |
+
+Across all 36 cells the new writer won 21 cells and 262 of 432
+paired rounds against `7e96cc8c`. The median of the 36 cell medians
+was a 0.76% saving. The median time ratio to ClickHouse was 1.61×.
+Savings at 4, 8 and 16 parts were +2.28%, +1.32% and −0.13%.
+The largest loss was MTA16 on M2 Max (−3.56%), a case with no
+observed releases. On the main M2 Max GEOROC8 cell p95 went from
+30.88 to 35.45 ms in the small matrix, with 21.26 ms for ClickHouse.
+Keep the 180-pair measurement separate. Neither supports a tail gain.
+
+### Independent SDK replays
+
+Each cell below has a separate warmup and 36 measured SDK triples.
+Every six-round block uses all six launch orders. Intervals resample
+six such blocks. The third metric sums the insert and merge windows
+within each process before pairing. It excludes scan and verification.
+The M2 Max replay passed its own compact-engine preflight (eight
+observations, median at most 36 ms, median absolute deviation at most
+6% of median, at least five within 36 ms). Later host load can
+still change results. A small interval inside one run cannot rule
+out a shift between runs.
+
+| Host | Dataset | Parts | Insert saving [95%] | Merge saving [95%] | Sum saving [95%] |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M2 Max | GEOROC | 4 | +2.88% [+1.99, +5.09] | -0.23% [-0.76, +0.31] | +1.03% [+0.44, +2.65] |
+| M2 Max | GEOROC | 8 | +3.24% [+0.97, +4.16] | -2.23% [-3.88, +0.66] | +0.15% [-2.06, +2.58] |
+| M2 Max | GEOROC | 16 | +1.45% [-0.07, +2.81] | +2.13% [+0.35, +2.94] | +1.32% [+0.75, +2.23] |
+| M2 Max | ChEMBL | 4 | +1.58% [-0.37, +3.64] | -2.86% [-4.52, +0.55] | -0.70% [-2.23, +0.38] |
+| M2 Max | ChEMBL | 8 | +1.07% [-2.17, +2.27] | -0.11% [-3.23, +1.20] | +0.05% [-4.14, +1.57] |
+| M2 Max | MTA | 4 | -2.31% [-4.13, +0.87] | -0.54% [-0.88, -0.54] | -1.55% [-2.05, -0.29] |
+| M2 Max | ChEMBL | 16 | -2.52% [-3.92, +0.23] | +1.27% [+0.90, +3.23] | -0.98% [-1.17, +2.40] |
+| Graviton | GEOROC | 4 | +3.53% [+1.58, +4.93] | -0.11% [-0.24, +0.13] | +0.93% [-1.13, +1.76] |
+| Graviton | GEOROC | 8 | +3.95% [+2.48, +5.12] | -1.02% [-3.12, +0.69] | +1.50% [-0.19, +2.70] |
+| Graviton | GEOROC | 16 | +4.84% [+3.63, +7.28] | +2.32% [+0.39, +5.51] | +4.30% [+3.62, +5.92] |
+| Graviton | ChEMBL | 4 | +4.25% [+3.80, +4.97] | -0.29% [-1.47, +0.40] | +1.79% [+1.16, +2.11] |
+| Graviton | ChEMBL | 8 | +4.29% [+2.93, +5.74] | -1.41% [-2.69, -0.30] | +0.67% [+0.03, +1.69] |
+| Graviton | MTA | 4 | +2.81% [+0.99, +5.14] | +0.23% [-0.41, +2.60] | +1.11% [+0.43, +3.94] |
+| Graviton | ChEMBL | 16 | +0.41% [-4.16, +4.18] | +0.79% [-1.01, +5.48] | +0.71% [-1.64, +3.15] |
+| EPYC | GEOROC | 4 | +4.89% [+4.73, +5.50] | -1.62% [-1.96, -1.02] | +1.07% [+0.13, +1.32] |
+| EPYC | GEOROC | 8 | +5.55% [+4.82, +5.71] | +0.53% [-0.39, +1.28] | +2.35% [+1.85, +3.08] |
+| EPYC | GEOROC | 16 | +4.81% [+4.38, +5.08] | -0.38% [-1.25, +1.56] | +1.84% [+1.25, +2.85] |
+| EPYC | ChEMBL | 4 | +4.34% [+3.21, +5.22] | -3.44% [-4.46, -3.00] | -0.50% [-1.33, +0.01] |
+| EPYC | ChEMBL | 8 | +2.28% [+1.18, +3.17] | +0.37% [-0.71, +2.04] | +1.20% [+0.16, +2.26] |
+| EPYC | MTA | 4 | +0.85% [-0.29, +1.21] | +0.42% [-0.57, +1.07] | +0.38% [-0.59, +1.08] |
+| EPYC | ChEMBL | 16 | -0.22% [-0.46, +0.14] | -0.10% [-4.70, +2.64] | -0.19% [-2.23, +1.22] |
+
+On M2 Max, GEOROC8 insert saved 3.24% at the paired median
+and won 25 of 36 pairs, consistent with the primary result.
+The combined estimate was +0.15% (−2.06% to +2.58%), compared with
++1.68% in the primary run. The MTA4 control moved −1.55% on M2 Max
+and +1.11% on Graviton for the sum. Both intervals excluded zero.
+Six blocks give limited resolution. The M2 Max results support the
+insert saving but leave the combined benefit open.
+
+GEOROC8 insert and merge together saved 2.35% on EPYC. The
+Graviton point estimate was +1.50% with an interval crossing zero.
+GEOROC4 merge alone cost 1.62% more on EPYC. For Graviton ChEMBL8,
+merge cost 1.41% more even though insert and merge together saved
+0.67%. A +2.81% MTA4 insert estimate on Graviton contrasts with
+−2.13% in the matrix despite zero observed releases in the Mac
+counter build. Treat small cross-cell shifts with caution.
+
+### Adverse case on EPYC
+
+ChEMBL with four parts consistently traded faster inserts for slower
+merges. The 12-round matrix put merge at −3.54%. In the 36-round
+replay, insert improved 4.34%, merge regressed 3.44% and their sum
+moved −0.50% (−1.33% to +0.01%). An independent start on the same
+EPYC configuration used 144 more triples for each of ChEMBL4 and
+MTA4 with seed 548849. It retained the exact three SDK binary hashes
+and resampled 24 blocks of six. No run was discarded or pooled.
+
+| Dataset | Insert saving [95%] | Merge saving [95%] | Sum saving [95%] |
+| --- | ---: | ---: | ---: |
+| ChEMBL | +5.56% [+4.65, +5.96] | -3.67% [-4.14, -3.22] | -0.35% [-0.66, +0.02] |
+| MTA | +0.40% [-0.44, +1.06] | -0.72% [-1.37, -0.31] | -0.25% [-0.94, +0.26] |
+
+ChEMBL4 merge took longer in 130/144 pairs. The median paired
+changes were 0.851 ms saved on inserts, 0.953 ms spent on merge
+and 0.146 ms spent on their sum. The median of sums need not equal
+the sum of medians. The MTA4 control also showed a smaller merge
+shift. Both ChEMBL4 combined estimates lean slightly negative and
+their intervals barely include zero. The combined effect remains
+unresolved. Do not interpret it as proof of no loss or subtract the
+null control. The EPYC timing alone cannot locate a collection.
+
+Across separate ChEMBL4 runs, the sum leaned negative on M2 Max
+(−1.65% in the matrix and −0.70% in the replay) and EPYC (−0.40%,
+−0.50% and −0.35%). Both Graviton estimates leaned positive (+1.37%
+and +1.79%). In the 144 EPYC triples, changing the reference to
+`89dc7496` gave +0.01% (−0.29% to +0.35%) for the new writer and
++0.43% (+0.08% to +0.66%) for `7e96cc8c`. The comparison against
+the immediate predecessor remains the primary one.
+
+### Ownership and failure checks
+
+The Mac selection passed 422 examples in 57 spec files, 36 release
+examples, 25 each with `-Dwithout_mt` and `-Dpreview_mt`, and 21
+focused examples in the working tree. Graviton passed 57 guard
+examples. EPYC passed 57 on CPUs 8–16, 56 on CPU 8 alone and 57
+on CPUs 8–9. The parallel catalog fallback example is conditional on
+at least two Linux CPUs. The guard includes cached metadata corruption,
+worker drain, recovery, failed readback and the new String tests.
+
+```sh
+crystal spec -Dcrystal_click_test_failpoints \
+  spec/wide_staged_string_buffer_spec.cr \
+  spec/wide_parallel_readback_spec.cr \
+  spec/staged_typed_string_validator_readonly_spec.cr \
+  spec/staged_typed_string_validator_w165_spec.cr \
+  spec/wide_string_view_spec.cr spec/wide_packed_strings_spec.cr
+```
+
+The tests cover invalid LZ4 after allocation with a valid outer
+checksum, restoration and retry, mismatched input and totals,
+multi-mark lookahead and views retained across GC. Four separate
+release-build probes observed the zeroed allocation immediately before free with
+a forced collection, rejected poisoning before comparison, accepted
+poisoning after comparison and rejected moving the wipe before the
+comparison. The early-wipe mutant omitted the actual free to avoid
+reading freed storage. A 64-mark differential checked encoder bytes
+and round trips. Real file-size limits of 96, 160 and 300 bytes
+produced matching failure and cleanup in both writers.
+
+An initial Mac stress check failed when total descriptor count changed
+from ten to eleven. Its original descriptor types are unknown. Barrier
+samples on four more 500-inventory runs per writer showed an occasional
+eleven to twelve change entirely in POSIX semaphores on both builds.
+In a separate test process with collection disabled, the detector
+found an intentionally open part file and then zero after close,
+100 successful inventories, 50 rejected damaged column files and a
+restored retry. These tiny parts check catalog cleanup. The staged
+buffer is exercised by the large-string cases above.
+
+Recheck on runtime, GC, allocator, compiler, decoder, layout, host,
+compression, scheduling or workload changes. Preserve both the
+independent input oracle and the engine-specific physical references.

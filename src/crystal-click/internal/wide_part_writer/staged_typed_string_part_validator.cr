@@ -107,22 +107,10 @@ module CrystalClick
         raise CorruptPartError.new("staged String row count does not match") unless value_part.row_count == values.size.to_u64
         raise CorruptPartError.new("staged String column type does not match") unless value_part.column_type == "String"
         raise CorruptPartError.new("staged String marks do not match") unless value_part.mark_row_counts == rows
-        start = 0
-        seen = 0
         # This writer always emits a length stream. Do not reinterpret a
         # damaged stage as inline-length Strings.
         raise CorruptPartError.new("missing staged String sizes") unless value_part.sized_string?
-        value_part.each_packed_string_mark(value_name, WidePart::MAX_STRING_RANGE_BYTES) do |packed, index|
-          unless index == seen && index < rows.size && packed.size.to_u64 == rows[index]
-            raise CorruptPartError.new("staged String marks do not match")
-          end
-          unless packed.matches_input?(values[start, packed.size])
-            raise CorruptPartError.new("staged String stream readback differs from input")
-          end
-          start += packed.size
-          seen += 1
-        end
-        raise CorruptPartError.new("staged String row count does not match") unless seen == rows.size && start == values.size
+        value_part.verify_staged_string_marks(value_name, values, rows)
       end
 
       def self.validate_nullable(

@@ -10263,9 +10263,35 @@ module CrystalClick
 
     # :nodoc:
     def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
+      scan_packed_string_marks(column, max_bytes, nil) { |packed, index| yield packed, index }
+    end
+
+    # :nodoc:
+    # A single-mark staged readback never returns a view or calls user code.
+    # Release only after successful comparison and both mapping closes.
+    # Public scans and multi-mark lookahead keep ordinary GC ownership.
+    def verify_staged_string_marks(column : String, values : Slice(String), rows : Array(UInt64)) : Nil
+      staged = StagedStringBuffer.new if mark_count == 1
+      start = 0
+      seen = 0
+      scan_packed_string_marks(column, MAX_STRING_RANGE_BYTES, staged) do |packed, index|
+        unless index == seen && index < rows.size && packed.size.to_u64 == rows[index]
+          raise CorruptPartError.new("staged String marks do not match")
+        end
+        unless packed.matches_input?(values[start, packed.size])
+          raise CorruptPartError.new("staged String stream readback differs from input")
+        end
+        start += packed.size
+        seen += 1
+      end
+      raise CorruptPartError.new("staged String row count does not match") unless seen == rows.size && start == values.size
+      staged.try &.release
+    end
+
+    private def scan_packed_string_marks(column : String, max_bytes : Int, staged : StagedStringBuffer?, & : PackedStringMark, Int32 -> Nil) : Nil
       ensure_column(column)
       raise UnsupportedFormatError.new("expected a sized String column") unless sized_string?
-      StringScanFrames.open do |raw|
+      StringScanFrames.open(staged) do |raw|
         StringScanFrames.open do |lengths|
           mark_count.times do |index|
             yield read_packed_string_range(column, index, 1, max_bytes, raw, lengths), index

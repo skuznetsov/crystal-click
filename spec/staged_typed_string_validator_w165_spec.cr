@@ -33,7 +33,7 @@ class CrystalClick::WidePart
     self.w165_nullable_string_probe_mismatch_mark = -1
   end
 
-  def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
+  private def scan_packed_string_marks(column : String, max_bytes : Int, staged : StagedStringBuffer?, & : PackedStringMark, Int32 -> Nil) : Nil
     previous_def do |mark, mark_index|
       if CrystalClick::WidePart.w165_string_probe_enabled
         observed = Array(String).new(mark.size) do |offset|

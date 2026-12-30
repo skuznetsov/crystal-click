@@ -628,3 +628,36 @@ The committed metadata test guards byte compatibility and hashes.
 Passing strings again would still satisfy that test. To check the
 allocation change, observe the output buffer after each write as in
 the separate `buffers.cr` probe in the measurement archive.
+
+### Staged String decode storage
+
+The parallel pair writer verifies the closed String stream against
+the original input before publishing. Its internal
+`WidePart#verify_staged_string_marks` compares synchronously. It
+cannot yield a mark to its caller. Both this path and public iteration
+use the same private scan, frame bounds, checksum and decoder. The
+writer checks the mark vector and sized layout first. The scan still
+compares the index, per-mark row count, every value and both totals.
+The caller drains the workers before proceeding as before.
+
+Only a single-mark comparison can create a `StagedStringBuffer`.
+It records at most one fresh allocation in the data stream, the first
+bounded LZ4 destination whose capacity including padding exceeds
+256 KiB. The owner keeps the entire allocation base. A subrange,
+mapping, decoder workspace, input string or caller buffer cannot be
+registered. Length decoding and other codecs keep their own storage.
+No user callback, retained view, cache or asynchronous consumer can
+observe this temporary. After the scan returns, both mappings have
+closed and the final totals must match. Only then clear ownership,
+zero the whole capacity with volatile memset and call `GC.free` once.
+No stale slice may be read after this point. An exception leaves
+storage to the collector, including on decode, comparison or close
+failure. The release deliberately stays outside cleanup handlers.
+
+Public views and multi-mark scans with lookahead always use ordinary
+GC ownership. Revisit this proof before adding callbacks, caching
+decoded frames, pooling, storing pointers in exceptions or changing
+the allocator. To roll back, pass no owner to the staged scan. No
+file migration or recovery action is needed. Re-run the [lifetime
+experiment](../../benchmarks/WIDE_MERGE_DATASETS.md#staged-string-buffer-lifetime)
+and the retained-view and damaged-frame tests after any such change.

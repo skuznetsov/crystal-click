@@ -12,7 +12,7 @@ class CrystalClick::WidePart
     decoded
   end
 
-  def each_packed_string_mark(column : String, max_bytes : Int, & : PackedStringMark, Int32 -> Nil) : Nil
+  private def scan_packed_string_marks(column : String, max_bytes : Int, staged : StagedStringBuffer?, & : PackedStringMark, Int32 -> Nil) : Nil
     previous_def do |packed, index|
       CrystalClick::WidePart.staged_lane_probe.try &.call(:strings, index, @path)
       yield packed, index
