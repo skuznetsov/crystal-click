@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Verify staged WidePart UInt64 keys and String values concurrently
+  when the encoder worker is available. Both readers must finish before
+  the primary index check and publication. [Three-host results](benchmarks/WIDE_MERGE_DATASETS.md#parallel-verification-of-staged-widepart-streams)
+  show faster single-writer inserts with spare cores and slower inserts
+  on one EPYC CPU.
+
 - Keep live writer references visible to the garbage collector during
   WidePart worker waits on Apple silicon. Under concurrent inserts a
   lost path or checksum record could misdirect publication or abort

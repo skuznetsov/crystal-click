@@ -277,6 +277,7 @@ end
     private def self.validate_staged_string_part(
       stage : String, key_name : String, value_name : String, keys : Slice(UInt64),
       values : Slice(String), rows_per_mark : Int32,
+      parallel_eligible : Bool = false,
     ) : Nil
       if claim_after_drain
         raise "worker held past drain" unless @@string_worker_busy.compare_and_set(0, 1)[1]

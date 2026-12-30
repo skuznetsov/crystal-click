@@ -411,7 +411,8 @@ point, a failing catalog with worker faults, a working retry, exact file
 trees and ordered readback. Check the wall clock separately from nested
 lane durations, including time the worker may spend waiting for a path.
 
-The single worker lease ends at drain, before checksums and readback.
+The encoder lease ends at drain, before checksums and readback.
+Verification can subsequently claim a separate lease.
 If busy at the early decision point, the insert stays serial even if
 the slot becomes free during inventory. A rejected admission can waste
 bounded CPU work and one deferred length frame. The worker can open the
@@ -470,3 +471,38 @@ matters. A debug-only pass is insufficient. Recheck the release control,
 two-writer publication, error cleanup and retention after compiler,
 collector or worker changes. Remove the special case only when the
 standard wait passes the previously failing controls on affected builds.
+
+### Parallel verification of staged WidePart streams
+
+For sorted UInt64 and String pairs, finish the encoder, write checksums
+and verify all listed lengths before splitting the physical readback.
+Compute the complete mark grid from the validated input row count and
+mark size. The isolated worker reopens the keys and compares decoded
+slices with the original input. The caller independently reopens the
+sized String column, checks lengths and compares every byte. Each lane
+must agree with the input grid and cover every row. Neither lane can
+supply the other's reference boundaries. Keep the independent primary
+index check and exclusive publication after both lanes succeed.
+
+Reuse the existing isolated worker via a new nonblocking lease. Preserve
+the encoder's size limits and the embedded path's admission decision.
+Prefer serial verification if another pair writer is already active.
+This is a scheduling hint. A later arrival can still encounter a busy
+slot. The serial reader also handles unavailable workers, small jobs and
+serial builds. Once a job is accepted, drain it even on caller failure.
+Propagate key failure first on dual failure. Never retry a failed check
+through the serial reader. Release the lease before returning or raising.
+Fault tests must include valid, equal-sized replacements, late marks,
+two simultaneous faults, cleanup on failure and a successful retry.
+
+On Apple silicon both encoder and verifier waits use the
+[worker condition](#worker-waits-on-apple-silicon). The GC fault also
+occurred without parallel verification. Keep the wait correction when
+reverting the scheduling change.
+
+The [matched runs](../../benchmarks/WIDE_MERGE_DATASETS.md#parallel-verification-of-staged-widepart-streams)
+separate elapsed time from overlapping lane durations, CPU cost and
+single-core or competing-writer behavior. Disabling parallel admission
+returns to the paired reader without changing the persisted format.
+Repeat the fault tests, GC stress and paired comparison after changes
+to scheduling, GC, admission, stream formats or validation.

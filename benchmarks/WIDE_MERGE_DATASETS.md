@@ -2506,3 +2506,170 @@ descriptor count unchanged. Worker cases check aliasing, initialization,
 growth, cleanup after failure, reuse and byte identity with serial output.
 Repeat these checks and the matched runs after changes to the runtime,
 locks, metadata admission, scratch limits, workload or codec.
+
+## Parallel verification of staged WidePart streams
+
+The SDK can now verify the staged UInt64 and String streams at the
+same time. Both readers compare the complete mark grid and decoded
+data with the inputs. The caller checks the primary index before
+publishing the part. A [new nonblocking lease](../docs/sdd/09-mergetree-performance.md#parallel-verification-of-staged-widepart-streams)
+reuses the encoder worker. Busy and ineligible inserts keep the
+sequential path.
+
+### One writer
+
+The common ancestor is `85b3bcd`. Both Mac SDK builds include the worker
+wait correction in `83f718c`. This isolates the scheduling change there.
+The Linux baseline is the common ancestor. Native Graviton and EPYC runs
+used earlier candidate source trees (SHA-256 prefixes `f720866f` and
+`bdada8ff`). Their active verifier and admission logic match the integrated
+version. Differences are confined to inactive Darwin branches, an alias
+for the runtime condition and, on EPYC, an explicit nil directory equal
+to the default in Crystal 1.22.3. The archive includes the measured
+patches and a source comparison. Neither Linux host reran the final
+commit. The C++ control uses ClickHouse 27.1 at `5990dbacadd0`.
+
+Each cell shows milliseconds for four local inserts, p50 / nearest-rank
+p95 over two series of 12 balanced rounds after one warmup per series.
+Each run starts a fresh process. Insert time includes worker startup,
+admission, staging, verification and publication. Setup, merge and
+external checks are excluded. The frozen UInt64 and String projections
+contain 12,378 rows per MTA part, 30,053 for MusicBrainz, 5,878 for
+GEOROC and 2,048 for ChEMBL.
+
+| Host | Projection | Previous SDK | New SDK | C++ | SDK p50 change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mac ARM64 | MTA | 14.283 / 15.216 | 13.589 / 14.295 | 6.575 / 7.107 | −4.86% |
+| Mac ARM64 | MusicBrainz | 17.956 / 19.285 | 17.260 / 18.508 | 9.026 / 9.943 | −3.88% |
+| Mac ARM64 | GEOROC | 25.793 / 30.937 | 25.473 / 30.253 | 16.491 / 19.655 | −1.24% |
+| Mac ARM64 | ChEMBL | 16.230 / 17.265 | 15.619 / 16.260 | 10.634 / 10.928 | −3.76% |
+| Graviton | MTA | 5.816 / 6.092 | 5.698 / 5.913 | 4.239 / 4.378 | −2.02% |
+| Graviton | MusicBrainz | 9.469 / 12.027 | 9.107 / 14.416 | 6.780 / 7.848 | −3.83% |
+| Graviton | GEOROC | 22.018 / 22.645 | 21.950 / 22.484 | 13.493 / 13.848 | −0.31% |
+| Graviton | ChEMBL | 12.091 / 12.720 | 11.928 / 14.137 | 8.154 / 8.995 | −1.35% |
+| EPYC | MTA | 9.985 / 10.181 | 9.274 / 9.460 | 5.831 / 6.070 | −7.12% |
+| EPYC | MusicBrainz | 15.135 / 15.457 | 14.002 / 14.199 | 9.049 / 9.485 | −7.49% |
+| EPYC | GEOROC | 30.458 / 31.066 | 30.029 / 30.484 | 17.146 / 17.429 | −1.41% |
+| EPYC | ChEMBL | 17.776 / 17.994 | 17.280 / 18.469 | 10.330 / 10.441 | −2.79% |
+
+The sum of four projection medians weights one batch per projection.
+It is a description of this mix. Ranges below are the 2.5th and 97.5th
+percentiles of 20,000 paired resamples within projection and series.
+They measure sensitivity to these rounds only.
+
+| Host | Previous ms | New ms | C++ ms | Change | Resampling range | New / C++ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac ARM64 | 74.261 | 71.941 | 42.726 | −3.12% | −4.57% to −1.88% | 1.68× |
+| Graviton | 49.394 | 48.683 | 32.666 | −1.44% | −2.61% to −0.62% | 1.49× |
+| EPYC | 73.354 | 70.584 | 42.356 | −3.78% | −4.32% to −3.47% | 1.67× |
+
+The new SDK won 73, 70 and 85 of 96 insert pairs against the previous
+SDK respectively. C++ won all 288 against the new SDK. The MusicBrainz
+and GEOROC changes on Mac and the GEOROC change on Graviton cross zero
+under resampling. Insert p95 increased for MusicBrainz and ChEMBL on
+Graviton and for ChEMBL on EPYC.
+
+A separate 12-round control pinned all engines to one EPYC CPU.
+Four insert medians summed to 86.917 → 88.737 ms (+2.09%), versus
+42.270 ms for C++. Admission does not inspect CPU quotas.
+
+### Including the following merge
+
+Each combined measurement adds insert and merge times from the same
+round before computing medians. The table shows the change relative
+to the previous SDK, with paired resampling as above. Negative values
+mean less time. The merge implementation did not change.
+
+| Host | Merge change and range | Insert + merge change and range | Combined ms, previous → new | C++ ms |
+| --- | ---: | ---: | ---: | ---: |
+| Mac ARM64 | +0.24% (−0.74% to +1.43%) | −1.38% (−2.65% to −0.24%) | 163.609 → 161.357 | 87.250 |
+| Graviton | +0.62% (+0.05% to +1.22%) | +0.01% (−0.73% to +0.51%) | 120.090 → 120.103 | 76.998 |
+| EPYC | +0.44% (−0.06% to +1.13%) | −1.15% (−1.49% to −0.62%) | 181.051 → 178.960 | 103.557 |
+| EPYC, one CPU | +0.79% (−0.87% to +2.22%) | +1.51% (+0.36% to +2.35%) | 195.046 → 197.986 | 102.914 |
+
+Graviton shows no resolved benefit over the full cycle. The small
+increase in merge time there remains unexplained. The Mac and multicore
+EPYC runs show smaller gains over the full cycle than over inserts alone.
+
+### Overlap and contention
+
+Separate instrumented builds recorded 12 paired rounds per projection.
+Readback includes drain. CPU is process time for the inserts. Overlap is
+the intersection of the two readers' wall intervals. These quantities
+cannot be added. All 180 eligible inserts per host acquired the worker.
+The first ChEMBL part in each round fell below both parallel thresholds.
+
+| Host | Readback ms, before → after | Process CPU ms, before → after | Overlap ms | Inserts with overlap |
+| --- | ---: | ---: | ---: | ---: |
+| Mac ARM64 | 19.212 → 15.550 | 117.886 → 121.840 | 5.156 | 180 / 192 |
+| Graviton | 13.506 → 12.089 | 58.608 → 60.296 | 3.395 | 169 / 192 |
+| EPYC | 19.051 → 16.213 | 108.584 → 107.818 | 4.631 | 180 / 192 |
+
+An unrestricted verifier could take the encoder slot despite an active
+second writer. Two synchronized ChEMBL writers on Mac went from 24.956
+to 27.469 ms and encoder grants fell from 45 to 36 per 96 inserts.
+The current check prefers serial verification while another pair writer
+is active. A later arrival can still contend.
+
+For two tables with simultaneous and 2 ms staggered inserts, the sums
+of medians changed by +2.18% and −0.55% on Mac, +0.39% and +1.42% on
+EPYC. Seven of eight EPYC medians were slower. Staggered EPYC MTA
+encoder grants fell from 72 to 60 as verification took 12 leases.
+
+A separate test used six offsets and two runs of the same baseline
+binary. On Graviton two-writer ChEMBL was 10.5% slower than the first
+baseline and 0.9% slower than its repeat. The repeat itself was 9.5%
+slower than the first. With an insert beside a merge, GEOROC was 4.5%
+and 3.1% slower than the two baselines and ChEMBL was 3.8% and 8.9%
+slower. The paired resampling ranges for these four mixed comparisons
+include zero. For the four-median sums on Graviton, the upper ends of
+the ranges reach about +8% for two writers and +5.5% beside a merge.
+The mixed test covered Mac and Graviton only. These short probes check
+calls and row counts. They establish no general multi-writer speedup.
+
+### Publication, integrity and limits
+
+Concurrent writers exposed an Apple silicon lifetime problem in the
+original encoder as well. A complete part appeared under an unintended
+directory name. Keeping explicit references to selected inputs passed
+an initial stress test but still failed 25 of 600 GEOROC trials,
+including 15 process crashes. In one diagnostic binary with no explicit
+roots, switching only the condition wait changed the result from 94
+failures in 300 MusicBrainz trials to zero. A standalone release control
+lost two of sixteen live references in each of ten standard waits and
+none with the direct pthread wait. The [wait fix](../docs/sdd/09-mergetree-performance.md#worker-waits-on-apple-silicon)
+keeps collection enabled. Keep it when reverting parallel readback.
+
+On Mac the corrected candidate passed 600 GEOROC and 600 MusicBrainz
+two-writer trials split between normal and frequent collection. Another
+800 processes covered all four projections with two writers or a writer
+beside a merge. Under frequent collection 100 insert-and-merge runs
+also reproduced the expected physical trees. Both Linux snapshots
+passed 300 high-GC MusicBrainz trials each. In 12 retention rounds the
+Mac serial and parallel probes each retained one sampled key buffer
+at the end with no growth and no sampled Strings. Graviton retained
+neither. The intentionally held control retained Strings and keys.
+
+The selected suites passed 407 cases on Mac, 358 on Graviton and 404
+on EPYC. Mac also passed 47 release cases and 14 in each of two serial
+configurations. Tests force overlap, inject single and simultaneous
+faults, replace valid equal-sized frames and require cleanup and retry.
+A differential probe matched serial and parallel acceptance on 79 edits
+on Mac and EPYC. Both rejected 71 and accepted eight, including changes
+to checksum bytes and version metadata. The staging contract checks
+listed lengths, decoded keys, boundaries, String bytes and primary index.
+It does not recompute every checksum.
+
+One Mac loop went from 11 to 12 descriptor entries and stayed at 12 at
+all five checkpoints. The cause of that one change is unresolved.
+Three repeats had stable counts. In 12 additional processes `lsof`
+found no staged files held at either boundary. Twenty further processes
+matched descriptor numbers and types before and after 1,000 bad and
+1,000 good validations each, with an open file as a positive control.
+
+All three hosts matched the physical file trees. The 16 input parts
+totaled 5,800,055 bytes for either SDK and 7,406,102 for C++ by file
+inventory. Official ClickHouse 27.1.1.2425 on Mac passed CHECK TABLE and
+ordered RowBinary checks on all 40 controls, including eight merged
+outputs. Repeat these checks and the paired runs after changes to the
+runtime, scheduling, admission, validator, hardware or workload.

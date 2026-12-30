@@ -415,6 +415,10 @@ module CrystalClick
       )
     end
 
+    # Scheduling hint only. A second writer benefits more from parallel
+    # encoding than the first writer does from parallel verification.
+    @@active_pair_writers = Atomic(Int32).new(0)
+
     # Write one immutable part with a sorted UInt64 primary key and a regular
     # String payload. String lengths are stored in the `.size` substream and
     # each mark's raw payload bytes are concatenated without terminators.
@@ -426,9 +430,12 @@ module CrystalClick
       values : Slice(String),
       rows_per_mark : Int32 = 8192,
     ) : String
+      @@active_pair_writers.add(1)
       parallel_eligible = validate_string_inputs(destination, key_name, keys, value_name, values, rows_per_mark)
 
       write_checked_pair(destination, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, nil)
+    ensure
+      @@active_pair_writers.sub(1)
     end
 
     # :nodoc:
@@ -436,6 +443,7 @@ module CrystalClick
     # a destination. Until then the worker can encode, but cannot touch disk.
     def self.write_embedded_string_pair(destination : InsertDestination, key_name : String, keys : Slice(UInt64), value_name : String,
                                         values : Slice(String), rows_per_mark : Int32) : String
+      @@active_pair_writers.add(1)
       begin
         eligible = validate_string_inputs(nil, key_name, keys, value_name, values, rows_per_mark)
       rescue ex
@@ -469,6 +477,8 @@ module CrystalClick
         end
       {% end %}
       write_checked_pair(destination.resolve.call, key_name, keys, value_name, values, rows_per_mark, false, nil)
+    ensure
+      @@active_pair_writers.sub(1)
     end
 
     private def self.write_checked_pair(destination, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, pending_stage)
@@ -482,7 +492,9 @@ module CrystalClick
       begin
         records = write_packed_pair(stage, key_name, keys, value_name, values, rows_per_mark, parallel_eligible, pending_stage)
         write_checksums(stage, records)
-        validate_staged_string_part(stage, key_name, value_name, keys, values, rows_per_mark)
+        # Reuse encoder admission. Small, oversized and contended embedded
+        # inserts must not start a worker just for readback.
+        validate_staged_string_part(stage, key_name, value_name, keys, values, rows_per_mark, parallel_eligible || !pending_stage.nil?)
         publish_exclusively(stage, target)
         target
       ensure
@@ -20573,6 +20585,7 @@ module CrystalClick
       keys : Slice(UInt64),
       values : Slice(String),
       rows_per_mark : Int32,
+      parallel_eligible : Bool = false,
     ) : Nil
       StagedTypedStringPartValidator.validate_scalar(
         stage,
@@ -20582,8 +20595,41 @@ module CrystalClick
         values,
         rows_per_mark,
         ->(row_count : Int32, mark_size : Int32) { checked_mark_count(row_count, mark_size) }
-      )
+      ) do |mark_count|
+        {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+          parallel_eligible && verify_pair_in_parallel(stage, key_name, keys, value_name, values, rows_per_mark, mark_count)
+        {% else %}
+          false
+        {% end %}
+      end
     end
+
+    {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+      # A new, nonblocking lease after the encoder has drained. Never wait
+      # behind a different insert, and never retry an accepted readback.
+      private def self.verify_pair_in_parallel(stage, key_name, keys, value_name, values, rows_per_mark, mark_count) : Bool
+        return false if @@active_pair_writers.get > 1
+        return false unless @@string_worker_busy.compare_and_set(0, 1)[1]
+        begin
+          return false unless worker = string_worker
+          # Neither reader can supply the other's expected mark boundaries.
+          rows = Array(UInt64).new(mark_count) do |mark|
+            {rows_per_mark, keys.size - mark * rows_per_mark}.min.to_u64
+          end
+          return false unless worker.dispatch_keys(stage, key_name, keys, rows)
+          begin
+            StagedTypedStringPartValidator.validate_values(stage, value_name, values, rows)
+          ensure
+            # Both readers must release their mappings before stage cleanup.
+            # A key failure takes precedence if both readers failed.
+            worker.drain_keys
+          end
+          true
+        ensure
+          @@string_worker_busy.set(0)
+        end
+      end
+    {% end %}
 
     private def self.validate_staged_dynamic_string_part(
       stage : String,

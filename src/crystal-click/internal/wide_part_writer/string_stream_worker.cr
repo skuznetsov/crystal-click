@@ -116,9 +116,14 @@ module CrystalClick
         @lock = Thread::Mutex.new
         @ready = StringStreamCondition.new
         @finished = StringStreamCondition.new
-        @pending : Tuple(String | PendingStage, String, Slice(String), Int32)?
+        private record KeyReadback, stage : String, column : String, keys : Slice(UInt64), rows : Array(UInt64)
+        private enum Readback
+          Verified
+        end
+
+        @pending : Tuple(String | PendingStage, String, Slice(String), Int32) | KeyReadback | Nil
         @stopped : Exception?
-        @result : Array(ChecksumRecord) | Exception | Nil
+        @result : Array(ChecksumRecord) | Exception | Readback | Nil
 
         def initialize
           Fiber::ExecutionContext::Isolated.new("wide-strings") do
@@ -127,9 +132,17 @@ module CrystalClick
         end
 
         def dispatch(stage, value_name, values, rows_per_mark) : Bool
+          submit({stage, value_name, values, rows_per_mark})
+        end
+
+        def dispatch_keys(stage, column, keys, rows) : Bool
+          submit(KeyReadback.new(stage, column, keys, rows))
+        end
+
+        private def submit(input) : Bool
           @lock.synchronize do
             return false if @stopped
-            @pending = {stage, value_name, values, rows_per_mark}
+            @pending = input
             @ready.signal
             true
           end
@@ -164,17 +177,22 @@ module CrystalClick
         end
 
         # The single lease excludes redispatch until drain. Keep the input
-        # and all encoder locals off the stack frame parked between jobs.
+        # and all per-job locals off the stack frame parked between jobs.
         @[NoInline]
-        private def run_one : Array(ChecksumRecord) | Exception
+        private def run_one : Array(ChecksumRecord) | Exception | Readback
           input = @pending.not_nil!
-          begin
-            LeafStreamWriter.write_string_streams(*input, pack: true, scratch: @scratch)
-          rescue ex
-            ex
-          ensure
-            @scratch.clear
+          if input.is_a?(KeyReadback)
+            StagedTypedStringPartValidator.validate_keys(input.stage, input.column, input.keys, input.rows)
+            Readback::Verified
+          else
+            begin
+              LeafStreamWriter.write_string_streams(*input, pack: true, scratch: @scratch)
+            ensure
+              @scratch.clear
+            end
           end
+        rescue ex
+          ex
         end
 
         private def finish(result) : Nil
@@ -189,6 +207,16 @@ module CrystalClick
         # The isolated worker can finish without running the caller's
         # scheduler. Keep the result and the lease until that handoff.
         def drain : Array(ChecksumRecord) | Exception
+          receive_result.as(Array(ChecksumRecord) | Exception)
+        end
+
+        def drain_keys : Nil
+          result = receive_result
+          raise result if result.is_a?(Exception)
+          raise "unexpected key verification result" unless result == Readback::Verified
+        end
+
+        private def receive_result
           @lock.synchronize do
             until result = @result || @stopped
               @finished.wait(@lock)

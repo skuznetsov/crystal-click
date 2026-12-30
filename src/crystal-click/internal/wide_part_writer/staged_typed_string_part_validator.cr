@@ -11,6 +11,7 @@ module CrystalClick
         values : Slice(String),
         rows_per_mark : Int32,
         checked_mark_count : Proc(Int32, Int32, Int32),
+        & : Int32 -> Bool
       ) : Nil
         checksums = PartChecksums.open(stage)
         checksums.entries.each_key do |name|
@@ -18,6 +19,23 @@ module CrystalClick
         end
 
         mark_count = checked_mark_count.call(keys.size, rows_per_mark)
+        unless yield mark_count
+          validate_serial(stage, key_name, value_name, keys, values, rows_per_mark, mark_count)
+        end
+
+        index = PrimaryKeyIndex.open(stage, mark_count, checksums)
+        expected_index = Array(UInt64).new(mark_count + 1)
+        row = 0
+        while row < keys.size
+          expected_index << keys[row]
+          row += rows_per_mark
+        end
+        expected_index << keys.last
+        raise CorruptPartError.new("staged primary index differs from input") unless index.keys == expected_index
+        nil
+      end
+
+      private def self.validate_serial(stage, key_name, value_name, keys, values, rows_per_mark, mark_count) : Nil
         key_part = WidePart.open(stage, key_name)
         value_part = WidePart.open_typed(stage, value_name)
         raise CorruptPartError.new("staged key row count does not match") unless key_part.row_count == keys.size.to_u64
@@ -63,17 +81,48 @@ module CrystalClick
         end
         raise CorruptPartError.new("staged key marks do not match") unless key_part.mark_row_counts == expected_mark_rows
         raise CorruptPartError.new("staged String marks do not match") unless value_part.mark_row_counts == expected_mark_rows
+      end
 
-        index = PrimaryKeyIndex.open(stage, mark_count, checksums)
-        expected_index = Array(UInt64).new(mark_count + 1)
-        row = 0
-        while row < keys.size
-          expected_index << keys[row]
-          row += rows_per_mark
+      def self.validate_keys(stage, key_name, keys, rows) : Nil
+        key_part = WidePart.open(stage, key_name)
+        raise CorruptPartError.new("staged key row count does not match") unless key_part.row_count == keys.size.to_u64
+        raise CorruptPartError.new("staged key marks do not match") unless key_part.mark_row_counts == rows
+        start = 0
+        seen = 0
+        key_part.each_packed_uint64_mark(key_name) do |decoded, index|
+          unless index == seen && index < rows.size && decoded.size.to_u64 == rows[index]
+            raise CorruptPartError.new("staged String marks do not match")
+          end
+          unless decoded.to_unsafe_bytes == keys[start, decoded.size].to_unsafe_bytes
+            raise CorruptPartError.new("staged String stream readback differs from input")
+          end
+          start += decoded.size
+          seen += 1
         end
-        expected_index << keys.last
-        raise CorruptPartError.new("staged primary index differs from input") unless index.keys == expected_index
-        nil
+        raise CorruptPartError.new("staged key marks do not match") unless seen == rows.size && start == keys.size
+      end
+
+      def self.validate_values(stage, value_name, values, rows) : Nil
+        value_part = WidePart.open_typed(stage, value_name)
+        raise CorruptPartError.new("staged String row count does not match") unless value_part.row_count == values.size.to_u64
+        raise CorruptPartError.new("staged String column type does not match") unless value_part.column_type == "String"
+        raise CorruptPartError.new("staged String marks do not match") unless value_part.mark_row_counts == rows
+        start = 0
+        seen = 0
+        # This writer always emits a length stream. Do not reinterpret a
+        # damaged stage as inline-length Strings.
+        raise CorruptPartError.new("missing staged String sizes") unless value_part.sized_string?
+        value_part.each_packed_string_mark(value_name, WidePart::MAX_STRING_RANGE_BYTES) do |packed, index|
+          unless index == seen && index < rows.size && packed.size.to_u64 == rows[index]
+            raise CorruptPartError.new("staged String marks do not match")
+          end
+          unless packed.matches_input?(values[start, packed.size])
+            raise CorruptPartError.new("staged String stream readback differs from input")
+          end
+          start += packed.size
+          seen += 1
+        end
+        raise CorruptPartError.new("staged String row count does not match") unless seen == rows.size && start == values.size
       end
 
       def self.validate_nullable(

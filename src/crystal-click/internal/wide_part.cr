@@ -10296,6 +10296,17 @@ module CrystalClick
       end
     end
 
+    # :nodoc:
+    # The verification worker owns this frame cache. A borrowed key slice
+    # is valid only for the current synchronous callback.
+    def each_packed_uint64_mark(column : String, & : Slice(UInt64), Int32 -> Nil) : Nil
+      StringScanFrames.open do |frames|
+        mark_count.times do |index|
+          yield read_packed_keys(column, index, frames), index
+        end
+      end
+    end
+
     # Complete frames become the column storage. Shared or partial frames
     # are assembled into a separate allocation by read_mark_range_bytes.
     private def read_packed_keys(column : String, index : Int32, frames : StringScanFrames) : Slice(UInt64)
