@@ -118,7 +118,6 @@ module CrystalClick
     private RELATIVE_IO = {{ (flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64))) || (flag?(:darwin) && flag?(:aarch64)) }}
     {% if RELATIVE_IO %}
       private lib DirectoryIO
-        fun fstatat(fd : LibC::Int, name : LibC::Char*, stat : LibC::Stat*, flags : LibC::Int) : LibC::Int
         fun openat(fd : LibC::Int, name : LibC::Char*, flags : LibC::Int, ...) : LibC::Int
       end
     {% end %}
@@ -170,7 +169,7 @@ module CrystalClick
 
       def info(name : String) : File::Info
         {% if RELATIVE_IO %}
-          unless DirectoryIO.fstatat(@fd, name, out stat, LibC::AT_SYMLINK_NOFOLLOW) == 0
+          unless WideDirectoryStatus.fstatat(@fd, name, out stat, WideDirectoryStatus::AT_SYMLINK_NOFOLLOW) == 0
             raise CorruptPartError.new("cannot inspect Wide merge file")
           end
           File::Info.new(stat)

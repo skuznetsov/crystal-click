@@ -61,12 +61,6 @@ module CrystalClick
       end
     end
 
-    {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) || flag?(:darwin) && flag?(:aarch64) %}
-      private lib DirectoryStatus
-        fun fstatat(fd : LibC::Int, path : LibC::Char*, stat : LibC::Stat*, flags : LibC::Int) : LibC::Int
-      end
-    {% end %}
-
     # One admitted numeric stream per reader. Own both representations,
     # never a view of the mapping or caller storage.
     # Entry limits also bound overhead for streams with many tiny frames.
@@ -233,7 +227,7 @@ module CrystalClick
         {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) || flag?(:darwin) && flag?(:aarch64) %}
           if fd = @directory_fd
             return @children.all? do |name, stamp|
-              DirectoryStatus.fstatat(fd, name, out stat, LibC::AT_SYMLINK_NOFOLLOW) == 0 &&
+              WideDirectoryStatus.fstatat(fd, name, out stat, WideDirectoryStatus::AT_SYMLINK_NOFOLLOW) == 0 &&
                 stamp.matches?(PartScanSourceStamp.from_stat(stat, label: "Wide source file"))
             end
           end
