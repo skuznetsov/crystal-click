@@ -134,3 +134,62 @@ describe "ordinary insert catalog generations" do
     end
   end
 end
+
+{% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
+  # Bound a regression to a child process. Blocking flock can otherwise
+  # freeze the only scheduler that could release the first file description.
+  if root = ENV["CRYSTAL_CLICK_CATALOG_WAITER_ROOT"]?
+    begin
+      table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+      {"writer.lock", "manifest.json"}.each do |file|
+        result = Channel(Nil).new(1)
+        File.open(File.join(root, file), "r+") do |holder|
+          raise "test lock" unless LibC.flock(holder.fd, LibC::FlockOp::EX) == 0
+          entered = Channel(Nil).new(1)
+          spawn do
+            entered.send(nil)
+            table.part_paths
+            result.send(nil)
+          end
+          entered.receive
+          sleep 5.milliseconds
+          select
+          when result.receive
+            raise "inventory ignored #{file}"
+          else
+          end
+        end
+        result.receive
+      end
+      Process.exit(0)
+    rescue ex
+      STDERR.puts ex.message
+      Process.exit(2)
+    end
+  end
+
+  it "lets the lock holder run while another fiber waits for the table or manifest" do
+    parent = File.tempname("wide-catalog-waiter")
+    Dir.mkdir(parent)
+    begin
+      exe = Process.executable_path || raise "missing spec executable"
+      child = Process.new(exe, env: {"CRYSTAL_CLICK_CATALOG_WAITER_ROOT" => File.join(parent, "table")}, error: Process::Redirect::Inherit)
+      status = begin
+        deadline = Time.instant + 10.seconds
+        until child.terminated?
+          raise "catalog waiter blocked the scheduler" if Time.instant >= deadline
+          sleep 5.milliseconds
+        end
+        child.wait
+      ensure
+        unless child.terminated?
+          child.terminate(graceful: false)
+          child.wait
+        end
+      end
+      status.success?.should be_true
+    ensure
+      FileUtils.rm_rf(parent)
+    end
+  end
+{% end %}

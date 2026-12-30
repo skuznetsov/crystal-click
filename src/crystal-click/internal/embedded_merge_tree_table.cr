@@ -1186,13 +1186,24 @@ module CrystalClick
       with_advisory_lock(LibC::FlockOp::EX, "r+", "writer") { yield }
     end
 
+    {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
+      # A competing fiber can run while the owner still needs this scheduler
+      # to publish. Crystal handles a contended flock through its scheduler.
+      private def acquire_advisory_lock(file : File, operation : LibC::FlockOp) : Nil
+        case operation
+        when LibC::FlockOp::EX then file.flock_exclusive
+        when LibC::FlockOp::SH then file.flock_shared
+        else                        raise ArgumentError.new("unknown advisory lock mode")
+        end
+      end
+    {% end %}
+
     private def with_advisory_lock(operation : LibC::FlockOp, access_mode : String, owner : String, &)
       {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
         validate_lock_path!
         File.open(File.join(@root, LOCK_FILE), access_mode) do |lock_file|
           descriptor = lock_file.fd.to_i32
-          result = LibC.flock(descriptor.to_i, operation)
-          raise IO::Error.from_errno("embedded table #{owner} lock failed") unless result == 0
+          acquire_advisory_lock(lock_file, operation)
           begin
             yield
           ensure

@@ -473,7 +473,7 @@ module CrystalClick
         path = File.join(@root, MANIFEST_FILE)
         raise UnsupportedFormatError.new("embedded table manifest is missing") unless reject_symlink!(path, "manifest").try(&.file?)
         File.open(path, "r") do |file|
-          raise IO::Error.from_errno("cannot lock embedded inventory") unless LibC.flock(file.fd, operation) == 0
+          acquire_advisory_lock(file, operation)
           yield
         end
       {% else %}

@@ -340,10 +340,20 @@ the extra CPU made explicit.
 Keep the isolated worker alive across writes. A new execution context
 per part leaked event descriptors on macOS. Check the descriptor count
 after warmup, worker reuse, and both single and simultaneous lane errors.
-A writer can hold a blocking table lock. Do not yield its fiber while
-waiting for the worker. Check this with two insertions into the same
-table on a single default scheduler thread and a yielding negative
-control under an external timeout.
+Keep the non-yielding worker drain, but do not rely on a writer never
+yielding anywhere else. A waiting sibling can block the only scheduler
+that can finish publication. Acquire both the table and manifest locks
+with Crystal's shared or exclusive file methods. Preserve their modes,
+order, scope and error handling. Under Crystal 1.22.3 the default
+scheduler can hand a contended call to a blocking syscall thread.
+The compatibility modes may poll at 100 ms intervals. No fairness or
+maximum wait is promised.
+
+Exercise both locks in a child with a deadline and force a yield after
+queuing a second insertion on the same default scheduler thread. Check
+both commits and the entire row count. Test an independent process
+trying to insert during a tight burst. A fiber-friendly polling loop can
+still miss the short gaps between consecutive lock holders.
 
 Keep large literal-only payloads off the worker to bound its scratch space.
 Use the largest raw String mark during admission, with a 4 MiB ceiling
