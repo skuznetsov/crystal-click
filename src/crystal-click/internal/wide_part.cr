@@ -1827,6 +1827,63 @@ module CrystalClick
       verify_data_checksums : Bool = false,
     ) : Array(WidePart)?
       metadata = WidePartSharedPrimitiveNumericMetadata.try_open(path, columns) || return nil
+      primitive_readers(path, columns, metadata, verify_data_checksums)
+    rescue ex : IO::Error
+      raise InvalidPartError.new(ex.message || "cannot read part")
+    end
+
+    # :nodoc:
+    # Direct typed table selection only. Keep the numeric-only API narrow for
+    # callers that use nil to select their checksummed validation path.
+    def self.open_table_columns(path : String, columns : Array(String)) : Array(WidePart) | Proc(Int32, WidePart) | Nil
+      metadata = WidePartSharedPrimitiveNumericMetadata.for_table(path, columns) || return nil
+      if metadata.is_a?(WidePartSharedPrimitiveNumericMetadata)
+        return primitive_readers(path, columns, metadata, false)
+      end
+
+      text, physical = metadata
+      return nil unless direct_string_pair?(text, physical, columns)
+      first = new(path, columns[0], :typed, admitted_columns: physical)
+      second_name = columns[1]
+      # The table checks the first reader's marks and checksums before
+      # requesting the second. Never rely on size or mtime for that handoff.
+      ->(index : Int32) {
+        case index
+        when 0 then first
+        when 1
+          begin
+            current = WidePartMetadataFiles.read_metadata_file(path, "columns.txt", require_regular: true)
+            raise CorruptPartError.new("columns.txt changed between column readers") unless current == text
+            new(path, second_name, :typed, admitted_columns: physical)
+          rescue ex : IO::Error
+            raise InvalidPartError.new(ex.message || "cannot read part")
+          end
+        else
+          raise IndexError.new
+        end
+      }
+    rescue ex : IO::Error
+      raise InvalidPartError.new(ex.message || "cannot read part")
+    end
+
+    # Only the common subset of both declaration grammars can bypass the
+    # separate JSON dispatch probe. Escapes, paths and extra columns fall back.
+    private def self.direct_string_pair?(text : String, physical : Array({String, String}), selected : Array(String)) : Bool
+      return false unless physical.size == 2 && selected.size == 2
+      key, value = physical
+      return false unless key[1] == "UInt64" && value[1] == "String"
+      return false unless (selected[0] == key[0] && selected[1] == value[0]) ||
+                          (selected[0] == value[0] && selected[1] == key[0])
+      return false unless physical.all? { |name, _| name.ascii_only? && name.matches?(/\A[A-Za-z_][A-Za-z_0-9]*\z/) }
+      text == "columns format version: 1\n2 columns:\n`#{key[0]}` UInt64\n`#{value[0]}` String\n"
+    end
+
+    private def self.primitive_readers(
+      path : String,
+      columns : Array(String),
+      metadata : WidePartSharedPrimitiveNumericMetadata,
+      verify_data_checksums : Bool,
+    ) : Array(WidePart)
       columns.map do |column|
         new(
           path,
@@ -1836,8 +1893,6 @@ module CrystalClick
           shared_primitive_metadata: metadata,
         )
       end
-    rescue ex : IO::Error
-      raise InvalidPartError.new(ex.message || "cannot read part")
     end
 
     # :nodoc:
@@ -11907,6 +11962,7 @@ module CrystalClick
       verify_data_checksums : Bool = false,
       shared_primitive_metadata : WidePartSharedPrimitiveNumericMetadata? = nil,
       @reuse_source : ReuseSource? = nil,
+      admitted_columns : Array({String, String})? = nil,
     )
       @path = path
       @flattened_nested_context = flattened_nested_context
@@ -11916,7 +11972,7 @@ module CrystalClick
       @checksum_verification = ChecksumVerification::Unverified
       @single_stream_string = false
       @low_cardinality_string_state = nil
-      @column, @column_type, @source_column_name, @source_column_type, @json_typed_path, @row_count, @aggregate_count_key_column_names, aggregate_projection_child, physical_streams = parse_metadata(requested_column, mode, allow_projection_aggregate_roster, shared_primitive_metadata)
+      @column, @column_type, @source_column_name, @source_column_type, @json_typed_path, @row_count, @aggregate_count_key_column_names, aggregate_projection_child, physical_streams = parse_metadata(requested_column, mode, allow_projection_aggregate_roster, shared_primitive_metadata, admitted_columns)
       @streams = Hash(String, PhysicalStream).new
       strict_projection_mark_profile = allow_projection_aggregate_roster &&
                                        aggregate_projection_child &&
@@ -12185,9 +12241,12 @@ module CrystalClick
       mode : Symbol,
       allow_projection_aggregate_roster : Bool = false,
       shared_primitive_metadata : WidePartSharedPrimitiveNumericMetadata? = nil,
+      admitted_columns : Array({String, String})? = nil,
     ) : {String, String, String, String, Bool, UInt64, Array(String)?, Bool, Array(String)}
       physical_columns = if shared = shared_primitive_metadata
                            shared.columns
+                         elsif admitted_columns
+                           admitted_columns
                          else
                            columns_text = read_metadata_file("columns.txt")
                            PartMetadataTextParser.parse_columns(columns_text)

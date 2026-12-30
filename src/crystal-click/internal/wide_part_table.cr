@@ -4986,11 +4986,11 @@ module CrystalClick
           ProjectionChildSelection.validate_binding!(parent_path, selected_projection_name, checksums)
         end
 
-        shared_primitive_readers = if @typed_mode && !@numeric_mode && projection_name.nil? && flattened_context.nil?
-                                     WidePart.open_primitive_numeric_columns(path, @columns)
-                                   else
-                                     nil
-                                   end
+        direct_readers = if @typed_mode && !@numeric_mode && projection_name.nil? && flattened_context.nil?
+                           WidePart.open_table_columns(path, @columns)
+                         else
+                           nil
+                         end
         @columns.each_with_index do |column, column_index|
           object_declaration = nil.as(String?)
           array_object_declaration = nil.as(String?)
@@ -5001,7 +5001,7 @@ module CrystalClick
           qbit_bulk_declaration = nil.as(String?)
           custom_geo_bulk_declaration = nil.as(String?)
           generic_static_bulk_declaration = nil.as(String?)
-          if @typed_mode && !@numeric_mode && flattened_context.nil? && shared_primitive_readers.nil?
+          if @typed_mode && !@numeric_mode && flattened_context.nil? && direct_readers.nil?
             stored_declaration = WidePart.selected_stored_declaration(path, column)
             unless stored_declaration && WidePart.ordinary_typed_declaration?(stored_declaration)
               object_declaration = stored_declaration if stored_declaration && WidePart.json_type?(stored_declaration)
@@ -5084,7 +5084,7 @@ module CrystalClick
             selected_checksum_names = binary_reader.selected_checksum_names
             binary_bulk_readers << BinaryBulkTableReaderEntry.new(column, binary_reader, binary_value_type, column_type)
           else
-            reader = if shared_readers = shared_primitive_readers
+            reader = if shared_readers = direct_readers
                        shared_readers[column_index]
                      elsif context = flattened_context
                        context.open_reader(path, column)

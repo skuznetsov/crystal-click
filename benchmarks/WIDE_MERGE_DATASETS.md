@@ -4256,3 +4256,107 @@ The offline checks rebuild the per-case CSV and HTML including
 inclusive p50/p95 (12 observations, descriptive tails only). Refresh
 after changes to either engine, workload, part layout, compiler,
 machine, concurrency, descriptor state or validation policy.
+
+## Reusing the schema during Wide reader setup, 2026-12-30
+
+In ClickHouse 27.1 the [loaded reader adapter](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h#L13-L18)
+holds a part pointer. It [gets the schema, checksums, granularity and serializers](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h#L55-L111)
+from that object. Loading an existing part [installs its columns](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/IMergeTreeDataPart.cpp#L3386-L3418).
+[Marks](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeMarksLoader.cpp#L163-L197)
+have their own loader. For example, the [detach path](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeData.cpp#L10548-L10556)
+evicts path-based entries before renaming the part. In 12 separate macOS
+LLDB runs of insert, merge and scan in one process, getColumnsDescription,
+getChecksums and getIndexGranularity registered 472, 760 and 832 entries.
+No entries were observed for loadColumns, loadChecksums or loadIndexGranularity.
+Inlining can hide calls. These counts do not cover startup, attach or CHECK TABLE.
+
+At CrystalClick `368504b5` a numeric probe parsed the schema and declined
+a String. Dispatch and each typed reader then read the file again. For a
+canonical physical UInt64, String pair with simple ASCII identifiers and
+both columns selected in either order, the table now uses that first parse.
+It opens `columns.txt` twice instead of five times. Before constructing
+the second reader it reopens a bounded regular file without following a
+symlink and requires identical bytes. The first reader's checks run first.
+A changed schema with unchanged size and mtime now fails closed. Other
+schemas retain their previous paths. No parsed schema survives the open.
+
+Codec, row count, substreams, marks, checksum entries and primary index
+checks retain their existing scope. Ordinary admission checks selected file
+types and sizes. It does not rehash every data byte. Two observations
+cannot establish an atomic directory snapshot, exclude changes after
+the last read or detect a change reverted between reads.
+
+### Paired CrystalClick measurements
+
+MTA (49,504 rows), MusicBrainz (120,208), GEOROC (23,504) and ChEMBL
+(8,192) used the same trimmed fixtures at 4, 8 and 16 parts. Each case
+had six pairs of fresh processes with three pairs in each order. After
+insertion and inventory, two blocks alternated order over nine passes
+with a rotated part order. One block opened a typed reader per part and
+obtained total_row_count. The other ran ordinary validate_part! per part,
+which itself includes reader setup. The first pass may have warm files.
+The primary measure is the median of passes 2–9 in each process.
+Changes are medians of within-pair percentages, then medians across the
+12 cases per machine. Absolute medians are computed separately.
+
+| Native host | Reader µs/part before → after | Reader Δ | Lower pairs | First pass Δ | Reader sum Δ | Full validation Δ | Sum of both blocks, all passes Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Graviton | 136.92 → 123.76 | -8.33% | 62/72 | -7.91% | -8.86% | -5.30% | -6.37% |
+| EPYC | 300.77 → 269.34 | -9.19% | 68/72 | -8.50% | -8.82% | -5.72% | -7.04% |
+| M2 Max, high load | 652.79 → 577.52 | -15.50% | 45/72 | -20.61% | -14.46% | -5.06% | -11.16% |
+
+The M2 Max ran concurrent builds under heavy load. Its full validation
+changes ranged from -29.73% to +29.15%, with just 39/72 lower pairs.
+MTA at 16 parts had a +6.52% reader change. Both Mac experiments are
+inconclusive. All records are retained. On Linux the reader median fell
+8.86% across 24 cases and 130/144 pairs took less time. Full validation
+fell 5.51%. Its exceptions were MTA at 4 (+6.08%) and MusicBrainz at 8
+(+6.24%) on Graviton, MusicBrainz at 8 (+3.35%) and ChEMBL at 4 (+0.05%)
+on EPYC. Summing the two separately timed blocks across all passes is
+a diagnostic for shifted pauses. This sum fell in 65/72 and 72/72 pairs
+respectively. It is not an engine operation.
+
+The reader exceptions on Linux were both ChEMBL at 4 parts, +0.10%
+on EPYC (3/6 lower) and +7.75% on Graviton (0/6). In 24 additional
+Graviton pairs the latter reproduced at +9.59% (3/24 lower), with
++2.47% over all reader passes and -5.78% for both blocks together
+(24/24 lower). A separate build counted GC events around each block.
+Across 12 more pairs, warm reader blocks with a collection rose from
+21/96 to 40/96 and validation blocks fell from 32/96 to 7/96.
+Reader medians in blocks without a collection fell from 129.67 to
+119.66 µs/part. With only reader blocks, the paired change was -8.96%
+(11/12 lower). This supports a shift in GC timing on this workload.
+It does not explain every pause or establish the cause on other hosts.
+
+### Whole operations against ClickHouse 27.1
+
+The uninstrumented probes compared baseline, patched CrystalClick and
+ClickHouse `5990dbacadd0f1d4cfbc52e5301140dd274fb90a` in 36 cases.
+After warmup each case used all six process orders twice, with case
+order shuffled per round. The 1,296 timed processes used no concurrent
+readers. They checked exact retained keys, payload bytes and row order
+and matched the pinned physical part trees for each engine. CH has no
+equivalent timer here for admitting an arbitrary offline directory.
+Ratios are medians of candidate p50 divided by CH p50 per case.
+
+| Native host | Insert Δ | Merge Δ | Scan Δ | Insert / CH | Merge / CH | Scan / CH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Graviton | -1.21% | +0.11% | -0.14% | 1.35× | 1.79× | 1.22× |
+| EPYC | -1.16% | +0.39% | -0.12% | 1.51× | 1.95× | 1.11× |
+| M2 Max, high load | -10.72% | -2.40% | +2.02% | 3.02× | 1.75× | 2.10× |
+
+Linux insert times fell in 189/288 pairs, merge in 136/288 and scan
+in 145/288. The insert effect is small. There is no clear merge or scan
+gain. The EPYC MTA scan at 16 parts rose 6.54% (2/12 lower), an open
+case. The archive `wide-reader.zip` includes p50 and inclusive p95
+by case, raw samples, source patch, scripts and controls. Run `bash replay`
+in a fresh extraction. With 12 rounds, p95 describes this series only.
+Focused failpoint suites passed 438 examples on macOS and 118 on each
+Linux host. Fifteen synthetic differential outcomes matched, including
+a directory swap, in-place rewrites, changed mark boundaries and retries
+after callback failure. The baseline accepted the between-column schema
+change in the separate regression test. Both selection orders now reject
+it and admit the repair. This is focused coverage of the edited paths.
+
+Refresh on a change to the engine, compiler, host load, fixture, layout,
+reader count, validation policy or part lifecycle.

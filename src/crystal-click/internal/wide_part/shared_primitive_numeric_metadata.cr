@@ -16,6 +16,11 @@ module CrystalClick
     end
 
     def self.try_open(path : String, selected_columns : Array(String)) : WidePartSharedPrimitiveNumericMetadata?
+      for_table(path, selected_columns).as?(WidePartSharedPrimitiveNumericMetadata)
+    end
+
+    # A nonnumeric selection may still use the exact schema we just parsed.
+    def self.for_table(path : String, selected_columns : Array(String)) : WidePartSharedPrimitiveNumericMetadata | {String, Array({String, String})} | Nil
       return nil if selected_columns.empty?
 
       columns_text = WidePartMetadataFiles.read_metadata_file(path, "columns.txt", require_regular: true)
@@ -27,7 +32,7 @@ module CrystalClick
         raise BoundsError.new("duplicate selected column") if seen_selected.includes?(requested)
         seen_selected << requested
         exact = columns.find { |entry| entry[0] == requested }
-        return nil unless exact && WidePart.supports_numeric_type?(exact[1])
+        return {columns_text, columns} unless exact && WidePart.supports_numeric_type?(exact[1])
       end
 
       codec = WidePartMetadataFiles.read_default_codec(path)
