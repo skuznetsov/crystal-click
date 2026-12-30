@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Release oversized WidePart String buffers after the worker finishes
+  writing and hashing them. [Matched insert measurements](benchmarks/WIDE_MERGE_DATASETS.md#oversized-widepart-string-buffers)
+  show lower GEOROC and ChEMBL medians on three hosts. The file format,
+  staged readback and idle buffer limits are unchanged.
+
 - Verify staged WidePart UInt64 keys and String values concurrently
   when the encoder worker is available. Both readers must finish before
   the primary index check and publication. [Three-host results](benchmarks/WIDE_MERGE_DATASETS.md#parallel-verification-of-staged-widepart-streams)

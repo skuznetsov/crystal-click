@@ -2673,3 +2673,114 @@ inventory. Official ClickHouse 27.1.1.2425 on Mac passed CHECK TABLE and
 ordered RowBinary checks on all 40 controls, including eight merged
 outputs. Repeat these checks and the paired runs after changes to the
 runtime, scheduling, admission, validator, hardware or workload.
+
+## Oversized WidePart String buffers
+
+The [String worker](../docs/sdd/09-mergetree-performance.md#oversized-widepart-string-buffers)
+now returns temporary payload and frame storage to the Crystal allocator
+after the last synchronous consumer. The baseline is `15ac191` on all
+three hosts. Both SDK builds use Crystal 1.22.3 in release mode. The
+third binary is the in-process C++ StorageMergeTree probe at ClickHouse
+27.1 revision `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. This comparison
+excludes the server, network, process startup, fixture loading and
+subsequent merge. SDK insert time includes staged validation and publication.
+
+The table shows elapsed milliseconds for four inserts, pooled medians
+and the number of rounds faster than the old SDK. Each host ran two
+series with one warm-up per projection and all six engine orders twice
+per series. Negative changes mean lower latency. Mac used macOS ARM64,
+Graviton used two Linux ARM64 vCPUs with a 320 MiB process group and
+no group swap, and Linux x86-64 used CPUs 8–16 on a c7a.16xlarge.
+
+| Host | Projection | Old SDK | New SDK | Change | CH 27.1 | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 14.93 | 14.83 | -0.66% | 7.10 | 15/24 |
+| M2 Max | MusicBrainz | 18.51 | 18.79 | +1.55% | 9.80 | 13/24 |
+| M2 Max | GEOROC | 27.03 | 25.58 | -5.35% | 17.28 | 19/24 |
+| M2 Max | ChEMBL | 17.85 | 16.06 | -10.01% | 12.18 | 21/24 |
+| Graviton | MTA | 5.67 | 5.75 | +1.49% | 4.27 | 11/24 |
+| Graviton | MusicBrainz | 9.02 | 9.07 | +0.56% | 6.93 | 13/24 |
+| Graviton | GEOROC | 21.93 | 20.50 | -6.50% | 13.59 | 20/24 |
+| Graviton | ChEMBL | 11.96 | 11.31 | -5.46% | 8.07 | 24/24 |
+| EPYC | MTA | 9.36 | 9.31 | -0.54% | 5.82 | 14/24 |
+| EPYC | MusicBrainz | 14.05 | 13.98 | -0.49% | 9.00 | 17/24 |
+| EPYC | GEOROC | 29.97 | 28.81 | -3.85% | 17.11 | 24/24 |
+| EPYC | ChEMBL | 17.28 | 16.00 | -7.44% | 10.26 | 24/24 |
+
+The sums of the four insert medians fell by 3.89%, 4.00% and 3.62%
+in host order. GEOROC uses four 5,878-row marks with String payloads
+of 1,197,371 to 2,561,132 bytes. The 95% bootstrap intervals for its
+change were −8.71 to −1.51%, −7.74 to −5.31% and −5.02 to −3.27%.
+These are percentiles of 20,000 resamples of matched rounds within each
+series. They do not cover host-to-host variation. Mac had background
+activity. Its second GEOROC series alone had a slightly higher candidate
+median. Nearest-rank GEOROC p95 moved from 31.86 to 29.41 ms on Mac,
+26.44 to 27.23 on Graviton and 31.39 to 29.60 on EPYC. No consistent
+gain appeared for MTA or MusicBrainz. All twelve new SDK insert medians
+remained above ClickHouse. A separate 12-round EPYC control pinned to
+CPU 8 measured 36.53 → 34.56 ms for GEOROC, with C++ at 17.14 ms.
+
+### Where the time went
+
+A separate instrumented pair alternated order for 12 rounds per cell.
+Each entry is the median of four-insert sums in milliseconds except
+the collection count. Subtract frame acquisition from the enclosing
+payload interval inside each sample before reduction. The remaining
+payload time includes match search, encoding and frame checksum.
+The worker overlaps insert admission, key writing and metadata.
+Collection time is process-wide and can overlap any of these intervals.
+
+| Host | Payload excluding frame acquisition | Both buffer acquisitions | Wait for worker | Staged readback | Collections | GC time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 17.09 → 16.96 | 3.50 → 2.22 | 11.48 → 9.99 | 9.08 → 7.54 | 7 → 2 | 3.94 → 1.29 |
+| Graviton | 11.28 → 11.28 | 2.85 → 2.45 | 12.48 → 12.57 | 5.32 → 3.82 | 6.5 → 2 | 2.40 → 0.81 |
+| EPYC | 13.69 → 13.77 | 5.64 → 6.64 | 15.52 → 18.28 | 7.29 → 4.83 | 8 → 2 | 4.95 → 1.34 |
+
+String payload encoding remains the longest individual operation.
+The change reduced collection pressure and readback time without
+accelerating the LZ4 match finder. On EPYC worker minor faults rose
+from 1,356 to 2,806 and waiting increased. EPYC insert medians changed
+from 6.92 / 7.10 / 7.58 / 8.91 to 6.37 / 5.92 / 6.76 / 10.23 ms.
+The last insert grew slower even though the batch improved. Graviton's
+last insert fell from 7.07 to 6.56 ms. These diagnostics cannot
+attribute the entire elapsed difference to one cause. A rejected
+`calloc` variant with an explicit wipe also reduced collections but
+lost all 24 EPYC GEOROC pairs. Probe reordering did not yield a portable
+byte-identical codec improvement.
+
+A separate scratch-only test touched both buffers at the largest
+eligible mark (4 MiB raw). After 16 additional large pairs and 32 small
+pairs, median resident MiB over four fresh processes changed from
+29.76 to 11.97 on Mac, 32.26 to 11.53 on Graviton and 30.28 to 13.45
+on EPYC. After just one large pair and 32 small pairs EPYC rose from
+12.98 to 13.43 MiB. In the actual instrumented GEOROC batch the
+median GC heap after insert four on EPYC grew from 19.06 to 27.86 MiB.
+The idle buffer limit does not bound process RSS. The subsequent merge
+inherits the changed heap state. Its implementation is unchanged and
+its timings cannot establish an independent merge optimization.
+
+A separate GEOROC control used eight matched pairs of long-lived SDK
+processes per host, alternating launch order. Each process wrote,
+merged, reopened and verified 21 fresh tables. Reduce cycles 2–21 to
+one median insert time per process, then compare the eight pairs.
+On Mac, the median fell from 24.532 to 22.795 ms (−7.08%). On Graviton
+it fell from 20.905 to 19.959 ms (−4.52%). The candidate won every
+pair on each host. Four additional instrumented pairs on Graviton
+showed median worker minor faults per batch of 1,709 → 1,932.5 on
+cycle one and 2 → 6.5 thereafter, with intermittent spikes. The
+median heap after the fourth insert in cycles 2–21 grew from 47.11 to
+51.33 MiB. No corresponding long-lived EPYC run was made.
+
+Both SDKs matched the same file tree for each of 16 input and four
+merged parts in every measured batch. Official ClickHouse 27.1.1.2425
+on Mac repeated CHECK TABLE and ordered RowBinary checks for the 20
+SDK and 20 C++ controls. A separate native liblz4 decoder recovered
+all 31 test inputs. Deliberately erasing a large payload just before
+raw hashing made the two-mark retry differ from serial output in the
+checksum file. A Mac probe substituted private mappings for the
+oversized buffers and protected each retired mapping with PROT_NONE.
+It verified permissions on all eight buffers and a control page. The
+four inserts, merge and full readback reproduced all 72 table files.
+This exercises the observed lifetimes with a different allocator.
+Repeat comparisons after changes to GC, scheduling,
+scratch ownership, the codec, hardware or the fixtures.

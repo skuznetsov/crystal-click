@@ -506,3 +506,31 @@ single-core or competing-writer behavior. Disabling parallel admission
 returns to the paired reader without changing the persisted format.
 Repeat the fault tests, GC stress and paired comparison after changes
 to scheduling, GC, admission, stream formats or validation.
+
+### Oversized WidePart String buffers
+
+A leased String worker retains at most 256 KiB of raw payload and the
+corresponding literal frame capacity, plus the existing sizes and
+position tables. A larger request uses a separate zero-initialized
+`Bytes.new` allocation. Keep only its entire original slice in the
+owning buffer. Do not register finalizers, expose this storage in a
+result, or use it for an asynchronous file write or hash update.
+
+A borrow lasts until the next borrow from that buffer or the end of
+the job. Growth must check the source for overlap before detaching
+the frame. Detach the old slice before wiping it and passing its base
+pointer to `GC.free`. A replacement can fail after the release. Neither
+a retry nor the worker's `ensure` may retain or release a stale slice.
+Finish the file write, physical hash and raw hash before the next mark
+can replace either allocation. Keep the wipe observable under release
+optimization because the decoder may receive the same memory during
+staged verification. Decoder initialization and all validation, lease,
+cancellation and publication rules remain unchanged.
+
+The serial path, the 4 MiB per-mark worker cutoff and the persistent
+format are unchanged. [Matched results](../../benchmarks/WIDE_MERGE_DATASETS.md#oversized-widepart-string-buffers)
+cover elapsed time, collection pressure and resident memory. For rollback,
+return ordinary oversized allocations to automatic collection. Recheck
+the two-mark failure and serial byte comparison in
+`spec/wide_parallel_compression_spec.cr` if ownership or the last
+consumer changes.

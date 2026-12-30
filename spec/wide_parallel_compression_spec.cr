@@ -507,3 +507,107 @@ describe "private String worker buffers" do
     end
   end
 end
+
+# Observe releases in the spec build without reading freed memory.
+module CrystalClick::WidePartWriter
+  class_property temporary_probe : Proc(Int32, Nil)?
+
+  class LeafStreamWriter
+    class Scratch
+      class Buffer
+        private def release_temporary : Nil
+          size = @temporary.size
+          previous_def
+          CrystalClick::WidePartWriter.temporary_probe.try &.call(size) unless size == 0
+        end
+      end
+    end
+  end
+end
+
+describe "oversized String worker buffers" do
+  it "checks aliasing before growth and releases only whole oversized allocations" do
+    released = [] of Int32
+    writer = CrystalClick::WidePartWriter
+    writer.temporary_probe = ->(size : Int32) { released << size; nil }
+    writer.test_worker_scratch do |scratch|
+      a = 300_001
+      b = 400_003
+      raw = scratch.raw(a)
+      raw.fill(0xab_u8)
+      frame = scratch.frame(raw, a + 2000)
+      frame.fill(0x74_u8)
+      expect_raises(ArgumentError, /overlaps/) { scratch.frame(frame[1..], b) }
+      frame.all? { |x| x == 0x74_u8 }.should be_true
+      released.should be_empty
+      more = scratch.raw(b)
+      more.all?(&.zero?).should be_true
+      released.should eq([a])
+      scratch.frame(more, b + 2000).all?(&.zero?).should be_true
+      released.should eq([a, a + 2000])
+      scratch.clear
+      scratch.clear
+      released.should eq([a, a + 2000, b, b + 2000])
+    end
+  ensure
+    CrystalClick::WidePartWriter.temporary_probe = nil
+  end
+
+  it "can replace the frame after a failure between release and reallocation" do
+    writer = CrystalClick::WidePartWriter
+    released = [] of Int32
+    writer.temporary_probe = ->(size : Int32) {
+      released << size
+      raise IO::Error.new("growth fault") if released.size == 1
+      nil
+    }
+    writer.test_worker_scratch do |scratch|
+      raw = scratch.raw(300_001)
+      scratch.frame(raw, 302_001).fill(0xab_u8)
+      expect_raises(IO::Error, "growth fault") { scratch.frame(raw, 400_001) }
+      released.should eq([302_001])
+      # A request for the previous capacity must allocate again. Never
+      # dereference the result if the workspace still holds a stale slice.
+      scratch.frame(raw, 302_001)
+      scratch.clear
+      released.should eq([302_001, 300_001, 302_001])
+    end
+  ensure
+    CrystalClick::WidePartWriter.temporary_probe = nil
+  end
+
+  {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+    it "releases both buffers on a later mark fault and accepts another job" do
+      with_parallel_insert do |parent, keys, values|
+        released = [] of Int32
+        CrystalClick::WidePartWriter.temporary_probe = ->(size : Int32) { released << size; nil }
+        values[0] = "first" * 70_000
+        values[8192] = "next" * 260_000
+        seen = 0
+        ParallelEncoder.parallel_probe = ->(lane : Symbol) {
+          if lane == :strings
+            seen += 1
+            raise IO::Error.new("second payload fault") if seen == 2
+          end
+          nil
+        }
+        expect_raises(IO::Error, "second payload fault") { write_parallel_fixture(parent, keys, values) }
+        Dir.children(parent).should be_empty
+        released.size.should eq(3)
+        released.clear
+        ParallelEncoder.parallel_probe = nil
+        retried = write_parallel_fixture(parent, keys, values)
+        released.size.should eq(4)
+        serial = CrystalClick::WidePartWriter.with_busy_string_worker do
+          write_parallel_fixture(parent, keys, values, "serial")
+        end
+        Dir.children(retried).sort.should eq(Dir.children(serial).sort)
+        Dir.children(serial).each do |file|
+          File.read(File.join(retried, file)).should eq(File.read(File.join(serial, file)))
+        end
+      end
+    ensure
+      CrystalClick::WidePartWriter.temporary_probe = nil
+    end
+  {% end %}
+end

@@ -142,17 +142,35 @@ module CrystalClick
 
       # One per leased String worker, never shared with the key writer.
       # Grow geometrically only when a job needs the space. A large
-      # mark may use its own ordinary buffer without raising the idle bound.
+      # mark borrows zeroed, job-local storage above the idle bound.
       class Scratch < StreamEncoding::LZ4Workspace
         private class Buffer
+          @temporary = Bytes.empty
           @backing = Bytes.empty
           @used = 0
 
           def initialize(@limit : Int32)
           end
 
+          private def release_temporary : Nil
+            return if @temporary.empty?
+            bytes = @temporary
+            @temporary = Bytes.empty
+            # Only whole Bytes.new allocations live here. Erase the source
+            # before readback can reuse it, even under release optimization.
+            Intrinsics.memset(bytes.to_unsafe.as(Void*), 0_u8, LibC::SizeT.new(bytes.size), true)
+            GC.free(bytes.to_unsafe.as(Void*))
+          end
+
+          # A borrow is valid until the next borrow on this buffer or clear.
+          # Only the worker borrows these bytes. It finishes the synchronous
+          # write and both hash updates before growing either buffer. A job
+          # always clears its scratch in ensure, including on cancellation.
           def borrow(size : Int32) : Bytes
-            return Bytes.new(size) if size > @limit
+            if size > @limit
+              release_temporary
+              return @temporary = Bytes.new(size)
+            end
             if size > @backing.size
               clear
               capacity = 65536
@@ -166,6 +184,7 @@ module CrystalClick
           end
 
           def clear : Nil
+            release_temporary
             @backing[0, @used].fill(0_u8)
             @used = 0
           end
@@ -186,15 +205,17 @@ module CrystalClick
           if @storage.size < size
             # Growth may scrub the old storage before the parent can check it.
             check_source!(raw)
+            # Detach before growth can release the old frame or fail.
+            @storage = Bytes.empty
             @storage = @frames.borrow(size)
           end
           super
         end
 
         def clear : Nil
+          @storage = Bytes.empty
           @payload.clear
           @frames.clear
-          @storage = Bytes.empty
           @sizes.fill(0_u8)
           @positions.try &.fill(-1)
         end
