@@ -4360,3 +4360,87 @@ it and admit the repair. This is focused coverage of the edited paths.
 
 Refresh on a change to the engine, compiler, host load, fixture, layout,
 reader count, validation policy or part lifecycle.
+
+## Wide merge stages and descriptor lifetime, 2026-12-30
+
+The measured pair was `dd970413` and `4954a460` (including `aedd8afe`).
+The native ClickHouse 27.1 comparator was `5990dbacadd0`.
+[MergeTreeSequentialSource::finish](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeSequentialSource.cpp#L423-L431)
+releases readers before destruction. CrystalClick can release the three
+data files of a single-mark merge input as soon as its only granule is
+decoded. It keeps the bytes, file paths, stream hashes and mark checks.
+Inputs with a pending refill stay open. Registration for cleanup precedes
+release in both passes. A separate fix avoids creating an event loop
+on each short-lived catalog worker for a blocking metadata open. It
+retains no-follow, nonblocking and close-on-exec flags, descriptor identity,
+length, timestamp, bounded reads and the EOF probe.
+
+### Where the time went
+
+Six alternating pairs per cell used separate binaries with 18 exclusive
+timers. Each run consumed all inputs twice and read the staged output.
+The three decoded payload totals matched. At 16 parts the first opening
+of source streams cost 8.12–11.61 ms on EPYC and 2.33–4.78 ms on
+Graviton. After both changes these ranges were 0.56–1.15 and
+0.27–0.36 ms. This was the largest removable increase with fan-in.
+GEOROC still spent 17.49 ms on EPYC and 13.60 ms on Graviton encoding,
+hashing and writing String data. That stage remained its largest.
+
+Separate Linux observations saw FDSize grow from 64 to 128 during the
+stock merge at 16 parts and remain 64 after the change on every dataset.
+With an inherited descriptor at 96 the median saving across 24 instrumented
+pairs fell from 7.80 to 0.13 ms on EPYC and from 2.64 to 0.20 ms on
+Graviton. Under soft limits of 80 and 48 respectively, all eight stock
+cases hit EMFILE. All eight revised cases completed with matching rows
+and physical trees. The measurements cover the first merge in a fresh
+process. An already expanded server or multiple live multi-mark inputs
+can behave differently.
+
+### Uninstrumented results
+
+Each cell used one excluded warmup per engine and 12 rounds, twice through
+all six engine orders. The SDK timed `merge_parts` including readback and
+publication. ClickHouse timed synchronous `OPTIMIZE FINAL`. The exact
+ordered result oracle and physical tree verification were outside the
+timer. The same trimmed projections were split 4, 8 and 16 ways on each
+host. The table gives the median within-round time change per dataset
+at 16 parts. The last column gives the median of the four ratios of p50
+times after the change to ClickHouse.
+
+| Host | MTA | MusicBrainz | GEOROC | ChEMBL | Faster pairs | After / CH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Graviton | −19.2% | −17.9% | −4.8% | −15.8% | 47/48 | 1.75× |
+| EPYC | −24.0% | −20.5% | −13.6% | −18.3% | 48/48 | 2.09× |
+| EPYC repeat | −22.0% | −18.5% | −8.7% | −17.0% | 48/48 | 2.13× |
+| M2 Max, repeat under load | −0.5% | −3.5% | +1.5% | +6.5% | 23/48 | 2.19× |
+
+ClickHouse's merge p50 was lower in all 36 primary cells. The M2 Max
+repeat replaced the entire earlier run after a one-minute load average
+above 130. All 12 paired merge bootstrap intervals on the repeat included
+zero. Graviton merge changes at 4 and 8 parts stayed within 0.9%.
+
+On EPYC, pooling GEOROC and ChEMBL pairs at 4 and 8 parts gave a merge
+slowdown of 1.73% and 1.92% in the two runs. The subsequent scan cost
+6.06% and 7.07% more, rising to 6.27% and 7.94% at 16 parts. A four-way
+control at 4 and 8 parts linked the same objects with and without 352 bytes
+of leading text. The merge comparison moved from +2.12% to −0.58% and
+the scan comparison from +5.65% to −2.04%. Padding stock alone moved
+them by +1.73% and +5.53%. This shows sensitivity to layout. The slowdown
+in the measured binary remains relevant. No padding ships with the change.
+
+A smaller initial LZ4 workspace helped both large String projections on
+Linux, but a 1 MiB lane with unrepresentative samples caused a bounded
+retry. Whole merges then took 12–13% longer on M2 Max, 19–20% longer
+on Graviton and 13–15% longer on EPYC. Output trees still matched. The
+smaller buffer was rejected.
+
+The archive `wide-merge-phases.zip` contains the primary and alternate
+runs, raw profiles, fixture hashes, probes and validators. Run `bash replay`
+in the unpacked directory to regenerate the 36-cell HTML and CSV,
+including p50, inclusive p95, paired changes and bootstrap intervals.
+The measured revision passed 445 focused examples on M2 Max and 125 on
+each Linux host. Replacement tests include a same-size corrupt frame
+before replay, an empty lane changed after decode in either pass, and a
+mixed single-mark and multi-mark merge. Refresh after changes to compiler,
+link layout, inputs, validation, concurrency, host load or initial file
+descriptor state.
