@@ -4370,10 +4370,16 @@ releases readers before destruction. CrystalClick can release the three
 data files of a single-mark merge input as soon as its only granule is
 decoded. It keeps the bytes, file paths, stream hashes and mark checks.
 Inputs with a pending refill stay open. Registration for cleanup precedes
-release in both passes. A separate fix avoids creating an event loop
-on each short-lived catalog worker for a blocking metadata open. It
-retains no-follow, nonblocking and close-on-exec flags, descriptor identity,
-length, timestamp, bounded reads and the EOF probe.
+release in both passes.
+
+The metadata open introduced in `368504b5` on this branch left polling
+descriptors open after short-lived catalog workers exited. After warmup,
+16 more inserts grew the process descriptor count from 32 to 49 on
+M2 Max, 12 to 60 on Graviton and 30 to 78 on EPYC. The fix in `aedd8afe`
+avoids creating a worker event loop for a blocking metadata open. It
+retains no-follow, nonblocking and close-on-exec flags, descriptor
+identity, length, timestamp, bounded reads and the EOF probe. The
+regression test allows at most two extra descriptors over those inserts.
 
 ### Where the time went
 
@@ -4417,7 +4423,8 @@ times after the change to ClickHouse.
 ClickHouse's merge p50 was lower in all 36 primary cells. The M2 Max
 repeat replaced the entire earlier run after a one-minute load average
 above 130. All 12 paired merge bootstrap intervals on the repeat included
-zero. Graviton merge changes at 4 and 8 parts stayed within 0.9%.
+zero. We could not establish a merge speedup on M2 Max. Graviton merge
+changes at 4 and 8 parts stayed within 0.9%.
 
 On EPYC, pooling GEOROC and ChEMBL pairs at 4 and 8 parts gave a merge
 slowdown of 1.73% and 1.92% in the two runs. The subsequent scan cost
@@ -4425,8 +4432,9 @@ slowdown of 1.73% and 1.92% in the two runs. The subsequent scan cost
 control at 4 and 8 parts linked the same objects with and without 352 bytes
 of leading text. The merge comparison moved from +2.12% to −0.58% and
 the scan comparison from +5.65% to −2.04%. Padding stock alone moved
-them by +1.73% and +5.53%. This shows sensitivity to layout. The slowdown
-in the measured binary remains relevant. No padding ships with the change.
+them by +1.73% and +5.53%. The measured binary slowed down. This
+control shows sensitivity to code layout and cannot isolate a small
+source-level effect. No padding ships with the change.
 
 A smaller initial LZ4 workspace helped both large String projections on
 Linux, but a 1 MiB lane with unrepresentative samples caused a bounded
@@ -4441,6 +4449,16 @@ including p50, inclusive p95, paired changes and bootstrap intervals.
 The measured revision passed 445 focused examples on M2 Max and 125 on
 each Linux host. Replacement tests include a same-size corrupt frame
 before replay, an empty lane changed after decode in either pass, and a
-mixed single-mark and multi-mark merge. Refresh after changes to compiler,
-link layout, inputs, validation, concurrency, host load or initial file
-descriptor state.
+mixed single-mark and multi-mark merge.
+
+The subsequent Crystal 1.21 compatibility fix `e136d1ed` was not timed.
+On M2 Max it passed 63 focused examples with Crystal 1.21.0 and 460 with
+1.22.3. Both compilers also passed semantic checks on the five focused
+spec files for aarch64 and x86-64 Linux. With 1.22.3 the benchmark code
+sections matched the measured build byte for byte in the macOS executable
+and in both Linux objects. Linux code relocations matched as well.
+On arm64 Darwin, Crystal 1.21.0 also passed `--no-codegen` on all six
+CI spec selections. These checks do not compare entire binaries or run
+the CI suite.
+Refresh after changes to compiler, link layout, inputs, validation,
+concurrency, host load or initial file descriptor state.
