@@ -3974,3 +3974,171 @@ source patches, guard logs, `plan`, `scan.py`, `causes.py` and
 `final/validate-all`. Re-run `bash replay` from an extracted copy.
 Refresh the evidence after changing the workload, allocator, compiler,
 host, scheduling, cursor representation, file format or check paths.
+
+## Cost of another Wide source at fixed total input
+
+This diagnostic uses CrystalClick `94e62a09153d34938fe997813cb1be3534f2e513`
+and native ClickHouse 27.1 `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`.
+It changes no engine code or published results. MTA, MusicBrainz, GEOROC
+and ChEMBL retain 49,504, 120,208, 23,504 and 8,192 rows respectively.
+The same ordered fixtures were split into 4, 8 and 16 inputs on M2 Max
+(macOS ARM64), Graviton (Linux ARM64, two CPUs) and EPYC (Linux x86-64,
+CPUs 8 through 16). The Mac also ran other workloads.
+
+### Fresh processes
+
+Each of the 36 cases had a warmup and 12 position-balanced measured
+rounds with four new processes per round. Two used the ordinary SDK
+and ClickHouse probes. Two inherited descriptor 96 for the diagnostic
+below. All 1,728 measurements checked ordered keys and exact retained
+String bytes, with source and output file trees matched against the
+respective engine's references. Binaries matched the preceding study.
+There were no concurrent readers. The SDK timer includes stage verification
+and publication. ClickHouse ran native StorageMergeTree FINAL optimization.
+The engines perform different validation work.
+
+| Phase | Change in parts | SDK ms per added part | ClickHouse ms per added part |
+| --- | --- | ---: | ---: |
+| All inserts | 4 to 8 | 1.265 | 0.743 |
+| All inserts | 8 to 16 | 3.095 | 0.695 |
+| One merge | 4 to 8 | 0.780 | 0.106 |
+| One merge | 8 to 16 | 0.940 | 0.088 |
+
+These are medians across 12 host and dataset combinations of the
+difference of ordinary p50 times divided by the difference in source
+count. The part counts are independent samples. The median SDK to
+ClickHouse ratio of p50 times at 4, 8 and 16 was 1.42, 1.51 and 2.44
+for insert and 1.81, 1.91 and 2.42 for merge. The accompanying CSV
+includes each p50 and inclusive interpolated p95. Twelve observations
+give limited tail resolution.
+
+| Host, 8 to 16 | SDK insert | ClickHouse insert | SDK merge | ClickHouse merge |
+| --- | ---: | ---: | ---: | ---: |
+| EPYC | 3.095 | 0.695 | 1.426 | 0.039 |
+| Graviton | 1.570 | 0.432 | 0.706 | 0.085 |
+| M2 Max | 5.146 | 0.920 | 0.940 | 0.131 |
+
+These are milliseconds per added part, taking the median over four
+datasets within each host.
+
+### Prior parts during insert
+
+A separate run balanced the ordinary SDK, a timed copy and the timed
+copy inserting each identical chunk into its own empty table. Table
+creation was outside the timer. Every isolated source tree matched its
+ordinary counterpart. Let D(n) be the median paired insert difference
+between one growing table and the empty-table control. From 8 to 16,
+the change in D divided by the change in the timed growing-table p50
+was 67.7% at the median, ranging from 54.8% to 76.3% across all 12
+combinations. From 4 to 8 the median was 41.3%. The first insert has
+no prior parts. Its median absolute paired offset across cases was
+0.021 ms. The control also changes allocations, GC and directory
+state. Catalog checks can overlap writer work, so these contrasts
+cannot predict the saving from removing a particular operation.
+
+| Inputs | Exact retained matches | First ordinary checks | Repeated ordinary checks | Snapshot reads | Prior-part file opens |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 3 | 3 | 0 | 99 | 171 |
+| 8 | 21 | 7 | 0 | 385 | 553 |
+| 16 | 84 | 15 | 21 | 1,100 | 1,964 |
+
+In `embedded_merge_tree_table.cr`, `CatalogGeneration` holds at most
+eight readers. On this workload, insert 10 sees eight retained readers
+and one new part. Insert 11 checks that ninth part again. By insert
+16 the repeat count is 1 + 2 + 3 + 4 + 5 + 6. Successful old-part
+opens on Graviton equal 11 per exact match, 22 per new capture with
+recheck and 24 per ordinary validation. These operations check the
+physical layout, metadata, checksum records and selected sizes. No
+old .bin file was opened during insert.
+
+Every ordinary validation parsed checksums.txt twice. The first parse
+is in `EmbeddedMergeTreeTable#validate_part!` and the second in the
+selected `WidePartTable` reader. At 16 inserts that gives 72 parses of
+old checksum files and 16 reads with parsing for the new stages. The
+Graviton trace also saw 100 exact metadata snapshot reads of old
+checksums.txt files, for 172 old checksum-file opens in total. Measure
+the cost of an ordinary validation before increasing retention. Reducing
+its cost would also affect the first validations at 4 and 8. Any proposed
+reuse must preserve the second observation of live metadata, concurrent
+change detection, memory bounds and rejection behavior. Gross repeat
+time can exceed D. For GEOROC at 16 on EPYC the two values were 10.50
+and 8.87 ms respectively.
+
+### Cursor setup and integrity work during merge
+
+For 8 to 16, the two locked windows in `embedded_stream_merge.cr`
+accounted for a median 18.0% of the timed merge p50 increase. All
+12 shares were below half. Opening the two sets of input cursors,
+including initial granules and first-pass sink setup, accounted for
+77.0% at the median. These are differences of marginal medians.
+Shares need not sum to one. The corresponding mean-based medians were
+18.5% and 76.4%. The locked windows include selection and publication.
+
+Each of n inputs has four layout and checksum parses, two under the
+catalog lock and one per cursor pass. Staged output adds one parse.
+Graviton traces gave 50n source-file opens, including 6n .bin opens,
+and 56n + 41 successful opens overall. No fsync, fdatasync, syncfs or
+msync appeared in the observed phases. A positive fixture detected one
+fsync and four successful file opens and excluded a failed open.
+
+Both source passes and the staged comparison each consumed the same
+logical payload. From 8 to 16, total decoded bytes including checksum
+metadata grew by at most 0.32%, seeded file-hash input by 0.43% and
+direct hash input by 1.55%. Frame counts can change with boundaries
+and empty String granules. The counters measure logical work and
+overlap in byte coverage. They do not price calls or physical I/O.
+
+### Linux descriptor capacity
+
+A second timed build separated layout, opening streams and loading
+first granules. At 16, first-pass stream opening took 5.91–6.68 ms on
+EPYC versus 0.41–0.50 ms for the second pass. The corresponding ranges
+on Graviton were 3.23–3.56 and 0.18–0.21 ms. This led to the following
+intervention on the ordinary, uninstrumented binaries.
+
+| Platform, 16 parts | MTA | MusicBrainz | GEOROC | ChEMBL | Positive pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EPYC | 5.23 | 6.10 | 7.13 | 6.09 | 48/48 |
+| Graviton | 2.85 | 2.57 | 3.20 | 2.94 | 45/48 |
+| M2 Max | -0.19 | 1.39 | 0.02 | -0.30 | 27/48 |
+
+Values are median paired SDK merge milliseconds, ordinary minus a
+process inheriting /dev/null at descriptor 96. The parent created it
+outside the timer. This moves a capacity transition outside the measured
+merge. It is a diagnostic only. Neither 4 nor 8 parts showed a consistent
+benefit on Linux. ClickHouse paired medians across Linux cases ranged
+from -0.34 to +0.24 ms. With both processes inheriting 96, 16-part SDK
+merge p50 still exceeded ClickHouse by factors of 1.96–2.42 on EPYC
+and 1.74–1.97 on Graviton.
+
+Separate Linux observations on ChEMBL and GEOROC bracketed FDSize
+within the measured operation. Only the ordinary 16-part SDK merge
+grew from 64 to 128 slots. At 8 both stayed at 64. With descriptor 96
+both stayed at 128. Holding the inherited count at one and changing its
+slot from 63 to 64 reproduced the 16-part difference on both datasets
+and Linux hosts. Graviton traces showed the first slow open returning
+64 in cursor setup. The highest returned descriptor was 47 at 8 and 71
+at 16. Other open files can change where this threshold falls.
+
+A separate two-thread process duplicating a descriptor into slot 64
+without opening any dataset took 8.45 ms on EPYC and 4.84 ms on
+Graviton at first expansion. The single-thread and repeat medians were
+below 0.005 ms. These controls support the mechanism. The paired
+engine runs quantify its effect.
+
+On Graviton alone, three successive SDK merges on separate tables in
+one process gave ordinary-minus-96 paired medians of +2.88, -0.01 and
+-0.54 ms for ChEMBL at 16 and +2.61, -2.00 and +0.85 ms for GEOROC.
+Earlier tables remained on disk. Capacity was sampled in separate runs.
+Only the first merge showed a consistent benefit. Neither steady state
+nor a repeated-process ClickHouse comparison was measured.
+
+### Replay and limits
+
+Run `bash replay` in a fresh extraction of `wide-cost16.zip`. It checks
+the recorded inputs, native build pins, original reference quantiles,
+run schedules, physical-tree receipts, exact event formulas, trace
+controls and altered-record rejection, then regenerates the report.
+This offline step cannot rerun engine validation of discarded temporary
+files. Refresh after changes to fixtures, schema, source count, checks,
+engine, allocator, compiler, OS, descriptor state or concurrency.
