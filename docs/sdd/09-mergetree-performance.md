@@ -418,3 +418,16 @@ bounded CPU work and one deferred length frame. The worker can open the
 payload file before the length file after handoff. Both close before
 readback. The [native runs](../../benchmarks/WIDE_MERGE_DATASETS.md#overlapping-widepart-string-encoding-and-catalog-checks)
 measure both the shorter wait and the additional inventory time.
+
+### Bounded catalog metadata reads during parallel inserts
+
+Keep the locked inventory, marker resolution, exact pre-admission image,
+full validator, post-admission recheck and live reads on cache hits.
+On Linux and macOS, open each metadata leaf without following symlinks
+and compare its descriptor to the earlier path observation. Require a
+regular file, the same identity, byte length and modification time.
+Read into a private byte slice with one extra byte for EOF detection.
+Retry interrupted reads, allow short progress and reject missing or
+trailing data. Retain the existing aggregate 256 KiB metadata budget
+per part and the eight-part cache limit. A failed snapshot prevents
+reuse or admission into the cache. It never authorizes a part.

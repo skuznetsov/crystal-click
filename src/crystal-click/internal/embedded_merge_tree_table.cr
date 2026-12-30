@@ -42,12 +42,58 @@ module CrystalClick
       MAX_PARTS    = 8
       MAX_METADATA = 256_i64 * 1024
 
-      private record Member, path : String, info : File::Info, bytes : String?
+      private record Member, path : String, info : File::Info, bytes : Bytes?
 
       getter reader : WidePartTable
 
       def initialize(@directory : File::Info, @names : Array(String), @members : Array(Member), @reader : WidePartTable)
       end
+
+      # Keep every snapshot pass independent. A growing file must not turn a
+      # bounded capture into an unbounded read, even after the path check.
+      def self.read_metadata(path : String, stamp : File::Info) : Bytes?
+        return unless stamp.file? && 0 <= stamp.size <= MAX_METADATA
+        {% if flag?(:linux) || flag?(:darwin) %}
+          flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
+          fd = LibC.open(path, flags)
+          return if fd < 0
+          file = MMapDataSource::ScopedDescriptor.new(fd)
+          begin
+            info = file.info
+            return unless info.file? && info.same_file?(stamp) && info.size == stamp.size &&
+                          info.modification_time == stamp.modification_time
+            read_exact(fd, stamp.size.to_i)
+          ensure
+            file.close
+          end
+        {% else %}
+          info = File.info?(path, follow_symlinks: false)
+          return unless info && info.file? && info.same_file?(stamp) && info.size == stamp.size &&
+                        info.modification_time == stamp.modification_time
+          bytes = File.read(path).to_slice
+          bytes if bytes.size == stamp.size
+        {% end %}
+      end
+
+      {% if flag?(:linux) || flag?(:darwin) %}
+        def self.read_exact(fd : Int32, size : Int32) : Bytes?
+          return unless 0 <= size <= MAX_METADATA
+          # Leave one byte for an EOF probe, including empty metadata.
+          buffer = Bytes.new(size + 1)
+          offset = 0
+          loop do
+            rest = buffer[offset..]
+            n = LibC.read(fd, rest.to_unsafe, rest.size)
+            if n < 0
+              next if Errno.value == Errno::EINTR
+              return
+            end
+            return offset == size ? buffer[0, size] : nil if n == 0
+            offset += n.to_i
+            return if offset > size
+          end
+        end
+      {% end %}
 
       # Bound both the number of cached readers and their mark arrays. The
       # ordinary validator decides whether a part outside this budget is valid.
@@ -64,8 +110,7 @@ module CrystalClick
           unless name.ends_with?(".bin")
             return unless 0 <= info.size <= remaining
             remaining -= info.size
-            bytes = File.read(file)
-            return unless bytes.bytesize == info.size
+            bytes = read_metadata(file, info) || return
           end
           Member.new(file, info, bytes)
         end
@@ -85,7 +130,7 @@ module CrystalClick
           next false unless info && info.file? && info.same_file?(member.info) &&
                             info.size == member.info.size && info.modification_time == member.info.modification_time
           expected = member.bytes
-          !expected || File.read(member.path) == expected
+          !expected || CatalogGeneration.read_metadata(member.path, info) == expected
         end
       rescue IO::Error
         false

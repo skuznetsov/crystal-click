@@ -135,6 +135,76 @@ describe "ordinary insert catalog generations" do
   end
 end
 
+# Expose the snapshot boundary to model replacement after lstat without
+# relying on a race between a mutator and the writer.
+class CrystalClick::EmbeddedMergeTreeTable
+  def self.snapshot_bytes_in_spec(path : String, stamp : File::Info)
+    CatalogGeneration.read_metadata(path, stamp)
+  end
+end
+
+describe "bounded catalog metadata reads" do
+  it "requires an exact regular image even when a path changes after inspection" do
+    with_insert_admissions do |root, _, _|
+      path = File.join(root, "image")
+      held = File.join(root, "held")
+      read = ->(info : File::Info) { CrystalClick::EmbeddedMergeTreeTable.snapshot_bytes_in_spec(path, info) }
+      {"", "a\0b", "x" * 4096, "z" * (256 * 1024)}.each do |data|
+        File.write(path, data)
+        stamp = File.info(path, follow_symlinks: false)
+        read.call(stamp).should eq(data.to_slice)
+        changed_time = stamp.modification_time - 10.seconds
+        File.utime(changed_time, changed_time, path)
+        read.call(stamp).should be_nil
+        File.write(path, data + "!")
+        read.call(stamp).should be_nil
+        unless data.empty?
+          File.write(path, data.byte_slice(0, data.bytesize - 1))
+          read.call(stamp).should be_nil
+        end
+        File.write(path, data)
+        File.utime(stamp.modification_time, stamp.modification_time, path)
+        File.rename(path, held)
+        File.symlink(held, path)
+        read.call(stamp).should be_nil
+        File.delete(path)
+        File.write(path, data)
+        File.utime(stamp.modification_time, stamp.modification_time, path)
+        File.info(path).same_file?(stamp).should be_false
+        read.call(stamp).should be_nil
+        File.delete(held)
+      end
+      File.write(path, "z" * (256 * 1024 + 1))
+      read.call(File.info(path)).should be_nil
+      read.call(File.info(root)).should be_nil
+    end
+  end
+end
+
+{% if flag?(:linux) || flag?(:darwin) %}
+  class CrystalClick::EmbeddedMergeTreeTable
+    def self.snapshot_fd_in_spec(fd : Int32, size : Int32)
+      CatalogGeneration.read_exact(fd, size)
+    end
+  end
+
+  it "rejects short and trailing metadata after the descriptor check" do
+    with_insert_admissions do |root, _, _|
+      path = File.join(root, "image")
+      File.write(path, "abc")
+      read = ->(n : Int32) do
+        File.open(path) { |f| CrystalClick::EmbeddedMergeTreeTable.snapshot_fd_in_spec(f.fd, n) }
+      end
+      read.call(3).should eq("abc".to_slice)
+      read.call(2).should be_nil
+      read.call(4).should be_nil
+      read.call(0).should be_nil
+      File.write(path, "")
+      read.call(0).should eq(Bytes.empty)
+    end
+  end
+{% end %}
+
 {% if flag?(:darwin) || (flag?(:linux) && flag?(:gnu)) %}
   # Bound a regression to a child process. Blocking flock can otherwise
   # freeze the only scheduler that could release the first file description.
