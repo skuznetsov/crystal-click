@@ -95,6 +95,14 @@
   `python3 -B scripts/test_wide_merge.py`. Remeasure after changes to
   codecs, distribution, verification, workload, hardware or disk limits.
 
+- [Large String frame allocation](benchmarks/WIDE_MERGE_DATASETS.md#large-string-frames-on-epyc)
+  accounted for most of the fourth GEOROC insert loss on EPYC. Turning
+  off catalog overlap did not recover it. An extracted match loop still
+  lost time after eliminating heap growth. Compare complete inserts with
+  both SDK controls after compiler, GC, workload or scheduling changes.
+  Preserve [one bounded retry](docs/sdd/09-mergetree-performance.md#compact-string-frame-attempt)
+  and verify identical output and cleanup on failed growth.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

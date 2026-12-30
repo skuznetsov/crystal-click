@@ -29,6 +29,11 @@ module CrystalClick
           frame
         end
 
+        # Only the leased String writer opts into a smaller first attempt.
+        def compact_record_frame?(raw_size : Int32, full_size : Int32) : Bool
+          false
+        end
+
         def check_source!(raw : Bytes) : Nil
           raise ArgumentError.new("LZ4 input overlaps frame scratch") if LZ4.overlapping_buffers?(raw, @storage)
           if table = @positions
@@ -111,7 +116,7 @@ module CrystalClick
 
       # All matches are proved against the input. A weak match cannot
       # increase the output beyond the literal frame.
-      private def self.encode_matches(raw : Bytes, workspace : LZ4Workspace?, sizes : Bool, short_words : Bool, planes : Bool = false) : Bytes
+      private def self.encode_matches(raw : Bytes, workspace : LZ4Workspace?, sizes : Bool, short_words : Bool, planes : Bool = false, compact : Bool = true) : Bytes
         raise ArgumentError.new("empty LZ4 blocks are unsupported") if raw.empty?
         if raw.size < (planes ? 128 : LZ4_MIN_RAW_BYTES) || raw.size > LZ4_MAX_RAW_BYTES
           return encode_lz4_frame(raw, workspace)
@@ -125,7 +130,16 @@ module CrystalClick
 
         literal_size = literal_payload_size(raw.size)
         size = CompressedBlock::FRAME_HEADER_SIZE + literal_size
-        frame = workspace ? workspace.frame(raw, size) : Bytes.new(size)
+        capacity = size
+        if compact && short_words && !planes && workspace && workspace.compact_record_frame?(raw.size, size)
+          workspace.check_source!(raw)
+          # A few matching words at the front do not justify a second
+          # scan of a large, mostly incompressible block.
+          compact = sampled_match_stream?(raw[raw.size // 2, 65536], positions, true)
+          positions.fill(-1)
+          capacity = size // 2 if compact
+        end
+        frame = workspace ? workspace.frame(raw, capacity) : Bytes.new(size)
         cursor = CompressedBlock::FRAME_HEADER_SIZE
         match_limit = raw.size - LZ4_LAST_LITERALS
         final_match_limit = {LZ4_MFLIMIT, LZ4_MIN_MATCH + LZ4_LAST_LITERALS}.max
@@ -215,7 +229,10 @@ module CrystalClick
               end
             else
               required = sequence_size(literals, match_length - 4)
-              return write_literal_frame(raw, frame) if required > frame.size - cursor
+              if required > frame.size - cursor
+                return encode_matches(raw, workspace, sizes, short_words, planes, compact: false) if capacity < size
+                return write_literal_frame(raw, frame)
+              end
               cursor = write_match_sequence(frame, cursor, raw, anchor, position, reference, match_length)
             end
             anchor = position &+ match_length
@@ -242,7 +259,10 @@ module CrystalClick
 
         final_literals = raw.size - anchor
         required = final_literal_size(final_literals)
-        return write_literal_frame(raw, frame) if required > frame.size - cursor
+        if required > frame.size - cursor
+          return encode_matches(raw, workspace, sizes, short_words, planes, compact: false) if capacity < size
+          return write_literal_frame(raw, frame)
+        end
 
         cursor = write_final_literals(frame, cursor, raw, anchor, final_literals)
         payload_size = cursor - CompressedBlock::FRAME_HEADER_SIZE

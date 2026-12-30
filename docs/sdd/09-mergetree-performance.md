@@ -574,3 +574,32 @@ return ordinary oversized allocations to automatic collection. Recheck
 the two-mark failure and serial byte comparison in
 `spec/wide_parallel_compression_spec.cr` if ownership or the last
 consumer changes.
+
+### Compact String frame attempt
+
+A leased String worker may try half the literal frame bound for a
+512 KiB to 4 MiB mark when the workspace lacks full capacity. Require
+the existing short-word match sample and another match in a 64 KiB
+window starting halfway through the input. Clear the position table
+after sampling. Neither sample proves a match in the output. Check
+the source against all existing scratch before reuse or growth. Keep
+the exact sequence bounds, wild-copy bounds and final literal checks
+relative to the actual destination. No partial trial may reach a hash,
+file write or decoder.
+
+If a match sequence or the final literals exceed capacity, start the
+same encoder once with the compact attempt disabled. This resets the
+table and grows the workspace under the usual wipe and detach rules.
+The abandoned frame can never be read again. Only the full-sized path
+can fall back to literals. Release or allocation failures propagate
+through the existing worker cleanup. Do not convert errors into retries.
+Keep numeric streams, T64 planes, regular-record packing, the serial
+encoder, staged readback and publication unchanged.
+
+The midpoint sample reduces false positives but cannot rule out a
+costly second scan. Test both kinds of overflow, overlap rejection,
+cleanup after a failed growth and exact equality with the full encoder
+in `spec/wide_parallel_compression_spec.cr`. To roll back, decline
+compact frames in the worker. Re-run the [matched comparison](../../benchmarks/WIDE_MERGE_DATASETS.md#large-string-frames-on-epyc)
+after changing the compiler, allocator, match loop, mark distribution,
+workspace ownership, or catalog and worker scheduling.

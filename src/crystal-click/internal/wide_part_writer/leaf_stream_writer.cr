@@ -201,6 +201,13 @@ module CrystalClick
           @payload.borrow(size)
         end
 
+        # Avoid growing a large temporary to the literal bound when a
+        # compressed mark fits in half the space. Reuse full capacity if
+        # an earlier mark in this job has already paid for it.
+        def compact_record_frame?(raw_size : Int32, full_size : Int32) : Bool
+          raw_size >= 2 * LIMIT && @storage.size < full_size
+        end
+
         def frame(raw : Bytes, size : Int32) : Bytes
           if @storage.size < size
             # Growth may scrub the old storage before the parent can check it.

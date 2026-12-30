@@ -611,3 +611,83 @@ describe "oversized String worker buffers" do
     end
   {% end %}
 end
+
+describe "large String match frames" do
+  it "uses less scratch on a compressible mark and reproduces the full encoder on overflow" do
+    writer = CrystalClick::WidePartWriter
+    released = [] of Int32
+    writer.temporary_probe = ->(size : Int32) { released << size; nil }
+    n = 1 << 20
+    raw = Bytes.new(n) { |i| (i % 7).to_u8 }
+    full = ParallelEncoder.encode_lz4_frame(raw).size
+    writer.test_worker_scratch do |scratch|
+      {0, 1, 2, 3}.each do |mode|
+        # A random suffix fails the middle sample. Seed just that
+        # sample to force overflow at the final literals, then add a
+        # matching tail to force overflow inside a match sequence.
+        Random.new(524_u64).random_bytes(raw[n // 8..]) if mode == 1
+        raw[n // 2, 1024].fill(0x33_u8) if mode == 2
+        raw[n * 3 // 4..].fill(0x55_u8) if mode == 3
+        original = raw.dup
+        expected = ParallelEncoder.encode_lz4_record_frame(raw, ParallelEncoder::LZ4Workspace.new)
+        expected.size.should be > full // 2 unless mode == 0
+        actual = ParallelEncoder.encode_lz4_record_frame(raw, scratch)
+        actual.should eq(expected)
+        CrystalClick::CompressedBlock.decode_all(actual).should eq(original)
+        raw.should eq(original)
+        scratch.clear
+        case mode
+        when 0 then released.should eq([full // 2])
+        when 1 then released.should eq([full])
+        else        released.should eq([full // 2, full])
+        end
+        released.clear
+      end
+    end
+  ensure
+    CrystalClick::WidePartWriter.temporary_probe = nil
+  end
+
+  it "rejects a large frame used as input before erasing or recycling it" do
+    writer = CrystalClick::WidePartWriter
+    released = [] of Int32
+    writer.temporary_probe = ->(size : Int32) { released << size; nil }
+    writer.test_worker_scratch do |scratch|
+      raw = scratch.frame(Bytes.empty, 512 << 10)
+      raw.size.times { |i| raw[i] = (i % 7).to_u8 }
+      original = raw.dup
+      expect_raises(ArgumentError, "LZ4 input overlaps frame scratch") do
+        ParallelEncoder.encode_lz4_record_frame(raw, scratch)
+      end
+      released.should be_empty
+      raw.should eq(original)
+    end
+    released.should eq([512 << 10])
+  ensure
+    CrystalClick::WidePartWriter.temporary_probe = nil
+  end
+
+  it "discards the first attempt before a failed retry and accepts a new mark" do
+    writer = CrystalClick::WidePartWriter
+    raw = Bytes.new(1 << 20, 0x7b_u8)
+    Random.new(522_u64).random_bytes(raw[raw.size // 8..])
+    raw[raw.size // 2, 1024].fill(0x33_u8)
+    expected = ParallelEncoder.encode_lz4_record_frame(raw, ParallelEncoder::LZ4Workspace.new)
+    released = [] of Int32
+    writer.temporary_probe = ->(size : Int32) {
+      released << size
+      raise IO::Error.new("frame retry fault") if released.size == 1
+      nil
+    }
+    writer.test_worker_scratch do |scratch|
+      expect_raises(IO::Error, "frame retry fault") { ParallelEncoder.encode_lz4_record_frame(raw, scratch) }
+      scratch.clear
+      released.size.should eq(1)
+      ParallelEncoder.encode_lz4_record_frame(raw, scratch).should eq(expected)
+      scratch.clear
+      released.size.should eq(3)
+    end
+  ensure
+    CrystalClick::WidePartWriter.temporary_probe = nil
+  end
+end

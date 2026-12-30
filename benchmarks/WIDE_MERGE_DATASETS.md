@@ -2905,3 +2905,182 @@ Rerun the catalog regression checks with
 Repeat the comparison when fixtures, runtime, storage, CPU availability,
 cache policy or reader validation change. Fresh processes and one writer
 limit extrapolation to long-lived or contended tables.
+
+## Large String frames on EPYC
+
+The [catalog comparison](#rechecking-active-wide-parts) found a repeatable
+four-part GEOROC insert regression on EPYC. The earlier and regressed
+controls here are the same release binaries, from `07f04e3` and
+`a3185b0` respectively. The revision changes the initial LZ4 destination
+capacity for eligible String worker marks. It keeps the catalog checks.
+
+### Isolating the fourth insert
+
+The two SDK controls took 27.058 and 28.340 ms in 16 fresh-process pairs.
+Shifting the executable code by 16, 32 or 48 bytes retained a slowdown.
+Disabling just the catalog helper inside one diagnostic binary changed
+paired time by only 0.10% in 24 pairs. It did not recover the lost time.
+
+Instrumenting both controls separately localized the increase to the
+last String frame. The following are medians over 16 GEOROC runs per
+build. The catalog and worker can overlap. Each duration includes its
+own nested work and must not be added to the other rows.
+
+| Diagnostic | Original | Catalog |
+| --- | ---: | ---: |
+| Four inserts, ms | 27.044 | 28.116 |
+| Fourth insert, ms | 8.212 | 9.241 |
+| Fourth inventory, ms | 1.818 | 1.730 |
+| Fourth worker frame allocation, ms | 0.754 | 1.764 |
+| Fourth worker minor page faults | 220 | 855.5 |
+| Heap grew by 8 MiB during fourth insert | 0/16 | 10/16 |
+
+The 2,559,963-byte raw mark requested a 2,570,029-byte literal-sized
+destination. Relinking the original objects with a wrapper around large
+`GC_malloc_atomic` calls showed an 8 MiB heap increase during that request
+in 2/12 original and 10/12 regressed processes. Heap size is process-wide.
+The wrapper adds overhead and changes layout. These probes identify
+sensitivity to allocation size and heap state. They do not isolate which
+earlier catalog operation changed the allocator's choice.
+
+A first implementation split the match loop into a separate method.
+It avoided growth at the large allocation but still cost 3.38% against
+the original in 36 paired trials. Rejecting it matters because a smaller
+allocation alone does not establish an insert improvement. Keep the
+existing loop and allow one bounded retry. A second sample in the middle
+of the block filters out weak inputs with a repetitive prefix. See the
+[buffer lifetime and fallback rules](../docs/sdd/09-mergetree-performance.md#compact-string-frame-attempt).
+
+### Matched write comparison
+
+Use the [same fixtures, hosts, CPU limits, build flags and measurement
+scope](#rechecking-active-wide-parts). Each of 36 cells has one excluded
+warm-up per engine and 12 measured four-engine rounds. Balance all four
+positions and every pair's relative order in each cell. The 1,728 measured
+fresh processes checked the ordered output and matched their respective
+frozen per-part and merged file trees, including native ClickHouse 27.1
+at `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. There is one writer
+with no competing readers. INSERT includes the SDK's staged checks and
+excludes process startup, fixture loading, subsequent merge, scan and
+post-merge verification. The publication contracts differ.
+
+Times are independent medians in milliseconds. Positive savings are
+100 × median(1 − revised/control) in matched rounds. Wins compare the
+revision against the catalog build. Revised/CH is the median paired
+time ratio, with values above one favoring ClickHouse.
+
+The EPYC four-part GEOROC revision saved **4.47%** against the
+regressed catalog build and **0.47%** against the original. It won
+12/12 and 9/12 pairs respectively. In a separate trace on the final
+objects the same large allocation coincided with 8 MiB of heap growth
+in 4/12 original and 12/12 catalog processes. The revised 1,285,014-byte
+request did so in 0/12. The original's frequency varies across traces.
+
+The median change against the catalog build over all 36 cells was
+effectively zero, with 18 cells faster. ClickHouse recorded lower
+median write time in all 36 cells. Weighting the 12 host/dataset
+combinations equally at each part count gives the following results.
+
+| Parts | vs catalog | vs original | Revised/CH |
+| ---: | ---: | ---: | ---: |
+| 4 | +0.31% | +1.34% | 1.51× |
+| 8 | +0.51% | +5.95% | 1.55× |
+| 16 | −0.20% | +17.30% | 2.60× |
+
+| Host | Dataset | Parts | Original | Catalog | Revised | CH 27.1 | vs catalog | Wins | vs original | Revised/CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 12.02 | 11.82 | 11.75 | 6.06 | -0.17% | 6/12 | +2.42% | 1.94× |
+| M2 Max | MTA | 8 | 31.74 | 28.98 | 29.27 | 9.75 | -0.82% | 5/12 | +8.29% | 2.98× |
+| M2 Max | MTA | 16 | 86.85 | 70.32 | 72.03 | 17.61 | -3.01% | 4/12 | +16.56% | 4.06× |
+| M2 Max | MusicBrainz | 4 | 15.19 | 14.86 | 14.94 | 8.40 | -1.09% | 4/12 | +1.64% | 1.76× |
+| M2 Max | MusicBrainz | 8 | 28.70 | 25.81 | 26.04 | 12.06 | +2.82% | 7/12 | +10.18% | 2.17× |
+| M2 Max | MusicBrainz | 16 | 87.63 | 70.94 | 71.93 | 19.05 | -1.86% | 4/12 | +17.78% | 3.75× |
+| M2 Max | GEOROC | 4 | 22.09 | 22.06 | 21.38 | 15.07 | +3.01% | 12/12 | +3.77% | 1.41× |
+| M2 Max | GEOROC | 8 | 28.30 | 25.63 | 26.07 | 19.15 | -1.71% | 3/12 | +7.79% | 1.38× |
+| M2 Max | GEOROC | 16 | 75.72 | 60.25 | 60.73 | 26.20 | +0.39% | 7/12 | +19.92% | 2.31× |
+| M2 Max | ChEMBL | 4 | 13.51 | 13.60 | 13.66 | 10.01 | -0.59% | 5/12 | -1.85% | 1.36× |
+| M2 Max | ChEMBL | 8 | 25.90 | 23.16 | 23.24 | 13.70 | +0.47% | 7/12 | +11.36% | 1.68× |
+| M2 Max | ChEMBL | 16 | 78.63 | 62.87 | 61.63 | 21.15 | +0.07% | 7/12 | +21.49% | 2.93× |
+| Graviton | MTA | 4 | 5.69 | 5.78 | 5.69 | 4.36 | -1.58% | 4/12 | +2.28% | 1.33× |
+| Graviton | MTA | 8 | 11.60 | 11.70 | 11.92 | 5.99 | -0.09% | 5/12 | -0.85% | 1.96× |
+| Graviton | MTA | 16 | 27.29 | 25.13 | 25.12 | 9.29 | -0.18% | 6/12 | +7.46% | 2.72× |
+| Graviton | MusicBrainz | 4 | 8.99 | 9.06 | 9.05 | 6.87 | +0.49% | 7/12 | -0.24% | 1.32× |
+| Graviton | MusicBrainz | 8 | 12.44 | 12.32 | 12.48 | 8.65 | -1.00% | 4/12 | +0.91% | 1.44× |
+| Graviton | MusicBrainz | 16 | 31.63 | 29.34 | 29.85 | 12.20 | -1.56% | 1/12 | +5.77% | 2.48× |
+| Graviton | GEOROC | 4 | 20.65 | 21.11 | 20.46 | 13.56 | +2.93% | 11/12 | +0.64% | 1.51× |
+| Graviton | GEOROC | 8 | 22.77 | 22.48 | 21.84 | 15.66 | +2.79% | 10/12 | +3.48% | 1.39× |
+| Graviton | GEOROC | 16 | 29.49 | 29.38 | 28.95 | 19.17 | +3.59% | 8/12 | +2.12% | 1.50× |
+| Graviton | ChEMBL | 4 | 11.45 | 11.37 | 11.31 | 8.03 | +1.76% | 9/12 | +2.69% | 1.39× |
+| Graviton | ChEMBL | 8 | 13.08 | 13.41 | 13.13 | 9.93 | +2.83% | 8/12 | +0.00% | 1.34× |
+| Graviton | ChEMBL | 16 | 24.46 | 24.15 | 23.87 | 13.23 | -0.11% | 6/12 | +2.18% | 1.82× |
+| EPYC | MTA | 4 | 9.50 | 9.30 | 9.16 | 5.86 | +0.13% | 6/12 | +3.14% | 1.57× |
+| EPYC | MTA | 8 | 22.43 | 20.73 | 20.71 | 8.45 | +0.55% | 6/12 | +7.88% | 2.45× |
+| EPYC | MTA | 16 | 62.06 | 49.57 | 49.69 | 14.04 | -0.22% | 5/12 | +19.97% | 3.53× |
+| EPYC | MusicBrainz | 4 | 14.13 | 13.88 | 14.03 | 8.97 | -0.33% | 6/12 | +0.42% | 1.57× |
+| EPYC | MusicBrainz | 8 | 21.42 | 19.45 | 19.42 | 11.96 | +0.07% | 7/12 | +8.86% | 1.62× |
+| EPYC | MusicBrainz | 16 | 66.52 | 54.40 | 54.58 | 17.52 | -0.07% | 4/12 | +18.06% | 3.12× |
+| EPYC | GEOROC | 4 | 27.27 | 28.37 | 27.14 | 17.04 | +4.47% | 12/12 | +0.47% | 1.59× |
+| EPYC | GEOROC | 8 | 30.73 | 31.26 | 29.51 | 20.21 | +5.47% | 12/12 | +4.11% | 1.46× |
+| EPYC | GEOROC | 16 | 54.70 | 44.27 | 45.25 | 26.01 | -3.58% | 2/12 | +16.81% | 1.74× |
+| EPYC | ChEMBL | 4 | 15.84 | 15.93 | 15.62 | 10.30 | +1.46% | 9/12 | +1.03% | 1.52× |
+| EPYC | ChEMBL | 8 | 19.64 | 20.04 | 19.76 | 13.31 | +1.16% | 9/12 | -0.44% | 1.48× |
+| EPYC | ChEMBL | 16 | 55.46 | 42.91 | 43.26 | 19.06 | -1.78% | 4/12 | +22.07% | 2.26× |
+
+### Replays and limits
+
+Keep the following SDK comparisons separate from the four-engine matrix.
+In 36 further EPYC GEOROC four-part triplets with the same binaries, the
+revision saved 4.58% against the catalog build (34/36) and 0.90% against
+the original (27/36). The three medians were 27.67 ms original, 28.75 ms
+catalog and 27.50 ms revised.
+
+A fresh EPYC boot and an additional M2 Max run each covered GEOROC at
+four and eight parts and all four datasets at sixteen parts. Use six
+blocks of the six SDK permutations per cell. Check all rows and files
+again. The largest EPYC loss in the main series, GEOROC at sixteen
+parts, split evenly on replay. The M2 Max loss on GEOROC at eight parts
+persisted. Neither result supports a uniform speedup.
+
+| Host | Dataset | Parts | Original | Catalog | Revised | vs catalog | Wins | vs original |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| EPYC | GEOROC | 4 | 27.21 | 28.42 | 27.00 | +4.84% | 36/36 | +0.75% |
+| EPYC | GEOROC | 8 | 30.64 | 31.00 | 29.57 | +4.73% | 36/36 | +3.54% |
+| EPYC | MTA | 16 | 60.96 | 48.90 | 48.76 | +0.30% | 23/36 | +20.01% |
+| EPYC | MusicBrainz | 16 | 64.95 | 52.91 | 52.96 | -0.16% | 15/36 | +18.60% |
+| EPYC | GEOROC | 16 | 53.53 | 44.62 | 44.62 | +0.01% | 18/36 | +17.50% |
+| EPYC | ChEMBL | 16 | 54.34 | 42.62 | 42.53 | +0.37% | 20/36 | +21.62% |
+| M2 Max | GEOROC | 4 | 21.78 | 22.00 | 21.22 | +2.35% | 32/36 | +1.67% |
+| M2 Max | GEOROC | 8 | 28.01 | 25.64 | 25.96 | -1.41% | 9/36 | +7.08% |
+| M2 Max | MTA | 16 | 84.99 | 69.84 | 69.06 | +0.41% | 21/36 | +18.12% |
+| M2 Max | MusicBrainz | 16 | 85.76 | 69.70 | 70.24 | -0.20% | 16/36 | +18.75% |
+| M2 Max | GEOROC | 16 | 75.15 | 59.77 | 60.13 | -0.76% | 16/36 | +20.16% |
+| M2 Max | ChEMBL | 16 | 76.93 | 61.46 | 61.36 | -0.27% | 16/36 | +19.90% |
+
+The extra sample is a heuristic. In 50 matched release pairs on M2 Max,
+a 1 MiB mark with a repetitive first eighth and a random suffix took
+1.03× the full-buffer encoder time. Adding just 1 KiB of repeated
+bytes at the midpoint fooled both samples and forced a retry, taking
+1.93×. These are isolated encode and cleanup times. The full writer
+includes additional work. Random data without the prefix took 1.00×.
+The 64-mark differential check covered the threshold, reuse and the
+4 MiB maximum with identical frame bytes, decoded bytes and unchanged
+inputs. A separate release probe checked every byte after wiping and
+before freeing the abandoned temporary, raw payload and replacement
+frame on the retry path.
+
+Run the focused checks from the repository root.
+
+```sh
+crystal spec -Dcrystal_click_test_failpoints \
+  spec/wide_parallel_compression_spec.cr \
+  spec/wide_parallel_readback_spec.cr \
+  spec/wide_worker_wait_spec.cr \
+  spec/catalog_generation_repeat_spec.cr \
+  spec/wide_catalog_parallel_spec.cr \
+  spec/wide_insert_generation_spec.cr
+```
+
+Recheck both controls and the native probe after changes to the compiler,
+allocator, compression, catalog, storage, CPU allocation or input shape.
+These tests cover local cooperating writers and immutable published
+parts. They do not simulate power loss or sustained contention.

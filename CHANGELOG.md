@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reduce temporary LZ4 frame space for large, compressible WidePart
+  String marks. The [four-part GEOROC comparison](benchmarks/WIDE_MERGE_DATASETS.md#large-string-frames-on-epyc)
+  recovered the EPYC insert regression after catalog reuse. The worker
+  can retry once at full capacity. The file format and all checks stay
+  unchanged.
+
 - Keep up to eight active WidePart readers across catalog rechecks.
   Ordinary inserts can verify cached metadata while admitting new parts.
   [Matched measurements](benchmarks/WIDE_MERGE_DATASETS.md#rechecking-active-wide-parts)
