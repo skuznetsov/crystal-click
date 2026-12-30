@@ -3,6 +3,11 @@ require "./spec_helper"
 # Test-only entry points keep the same private facade seam before/after the
 # extraction. Literal expectations do not use the checksum reader/writer.
 module CrystalClick::WidePartWriter
+  def self.refactor_root_write_metadata(stage : String, text : String)
+    write_plain_metadata(stage, "plain.txt", text)
+    write_checksummed_file(stage, "hashed.txt", text)
+  end
+
   def self.refactor_root_write_checksums(stage : String) : Nil
     records = [
       ChecksumRecord.new("z.bin", 3_u64, {4_u64, 5_u64}, true, 2_u64, {6_u64, 7_u64}),
@@ -37,6 +42,24 @@ def with_writer_refactor_root(&)
 end
 
 describe "shared writer infrastructure contract" do
+  it "writes exactly the supplied metadata bytes and hashes only those bytes" do
+    with_writer_refactor_root do |parent|
+      # Reuse the paths with shrinking contents to exercise truncation, too.
+      prefix = "é\0\n"
+      [32769, 32768, 32767, prefix.bytesize, 0].each do |size|
+        text = size.zero? ? "" : prefix + "x" * (size - prefix.bytesize)
+        record = CrystalClick::WidePartWriter.refactor_root_write_metadata(parent, text)
+        %w(plain.txt hashed.txt).each do |name|
+          File.read(File.join(parent, name)).to_slice.should eq(text.to_slice)
+        end
+        record.name.should eq("hashed.txt")
+        record.physical_size.should eq(size.to_u64)
+        record.file_hash.should eq(CrystalClick::CityHashV1.file_hash(text.to_slice))
+        record.compressed.should be_false
+      end
+    end
+  end
+
   it "retains sorted checksum wire bytes without mutating the input record order" do
     with_writer_refactor_root do |parent|
       CrystalClick::WidePartWriter.refactor_root_write_checksums(parent)

@@ -603,3 +603,28 @@ in `spec/wide_parallel_compression_spec.cr`. To roll back, decline
 compact frames in the worker. Re-run the [matched comparison](../../benchmarks/WIDE_MERGE_DATASETS.md#large-string-frames-on-epyc)
 after changing the compiler, allocator, match loop, mark distribution,
 workspace ownership, or catalog and worker scheduling.
+
+### Single-write metadata files
+
+The plain and checksummed text helpers in `WidePartWriter` already
+own the entire serialized string. Pass its byte view to `File.write`.
+In Crystal 1.22.3 this bypasses the temporary buffered output stream
+for small files. Each call still opens, writes and closes the file.
+Stream synchronization here means bypassing user-space buffering.
+It adds no disk flush or new durability guarantee. Hash the same byte
+view after the checked write succeeds. Do not append a terminator,
+change the encoding, retain the slice or modify the caller's string.
+
+The ordinary pair uses the two helpers for six files per part. Other
+profiles sharing them get the same behavior. Checksums, multi-write
+streams, cached reader admission, worker ownership, staged readback,
+cleanup and exclusive publication retain their existing contracts.
+A failure during the write can now surface before close. Propagate it
+through the same cleanup and worker drain. Revert the two calls to
+string arguments to roll back. Recheck the [M2 Max comparison](../../benchmarks/WIDE_MERGE_DATASETS.md#eight-georoc-parts-on-m2-max)
+after changing the Crystal runtime, collector, writer, workload or host.
+
+The committed metadata test guards byte compatibility and hashes.
+Passing strings again would still satisfy that test. To check the
+allocation change, observe the output buffer after each write as in
+the separate `buffers.cr` probe in the measurement archive.

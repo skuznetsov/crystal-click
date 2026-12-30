@@ -103,6 +103,14 @@
   Preserve [one bounded retry](docs/sdd/09-mergetree-performance.md#compact-string-frame-attempt)
   and verify identical output and cleanup on failed growth.
 
+- [Single-write metadata on M2 Max](benchmarks/WIDE_MERGE_DATASETS.md#eight-georoc-parts-on-m2-max)
+  showed why lower allocations need a separate collection timing
+  check. With compact frames the last GEOROC insert overlapped a
+  collection more often even though no mark retried. Recheck both
+  cold and repeated writes after changing the allocator, runtime,
+  file buffering or mark distribution. Keep the [byte and failure
+  contract](docs/sdd/09-mergetree-performance.md#single-write-metadata-files).
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

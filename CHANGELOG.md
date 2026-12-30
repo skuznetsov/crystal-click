@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Avoid per-file output buffers for text metadata in the ordinary
+  WidePart key and String pair and the profiles that share its helpers.
+  The pair saves 192 KiB of allocations per part in Crystal 1.22.3.
+  See the [M2 Max measurements](benchmarks/WIDE_MERGE_DATASETS.md#eight-georoc-parts-on-m2-max)
+  for the limits of the timing result.
+
 - Reduce temporary LZ4 frame space for large, compressible WidePart
   String marks. The [four-part GEOROC comparison](benchmarks/WIDE_MERGE_DATASETS.md#large-string-frames-on-epyc)
   recovered the EPYC insert regression after catalog reuse. The worker

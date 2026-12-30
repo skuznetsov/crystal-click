@@ -20461,13 +20461,13 @@ module CrystalClick
     end
 
     private def self.write_checksummed_file(stage : String, name : String, content : String) : ChecksumRecord
-      File.write(File.join(stage, name), content)
       bytes = content.to_slice
+      File.write(File.join(stage, name), bytes)
       ChecksumRecord.new(name, bytes.size.to_u64, CityHashV1.file_hash(bytes), false)
     end
 
     private def self.write_plain_metadata(stage : String, name : String, content : String) : Nil
-      File.write(File.join(stage, name), content)
+      File.write(File.join(stage, name), content.to_slice)
       nil
     end
 

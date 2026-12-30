@@ -3084,3 +3084,260 @@ Recheck both controls and the native probe after changes to the compiler,
 allocator, compression, catalog, storage, CPU allocation or input shape.
 These tests cover local cooperating writers and immutable published
 parts. They do not simulate power loss or sustained contention.
+
+## Eight GEOROC parts on M2 Max
+
+One writer inserted 23,504 rows in eight parts of 2,938 rows each.
+The catalog control was `a3185b0e`, the compact frame control was
+`89dc7496`, and the candidate changed two metadata writes. All three
+used the same Crystal 1.22.3 release probe. ClickHouse 27.1 used the
+native StorageMergeTree probe at `5990dba`. Positive savings below mean
+less time in the candidate. All savings are medians of matched
+`100 × (1 − after / before)` observations unless stated otherwise.
+
+### What changed in the eighth insert
+
+The two frozen SDK binaries reproduced a 1.49% loss in 60 fresh pairs
+on the M2 Max. Catalog took 27.52 ms and compact took 27.88 ms by
+separate medians. Compact won 16 pairs. In a separate single-binary
+comparison, switching from full capacity to the compact attempt cost
+2.09% in 36 matched runs. Keeping the midpoint sample with a full
+frame gave a 0.52% saving over full without the sample. All eight
+ordinary String marks fit the compact attempt in the profile. No
+second compression pass occurred.
+
+The largest mark was last, about 1.69 MB of raw Strings. In 24
+instrumented pairs, total insert allocations fell from 26.29 to
+22.85 MB, yet the median number of collections during the inserts
+rose from two to three. In this series a collection overlapped the
+last insert in
+3 of 24 catalog runs and 17 of 24 compact runs. That insert took
+4.94 and 5.24 ms respectively. Time in collections increased by
+0.42 ms by paired median. Phase timings overlap across threads.
+The profile changed the measured loss to 0.34%.
+
+Two process-local diagnostics moved collections out of the timed
+window. In 48 pairs per condition the compact change went from
+−1.05% under normal settings to −0.20% with collection disabled and
++0.19% with a 256 MiB initial heap. Instrumented controls confirmed
+zero collections during both diagnostic windows. These probes support
+a change in collection timing on this Mac. They do not isolate every
+allocator or scheduling effect. The shipped writer leaves GC settings,
+compression, bounds, wipes and catalog checks unchanged.
+
+### Removing single-write buffers
+
+The ordinary writer holds the complete contents of six text files
+per part. Passing each string's byte view to `File.write` skips Crystal's
+32 KiB output buffer for small strings. This avoids 192 KiB per part
+or 1.5 MiB across eight parts. The two [shared helpers](../src/crystal-click/internal/wide_part_writer.cr)
+still close each file and hash the same bytes when required. No new
+cache or helper thread is needed. The seventh metadata file,
+`checksums.txt`, keeps its streaming writer. A separate probe observed
+the output buffers on eight one-row parts. All 48 writes allocated
+32 KiB each with the compact control and none did after the change.
+
+In a separate 24-pair profile, the paired median reduction was 1.57 MB
+of allocation, 0.11 ms in metadata and 0.33 ms in collections. The
+median count fell from four to three. In this series the same compact
+binary saw collections in the last insert in 23 of 24 runs, and the
+revised writer in all 24. The change does not prevent that overlap.
+Collections during inserts two and seven occurred in five and eight
+compact runs respectively, and in zero revised runs for either insert.
+The difference between series also cautions against treating the
+collection schedule as deterministic. The exploratory
+48-triplet screen gave +1.46% against compact and −0.06% against
+catalog. That screen, the initial reproduction and all instrumented
+runs are excluded from the primary comparison.
+
+### Primary comparison and counterchecks
+
+Before reading the validation results, we specified 180 fresh matched
+triples in sequences of 60 and 120. Each six-round block included all
+launch orders of the three SDKs. The 95% intervals below use 20,000
+percentile bootstrap resamples of the 30 complete blocks. No measured
+rounds were removed. These intervals describe variation across the
+observed blocks. They cannot correct for changes in the background
+workload or establish a population result for other Macs.
+
+| Comparison | Paired saving | 95% interval | Wins |
+| --- | ---: | ---: | ---: |
+| Compact vs catalog | −2.37% | −4.29% to −0.12% | 75/180 |
+| Revised vs compact | +1.64% | −0.24% to +4.26% | 102/180 |
+| Revised vs catalog | −0.36% | −3.35% to +2.53% | 89/180 |
+
+The two sequences gave +1.06% and +2.31% against compact. The ratio
+of summed durations implied +5.34% with an interval from −2.53% to
++12.35%. In the second sequence 142 of 360 measurements exceeded
+45 ms, versus 10 of 180 in the first sequence and none of 120 during
+the initial reproduction. The last ten blocks included a block with a
+137 ms median. The primary comparison failed both precision targets.
+The lower bound against compact did not clear zero and the lower
+bound against catalog did not clear −1.49%, the initial loss.
+
+After that result, a separate load-controlled follow-up targeted
+240 new triples within 15 minutes. Before each block of six triples,
+six fresh compact-only probes had to have a median no higher than
+30.5 ms, a median absolute deviation no greater than 4% of the median,
+and at least five times no higher than 32 ms. No candidate time entered
+this decision. We retained all started blocks even if load increased.
+40 of 133 preflights admitted blocks. The original
+180-triplet 97.5% intervals were −0.42% to +4.87% against compact
+and −3.60% to +2.87% against catalog. The wider intervals account
+for looking at a second sample. They do not adjust for every other
+comparison in the study.
+
+Across the 240 additional triples, revised vs compact was +0.83%
+(−1.01% to +1.98%), revised vs catalog was −0.01%
+(−0.69% to +0.67%) and compact vs catalog was −0.55%
+(−1.32% to +0.73%). Intervals here use the 97.5% block bootstrap.
+The compact-only preflight could warm one executable. In each block's
+first round, savings against compact were +0.67% by median,
+versus +0.83% in the remaining rounds. The corresponding
+revised vs catalog figures were +0.81% and −0.16%.
+Compact vs catalog gave −0.49% and −0.55%.
+
+Of the 720 individual times, 23 still exceeded 45 ms and the maximum
+was 140.47 ms. The two halves gave +0.23% and +1.46% against compact.
+The saving by summed duration was +0.13%.
+
+In the follow-up, both the revised writer and the unchanged compact
+build exclude a loss as large as the initial 1.49% against catalog.
+That result cannot be attributed to the metadata change. Neither
+series establishes a cold speedup over compact. The reason to keep
+the change is the directly observed reduction in allocations.
+
+Separate p95 insert times for catalog, compact and revised were
+113.14, 117.57 and 111.60 ms in the primary comparison and 42.12,
+39.76 and 36.59 ms in the follow-up. These use linear interpolation
+at 95% of the distance between the first and last ranks. The large
+shift across series limits conclusions about tail latency.
+
+A separate 18-triplet comparison kept each process alive for 12
+complete insert, merge and verification cycles. Discard the first
+cycle, take the median of the remaining 11 in each process and pair
+those medians. Against compact, the change was −0.12% with 9 of 18
+wins and a process-triplet bootstrap interval from −8.95% to +6.69%.
+There is no demonstrated sustained gain.
+
+### Matched four-engine comparison
+
+The four frozen projections used 49,504 MTA, 120,208 MusicBrainz,
+23,504 GEOROC and 8,192 ChEMBL rows. Split the same four stably
+sorted runs into 4, 8 or 16 parts. Each cell excludes one warmup
+per engine and retains 12 fresh-process rounds balanced for launch
+order and precedence. Times are separate medians in milliseconds.
+Wins and ratios use paired rounds. Insert includes native checks and
+excludes startup, fixture loading, merge, scan and final verification.
+The SDK and ClickHouse have different publication contracts.
+
+Hosts were macOS M2 Max without process pinning, Linux Graviton
+Neoverse-V3 on CPUs 0–1 and Linux EPYC on CPUs 8–16. All 1,728
+measured runs and 144 warmups passed the ordered row oracle and the
+engine-specific reference tree checks. Every SDK tree matched the
+other SDKs. The ClickHouse trees also matched their own reference on
+all hosts. No files are required to match across the two formats.
+
+| Host | Dataset | Parts | Catalog | Compact | Revised | ClickHouse 27.1 | vs compact | Wins | vs catalog | Revised/CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 12.13 | 12.53 | 12.17 | 6.50 | +0.03% | 6/12 | +1.15% | 1.90× |
+| M2 Max | MTA | 8 | 29.70 | 30.31 | 29.43 | 10.16 | +0.01% | 6/12 | +1.66% | 2.88× |
+| M2 Max | MTA | 16 | 75.53 | 77.63 | 75.15 | 18.76 | +2.88% | 8/12 | +2.49% | 3.91× |
+| M2 Max | MusicBrainz | 4 | 15.39 | 15.33 | 15.66 | 9.19 | -0.47% | 6/12 | -3.06% | 1.77× |
+| M2 Max | MusicBrainz | 8 | 25.71 | 26.22 | 25.45 | 12.60 | +3.09% | 9/12 | -0.05% | 2.04× |
+| M2 Max | MusicBrainz | 16 | 72.16 | 73.58 | 71.56 | 19.80 | +1.23% | 8/12 | -0.50% | 3.70× |
+| M2 Max | GEOROC | 4 | 23.20 | 22.33 | 22.32 | 15.65 | +0.16% | 6/12 | +4.04% | 1.45× |
+| M2 Max | GEOROC | 8 | 26.66 | 27.28 | 27.71 | 19.90 | -1.64% | 4/12 | -2.28% | 1.37× |
+| M2 Max | GEOROC | 16 | 64.09 | 66.87 | 64.67 | 27.54 | -1.22% | 5/12 | -4.55% | 2.36× |
+| M2 Max | ChEMBL | 4 | 14.11 | 14.32 | 13.85 | 10.74 | +2.42% | 10/12 | +2.23% | 1.33× |
+| M2 Max | ChEMBL | 8 | 23.58 | 23.48 | 23.75 | 14.02 | -0.78% | 5/12 | +0.63% | 1.67× |
+| M2 Max | ChEMBL | 16 | 64.24 | 64.53 | 64.88 | 22.42 | +0.93% | 7/12 | +2.10% | 2.85× |
+| Graviton | MTA | 4 | 5.65 | 5.61 | 5.44 | 4.27 | +3.07% | 8/12 | +3.73% | 1.28× |
+| Graviton | MTA | 8 | 11.36 | 11.52 | 11.02 | 5.99 | +4.74% | 11/12 | +4.44% | 1.82× |
+| Graviton | MTA | 16 | 25.03 | 24.77 | 23.60 | 9.59 | +5.36% | 12/12 | +6.32% | 2.47× |
+| Graviton | MusicBrainz | 4 | 9.14 | 9.16 | 8.49 | 6.85 | +7.05% | 11/12 | +6.46% | 1.24× |
+| Graviton | MusicBrainz | 8 | 12.28 | 12.37 | 11.83 | 8.50 | +3.51% | 10/12 | +3.20% | 1.39× |
+| Graviton | MusicBrainz | 16 | 29.14 | 29.09 | 28.66 | 12.27 | +2.38% | 8/12 | +2.67% | 2.35× |
+| Graviton | GEOROC | 4 | 21.18 | 20.55 | 20.56 | 13.38 | -0.34% | 5/12 | +2.72% | 1.52× |
+| Graviton | GEOROC | 8 | 22.46 | 22.17 | 21.77 | 15.44 | +1.27% | 10/12 | +3.12% | 1.41× |
+| Graviton | GEOROC | 16 | 28.79 | 28.72 | 29.27 | 19.19 | +0.44% | 6/12 | +0.53% | 1.50× |
+| Graviton | ChEMBL | 4 | 11.30 | 11.13 | 10.95 | 7.98 | +1.28% | 9/12 | +3.40% | 1.40× |
+| Graviton | ChEMBL | 8 | 13.13 | 13.02 | 12.92 | 9.87 | +1.38% | 7/12 | +1.63% | 1.32× |
+| Graviton | ChEMBL | 16 | 23.70 | 23.77 | 23.55 | 13.40 | -0.52% | 6/12 | -0.27% | 1.75× |
+| EPYC | MTA | 4 | 9.06 | 8.94 | 8.94 | 5.75 | +0.81% | 7/12 | +0.54% | 1.55× |
+| EPYC | MTA | 8 | 20.26 | 20.13 | 19.40 | 8.31 | +4.31% | 12/12 | +4.70% | 2.33× |
+| EPYC | MTA | 16 | 48.68 | 48.60 | 45.84 | 13.92 | +6.23% | 12/12 | +5.47% | 3.30× |
+| EPYC | MusicBrainz | 4 | 13.85 | 13.74 | 13.67 | 8.92 | +0.94% | 10/12 | +2.72% | 1.49× |
+| EPYC | MusicBrainz | 8 | 19.14 | 19.26 | 18.65 | 11.80 | +3.34% | 12/12 | +2.46% | 1.58× |
+| EPYC | MusicBrainz | 16 | 53.56 | 53.33 | 52.46 | 17.39 | +1.67% | 10/12 | +1.95% | 3.02× |
+| EPYC | GEOROC | 4 | 28.35 | 26.83 | 26.83 | 16.95 | -0.21% | 5/12 | +5.04% | 1.58× |
+| EPYC | GEOROC | 8 | 30.85 | 29.45 | 29.44 | 19.98 | +0.41% | 8/12 | +4.28% | 1.48× |
+| EPYC | GEOROC | 16 | 44.67 | 44.45 | 43.39 | 25.62 | +1.78% | 9/12 | +2.41% | 1.69× |
+| EPYC | ChEMBL | 4 | 15.88 | 15.51 | 15.17 | 10.18 | +2.08% | 10/12 | +4.71% | 1.49× |
+| EPYC | ChEMBL | 8 | 19.66 | 19.37 | 19.14 | 13.25 | +1.15% | 10/12 | +2.95% | 1.44× |
+| EPYC | ChEMBL | 16 | 42.35 | 42.72 | 41.85 | 18.85 | +0.95% | 9/12 | +0.89% | 2.23× |
+
+The candidate won 29 of 36 cells against compact and 297 of 432
+paired rounds. The equally weighted median saving was 1.25% overall,
+0.88% at 4 parts, 1.32% at 8 and 1.45% at 16. The host medians
+were 0.10% on M2 Max, 1.88% on Graviton and 1.41% on EPYC. Native
+ClickHouse had a lower median in every cell. The median of the 36
+paired candidate/ClickHouse ratios was 1.63×. These are small offline
+writes by a single writer. They do not measure server ingestion,
+concurrent clients or power-loss durability.
+
+### Safety checks and scope
+
+The focused suite exercises exact bytes, sizes, hashes and truncation
+across the buffer boundary, failures during parallel writes and
+readback, worker drain and recovery, catalog replacement, stale
+metadata and retry cleanup. A separate Mac subprocess limited file
+sizes to 96, 160 and 300 bytes. The old and revised writers raised
+the same write error in `serialization.json`, `columns.txt` and
+`columns_substreams.txt` respectively. No stage or destination was
+left behind. Unrestricted writes with short and long column names
+matched file for file. These real partial writes used a serial pair.
+The parallel case used injected faults.
+
+```sh
+crystal spec -Dcrystal_click_test_failpoints \
+  spec/wide_parallel_compression_spec.cr \
+  spec/wide_parallel_readback_spec.cr \
+  spec/wide_worker_wait_spec.cr \
+  spec/catalog_generation_repeat_spec.cr \
+  spec/wide_catalog_parallel_spec.cr \
+  spec/wide_insert_generation_spec.cr \
+  spec/writer_infrastructure_refactor_root_spec.cr
+```
+
+Recheck on changes to Crystal buffering or GC, file layout, storage,
+CPU allocation, input distribution, compression or worker scheduling.
+See the [writer contract](../docs/sdd/09-mergetree-performance.md#single-write-metadata-files)
+for the rollback boundary.
+
+### Separate SDK replays
+
+The table below covers five cases selected before the main run,
+with 36 additional triples each on M2 Max and EPYC. Each six-round
+block used every SDK launch order. Intervals resample six complete
+blocks, so small differences remain uncertain. The EPYC four-part
+comparison stayed within the 2% practical loss margin against
+compact and retained a 5.28% saving against catalog. The 12-round Mac
+GEOROC eight-part comparison and the separate 36-round replay have
+opposite signs. Neither should replace the larger comparison.
+The weakest replay was ChEMBL with eight parts on M2 Max, at −0.89%
+against compact and −2.91% against catalog. Graviton was measured
+only in the four-engine matrix.
+
+| Host | Dataset | Parts | vs compact | 95% interval | Wins | vs catalog |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | GEOROC | 4 | -0.11% | -1.98% to +2.66% | 18/36 | +2.02% |
+| M2 Max | GEOROC | 8 | +2.74% | -3.51% to +7.53% | 22/36 | +3.02% |
+| M2 Max | GEOROC | 16 | +1.17% | +0.01% to +3.56% | 22/36 | +3.53% |
+| M2 Max | ChEMBL | 4 | +0.94% | -0.54% to +3.83% | 23/36 | +0.12% |
+| M2 Max | ChEMBL | 8 | -0.89% | -4.97% to +1.05% | 16/36 | -2.91% |
+| EPYC | GEOROC | 4 | +0.05% | -0.48% to +1.00% | 18/36 | +5.28% |
+| EPYC | GEOROC | 8 | +0.31% | +0.12% to +0.97% | 27/36 | +5.25% |
+| EPYC | GEOROC | 16 | +0.33% | -2.05% to +1.51% | 19/36 | +0.83% |
+| EPYC | ChEMBL | 4 | +2.23% | +1.38% to +3.53% | 33/36 | +4.16% |
+| EPYC | ChEMBL | 8 | +2.67% | +1.93% to +2.93% | 34/36 | +3.47% |
