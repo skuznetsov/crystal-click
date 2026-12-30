@@ -49,6 +49,56 @@ module CrystalClick
       def initialize(@directory : File::Info, @names : Array(String), @members : Array(Member), @reader : WidePartTable)
       end
 
+      # A missing result means the caller must do both passes serially.
+      # Never queue behind another table. Only this invocation owns the
+      # mask and the ordered list of at most MAX_PARTS immutable readers.
+      {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        @@busy = Atomic(Int32).new(0)
+      {% end %}
+
+      def self.overlap(parts, previous, &) : Int32?
+        {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+          {% if flag?(:linux) %}
+            # The String encoder may already occupy the second CPU. On a
+            # constrained affinity mask, defer overlap until the set is full.
+            cpus = Crystal::System.effective_cpu_count
+            return if cpus < 2 || (cpus == 2 && parts.size < MAX_PARTS)
+          {% end %}
+          return unless @@busy.compare_and_set(0, 1)[1]
+          begin
+            result = Atomic(Int32).new(-1)
+            # Do not let the context exit before its constructor has
+            # finished registering it with the runtime.
+            gate = Thread::Mutex.new
+            worker = begin
+              gate.synchronize do
+                Fiber::ExecutionContext::Isolated.new("wide-catalog") do
+                  gate.synchronize { }
+                  mask = 0
+                  parts.each_with_index do |part, index|
+                    mask |= 1 << index if previous[part.name].matches?(part.path)
+                  end
+                  result.set(mask)
+                end
+              end
+            rescue RuntimeError
+              return
+            end
+            begin
+              yield
+            ensure
+              # Even a failed admission must drain before unlocking.
+              worker.wait
+            end
+            hits = result.get
+            raise CorruptPartError.new("missing catalog recheck result") if hits < 0
+            hits
+          ensure
+            @@busy.set(0)
+          end
+        {% end %}
+      end
+
       # Keep every snapshot pass independent. A growing file must not turn a
       # bounded capture into an unbounded read, even after the path check.
       def self.read_metadata(path : String, stamp : File::Info) : Bytes?
@@ -643,22 +693,19 @@ module CrystalClick
       covered_marker_names = covered_markers.map(&.name).to_set
 
       physical_by_name = physical.to_h { |part| {part.name, part} }
-      committed = [] of PhysicalPart
-      if scan_reader || reuse_generations
-        previous = @catalog_mutex.synchronize { @catalog_generations }
-        generations = {} of String => CatalogGeneration
+      committed = active_markers.map do |marker|
+        physical_by_name[marker.name]? || raise CorruptPartError.new("commit marker has no physical part")
       end
-      active_markers.each do |marker|
-        part = physical_by_name[marker.name]?
-        raise CorruptPartError.new("commit marker has no physical part") unless part
-        if merge_sources && merge_sources[:names].includes?(part.name)
-          validate_merge_source!(part, merge_sources[:schema])
-        elsif previous && generations && generations.size < CatalogGeneration::MAX_PARTS
-          admit_generation(part, previous, generations, active_markers.size == 1 ? scan_reader : nil)
-        else
-          validate_part!(part, active_markers.size == 1 ? scan_reader : nil)
+      if scan_reader || reuse_generations
+        generations = admit_catalog(committed, committed.size == 1 ? scan_reader : nil, reuse_generations)
+      else
+        committed.each do |part|
+          if merge_sources && merge_sources[:names].includes?(part.name)
+            validate_merge_source!(part, merge_sources[:schema])
+          else
+            validate_part!(part)
+          end
         end
-        committed << part
       end
 
       # Preserve W5's fail-closed treatment of active and uncovered physical
@@ -692,15 +739,44 @@ module CrystalClick
       nil
     end
 
-    private def admit_generation(part, previous, generations, scan_reader) : Nil
-      if cached = previous[part.name]?
-        if cached.matches?(part.path)
-          generations[part.name] = cached
-          scan_reader.try &.push(cached.reader)
-          return
+    # Keep active readers ahead of newcomers even when the filesystem
+    # changes enumeration order. The caller alone builds the next set.
+    private def admit_catalog(parts, scan_reader, inserting)
+      previous = @catalog_mutex.synchronize { @catalog_generations }
+      generations = {} of String => CatalogGeneration
+      retained, fresh = parts.partition { |part| previous.has_key?(part.name) }
+
+      # Only ordinary inserts can send immutable rechecks to a helper.
+      # Reserve one slot per retained part until its result is known.
+      if inserting && retained.size >= 2 && !fresh.empty?
+        hits = CatalogGeneration.overlap(retained, previous) do
+          admit_new_parts(fresh, generations, nil, CatalogGeneration::MAX_PARTS - retained.size)
         end
       end
+      retained.each_with_index do |part, index|
+        cached = previous[part.name]
+        if hits ? hits.bit(index) == 1 : cached.matches?(part.path)
+          generations[part.name] = cached
+          scan_reader.try &.push(cached.reader)
+        else
+          admit_fresh(part, generations, scan_reader)
+        end
+      end
+      admit_new_parts(fresh, generations, scan_reader, CatalogGeneration::MAX_PARTS) unless hits
+      generations
+    end
 
+    private def admit_new_parts(parts, generations, scan_reader, limit) : Nil
+      parts.each do |part|
+        if generations.size < limit
+          admit_fresh(part, generations, scan_reader)
+        else
+          validate_part!(part, scan_reader)
+        end
+      end
+    end
+
+    private def admit_fresh(part, generations, scan_reader) : Nil
       # Bracket full admission with an exact snapshot and recheck. Never
       # attach a newly observed image to an older reader on a failed match.
       snapshot = CatalogGeneration.capture(part.path, ordinary_part_files.first.sort!)

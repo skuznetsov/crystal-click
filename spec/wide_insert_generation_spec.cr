@@ -36,6 +36,20 @@ describe "ordinary insert catalog generations" do
     end
   end
 
+  it "keeps eight valid readers while fully admitting every overflow part" do
+    with_insert_admissions do |_root, table, _other|
+      names = Array(String).new(16) { |i| table.insert(Slice[i.to_u64], Slice["row#{i}"]) }
+      # The first eight fit. Each later part requires full validation at
+      # every subsequent insert, regardless of directory enumeration order.
+      expected = names.first(8)
+      (8...15).each { |i| (15 - i).times { expected << names[i] } }
+      table.admissions.sort.should eq(expected.sort)
+      table.admissions.clear
+      table.part_paths.map { |path| File.basename(path) }.should eq(names)
+      table.admissions.sort.should eq(names.last(8).sort)
+    end
+  end
+
   it "reuses a read admission, but rechecks replaced files and new active intervals" do
     with_insert_admissions do |root, table, other|
       first = other.insert(Slice[1_u64], Slice["a"])

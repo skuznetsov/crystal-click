@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep up to eight active WidePart readers across catalog rechecks.
+  Ordinary inserts can verify cached metadata while admitting new parts.
+  [Matched measurements](benchmarks/WIDE_MERGE_DATASETS.md#rechecking-active-wide-parts)
+  show lower insert times at 8 and 16 parts overall and a small regression
+  at 4 parts. File checks and publication rules are unchanged.
+
 - Release oversized WidePart String buffers after the worker finishes
   writing and hashing them. [Matched insert measurements](benchmarks/WIDE_MERGE_DATASETS.md#oversized-widepart-string-buffers)
   show lower GEOROC and ChEMBL medians on three hosts. The file format,

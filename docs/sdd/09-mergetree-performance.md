@@ -453,6 +453,46 @@ for changes to total insert time, including any increase at drain.
 Rollback can restore the former metadata reader and per-job allocations
 independently of the lock fix. No persisted bytes or format change.
 
+### Rechecking active Wide parts
+
+Keep the resident set stable across directory enumeration changes. Resolve
+active markers and physical paths under the existing locks before splitting
+the list. Give active, previously admitted readers the first eight slots.
+No stored result authorizes a hit on its own. Read the complete live roster
+and compare exact metadata bytes even if the size and timestamp match.
+A miss goes through ordinary admission, including the snapshots on both
+sides of validation. Fully validate every uncached part beyond the cap.
+Keep the existing 256 KiB metadata limit per reader.
+
+For an ordinary insert with at least two retained readers and some fresh
+work, try to claim a single process-wide slot without queuing. A one-shot
+isolated context reads the old immutable set, checks the retained parts
+and returns a bit per part in the same order. Hold its start gate until
+the runtime registers the context. The caller reserves the retained slots,
+validates fresh and overflow parts, then drains the helper even on failure.
+Only the caller handles misses and assembles the next set. Publish it only
+after the remaining namespace and limit checks succeed. A helper exception
+aborts admission. An unavailable slot, runtime without isolated contexts
+or failed context startup uses the serial checks. No change to the writer
+lock, marker protocol, staged comparisons, merge sources or reclamation.
+
+On Linux, check the effective CPU count at dispatch. Stay serial below
+two CPUs. With two CPUs, wait for eight retained readers since the String
+encoder may already use the other CPU. With more CPUs, or on macOS, the
+two-reader threshold applies. This is a scheduling heuristic. Neither
+CPU affinity nor reader count guarantees idle cores or a faster insert.
+
+Test the full-admission multiset at 16 inserts. With small stable parts
+all 120 prior-part visits remain, including 36 full validations and 84
+exact live rechecks. Corrupt the first and last retained entries and an
+overflow entry at equal size and restored timestamp. Check failed helper
+and caller work, a second table contending for the slot, unmodified cache
+and namespace on failure, and successful retries. Rerun the
+[fixed-input comparison](../../benchmarks/WIDE_MERGE_DATASETS.md#rechecking-active-wide-parts)
+after changes to reader eligibility, metadata reads, locks, runtime or
+worker scheduling. To roll back, restore the serial admission loop and
+its former selection order. No on-disk migration is involved.
+
 ### Worker waits on Apple silicon
 
 Crystal 1.22.3 on macOS ARM64 with Homebrew libgc 8.2.12 lost live

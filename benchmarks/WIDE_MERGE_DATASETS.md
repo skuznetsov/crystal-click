@@ -2784,3 +2784,124 @@ four inserts, merge and full readback reproduced all 72 table files.
 This exercises the observed lifetimes with a different allocator.
 Repeat comparisons after changes to GC, scheduling,
 scratch ownership, the codec, hardware or the fixtures.
+
+## Rechecking active Wide parts
+
+The previous catalog could evict valid readers as directory order changed.
+The revised insert retains up to eight active readers and can recheck them
+while the writer validates new and overflow parts. Both paths still compare
+the live metadata bytes. See the [scheduling and failure rules](../docs/sdd/09-mergetree-performance.md#rechecking-active-wide-parts).
+
+Compare CrystalClick at `07f04e3`, the revised catalog and native ClickHouse
+27.1 at `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`. Use the two offline
+probes in this repository, with one writer and no competing scans. The
+Crystal 1.22.3 release builds use `-Dwide_string_view -Dwide_compare_probe
+-Dwide_batch_compare`. The C++ probe uses StorageMergeTree. Measure the
+sum of insert calls, excluding fixture loading, startup, merge, scan and
+verification. The probes have different publication contracts. There is
+no server, network or power-loss test in these timings.
+
+For each dataset keep four sorted source runs. Trim an equal number of
+rows from each run so the total divides by 16. Split each run into one,
+two or four contiguous parts. All shapes keep the same ordered bytes and
+row counts of 49,504 MTA, 120,208 MusicBrainz, 23,504 GEOROC and 8,192
+ChEMBL. Run on macOS M2 Max, Linux Graviton Neoverse-V3 (CPUs 0–1) and
+Linux EPYC (CPUs 8–16). Each cell has one excluded warm-up per engine
+and 12 fresh-process triplets in randomized cell order. Use each of the
+six engine orders twice. Check every key and payload after merge. All
+1,296 measured runs matched the reference input and merged file trees
+for their own engine, including the Linux ClickHouse runs.
+
+Times are per-engine medians in milliseconds. Time saved is 100 times
+one minus the median paired new/baseline ratio. New/CH is the median
+paired new/ClickHouse ratio. These can differ from ratios of independent
+medians. Positive savings favor the revised catalog. ClickHouse had
+lower median insert time in all 36 cells.
+
+| Parts | Median time saved | Faster cells | Faster pairs | Median new/CH |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | -0.45% | 5/12 | 61/144 | 1.55× |
+| 8 | +5.30% | 10/12 | 103/144 | 1.58× |
+| 16 | +17.79% | 11/12 | 135/144 | 2.49× |
+
+Each host and dataset has equal weight in the summary. At 16 parts the
+GEOROC result on Graviton split 6/12, despite faster catalog checks.
+At four parts on EPYC, GEOROC lost 12/12 in the main comparison. A
+separate fresh boot with identical SDK binaries, CPUs and file checks
+repeated the four-part comparison in 20 balanced pairs per dataset.
+The paired savings and wins were MTA +1.58% (14/20), MusicBrainz
++1.00% (15/20), GEOROC −3.41% (2/20) and ChEMBL −1.39% (3/20).
+Keep this replay separate from the three-engine matrix. A one-CPU EPYC
+control with six triplets per cell, where catalog overlap stays off, gave
+−0.16%, +0.03% and +6.02% for 4, 8 and 16 parts respectively.
+
+| Host | Dataset | Parts | Before | After | CH 27.1 | Time saved | Wins | New/CH |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 12.79 | 12.29 | 6.61 | +3.51% | 8/12 | 1.84× |
+| M2 Max | MTA | 8 | 32.91 | 28.97 | 10.01 | +11.50% | 10/12 | 2.86× |
+| M2 Max | MTA | 16 | 88.75 | 74.95 | 18.92 | +17.33% | 12/12 | 3.74× |
+| M2 Max | MusicBrainz | 4 | 15.83 | 15.26 | 9.08 | +2.80% | 9/12 | 1.67× |
+| M2 Max | MusicBrainz | 8 | 29.00 | 24.69 | 12.63 | +14.10% | 12/12 | 1.99× |
+| M2 Max | MusicBrainz | 16 | 90.72 | 73.23 | 20.29 | +19.19% | 12/12 | 3.57× |
+| M2 Max | GEOROC | 4 | 22.54 | 22.68 | 15.44 | +0.96% | 8/12 | 1.46× |
+| M2 Max | GEOROC | 8 | 28.60 | 26.76 | 19.85 | +9.36% | 11/12 | 1.35× |
+| M2 Max | GEOROC | 16 | 77.23 | 61.18 | 27.70 | +20.60% | 12/12 | 2.23× |
+| M2 Max | ChEMBL | 4 | 13.83 | 13.95 | 10.38 | -0.16% | 5/12 | 1.35× |
+| M2 Max | ChEMBL | 8 | 27.79 | 24.48 | 14.56 | +11.73% | 11/12 | 1.67× |
+| M2 Max | ChEMBL | 16 | 79.06 | 68.88 | 22.60 | +13.96% | 11/12 | 3.06× |
+| Graviton | MTA | 4 | 5.57 | 5.70 | 4.40 | -2.48% | 3/12 | 1.31× |
+| Graviton | MTA | 8 | 11.40 | 11.48 | 6.15 | +1.58% | 8/12 | 1.86× |
+| Graviton | MTA | 16 | 27.15 | 25.14 | 9.57 | +7.73% | 12/12 | 2.61× |
+| Graviton | MusicBrainz | 4 | 9.01 | 9.07 | 7.02 | -0.83% | 5/12 | 1.29× |
+| Graviton | MusicBrainz | 8 | 12.24 | 12.40 | 8.77 | -0.79% | 3/12 | 1.41× |
+| Graviton | MusicBrainz | 16 | 31.80 | 29.19 | 12.44 | +7.85% | 12/12 | 2.36× |
+| Graviton | GEOROC | 4 | 20.42 | 21.07 | 13.69 | -3.19% | 0/12 | 1.54× |
+| Graviton | GEOROC | 8 | 22.75 | 22.48 | 15.78 | +0.62% | 6/12 | 1.42× |
+| Graviton | GEOROC | 16 | 29.19 | 28.96 | 19.27 | -1.06% | 6/12 | 1.47× |
+| Graviton | ChEMBL | 4 | 11.46 | 11.43 | 8.16 | +1.05% | 8/12 | 1.39× |
+| Graviton | ChEMBL | 8 | 13.08 | 13.17 | 10.14 | +1.66% | 8/12 | 1.30× |
+| Graviton | ChEMBL | 16 | 24.38 | 23.89 | 13.61 | +4.39% | 10/12 | 1.76× |
+| EPYC | MTA | 4 | 9.07 | 9.30 | 5.82 | -0.74% | 6/12 | 1.60× |
+| EPYC | MTA | 8 | 22.03 | 20.06 | 8.38 | +9.15% | 12/12 | 2.39× |
+| EPYC | MTA | 16 | 60.80 | 48.78 | 13.99 | +19.80% | 12/12 | 3.48× |
+| EPYC | MusicBrainz | 4 | 13.94 | 13.86 | 8.96 | +0.68% | 8/12 | 1.55× |
+| EPYC | MusicBrainz | 8 | 21.15 | 19.25 | 11.88 | +8.94% | 12/12 | 1.62× |
+| EPYC | MusicBrainz | 16 | 65.51 | 53.52 | 17.51 | +18.25% | 12/12 | 3.06× |
+| EPYC | GEOROC | 4 | 27.16 | 28.51 | 17.04 | -4.90% | 0/12 | 1.68× |
+| EPYC | GEOROC | 8 | 30.85 | 30.94 | 20.13 | +0.22% | 6/12 | 1.53× |
+| EPYC | GEOROC | 16 | 54.02 | 43.67 | 25.82 | +20.24% | 12/12 | 1.69× |
+| EPYC | ChEMBL | 4 | 15.81 | 15.98 | 10.28 | -1.20% | 1/12 | 1.56× |
+| EPYC | ChEMBL | 8 | 19.69 | 19.71 | 13.27 | -0.90% | 4/12 | 1.48× |
+| EPYC | ChEMBL | 16 | 55.07 | 42.62 | 18.84 | +23.02% | 12/12 | 2.26× |
+
+### GEOROC catalog time inside insert
+
+Instrument only the locked inventory call on the ordinary insert path.
+Count calls to full part validation, excluding later scans. Use a separate
+warm-up and 12 balanced SDK pairs per shape. Encoding may overlap this
+interval, so adding it to the other phase times would double count work.
+
+| Host | Parts | Before, ms | After, ms | Time saved | Full before | Full after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 4 | 5.82 | 5.34 | +9.21% | 3 | 3 |
+| M2 Max | 8 | 16.52 | 13.04 | +22.25% | 7 | 7 |
+| M2 Max | 16 | 59.18 | 45.81 | +23.35% | 40 | 36 |
+| Graviton | 4 | 1.87 | 2.03 | -5.88% | 3 | 3 |
+| Graviton | 8 | 5.17 | 4.71 | +9.57% | 7 | 7 |
+| Graviton | 16 | 16.91 | 15.14 | +10.15% | 39 | 36 |
+| EPYC | 4 | 4.96 | 4.19 | +21.41% | 3 | 3 |
+| EPYC | 8 | 9.74 | 7.80 | +19.82% | 7 | 7 |
+| EPYC | 16 | 36.91 | 25.94 | +29.80% | 42 | 36 |
+
+At 16 parts all 120 visits remain. The revised path makes 36 full
+admissions and 84 exact live rechecks on these fixtures. All 24 tested
+equal-size edits with restored timestamps failed before publication.
+Removing only the metadata equality check in an isolated control let
+all 18 cached edits through. Six uncached edits still failed. The
+retained-reader limit and the 256 KiB metadata bound are unchanged.
+
+Rerun the catalog regression checks with
+`crystal spec -Dcrystal_click_test_failpoints spec/catalog_generation_repeat_spec.cr spec/wide_catalog_parallel_spec.cr spec/wide_insert_generation_spec.cr`.
+Repeat the comparison when fixtures, runtime, storage, CPU availability,
+cache policy or reader validation change. Fresh processes and one writer
+limit extrapolation to long-lived or contended tables.

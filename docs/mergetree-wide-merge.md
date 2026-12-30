@@ -625,6 +625,19 @@ aggregate checks. This is a local optimization under the existing
 immutable-file and cooperating-process contract. It adds no marker,
 disk format or persistent cache.
 
+Retain active readers before filling empty slots. Directory iteration
+order can no longer displace a valid admission with an overflow part.
+Each overflow part still requires full validation on every inventory.
+For ordinary inserts with at least two retained parts and one uncached
+part, one helper can recheck retained readers while the caller validates
+uncached parts. On Linux the helper stays off with fewer than two
+available CPUs and waits for eight retained readers with exactly two.
+A busy helper or unsupported runtime selects the serial path. Both paths
+check the same live files. Only the caller can admit
+a miss or replace the reader set. See the
+[repeat checks](sdd/09-mergetree-performance.md#rechecking-active-wide-parts)
+for failure handling and measurements.
+
 During typed table admission the dispatcher parses the exact selected
 declaration once before choosing an owner. Only plain String and the ten
 fixed-width numeric types handled by the ordinary reader can skip the
