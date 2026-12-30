@@ -42,7 +42,7 @@ module CrystalClick
 
       size = info.size
       raise CorruptPartError.new("checksums.txt exceeds limit") if size > MAX_CHECKSUM_FILE_BYTES
-      new(File.read(checksum_path).to_slice)
+      new(PartMetadataSnapshot.read!(checksum_path, info, MAX_CHECKSUM_FILE_BYTES))
     rescue ex : IO::Error
       raise InvalidPartError.new(ex.message || "cannot read checksums.txt")
     end

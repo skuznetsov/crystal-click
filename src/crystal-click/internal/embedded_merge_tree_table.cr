@@ -99,51 +99,11 @@ module CrystalClick
         {% end %}
       end
 
-      # Keep every snapshot pass independent. A growing file must not turn a
-      # bounded capture into an unbounded read, even after the path check.
       def self.read_metadata(path : String, stamp : File::Info) : Bytes?
-        return unless stamp.file? && 0 <= stamp.size <= MAX_METADATA
-        {% if flag?(:linux) || flag?(:darwin) %}
-          flags = LibC::O_RDONLY | LibC::O_NOFOLLOW | LibC::O_NONBLOCK | LibC::O_CLOEXEC
-          fd = LibC.open(path, flags)
-          return if fd < 0
-          file = MMapDataSource::ScopedDescriptor.new(fd)
-          begin
-            info = file.info
-            return unless info.file? && info.same_file?(stamp) && info.size == stamp.size &&
-                          info.modification_time == stamp.modification_time
-            read_exact(fd, stamp.size.to_i)
-          ensure
-            file.close
-          end
-        {% else %}
-          info = File.info?(path, follow_symlinks: false)
-          return unless info && info.file? && info.same_file?(stamp) && info.size == stamp.size &&
-                        info.modification_time == stamp.modification_time
-          bytes = File.read(path).to_slice
-          bytes if bytes.size == stamp.size
-        {% end %}
+        PartMetadataSnapshot.read?(path, stamp, MAX_METADATA)
+      rescue IO::Error
+        nil
       end
-
-      {% if flag?(:linux) || flag?(:darwin) %}
-        def self.read_exact(fd : Int32, size : Int32) : Bytes?
-          return unless 0 <= size <= MAX_METADATA
-          # Leave one byte for an EOF probe, including empty metadata.
-          buffer = Bytes.new(size + 1)
-          offset = 0
-          loop do
-            rest = buffer[offset..]
-            n = LibC.read(fd, rest.to_unsafe, rest.size)
-            if n < 0
-              next if Errno.value == Errno::EINTR
-              return
-            end
-            return offset == size ? buffer[0, size] : nil if n == 0
-            offset += n.to_i
-            return if offset > size
-          end
-        end
-      {% end %}
 
       # Bound both the number of cached readers and their mark arrays. The
       # ordinary validator decides whether a part outside this budget is valid.
@@ -1254,11 +1214,10 @@ module CrystalClick
 
     private def read_part_metadata(part_path : String, name : String) : String
       path = File.join(part_path, name)
-      size = File.size(path)
-      raise UnsupportedFormatError.new("#{name} exceeds embedded table metadata limit") if size > MAX_METADATA_BYTES
-      text = File.read(path)
-      raise CorruptPartError.new("#{name} changed size while being read") unless text.bytesize.to_i64 == size
-      text
+      info = File.info(path, follow_symlinks: false)
+      raise CorruptPartError.new("#{name} is not a regular file") unless info.file?
+      raise UnsupportedFormatError.new("#{name} exceeds embedded table metadata limit") if info.size > MAX_METADATA_BYTES
+      String.new(PartMetadataSnapshot.read!(path, info, MAX_METADATA_BYTES))
     rescue ex : IO::Error
       raise InvalidPartError.new(ex.message || "cannot read committed part metadata")
     end

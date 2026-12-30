@@ -4,6 +4,10 @@ require "./spec_helper"
 private class InsertAdmissionTable < CrystalClick::EmbeddedMergeTreeTable
   getter admissions = [] of String
 
+  def observed_text(path, name)
+    read_part_metadata(path, name)
+  end
+
   def initialize(root : String)
     super(root, "pk", "v")
   end
@@ -196,9 +200,11 @@ describe "bounded catalog metadata reads" do
 end
 
 {% if flag?(:linux) || flag?(:darwin) %}
-  class CrystalClick::EmbeddedMergeTreeTable
-    def self.snapshot_fd_in_spec(fd : Int32, size : Int32)
-      CatalogGeneration.read_exact(fd, size)
+  module CrystalClick
+    class EmbeddedMergeTreeTable
+      def self.snapshot_fd_in_spec(fd : Int32, size : Int32)
+        PartMetadataSnapshot.read_exact(fd, size)
+      end
     end
   end
 
@@ -277,3 +283,88 @@ end
     end
   end
 {% end %}
+
+# Model a replacement between the directory walk and the next metadata
+# observation without a timing-dependent filesystem race.
+describe "ordinary admission metadata reads" do
+  it "rejects a late link even when it points at the expected bytes" do
+    with_insert_admissions do |root, table, _|
+      path = File.join(root, "columns.txt")
+      File.write(path, "same")
+      table.observed_text(root, "columns.txt").should eq("same")
+      held = File.join(root, "original")
+      File.rename(path, held)
+      File.symlink(held, path)
+      expect_raises(CrystalClick::CorruptPartError) { table.observed_text(root, "columns.txt") }
+    end
+  end
+end
+
+module CrystalClick
+  def self.required_metadata_in_spec(path, stamp)
+    PartMetadataSnapshot.read!(path, stamp, EmbeddedMergeTreeTable::MAX_METADATA_BYTES)
+  end
+end
+
+describe "required part metadata observations" do
+  it "rejects stale identities and lengths without retrying the replacement" do
+    with_insert_admissions do |root, _, _|
+      path = File.join(root, "columns.txt")
+      held = File.join(root, "original")
+      File.write(path, "same")
+      stamp = File.info(path, follow_symlinks: false)
+      read = -> { CrystalClick.required_metadata_in_spec(path, stamp) }
+      read.call.should eq("same".to_slice)
+      {"", "too long", "same"}.each do |text|
+        File.rename(path, held)
+        File.write(path, text)
+        File.utime(stamp.modification_time, stamp.modification_time, path)
+        expect_raises(CrystalClick::CorruptPartError, /columns.txt/) { read.call }
+        File.delete(path)
+        File.rename(held, path)
+      end
+      File.rename(path, held)
+      File.symlink(held, path)
+      {% if flag?(:darwin) || flag?(:linux) %}
+        expect_raises(File::Error) { read.call }
+      {% else %}
+        expect_raises(CrystalClick::CorruptPartError) { read.call }
+      {% end %}
+    end
+  end
+
+  it "keeps direct typed reads through a directory link and rejects a non-file codec" do
+    with_insert_admissions do |root, _, other|
+      name = other.insert(Slice[1_u64], Slice["a"])
+      dir = File.join(root, "parts", name)
+      link = File.join(root, "alias")
+      File.symlink(dir, link)
+      CrystalClick::WidePart.open_typed(link, "pk").column_type.should eq("UInt64")
+      codec = File.join(dir, "default_compression_codec.txt")
+      File.delete(codec)
+      Dir.mkdir(codec)
+      expect_raises(CrystalClick::CorruptPartError, /not a regular file/) do
+        CrystalClick::WidePart.open_typed(link, "pk")
+      end
+    end
+  end
+
+  {% if flag?(:darwin) || flag?(:linux) %}
+    it "keeps the operating system error for an unreadable checksum file" do
+      with_insert_admissions do |root, _, _|
+        path = File.join(root, "checksums.txt")
+        File.write(path, "denied")
+        File.chmod(path, 0o000)
+        begin
+          unless File::Info.readable?(path)
+            failure = expect_raises(File::Error) { File.read(path) }
+            error = expect_raises(CrystalClick::InvalidPartError) { CrystalClick::PartChecksums.open(root) }
+            error.message.should eq(failure.message)
+          end
+        ensure
+          File.chmod(path, 0o600)
+        end
+      end
+    end
+  {% end %}
+end

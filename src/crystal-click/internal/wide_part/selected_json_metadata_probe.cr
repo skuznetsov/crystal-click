@@ -45,7 +45,7 @@ module CrystalClick
         raise CorruptPartError.new("columns.txt must not be a symbolic link") if info.type.symlink?
         raise CorruptPartError.new("columns.txt is not a regular file") unless info.type.file?
         raise UnsupportedFormatError.new("columns.txt exceeds metadata limit") if info.size > WidePart::MAX_METADATA_FILE_BYTES
-        text = File.read(columns_path)
+        text = String.new(PartMetadataSnapshot.read!(columns_path, info, WidePart::MAX_METADATA_FILE_BYTES))
         unless text.bytesize.to_i64 == info.size && !text.empty? && text.to_slice[text.bytesize - 1] == 10
           raise CorruptPartError.new("columns.txt changed while reading or is missing LF")
         end

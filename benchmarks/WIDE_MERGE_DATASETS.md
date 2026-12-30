@@ -4142,3 +4142,117 @@ controls and altered-record rejection, then regenerates the report.
 This offline step cannot rerun engine validation of discarded temporary
 files. Refresh after changes to fixtures, schema, source count, checks,
 engine, allocator, compiler, OS, descriptor state or concurrency.
+
+## Ordinary Wide validation and repeated checksum parsing, 2026-12-30
+
+The baseline is `af442a3de460605e5c6abd5c97f21f4bea96a567`. This revision
+shares the catalog's bounded descriptor read with required metadata.
+Each observation still does a fresh path check, open and read. Both
+checksum parses remain. An identity, size or mtime mismatch between
+the path and descriptor rejects required metadata. A catalog miss
+still falls back to validation. Linux and Darwin use no-follow and
+nonblocking open at the final component and check exact length plus EOF.
+Direct readers now reject non-regular metadata earlier. An unstable
+file or a directory in place of a codec can report CorruptPartError
+where a different error previously surfaced. This check does not
+freeze a directory or protect against all in-place writes. Selected
+entry checks still cover file type and length without hashing every
+data file. Publication and staged readback are unchanged.
+
+### Where time went
+
+On ordinary UInt64/String parts with 540–549 byte `checksums.txt`,
+the second parser call alone accounted for less than 1% by host
+median. The baseline probe required exactly two calls per ordinary
+`validate_part!` without a retained scan reader. The reader interval
+includes the second open and parse. Each row gives medians of 12
+cases. Each case uses the median of 12 passes after one warmup,
+rotating the order of parts and operations. Times are µs per part.
+The isolated control parses the same bytes 16 times per observation.
+
+| Host | Full | Reader | Second path + I/O | Second parse | In memory | Parse share | Path + I/O + parse share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 576.09 | 380.06 | 14.31 | 1.88 | 1.72 | 0.33% | 2.83% |
+| Graviton | 200.02 | 136.38 | 3.37 | 1.76 | 1.84 | 0.87% | 2.58% |
+| EPYC | 482.70 | 317.59 | 9.67 | 2.19 | 2.06 | 0.46% | 2.48% |
+
+A separate release driver timed only the outer loop over ordinary
+validations. Each case ran six fresh process pairs, three in each
+order. Each process ran nine passes after insertion and inventory.
+The primary observation per process is the median of passes 2–9 per
+part. Compute the percent change within each pair, take its median
+in each case, then take the unweighted median across cases. The other
+columns repeat that reduction for total time over all nine passes,
+including pauses, and for the first pass alone. No cold-cache claim.
+
+| Host | Passes 2–9 | Lower pairs | Total 1–9 | Lower pairs | First | Lower pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | -2.67% | 51/72 | -3.07% | 53/72 | -1.65% | 43/72 |
+| Graviton | -6.37% | 69/72 | -6.64% | 70/72 | -6.13% | 47/72 |
+| EPYC | -7.10% | 72/72 | -7.61% | 72/72 | -6.96% | 64/72 |
+
+Warm medians fell in 34/36 cases. M2 Max GEOROC at 8 rose 1.01% and
+ChEMBL at 4 rose 0.50%. Totals fell in 36/36 cases. First passes fell
+in 28/36. Increases above 10% occurred on M2 Max MTA at 4 (+23.97%),
+Graviton MusicBrainz at 4 (+12.77%) and ChEMBL at 4/8 (+23.00/+13.40%),
+and EPYC ChEMBL at 4 (+15.40%). The cause of pauses is unresolved.
+
+### Matched operations with ClickHouse 27.1
+
+The three-way comparison used the uninstrumented production methods
+and the existing merge probes on the same MTA, MusicBrainz, GEOROC and
+ChEMBL fixtures at 4, 8 and 16 parts. No concurrent readers. Native
+M2 Max, Graviton and EPYC ran all six process orders twice per case
+after a warmup. The probes require exact key and payload order, and
+the runner checks the physical file trees against per-engine controls.
+Changes use paired rounds as above. Ratios are medians of per-case
+candidate p50 divided by ClickHouse p50. Lower is better.
+
+| Host | Insert Δ | Merge Δ | Scan Δ | Insert / CH | Merge / CH | Scan / CH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | +0.11% | -0.02% | +0.84% | 1.98× | 2.33× | 2.36× |
+| Graviton | -1.52% | +0.09% | -1.08% | 1.35× | 1.79× | 1.20× |
+| EPYC | -3.12% | +0.30% | -1.65% | 1.53× | 1.97× | 1.14× |
+
+EPYC inserts fell in 130/144 pairs. The overall median merge change
+was +0.10% with only 213/432 lower pairs. All four 16-part EPYC
+merge medians rose (+0.92% to +5.67%, 18/48 lower pairs). Graviton
+at 16 went the other way (−3.74% to −0.65%, 30/48 lower pairs).
+Neither direction is resolved by this sample. Summing insert and merge
+inside each process before pairing gave slightly lower medians on EPYC
+at 16 across all four cases (−0.94% to −0.21%, 30/48 lower pairs).
+A small merge regression remains possible. A separate driver that ran
+nine validations before merging gave mixed signs and has different history.
+
+ClickHouse is pinned to `5990dbacadd0f1d4cfbc52e5301140dd274fb90a`.
+Its [writer](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergedBlockOutputStream.cpp#L393-L398)
+populates the live part directly. A separate LLDB run of the pinned
+Mac binary over all 12 cases recorded 124 calls to checksums write
+and 760 to the loaded reader's checksums accessor. There were zero
+hits on loadChecksums, either read overload or readV2/V3/V4. These
+are resolved function-entry counts for insert, merge and scan in
+one process. They do not count inlined code or cover attach or repair.
+
+Normal [on-disk load](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/IMergeTreeDataPart.cpp#L2919-L2940)
+parses a valid checksums file once. An explicit [part check](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/checkDataPart.cpp#L447-L465)
+reads it again and checks recomputed file hashes. Those two paths
+were inspected in source. Neither is timed as an equivalent of
+CrystalClick admission. Retaining a live object in ClickHouse does
+not establish that an offline directory stayed unchanged.
+
+The 33 differential metadata cases matched baseline outcomes. Focused
+failpoint runs passed 435 examples on macOS and 115 on each Linux host.
+The two W258 selected metadata files passed 26 examples on macOS.
+In broader testing, six macOS path comparisons passed on rerun with
+a canonical temporary directory. Six existing Wide reader failures
+reproduced on both trees (W44–46, W50, W74–75). Some supplemental
+compiles were stopped under memory pressure. Supplemental groups
+covered 379 of 529 files selected by text search, including 102 passing
+examples in nine additional metadata and scan files. See verification.md
+in the archive for exact scope. This is not a full-suite pass.
+
+Run `bash replay` from a fresh extraction of `wide-checksums.zip`.
+The offline checks rebuild the per-case CSV and HTML including
+inclusive p50/p95 (12 observations, descriptive tails only). Refresh
+after changes to either engine, workload, part layout, compiler,
+machine, concurrency, descriptor state or validation policy.
