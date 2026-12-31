@@ -23,12 +23,12 @@ module CrystalClick
       # :nodoc:
       # Both inputs belong to the merge sink. Only the caller uses its
       # workspace. The first frame has fresh storage owned by this job.
-      def self.try_encode_merge_pair(frames : MergeStringFrames, workspace : PartWriterInfrastructure::StreamEncoding::LZ4Workspace) : Tuple(Bytes, Bytes)?
+      def self.try_encode_merge_pair(frames : MergeStringFrames, workspace : PartWriterInfrastructure::StreamEncoding::LZ4Workspace, *, compact : Bool = false) : Tuple(Bytes, Bytes)?
         return nil unless @@string_worker_busy.compare_and_set(0, 1)[1]
         begin
           workspace.check_source!(frames.first)
           workspace.check_source!(frames.last)
-          return nil unless (worker = string_worker) && worker.dispatch_frame(frames.first)
+          return nil unless (worker = string_worker) && worker.dispatch_frame(frames.first, compact)
           begin
             last_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(frames.last, workspace)
           ensure
@@ -140,12 +140,13 @@ module CrystalClick
         @lock = Thread::Mutex.new
         @ready = StringStreamCondition.new
         @finished = StringStreamCondition.new
+        private record FrameJob, raw : Bytes, compact : Bool
         private record KeyReadback, stage : String, column : String, keys : Slice(UInt64), rows : Array(UInt64)
         private enum Readback
           Verified
         end
 
-        @pending : Tuple(String | PendingStage, String, Slice(String), Int32) | KeyReadback | Bytes | Nil
+        @pending : Tuple(String | PendingStage, String, Slice(String), Int32) | KeyReadback | FrameJob | Nil
         @stopped : Exception?
         @result : Array(ChecksumRecord) | Exception | Readback | Bytes | Nil
 
@@ -163,8 +164,8 @@ module CrystalClick
           submit(KeyReadback.new(stage, column, keys, rows))
         end
 
-        def dispatch_frame(raw : Bytes) : Bool
-          submit(raw)
+        def dispatch_frame(raw : Bytes, compact : Bool) : Bool
+          submit(FrameJob.new(raw, compact))
         end
 
         private def submit(input) : Bool
@@ -205,13 +206,24 @@ module CrystalClick
           end
         end
 
+        # The first mark has fresh per-job storage. Use the existing
+        # sampled half-size attempt and exact full-size retry.
+        private class MergeFrameWorkspace < PartWriterInfrastructure::StreamEncoding::LZ4Workspace
+          def initialize(@compact : Bool)
+          end
+
+          def compact_record_frame?(raw_size : Int32, full_size : Int32) : Bool
+            @compact && raw_size >= (512 << 10) && @storage.size < full_size
+          end
+        end
+
         # The single lease excludes redispatch until drain. Keep the input
         # and all per-job locals off the stack frame parked between jobs.
         @[NoInline]
         private def run_one : Array(ChecksumRecord) | Exception | Readback | Bytes
           input = @pending.not_nil!
-          if input.is_a?(Bytes)
-            PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(input, PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new)
+          if input.is_a?(FrameJob)
+            PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(input.raw, MergeFrameWorkspace.new(input.compact))
           elsif input.is_a?(KeyReadback)
             StagedTypedStringPartValidator.validate_keys(input.stage, input.column, input.keys, input.rows)
             Readback::Verified

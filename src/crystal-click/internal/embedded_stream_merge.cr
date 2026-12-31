@@ -117,6 +117,8 @@ module CrystalClick
               {% if flag?(:linux) %}
                 # With only one schedulable CPU keep the single buffer.
                 return if Crystal::System.effective_cpu_count < 2
+                # Even a full Array of UInt64 file lengths fits in UInt128.
+                @source_value_bytes = inputs.sum(0_u128) { |input| input.value_file_bytes.to_u128 }
               {% end %}
               @merge_totals = {rows.to_u64, bytes.to_u64}
             end
@@ -129,6 +131,9 @@ module CrystalClick
         private MAX_PAIR_BYTES = 4 * 1024 * 1024
         @merge_totals : Tuple(UInt64, UInt64)?
         @deferred_values : Bytes?
+        {% if flag?(:linux) %}
+          @source_value_bytes = 0_u128
+        {% end %}
 
         # At most one full mark waits for its successor. Both are owned by
         # this sink. No job is live while rows are copied or a cursor advances.
@@ -140,7 +145,17 @@ module CrystalClick
                 raise CorruptPartError.new("Wide merge tail does not match decoded inputs")
               end
               frames = MergeStringFrames.new(first, value_raw)
-              if pair = WidePartWriter.try_encode_merge_pair(frames, @frame_workspace)
+              # Smaller frames increased GC time on the first macOS scan.
+              # On Linux require both an observed compressible prefix and
+              # a plausible tail. Reordering can still defeat either hint.
+              {% if flag?(:linux) %}
+                compact = @value_raw_size >= MIN_PAIR_BYTES &&
+                          @value_data_size <= @value_raw_size // 2 &&
+                          @source_value_bytes <= @value_data_size + (total_bytes - @value_raw_size) // 2
+              {% else %}
+                compact = false
+              {% end %}
+              if pair = WidePartWriter.try_encode_merge_pair(frames, @frame_workspace, compact: compact)
                 emit_values(first, @rows_per_mark.to_u64, pair[0])
                 @deferred_values = nil
                 emit_values(value_raw, rows, pair[1])
@@ -377,6 +392,10 @@ module CrystalClick
       # mark and primary index checks when the last row is consumed.
       def release_single_mark_files : Nil
         @data_files.each(&.close) if @layout.mark_count == 1_u64
+      end
+
+      def value_file_bytes : UInt64
+        @layout.data_entries[2].physical_size
       end
 
       def mark_value_bytes : Int32

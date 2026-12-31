@@ -65,6 +65,52 @@ describe "Wide merge String tail admission" do
 end
 
 {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+  class CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace
+    class_property merge_frame_capacity : Proc(Int32, Nil)?
+
+    def frame(raw : Bytes, size : Int32) : Bytes
+      CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.merge_frame_capacity.try &.call(size)
+      previous_def
+    end
+  end
+
+  # Observe only the isolated encoder during the actual merge. A busy
+  # worker or an unintended serial fallback would leave sizes empty.
+  private def observe_merge_frames(&) : Tuple(String, Array(Int32))
+    caller = Fiber.current
+    sizes = [] of Int32
+    MergePairEncoding::LZ4Workspace.merge_frame_capacity = ->(size : Int32) {
+      sizes << size unless Fiber.current == caller
+      nil
+    }
+    {yield, sizes}
+  ensure
+    MergePairEncoding::LZ4Workspace.merge_frame_capacity = nil
+  end
+
+  private def merge_frame_capacities(prefix : Bytes?, raw : Bytes, last = Bytes.new(512 << 10, 7_u8)) : Array(Int32)
+    root = File.tempname("wide-merge-capacity")
+    begin
+      table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+      marks = [raw, last]
+      marks.unshift(prefix) if prefix
+      names = marks.map_with_index do |bytes, i|
+        table.insert(Slice[i.to_u64], Slice[String.new(bytes)])
+      end
+      part, sizes = observe_merge_frames { table.merge_parts(names, rows_per_mark: 1) }
+      GC.collect
+      expected = IO::Memory.new
+      marks.each do |bytes|
+        expected.write(MergePairEncoding.encode_lz4_record_frame(bytes, MergePairEncoding::LZ4Workspace.new))
+      end
+      path = File.join(root, "parts", part, CrystalClick::StreamName.hash("v") + ".bin")
+      File.read(path).to_slice.should eq(expected.to_slice)
+      sizes
+    ensure
+      FileUtils.rm_rf(root)
+    end
+  end
+
   class CrystalClick::WideMergeSink
     class_property close_merge_payload_at : Int32?
 
@@ -120,6 +166,79 @@ end
   {% end %}
   if parallel
     describe "parallel Wide merge payloads" do
+      it "allows reordering to inflate the emitted prefix beyond all source files" do
+        root = File.tempname("wide-merge-interleaved")
+        begin
+          table = CrystalClick::EmbeddedMergeTreeTable.create(root, "pk", "v")
+          block_size = 32768
+          seed = Random.new(615_u64)
+          values = Array.new(4) do
+            chunk = Bytes.new(block_size)
+            seed.random_bytes(chunk[0, 8192])
+            String.new(chunk)
+          end
+          tail = "z" * block_size
+          names = Array.new(4) do |part|
+            keys = Slice(UInt64).new(12) { |i| (i * 4 + part).to_u64 }
+            rows = Slice(String).new(12) { |i| i < 4 ? values[part] : tail }
+            table.insert(keys, rows)
+          end
+          file = CrystalClick::StreamName.hash("v") + ".bin"
+          inputs = names.sum { |name| File.size(File.join(root, "parts", name, file)) }
+          prefix = (values.join * 4).to_slice
+          workspace = MergePairEncoding::LZ4Workspace.new
+          encoded = MergePairEncoding.encode_lz4_record_frame(prefix, workspace)
+          encoded.size.should be > inputs
+          encoded.size.should be <= prefix.size // 2
+          expected = IO::Memory.new
+          expected.write(encoded)
+          2.times { expected.write(MergePairEncoding.encode_lz4_record_frame((tail * 16).to_slice, workspace)) }
+          name, sizes = observe_merge_frames { table.merge_parts(names, rows_per_mark: 16) }
+          full = MergePairEncoding.encode_lz4_frame(prefix).size
+          {% if flag?(:linux) %}
+            sizes.should eq([full // 2])
+          {% else %}
+            sizes.should eq([full])
+          {% end %}
+          File.read(File.join(root, "parts", name, file)).to_slice.should eq(expected.to_slice)
+        ensure
+          FileUtils.rm_rf(root)
+        end
+      end
+
+      it "uses full capacity without a substantial compressible prefix" do
+        raw = Bytes.new(512 << 10) { |i| (i % 7).to_u8 }
+        full = MergePairEncoding.encode_lz4_frame(raw).size
+        merge_frame_capacities(nil, raw).should eq([full])
+        merge_frame_capacities(raw[0, raw.size - 1], raw).should eq([full])
+        random = Bytes.new(raw.size)
+        Random.new(524_u64).random_bytes(random)
+        merge_frame_capacities(random, raw).should eq([full])
+      end
+
+      it "preserves exact serial bytes with the platform capacity policy and either overflow" do
+        raw = Bytes.new(512 << 10) { |i| (i % 7).to_u8 }
+        full = MergePairEncoding.encode_lz4_frame(raw).size
+        prefix = raw.dup
+        {% if flag?(:linux) %}
+          merge_frame_capacities(prefix, raw).should eq([full // 2])
+          # A random suffix defeats the middle sample. A small island of
+          # matches fools it and forces overflow at the last literals, then
+          # an additional matching tail forces overflow inside a sequence.
+          Random.new(524_u64).random_bytes(raw[raw.size // 8..])
+          merge_frame_capacities(prefix, raw).should eq([full])
+          raw[raw.size // 2, 1024].fill(0x33_u8)
+          merge_frame_capacities(prefix, raw).should eq([full // 2, full])
+          # Same prefix and first job, but a poorly compressed last
+          # mark makes the pair unlikely to fit in half the raw size.
+          merge_frame_capacities(prefix, raw, raw.dup).should eq([full])
+          raw[raw.size * 3 // 4..].fill(0x55_u8)
+          merge_frame_capacities(prefix, raw).should eq([full // 2, full])
+        {% else %}
+          merge_frame_capacities(prefix, raw).should eq([full])
+        {% end %}
+      end
+
       it "encodes a full mark and its short tail concurrently" do
         with_merge_pair do |table, names, _|
           caller = Fiber.current

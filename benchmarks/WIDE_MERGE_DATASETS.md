@@ -4564,3 +4564,186 @@ Run `bash replay` inside the unpacked `wide-merge-strings.zip` for the
 negative checks. Refresh the evidence after changes to input shape,
 scheduler, GC, compiler, linkage, borrowing, compression, verification
 or publication.
+
+## First read after a Wide merge
+
+The Linux change recovered the first-scan time lost when `684b22ed`
+parallelized the last two String frames. On Graviton, 96 matched
+three-way runs of GEOROC with eight parts gave the following times.
+They preserve the merge gain over the earlier serial path. There is no
+clear first-scan gain over that serial path.
+
+| Version | First scan p50 / p95, ms | Merge p50 / p95, ms | Merge + scan p50 / p95, ms | Process CPU p50, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Serial `a97b17a1` | 3.080 / 3.736 | 34.980 / 38.966 | 38.014 / 42.275 | 83.138 |
+| Parallel `684b22ed` | 3.384 / 4.000 | 31.167 / 33.031 | 34.602 / 37.009 | 84.340 |
+| Parallel with capacity hint | 3.028 / 3.835 | 31.043 / 32.875 | 34.227 / 36.041 | 83.329 |
+
+The new build won 64 of 96 first scans against the parallel baseline.
+The paired median change was −7.54% [−13.40%, −3.45%]. The paired
+mean difference was −0.332 ms [−0.451, −0.214] against the parallel
+baseline and +0.027 ms [−0.072, +0.122] against serial. Mean merge
+plus scan time fell by 0.504 ms [0.164, 0.846] against the parallel
+baseline. Sum phases inside each process before taking a percentile.
+Process CPU includes startup, loading, inserts, merging, reading,
+verification and shutdown.
+
+### What changed in the heap
+
+A separate 24-round same-binary experiment put the parallel scan
+0.333 ms above serial on average. Time between GC start and end events
+rose by 0.348 ms. A different experiment that saved about 4.1 MB by
+changing raw buffer growth increased mean scan GC time from 0.777 to
+0.904 ms. Allocation volume alone did not predict the next collection.
+
+For GEOROC the first emitted frame occupied 835,712 bytes for 1,842,703
+raw bytes. The next frame needed 1,011,455 bytes for 2,107,404 raw
+bytes. On Linux the worker tried 1,057,847 bytes instead of 2,115,695
+in a fresh per-job workspace. It fit on the first attempt. The caller
+still owns both raw marks through drain. There is no change to the
+reader, GC policy, match selection, frame checksum, stream hashing,
+ordered writes, stage validation, EOF checks or catalog publication.
+
+With both policies in the same instrumented Graviton executable, 48
+matched rounds gave 3.208 to 3.005 ms mean first scan. Mean time in GC
+fell from 0.523 to 0.315 ms. The residual difference was +0.005 ms
+[−0.057, +0.063]. Scans with two or more collections fell from 19 to
+9. The mean sum of five checked scans fell from 15.630 to 14.751 ms.
+These event intervals approximate the GC contribution and do not
+measure how long specific objects survived. No collection is forced
+in the release comparison.
+
+Trying the smaller buffer on M2 Max had the opposite effect. In the
+first 48 pairs at eight parts the scan median rose 10.65%. Reversing
+the starting order in 72 more pairs gave +7.22%. In 64 instrumented
+pairs mean GC time rose from 0.874 to 1.158 ms and the count with at
+least two collections rose from 32 to 52. The shipped policy keeps
+full capacity on macOS. ClickHouse 27.1 also reserves the codec bound
+in [ParallelCompressedWriteBuffer](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Compression/ParallelCompressedWriteBuffer.cpp#L113-L150).
+Its ordered completion is a reference for the ownership boundary.
+It does not predict the cost of a collection on the Crystal heap.
+
+### First scan with ClickHouse 27.1
+
+Each cell reports p50 in ms for `684b22ed` / new SDK / native
+ClickHouse `5990dbac`. These are 12 measured rounds per cell, separate
+from the repeats above and below. Each of the six engine orders ran
+twice after an excluded warmup. Each process ingested the same frozen
+UInt64/String projection and merged its own Wide parts. The SDK timer
+starts after reopen and active part discovery. It covers `scan_typed`
+and retention of both columns. The native timer covers `readMergedPart`
+after synchronous `OPTIMIZE FINAL`. Both use `retained_columns_v1`.
+Neither clears the file cache. Each checks the actual retained keys
+and binary values in order outside its timer. Both SDK versions must
+match the same frozen file trees. Native trees have their own per-host
+references.
+
+| Dataset | Parts | Graviton | EPYC | M2 Max |
+| --- | ---: | ---: | ---: | ---: |
+| MTA | 4 | 1.139 / 1.126 / 0.636 | 2.193 / 2.191 / 1.079 | 2.100 / 2.092 / 0.754 |
+| MTA | 8 | 1.228 / 1.172 / 0.723 | 1.790 / 1.780 / 1.035 | 2.507 / 2.148 / 0.756 |
+| MTA | 16 | 0.826 / 0.819 / 0.775 | 1.780 / 1.822 / 1.210 | 1.873 / 2.110 / 0.760 |
+| MusicBrainz | 4 | 2.174 / 2.201 / 1.246 | 4.475 / 4.551 / 1.620 | 3.885 / 3.475 / 1.295 |
+| MusicBrainz | 8 | 1.838 / 1.802 / 1.168 | 2.875 / 2.820 / 1.839 | 3.155 / 3.133 / 1.120 |
+| MusicBrainz | 16 | 2.291 / 2.312 / 1.299 | 2.226 / 2.200 / 1.979 | 3.750 / 3.825 / 1.240 |
+| GEOROC | 4 | 3.447 / 3.584 / 3.273 | 4.834 / 4.601 / 5.113 | 4.043 / 4.560 / 2.973 |
+| GEOROC | 8 | 3.440 / 2.946 / 3.300 | 4.589 / 3.950 / 5.117 | 4.489 / 4.427 / 2.848 |
+| GEOROC | 16 | 3.849 / 3.833 / 3.387 | 5.404 / 5.256 / 5.197 | 5.114 / 6.113 / 3.881 |
+| ChEMBL | 4 | 1.401 / 1.410 / 1.033 | 2.152 / 1.984 / 2.433 | 2.062 / 2.077 / 1.514 |
+| ChEMBL | 8 | 1.715 / 1.721 / 1.520 | 2.795 / 2.676 / 2.414 | 1.966 / 1.983 / 1.439 |
+| ChEMBL | 16 | 1.844 / 1.733 / 1.549 | 2.865 / 2.457 / 2.349 | 2.502 / 2.139 / 1.502 |
+
+At Graviton/8 the GEOROC p95 values were 3.923 / 3.507 / 3.456 ms.
+The new SDK beat ClickHouse on p50 there, while ClickHouse had the
+lower p95 and a much faster merge (19.742 vs 30.479 ms p50).
+The new SDK had the lower scan median in 4 of 36 cells against
+ClickHouse and in 23 of 36 against the previous SDK. A single slow
+run can move the 12-sample p95 substantially.
+
+### Independent GEOROC repeats
+
+Each row uses 48 further pairs with alternating engine order and
+shuffled part counts. Times are in milliseconds. The paired mean
+column gives candidate minus baseline and a descriptive 95% interval.
+All bootstrap intervals here resample matched rounds 4,000 times
+without correction for multiple comparisons. Percentiles use inclusive
+linear interpolation.
+
+| Host | Parts | Baseline p50 / p95 | New p50 / p95 | Wins | Paired mean change [95% interval] |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Graviton | 4 | 3.461 / 4.129 | 3.121 / 3.934 | 30 | -0.176 [-0.297, -0.055] |
+| Graviton | 8 | 3.355 / 3.902 | 3.053 / 3.752 | 26 | -0.215 [-0.371, -0.060] |
+| Graviton | 16 | 3.975 / 4.373 | 3.882 / 4.224 | 32 | -0.208 [-0.472, -0.018] |
+| EPYC | 4 | 4.612 / 5.449 | 4.338 / 5.945 | 31 | -0.069 [-0.276, +0.144] |
+| EPYC | 8 | 4.182 / 5.064 | 3.988 / 5.116 | 36 | -0.084 [-0.266, +0.113] |
+| EPYC | 16 | 5.394 / 5.687 | 5.167 / 5.421 | 40 | -0.272 [-0.388, -0.164] |
+| M2 Max | 4 | 4.093 / 8.660 | 4.235 / 8.939 | 27 | +0.089 [-0.553, +0.750] |
+| M2 Max | 8 | 4.960 / 8.196 | 4.739 / 9.262 | 27 | -0.024 [-0.862, +0.768] |
+| M2 Max | 16 | 5.713 / 11.959 | 5.521 / 10.683 | 26 | -0.316 [-0.976, +0.277] |
+
+At Graviton/8 the 48 pairs gave a 9.00% reduction in the ratio of
+medians but only 26 wins. The median paired change was −1.97%
+[−14.04%, +3.66%]. The 96 triples above give stronger evidence.
+The earlier all-platform and Linux prefix-only attempts gave −8.84%
+and −12.65% by ratio of medians on this input. All three runs are
+kept separate. Merge p95 was 32.52 to 32.91, 32.85 to 35.24 and
+32.15 to 35.76 ms respectively. The final 96 triples point the other
+way. No stable improvement in the merge tail is established.
+
+On EPYC/4 the paired mean interval includes zero and p95 rose from 5.45 to
+5.95 ms. On EPYC/8 the scan median fell 4.64% and the merge median
+fell 1.94%.
+The paired mean scan interval includes zero. On M2 Max the main matrix
+had slower GEOROC medians at 4 and 16 parts. The 48-pair repeats gave
++3.48% and −3.38% with wide intervals. At eight parts the
+48-pair Mac median fell 4.45%, but the
+72-pair repeat with reversed starting order rose 9.96%. A final
+120-pair check with randomized balanced order gave 4.340 to 4.409 ms
+(+1.59%). In that check 57 of 120 scans were faster. Scan p95 rose
+from 5.46 to 7.53 ms and mean merge plus scan rose by 2.69 ms
+[0.51, 5.15], despite a nearly flat median. These runs leave the
+Mac tail unresolved. Other work ran on the Mac throughout.
+
+Graviton ran with two allowed CPUs, a 320 MiB scope limit and no
+swap in that scope. The main matrix
+and 48-pair repeat shared a scope with 168 memory limit events. Neither
+the 96 triples nor the GC diagnostic hit the limit. No scope reported
+an OOM. EPYC used CPUs 8 through 16. Compare engines within a host.
+
+### When the estimate fails
+
+The [capacity rule](../docs/sdd/09-mergetree-performance.md#merge-worker-frame-capacity-and-the-next-scan)
+uses the already emitted prefix and the physical input stream sizes.
+For the 4, 8 and 16 GEOROC projections the estimated remaining ratios
+were 41.44%, 41.68% and 42.11%. The estimate has no role in deciding
+whether a part is valid.
+
+A stress test kept GEOROC keys and String lengths, replacing a chosen
+percentage of each value with seeded random bytes and the rest with
+zeros. Percentages change at output mark boundaries. In 48 pairs per
+shape, the prefix-only attempt added 1.59–1.68 ms to median merge
+time for 42/49, 42/52 and 46/48. Checking the input stream sizes
+avoided the retry in all three. It still missed 42/52/25 and 42/49/42.
+The middle mark overflowed, the one full-size retry preserved the exact
+bytes, and median merge cost rose by 1.54 and 1.39 ms respectively.
+Mean merge costs rose by 1.42 and 2.16 ms, process CPU by 1.60 and
+1.65 ms. The 42/52 case showed an unexplained +0.47 ms in mean process
+CPU [0.11, 0.84] even without retry. This is one of many intervals.
+Peak live storage can include the unsuccessful half buffer. A reliable
+speedup on arbitrary distributions is outside this evidence.
+
+With Crystal 1.22.3 the selected Mac suite passed 469 examples and
+the serial build passed the one applicable example. Both Linux hosts
+passed 135 checks and a separate single-CPU run. The Linux selection
+includes matching capacity exactly, exceeding it by one byte, both
+overflow sites, ordered write failures and cleanup. An extra Graviton
+run passed all nine pair tests including the interleaved input case.
+Replacing the safe inequality with unsigned source minus prefix
+raised OverflowError on that case. Crystal 1.21.0 passed 95 Mac
+examples and semantic builds for both Linux targets.
+
+Re-run after changes to mark shape, ownership, GC,
+compiler, host load, codec, validation or publication. The offline
+`wide-first-scan.zip` contains all three matrices, raw observations,
+source deltas and controls. Run `bash replay` in a fresh extraction to
+check the stored evidence and regenerate the tables.

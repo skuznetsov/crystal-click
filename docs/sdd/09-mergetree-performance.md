@@ -738,3 +738,46 @@ ownership, scheduling, GC or error propagation. Run
 [three-host study](../../benchmarks/WIDE_MERGE_DATASETS.md#ordered-string-frames-in-wide-merges)
 before carrying timings across compiler, binary, data or host changes.
 Omitting the assignment to `@merge_totals` restores serial frame emission.
+
+### Merge worker frame capacity and the next scan
+
+A merge and the first subsequent scan can run on the same GC heap.
+Keep collection policy, scan ownership and reader validation independent
+of the encoder. On Linux, the earlier frame of an already admitted
+String pair can try the [compact encoder](#compact-string-frame-attempt)
+in its own fresh workspace. Require at least 512 KiB of already emitted
+raw String values and at most half that many framed bytes, including
+headers. The pending pair contributes to neither count. A two-mark
+output therefore uses full capacity. Other targets retain the full bound.
+
+Sum the physical lengths of the required String value streams from
+the layouts already in hand. Decline the smaller buffer when this sum
+exceeds the emitted value bytes plus half the remaining decoded value
+bytes. Compute the remainder only after checking the exact totals. Row
+interleaving can inflate the prefix beyond the entire source sum, so
+never subtract the emitted size from that sum. In that case this
+test cannot veto the smaller buffer. The prefix and match samples
+still apply. The estimate reads no additional files.
+
+The [first-scan study](../../benchmarks/WIDE_MERGE_DATASETS.md#first-read-after-a-wide-merge)
+includes the macOS counterexample and two distributions where a
+poorly compressed middle mark still caused a retry (42/52/25 and
+42/49/42 percent random bytes in successive marks). On Graviton
+the retries raised median merge time by 1.54 and 1.39 ms respectively.
+
+The hint travels with the worker's owned job. It grants no permission
+to skip the normal match samples, overlap guards, available-space
+checks or validation. The sink holds the raw mark through drain. Only
+the completed frame crosses back to the caller, which still hashes and
+writes in order. A capacity miss can require one extra pass and a
+temporarily live half-sized allocation in addition to the full bound.
+Do not translate IO, validation or allocation failures into a retry.
+A change in the data distribution between marks can make the hint
+expensive. Never use a source checksum or a compression estimate to
+size an unchecked destination.
+
+To roll back the capacity change, pass `compact: false` when dispatching
+the pair. Exercise `spec/wide_merge_string_pair_spec.cr` with the normal
+and serial builds, including Linux with one allowed CPU. Recheck first
+and later scans, merge plus scan and process CPU on changes to mark
+sizes, GC, scheduling, compiler, linking or worker ownership.

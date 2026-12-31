@@ -138,6 +138,12 @@
   write both in order. Recheck with `spec/wide_merge_string_pair_spec.cr`,
   single-CPU affinity and the [GEOROC study](benchmarks/WIDE_MERGE_DATASETS.md#ordered-string-frames-in-wide-merges)
   when borrowing, admission, compression or GC changes.
+  A Linux worker may try half capacity after at least 512 KiB of
+  already emitted values compressed to half or less and source stream
+  sizes suggest the remaining pair can fit. Keep the exact
+  full-capacity retry and independent workspace. The same hint slowed
+  the first scan on M2 Max. Recheck the [first-read comparison](benchmarks/WIDE_MERGE_DATASETS.md#first-read-after-a-wide-merge)
+  with the same merge process and include skewed marks.
 
 ## SDK buffer lifetime and platform checks
 
