@@ -282,7 +282,6 @@ module CrystalClick
       # Consume a borrowed frame completely before encoding the next lane.
       key_mark_offset = @key_data_size
       size_mark_offset = @size_data_size
-      value_mark_offset = @value_data_size
 
       key_frame = PartWriterInfrastructure::StreamEncoding.encode_wide_words(key_raw, @frame_workspace, keys: true)
       next_key_data_size = checked_add(@key_data_size, key_frame.size.to_u64, "key data file")
@@ -300,30 +299,36 @@ module CrystalClick
       @size_data_size = next_size_data_size
       @size_raw_size = checked_add(@size_raw_size, row_bytes.to_u64, "String size raw size")
 
-      unless @value_bytes_in_mark == 0
-        value_raw = @value_raw[0, @value_bytes_in_mark]
-        value_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(value_raw, @frame_workspace)
-        next_value_data_size = checked_add(@value_data_size, value_frame.size.to_u64, "String data file")
-        value_data_file.write(value_frame)
-        @value_data_hash.update(value_frame)
-        @value_raw_hash.update(value_raw)
-        @value_data_size = next_value_data_size
-      end
-      @value_raw_size = checked_add(@value_raw_size, @value_bytes_in_mark.to_u64, "String raw size")
-
+      write_values(@value_raw[0, @value_bytes_in_mark], @rows_in_mark.to_u64)
       write_index_key(first_key)
       row_count = @rows_in_mark.to_u64
       write_mark(key_marks_file, @key_marks_hash, key_mark_offset, 0_u64, row_count)
       write_mark(size_marks_file, @size_marks_hash, size_mark_offset, 0_u64, row_count)
-      # Empty String marks have no value frame and point at the current end;
-      # nonempty marks point at the start saved before the frame was written.
-      write_mark(value_marks_file, @value_marks_hash, value_mark_offset, 0_u64, row_count)
 
       @mark_count = checked_add(@mark_count, 1_u64, "mark count")
       @rows_in_mark = 0
       @value_bytes_in_mark = 0
       @first_key_in_mark = nil
       nil
+    end
+
+    private def write_values(value_raw : Bytes, rows : UInt64) : Nil
+      emit_values(value_raw, rows)
+    end
+
+    private def emit_values(value_raw : Bytes, rows : UInt64, encoded : Bytes? = nil) : Nil
+      # Empty marks point to the current end and have no data frame.
+      value_mark_offset = @value_data_size
+      unless value_raw.empty?
+        value_frame = encoded || PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(value_raw, @frame_workspace)
+        next_value_data_size = checked_add(@value_data_size, value_frame.size.to_u64, "String data file")
+        value_data_file.write(value_frame)
+        @value_data_hash.update(value_frame)
+        @value_raw_hash.update(value_raw)
+        @value_data_size = next_value_data_size
+      end
+      @value_raw_size = checked_add(@value_raw_size, value_raw.size.to_u64, "String raw size")
+      write_mark(value_marks_file, @value_marks_hash, value_mark_offset, 0_u64, rows)
     end
 
     private def ensure_value_capacity(required : Int32) : Nil

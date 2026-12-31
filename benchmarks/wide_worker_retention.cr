@@ -20,6 +20,24 @@ end
 module CrystalClick::WidePartWriter
   class_property control : Array(String)?
 
+  # A parked encoder must not pin an entire merge mark. Keep a strong
+  # control outside this stack frame and observe the String behind the slice.
+  @[NoInline]
+  def self.retention_frame(mode)
+    values = Array(String).new(16) { |i| (97 + i).chr.to_s * ((2 + i % 2) * 1024 * 1024) }
+    self.control = values if mode == "frame-held"
+    weak = WeakRef.new(values)
+    refs = values.map { |value| WeakRef.new(value) }
+    unless mode == "frame-idle"
+      workspace = CrystalClick::PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new
+      8.times do |i|
+        frames = MergeStringFrames.new(values[2 * i].to_slice, values[2 * i + 1].to_slice)
+        raise "frame dispatch" unless try_encode_merge_pair(frames, workspace)
+      end
+    end
+    {weak, refs}
+  end
+
   @[NoInline]
   def self.retention_sample(part, mode)
     n = 65536
@@ -49,17 +67,25 @@ alias Enc = CrystalClick::PartWriterInfrastructure::StreamEncoding
 Enc.caller = Fiber.current.object_id
 name = File.tempname("retention-probe")
 mode = ARGV[0]? || ""
-abort "expected idle, serial, parallel or held" unless {"idle", "serial", "parallel", "held"}.includes?(mode)
+frame = {"frame", "frame-held", "frame-idle"}.includes?(mode)
+held = {"held", "frame-held"}.includes?(mode)
+abort "expected idle, serial, parallel, held, frame, frame-held or frame-idle" unless frame || {"idle", "serial", "parallel", "held"}.includes?(mode)
 begin
-  weak, refs = CrystalClick::WidePartWriter.retention_sample(name, mode)
+  weak, refs = if frame
+                 CrystalClick::WidePartWriter.retention_frame(mode)
+               else
+                 CrystalClick::WidePartWriter.retention_sample(name, mode)
+               end
   5.times { |i| raise "stack" unless scrub_stack(i).zero?; GC.collect }
   alive = refs.count { |w| w.value }
   puts "#{mode} worker_marks=#{Enc.other} array_alive=#{!!weak.value} live_strings=#{alive}/#{refs.size}"
-  raise "dispatch" unless Enc.other == ({"parallel", "held"}.includes?(mode) ? 16 : 0)
+  expected = frame ? (mode == "frame-idle" ? 0 : 8) : ({"parallel", "held"}.includes?(mode) ? 16 : 0)
+  puts "last_pair_alive=#{refs.last(2).map { |w| !!w.value }}" if frame
+  raise "dispatch" unless Enc.other == expected
   # Leave room for occasional conservative roots. The original regression
   # kept every sampled String alive in each Linux ARM64 debug run.
-  alarm = mode != "held" && (weak.value || alive > refs.size // 16)
-  raise "control" if mode == "held" && (!weak.value || alive != refs.size)
+  alarm = !held && (weak.value || alive > refs.size // 16)
+  raise "control" if held && (!weak.value || alive != refs.size)
 ensure
   FileUtils.rm_rf(name)
 end

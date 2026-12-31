@@ -1,4 +1,6 @@
 module CrystalClick
+  private record MergeStringFrames, first : Bytes, last : Bytes
+
   module WidePartWriter
     {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
       # Do not queue behind another part or grow a pool with the writer count.
@@ -15,6 +17,28 @@ module CrystalClick
           @@string_worker = StringStreamWorker.new
         rescue RuntimeError
           nil
+        end
+      end
+
+      # :nodoc:
+      # Both inputs belong to the merge sink. Only the caller uses its
+      # workspace. The first frame has fresh storage owned by this job.
+      def self.try_encode_merge_pair(frames : MergeStringFrames, workspace : PartWriterInfrastructure::StreamEncoding::LZ4Workspace) : Tuple(Bytes, Bytes)?
+        return nil unless @@string_worker_busy.compare_and_set(0, 1)[1]
+        begin
+          workspace.check_source!(frames.first)
+          workspace.check_source!(frames.last)
+          return nil unless (worker = string_worker) && worker.dispatch_frame(frames.first)
+          begin
+            last_frame = PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(frames.last, workspace)
+          ensure
+            # Never release the lease or replay a job before it has drained.
+            # A failure in the earlier frame takes precedence.
+            first_frame = worker.drain_frame
+          end
+          {first_frame, last_frame}
+        ensure
+          @@string_worker_busy.set(0)
         end
       end
 
@@ -121,9 +145,9 @@ module CrystalClick
           Verified
         end
 
-        @pending : Tuple(String | PendingStage, String, Slice(String), Int32) | KeyReadback | Nil
+        @pending : Tuple(String | PendingStage, String, Slice(String), Int32) | KeyReadback | Bytes | Nil
         @stopped : Exception?
-        @result : Array(ChecksumRecord) | Exception | Readback | Nil
+        @result : Array(ChecksumRecord) | Exception | Readback | Bytes | Nil
 
         def initialize
           Fiber::ExecutionContext::Isolated.new("wide-strings") do
@@ -139,9 +163,14 @@ module CrystalClick
           submit(KeyReadback.new(stage, column, keys, rows))
         end
 
+        def dispatch_frame(raw : Bytes) : Bool
+          submit(raw)
+        end
+
         private def submit(input) : Bool
           @lock.synchronize do
-            return false if @stopped
+            # Never mix a new request with an undrained result.
+            return false if @stopped || @pending || @result
             @pending = input
             @ready.signal
             true
@@ -179,9 +208,11 @@ module CrystalClick
         # The single lease excludes redispatch until drain. Keep the input
         # and all per-job locals off the stack frame parked between jobs.
         @[NoInline]
-        private def run_one : Array(ChecksumRecord) | Exception | Readback
+        private def run_one : Array(ChecksumRecord) | Exception | Readback | Bytes
           input = @pending.not_nil!
-          if input.is_a?(KeyReadback)
+          if input.is_a?(Bytes)
+            PartWriterInfrastructure::StreamEncoding.encode_lz4_record_frame(input, PartWriterInfrastructure::StreamEncoding::LZ4Workspace.new)
+          elsif input.is_a?(KeyReadback)
             StagedTypedStringPartValidator.validate_keys(input.stage, input.column, input.keys, input.rows)
             Readback::Verified
           else
@@ -208,6 +239,12 @@ module CrystalClick
         # scheduler. Keep the result and the lease until that handoff.
         def drain : Array(ChecksumRecord) | Exception
           receive_result.as(Array(ChecksumRecord) | Exception)
+        end
+
+        def drain_frame : Bytes
+          result = receive_result
+          raise result if result.is_a?(Exception)
+          result.as(Bytes)
         end
 
         def drain_keys : Nil

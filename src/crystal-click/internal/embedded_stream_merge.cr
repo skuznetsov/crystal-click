@@ -98,9 +98,8 @@ module CrystalClick
         end
       end
 
-      # Only the first mark of each source is decoded here. When these
-      # marks cover all rows and fit together, their decoded String lanes
-      # give the complete output size before any batch borrows the buffer.
+      # Only the first mark of each source has been decoded. Its counts
+      # describe the entire merge only when there are no more source marks.
       def reserve_single_mark(inputs : Array(MergeSourceCursor)) : Nil
         rows = 0
         bytes = 0
@@ -108,10 +107,66 @@ module CrystalClick
           return unless input.mark_rows.to_u64 == input.rows
           rows += input.mark_rows
           bytes += input.mark_value_bytes
-          return unless fits_mark?(rows, bytes)
+          return if bytes > MAX_STRING_GRANULE_BYTES
         end
-        ensure_value_capacity(bytes)
+        if fits_mark?(rows, bytes)
+          ensure_value_capacity(bytes)
+        else
+          {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+            if bytes >= 2 * MIN_PAIR_BYTES
+              {% if flag?(:linux) %}
+                # With only one schedulable CPU keep the single buffer.
+                return if Crystal::System.effective_cpu_count < 2
+              {% end %}
+              @merge_totals = {rows.to_u64, bytes.to_u64}
+            end
+          {% end %}
+        end
       end
+
+      {% unless flag?(:without_mt) || (flag?(:preview_mt) && !flag?(:execution_context)) %}
+        private MIN_PAIR_BYTES = 512 * 1024
+        private MAX_PAIR_BYTES = 4 * 1024 * 1024
+        @merge_totals : Tuple(UInt64, UInt64)?
+        @deferred_values : Bytes?
+
+        # At most one full mark waits for its successor. Both are owned by
+        # this sink. No job is live while rows are copied or a cursor advances.
+        private def write_values(value_raw : Bytes, rows : UInt64) : Nil
+          if totals = @merge_totals
+            total_rows, total_bytes = totals
+            if first = @deferred_values
+              unless @rows == total_rows && @value_raw_size + first.size.to_u64 + value_raw.size.to_u64 == total_bytes
+                raise CorruptPartError.new("Wide merge tail does not match decoded inputs")
+              end
+              frames = MergeStringFrames.new(first, value_raw)
+              if pair = WidePartWriter.try_encode_merge_pair(frames, @frame_workspace)
+                emit_values(first, @rows_per_mark.to_u64, pair[0])
+                @deferred_values = nil
+                emit_values(value_raw, rows, pair[1])
+                return
+              end
+              # A busy or unavailable worker has accepted neither frame.
+              emit_values(first, @rows_per_mark.to_u64)
+              @deferred_values = nil
+            elsif rows == @rows_per_mark && @rows < total_rows && total_rows - @rows <= @rows_per_mark &&
+                  MIN_PAIR_BYTES <= value_raw.size <= MAX_PAIR_BYTES
+              remaining = total_bytes - @value_raw_size - value_raw.size.to_u64
+              if MIN_PAIR_BYTES <= remaining <= MAX_PAIR_BYTES && @value_raw.size <= MAX_PAIR_BYTES
+                @deferred_values = value_raw
+                @value_raw = Bytes.new(remaining.to_i)
+                return
+              end
+            end
+          end
+          super
+        end
+
+        protected def finish : Nil
+          super
+          raise CorruptPartError.new("Wide merge tail is absent") if @deferred_values
+        end
+      {% end %}
 
       def batch : Batch
         ensure_writable!

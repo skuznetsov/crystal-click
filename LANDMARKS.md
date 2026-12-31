@@ -132,6 +132,13 @@
   and process wall time on allocator, decoder, workload or host changes.
   The four-part recovery does not imply an independent reader speedup.
 
+- [Ordered String tails](docs/sdd/09-mergetree-performance.md#ordered-string-frames-at-the-end-of-a-merge)
+  need exact decoded totals and two bounded, disjoint payloads. The shared
+  worker encodes the earlier frame. Drain before releasing the lease and
+  write both in order. Recheck with `spec/wide_merge_string_pair_spec.cr`,
+  single-CPU affinity and the [GEOROC study](benchmarks/WIDE_MERGE_DATASETS.md#ordered-string-frames-in-wide-merges)
+  when borrowing, admission, compression or GC changes.
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

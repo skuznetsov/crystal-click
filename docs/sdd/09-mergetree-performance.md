@@ -674,12 +674,13 @@ Each cursor must have `mark_rows == rows`. Its decoded value slice
 has exactly the byte length checked against that mark's String sizes.
 The stable merge copies each row once without filtering, converting or
 deduplicating it. Permutations, duplicate keys and empty strings preserve
-the total. After adding each source, require the running totals to fit
-the remaining row and String budgets. The prior totals and the next
-decoded mark are each at most 65,536 rows and 16 MiB, so the additions
-fit Int32 even on the rejecting step. A failed check leaves the output
-untouched. The ordinary allocator retains its 64 KiB minimum and needs
-no allocation for an empty lane.
+the total. Reject a running byte count above 16 MiB. The prior total and
+the next decoded mark are each at most 16 MiB. At most 16 sources of
+65,536 rows give 1,048,576 rows, so both additions fit Int32 even on
+the rejecting step. Reserve the complete lane only when the final counts
+fit one mark. Larger row counts may qualify for the two-frame path below.
+The ordinary allocator retains its 64 KiB minimum and needs no
+allocation for an empty lane.
 
 This is a capacity hint only. It grants no permission to consume a
 row, skip an ordering check, trust metadata, release a buffer, or
@@ -694,5 +695,46 @@ if cursors gain spare capacity in their exposed slices, conversions
 change output lengths, batches can outlive a call, or any bounds change.
 Repeat the [paired study](../../benchmarks/WIDE_MERGE_DATASETS.md#single-mark-string-reservation-on-epyc)
 including full process time and scan after a merge. Removing the
-reservation call and its two private-class helpers restores incremental
-growth without a format migration.
+reservation call also disables tail pairing. Neither path changes the
+part format.
+
+## Ordered String frames at the end of a merge
+
+Only the embedded merge sink has the complete decoded totals above.
+With at most 16 MiB across all rows, byte capacity cannot force an
+earlier mark boundary. After a full mark, a positive remainder of at
+most one mark of rows therefore identifies the last pair. Subtract
+previously emitted raw bytes and the current payload from the total.
+Both payloads must be between 512 KiB and 4 MiB inclusive, and the
+current backing buffer must be at most 4 MiB. Linux additionally needs
+at least two CPUs in the caller's affinity mask. An unknown count
+disables pairing. This check does not account for CPU quotas.
+
+Keep the penultimate payload in its original buffer and allocate the
+exact remainder for the final mark. Batches cannot span the swap.
+Check the final row and byte totals before submitting a job. A missing
+tail, either encoder failure or either write failure aborts the stage.
+A busy or unavailable String worker accepts no job, so the caller can
+emit both frames serially. Otherwise the worker gets a fresh LZ4
+workspace and the caller encodes the last mark in the sink's workspace.
+The caller always drains the earlier job before releasing the shared
+lease, including on error. Never retry an accepted job. An earlier
+frame error takes precedence over a later one.
+
+Only the caller writes data and marks, advances offsets, and updates
+the compressed and raw stream hashes in row order. Each encoder uses
+the existing frame checksum. An empty mark still points to the current
+end and emits no frame. Staged readback, source validation, exclusive
+publication and failure cleanup apply to both paths.
+
+A merge may hold an extra raw buffer and an extra encoded frame plus
+the match table. The shared slot limits active worker jobs, not the
+number of callers holding buffers. Inserts and merges can divert one
+another to the serial path. Conservative collection can delay reclamation.
+Recheck on changes to borrowing, row filtering, granule limits, scratch
+ownership, scheduling, GC or error propagation. Run
+`crystal spec spec/wide_merge_string_pair_spec.cr` normally, with
+`-Dwithout_mt` and on Linux with one allowed CPU. Repeat the
+[three-host study](../../benchmarks/WIDE_MERGE_DATASETS.md#ordered-string-frames-in-wide-merges)
+before carrying timings across compiler, binary, data or host changes.
+Omitting the assignment to `@merge_totals` restores serial frame emission.

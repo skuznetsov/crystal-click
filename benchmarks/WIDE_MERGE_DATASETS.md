@@ -4462,3 +4462,105 @@ CI spec selections. These checks do not compare entire binaries or run
 the CI suite.
 Refresh after changes to compiler, link layout, inputs, validation,
 concurrency, host load or initial file descriptor state.
+
+## Ordered String frames in Wide merges
+
+GEOROC has 23,504 rows and 6,861,895 bytes of String values in this
+projection. Its last two marks can be compressed independently. The new
+merge sink waits until both inputs are complete, then overlaps LZ4 and
+the two frame checksums. The caller still writes in order and maintains
+both stream hashes. The rest of the merge includes the same closed-stage
+readback, source checks and catalog publication as `a97b17a1`.
+
+At ClickHouse 27.1 revision `5990dbac`, see
+[ParallelCompressedWriteBuffer.cpp](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Compression/ParallelCompressedWriteBuffer.cpp#L132-L149)
+for the ordering of compression, frame checksum and output. See
+[MergeTreeWriterStream.h](https://github.com/ClickHouse/ClickHouse/blob/5990dbacadd0f1d4cfbc52e5301140dd274fb90a/src/Storages/MergeTree/MergeTreeWriterStream.h#L76-L90)
+for the separate stream hashes. These are design references. The native
+probe measures synchronous `OPTIMIZE FINAL` without attributing its time
+to that parallel buffer.
+
+### GEOROC results
+
+Values in each timing triple are baseline SDK / new SDK / ClickHouse
+in milliseconds. The change compares the two SDK medians. Each of the
+six engine orders ran twice in fresh processes after an excluded warmup.
+The String column uses six separate instrumented pairs and measures
+foreground time including any wait, checksums and write. The last two
+columns use 24 further SDK pairs per row. Each sum is computed within
+one invocation before taking the median.
+
+| Host | Parts | Merge p50 | Merge p95 | Merge change | String change | Repeat merge | Repeat merge + scan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | 4 | 39.29 / 34.85 / 20.82 | 66.13 / 49.97 / 33.71 | -11.30% | -24.93% | -8.09% | -6.96% |
+| M2 Max | 8 | 46.73 / 41.63 / 23.87 | 61.75 / 64.22 / 53.79 | -10.91% | +1.16% | -6.93% | -7.33% |
+| M2 Max | 16 | 60.67 / 57.33 / 27.73 | 98.92 / 74.16 / 60.60 | -5.51% | -14.82% | -0.77% | -3.41% |
+| Graviton | 4 | 32.21 / 28.73 / 18.98 | 33.70 / 31.11 / 19.59 | -10.82% | -23.05% | -13.67% | -12.78% |
+| Graviton | 8 | 33.83 / 30.69 / 19.16 | 35.87 / 32.29 / 22.89 | -9.29% | -27.84% | -11.50% | -9.95% |
+| Graviton | 16 | 35.40 / 33.03 / 19.74 | 38.01 / 34.28 / 20.91 | -6.68% | -19.48% | -8.15% | -7.87% |
+| EPYC | 4 | 49.42 / 44.04 / 25.85 | 52.26 / 46.67 / 27.35 | -10.89% | -21.68% | -8.48% | -7.97% |
+| EPYC | 8 | 50.61 / 45.68 / 28.37 | 51.46 / 48.18 / 28.83 | -9.74% | -22.73% | -11.41% | -11.88% |
+| EPYC | 16 | 54.13 / 48.69 / 27.62 | 56.28 / 51.39 / 28.67 | -10.05% | -22.13% | -4.24% | -3.71% |
+
+Both Linux hosts won all 72 primary GEOROC pairs combined. The String
+interval fell by 19–28% there. Neither a faster individual write nor a
+faster stream hash follows from overlapping the two encoders. The new
+String timer includes the value mark, previously charged to marks.
+The paired repeat won 69 of 72 merges on Graviton and 71 of 72 on EPYC.
+Graviton at eight parts had a slower first scan in both runs, +16.41%
+then +12.47% (3.01 to 3.38 ms). Its combined repeat still fell by 9.95%.
+On EPYC at 16 parts the scan changed from −21.10% to +1.86% in the
+repeat. There is no general read speedup.
+
+The first loaded M2 Max run gave +4.52%, +7.90% and −19.57% for merge
+p50. The table uses the entire subsequent matrix at lower load, with
+the original kept separately. Eight-part p95 rose 4.00% in that matrix.
+At 16 parts only 13 of the 24 follow-up pairs improved. The descriptive
+paired interval covers zero. A stable gain there remains unconfirmed.
+The timed macOS binary predates a Linux-only affinity guard. Its entire
+4,876,948-byte Mach-O text section matched the rebuild. The complete
+binaries differed.
+
+### Controls and limits
+
+All 36 cells used the same rows at 4, 8 and 16 parts. MTA had 49,504
+rows, MusicBrainz 120,208 and ChEMBL 8,192. ClickHouse had a lower merge
+p50 in all 36 cells. The other three datasets gave mixed SDK changes.
+Their merge p50 changes across the three fan-ins are shown below.
+
+| Host | MTA | MusicBrainz | ChEMBL |
+| --- | ---: | ---: | ---: |
+| M2 Max | -4.96% / -9.57% / +3.57% | +4.03% / -8.66% / -1.69% | +3.43% / +6.13% / -7.22% |
+| Graviton | +0.12% / -0.33% / +2.36% | -0.75% / -0.78% / -0.46% | -0.74% / -0.34% / +0.10% |
+| EPYC | +0.30% / -0.51% / +0.43% | +0.86% / +0.34% / -0.75% | -1.85% / +1.47% / -0.41% |
+
+With one allowed CPU on Graviton, the unguarded eight-part merge lost
+11 of 12 pairs (+2.83% p50). Requiring at least two CPUs in the Linux
+affinity mask before deferring a frame restored serial execution
+(34.63 to 34.69 ms, +0.18%). This does not detect cgroup quotas.
+With two CPUs and unchanged lengths, random bytes gave −0.47% and a
+sparse repeated prefix −5.71%. Compression work matters. Neither
+concurrent insert pressure nor cold worker startup was isolated.
+
+The two SDK trees matched the same frozen byte references. Each native
+ClickHouse tree matched its own host reference. Ordered keys and binary
+values were checked independently on the retained scan. With Crystal
+1.22.3 the focused suites passed 466 examples on M2 Max and 131 per
+Linux host. Tests include forced collection, serial fallback, one-CPU
+admission, encoder and write failures, publication cleanup and retry.
+Crystal 1.21.0 passed 92 examples on macOS and semantic compilation of
+the same selection for both Linux targets.
+
+A caller can hold another raw mark up to 4 MiB plus a compressed frame
+and workspace. The shared worker bounds active jobs only. In twelve
+M2 Max diagnostic runs after five collections, one run retained 3 of
+16 inputs and triggered the WeakRef alarm. Eleven retained one, as did
+the idle controls. Neither last input survived in the worker runs.
+These checks do not bound encoded output retention or total memory
+across simultaneous merges.
+
+Run `bash replay` inside the unpacked `wide-merge-strings.zip` for the
+36 comparisons, paired samples, follow-ups, alternate builds and
+negative checks. Refresh the evidence after changes to input shape,
+scheduler, GC, compiler, linkage, borrowing, compression, verification
+or publication.
