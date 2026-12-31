@@ -145,6 +145,14 @@
   the first scan on M2 Max. Recheck the [first-read comparison](benchmarks/WIDE_MERGE_DATASETS.md#first-read-after-a-wide-merge)
   with the same merge process and include skewed marks.
 
+- [M2 Max first-read tail](benchmarks/WIDE_MERGE_DATASETS.md#first-read-tail-on-m2-max)
+  after an eight-part GEOROC merge changed direction between two
+  balanced windows with the same trial decoder. Keep checked lookahead
+  and independent verification storage. A faster decoder in isolation
+  also lost full reads on EPYC. Recheck both launch orders, identical
+  binary controls, GC spans and long matches on compiler or load changes.
+  A speculative store must not expand [logical LZ4 history](spec/lz4_wide_fast_path_spec.cr).
+
 ## SDK buffer lifetime and platform checks
 
 - [Retained columns](docs/sdk-guide.md#keep-a-slice-without-copying-its-payload)

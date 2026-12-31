@@ -116,6 +116,37 @@ describe CrystalClick::LZ4 do
     end
   end
 
+  it "counts only logical history after a speculative short match in both loops" do
+    prefix, history = LZ4WideFastPathFixture.seeded_prefix(59)
+    # Leave exactly 18 input and 32 output bytes at the first match
+    # (then fall back) or the second match (then stay in the fast loop).
+    {false, true}.each do |fast_second|
+      literals = Bytes.new(fast_second ? 9 : 0) { |i| (0x80 + i).to_u8 }
+      tail = Bytes.new(fast_second ? 5 : 11) { |i| (0xc0 + i).to_u8 }
+      token = fast_second ? 0x9e_u8 : 0x0d_u8
+      size = history.size + (fast_second ? 36 : 32)
+      limit = history.size + 4 + literals.size
+      capacity = size + CrystalClick::LZ4::PADDING_SIZE
+      {16, 17, 18, 68}.each do |distance|
+        {1, 3, 4, 16, 17, 18, limit, limit + 1}.each do |second|
+          encoded = prefix + Bytes[0x00, distance.to_u8, 0, token] + literals
+          encoded += Bytes[second.to_u8, 0, (tail.size << 4).to_u8] + tail
+          storage = LZ4WideFastPathFixture.guarded_output(size, CrystalClick::LZ4::PADDING_SIZE, 0x95_u8)
+          target = storage[LZ4WideFastPathFixture::GUARD_SIZE, capacity]
+          if second > limit
+            expect_raises(CrystalClick::CorruptPartError, "invalid LZ4 match distance") do
+              CrystalClick::LZ4.decode_into_disjoint_padded(encoded, target, size)
+            end
+          else
+            exact = CrystalClick::LZ4.decode(encoded, size)
+            CrystalClick::LZ4.decode_into_disjoint_padded(encoded, target, size).should eq(exact)
+          end
+          LZ4WideFastPathFixture.check_outer_guards(storage, capacity, 0x95_u8)
+        end
+      end
+    end
+  end
+
   it "rejects invalid wide distances and a truncated final literal run inside outer guards" do
     encoded, expected = LZ4WideFastPathFixture.short_pair(14, 18, 82, 0x35)
     distance_offset = LZ4WideFastPathFixture::PREFIX_OUTPUT_SIZE + 1 + 14

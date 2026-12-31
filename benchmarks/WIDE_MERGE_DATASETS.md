@@ -4567,9 +4567,10 @@ or publication.
 
 ## First read after a Wide merge
 
-The Linux change recovered the first-scan time lost when `684b22ed`
-parallelized the last two String frames. On Graviton, 96 matched
-three-way runs of GEOROC with eight parts gave the following times.
+On Graviton with eight parts the Linux change recovered the first-scan
+time lost when `684b22ed` parallelized the last two String frames.
+EPYC was compared only with `684b22ed`. The 96 matched three-way
+runs of GEOROC on Graviton gave the following times.
 They preserve the merge gain over the earlier serial path. There is no
 clear first-scan gain over that serial path.
 
@@ -4747,3 +4748,399 @@ compiler, host load, codec, validation or publication. The offline
 `wide-first-scan.zip` contains all three matrices, raw observations,
 source deltas and controls. Run `bash replay` in a fresh extraction to
 check the stored evidence and regenerate the tables.
+
+## First-read tail on M2 Max
+
+We kept the SDK at `4f68d6f2` and added a regression test for
+[chained LZ4 matches](../spec/lz4_wide_fast_path_spec.cr). The tested
+decoder did not reliably lower the first-read p95 after an eight-part GEOROC
+merge. Across two balanced windows it changed from 23.680 to
+25.297 ms (+6.82%). ClickHouse 27.1 took 21.025 ms. The 95% block
+interval for the change was [-2.069, +5.071] ms. The within-block
+randomization check gave two-sided p = 0.499.
+
+Each SDK ran 960 times and ClickHouse ran 480 times. The trial was
+slower at p95 in the first window and faster in the second. Even
+ClickHouse p95 went from 18.519 to 39.233 ms between the first and
+second halves of the first window, then from 16.480 to 6.995 ms in
+the next window. These are consecutive time ranges on a shared host.
+Each engine kept its executable throughout both windows. The faster
+window actually had the higher median one-minute load average
+(158.4 versus 49.6). Median time across the five scans in each block,
+then across blocks, fell from 7.748 to 4.464 ms. Load alone does not
+explain the result. These data cannot separate the effects of GC,
+scheduling and other activity on the host.
+
+For base minus ClickHouse, using the same 16-block resampling, p50
+differed by +1.748 ms [+1.391, +2.158] and p95 by +2.655 ms
+[−2.039, +7.616]. ClickHouse had the lower median. The measurements
+do not resolve which engine has the lower p95. Repeating the comparison
+between labels of the same executable gave p95 differences of
+−0.728 ms [−6.003, +3.522] for the base and +0.365 ms [−7.374, +6.747]
+for the trial.
+
+### GEOROC with eight parts
+
+Base and trial below refer to the unchanged SDK and the experimental
+short-match decoder. All times include the first scan only unless
+the row specifies a different metric.
+
+| Window | First scan | SDK base, ms | Trial, ms | CH 27.1, ms | Change | Difference 95% interval, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pooled | p95 | 23.680 | 25.297 | 21.025 | +6.82% | [-2.069, +5.071] |
+| Pooled | p50 | 5.778 | 5.870 | 4.030 | +1.58% | [-0.281, +0.446] |
+| First | p95 | 29.699 | 32.031 | 26.481 | +7.85% | [-2.791, +8.941] |
+| First | p50 | 7.854 | 8.508 | 5.630 | +8.33% | [+0.057, +1.342] |
+| Second | p95 | 14.883 | 13.699 | 11.848 | -7.96% | [-3.602, +1.942] |
+| Second | p50 | 4.611 | 4.547 | 3.015 | -1.39% | [-0.182, +0.100] |
+
+The two labels of an identical executable also differ. The following
+are the signed p95 differences between those labels, in ms.
+
+| Window | Base B − A | Trial B − A |
+| --- | ---: | ---: |
+| First | +1.483 | +2.326 |
+| Second | +1.469 | -1.460 |
+
+| Pooled | Base p50 / p95, ms | Trial p50 / p95, ms | CH p50 / p95, ms |
+| --- | ---: | ---: | ---: |
+| Merge | 64.377 / 260.701 | 65.046 / 250.424 | 38.034 / 161.957 |
+| Merge + scan | 71.522 / 275.324 | 72.610 / 275.478 | 43.105 / 174.766 |
+| Whole process | 213.644 / 738.869 | 217.387 / 777.035 | 139.830 / 537.641 |
+| Process CPU | 173.165 / 265.022 | 171.838 / 284.558 | 91.142 / 147.760 |
+
+### Why we investigated GC
+
+The original M2 Max comparison of `684b22ed` and `4f68d6f2` showed
+5.463 to 7.526 ms p95 in 120 randomly ordered pairs. A fresh run of
+the same frozen executables gave 10.102 to 12.789 ms in 240 pairs.
+Paired moving-block bootstrap intervals for the p95 difference were
+[−0.148, +3.128] and [−2.847, +5.340] ms. Both point estimates went
+up, but neither comparison isolated a stable binary effect. The
+capacity hint in `4f68d6f2` runs only on Linux. The worker job
+representation also changed on macOS, so this is not a comparison
+of identical executable files.
+
+A secondary check pooled all 360 historical pairs, resampling within
+each window. The p95 difference was +1.637 ms [−0.234, +4.582].
+Giving each window's p95 difference equal weight gave +2.375 ms
+[−0.111, +4.781]. The paired median difference was +0.048 ms
+[−0.043, +0.141]. These intervals leave a slowdown possible.
+
+For the eight-part projection the three String frames contain
+1,842,703, 2,107,404 and 2,911,788 raw bytes. The packed reader already
+transfers all nine decoded pieces (keys, lengths, payloads) into owned
+results. The first two mark boundaries also need exact private
+snapshots of the following encoded frames, 2,113,364 bytes in total.
+A reader experiment saved about 1 MB by growing and reusing this
+snapshot but increased the mean number of collections during the scan
+from 1.74 to 2.08 in separate diagnostic builds. The uninstrumented
+median rose 4% in 128 pairs. Allocating the decoded destination before
+copying the snapshot also lost 93 of 144 paired reads. Keep the exact
+snapshot and its original allocation order.
+
+In the 120-scan baseline probe, the slowest six scans averaged
+10.018 ms against 4.360 for the remaining 114. Of the 5.658 ms excess,
+3.289 ms fell inside GC event intervals and 2.369 ms outside them.
+Process CPU increased by just 0.931 ms. The slowest six averaged 2.50
+collections against 1.70 in the rest. The split is descriptive.
+
+Collection event spans include time waiting for the scheduler. In one
+contended control of 72 scans the slowest four took a median 28.815 ms
+wall time and 6.298 ms of process CPU in the scan interval. The
+difference includes waits and the process clock sums CPU across
+threads. It does not identify a specific blocking operation. Thread
+clock deltas can cross a fiber migration and are excluded. Changing
+the number of GC marker threads affects the whole application. In a
+separate 48-block diagnostic, one marker lowered scan p95 but merge
+p95 rose from 164 to 349 ms. There is no GC tuning in the SDK.
+
+### What a closed sink can give the verifier
+
+In a separate executable each of the 24 orderings of four policies ran
+three times after warmup. The following measurements include diagnostic
+probes and cover GEOROC with eight parts on M2 Max. Allocated MB are
+the median cumulative managed bytes from process start to scan entry,
+including the inserts. GC counts refer only to the first scan.
+
+| Verification storage reused | Allocated MB | Mean collections | Scan p50 / p95, ms | Merge p50, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Neither | 90.64 | 2.21 | 4.836 / 15.790 | 41.434 |
+| Compressed input | 87.68 | 2.40 | 4.829 / 9.208 | 43.861 |
+| Decoded output | 83.78 | 2.13 | 4.849 / 11.553 | 43.350 |
+| Both | 80.81 | 1.86 | 4.540 / 12.940 | 38.440 |
+
+Only the combined handoff reduced both median phase times and the
+collection count. It eliminated scans with at least three collections
+in this diagnostic (35/72 to 0/72). The input-only variant had the
+lowest observed scan p95, but it increased both collection count and
+median merge time. The diagnostic saved allocations during verification
+and left first-scan allocations around 9.55 MB. It does not measure
+peak residency or directly identify the lifetime of particular objects.
+
+### Why the buffer handoff was rejected
+
+A closed writer can still contain the exact data the verifier expects.
+Using that storage without clearing it risks masking an incomplete
+write. In addition, with the unrestricted handoff the median first
+read on Graviton went from 3.038 to 4.089 ms in 48 pairs (no wins),
+despite a 3.18% lower merge median. EPYC went from 3.982 to 5.062 ms
+(five wins). A second build disabled the handoff on Linux but still
+returned the sink. EPYC lost 47 of 48 reads and the median sum rose
+6.41%. That experiment did not distinguish lifetime from code layout.
+
+Two M2 Max experiments varied heap pressure in a single instrumented
+executable per experiment. Each ran 144 triples, covering all six
+orders three times at each of eight allocation offsets.
+
+* Before the merge, allocate zero to seven dead 2 MiB buffers.
+  Compare existing storage, new buffers sized to observed maxima and
+  reuse after volatile clearing. Scan p50 was 4.363 / 4.647 / 4.700 ms,
+  p95 was 7.262 / 6.847 / 6.326 ms and median scan process CPU was
+  6.631 / 7.220 / 7.271 ms. Mean collections were 1.86 / 1.99 / 2.08.
+  The offsets did not uniformly cover heap states at scan entry.
+* Just before reading, add zero to seven groups of four 128 KiB
+  allocations. Compare the existing snapshot, private native storage
+  with explicit clearing and release, and early release of the managed
+  copy after clearing. Scan p50 was 3.645 / 3.821 / 3.807 ms, p95 was
+  4.909 / 5.143 / 5.437 ms and mean collections were 0.96 / 0.98 / 1.19.
+
+These are separate diagnostic programs and load windows. Neither result
+justifies changing ownership, clearing, GC policy or the reader's
+snapshot guarantee. All four remain unchanged.
+
+### Reducing work within the scan
+
+The merged GEOROC String frames contained 561,470 LZ4 sequences,
+including three terminal literal runs. Of those, 509,535 (90.75%)
+had fewer than 15 literals, a 4–18 byte match and a distance of at least
+16. This count precedes the specialized token cases and loop margins.
+It is an upper bound on entries to the changed branch.
+
+ClickHouse at `5990dbac`, in `src/Compression/LZ4_decompress_faster.cpp`,
+separates common short copies from extended matches. CrystalClick
+keeps its own [disjoint padded decoder](../src/crystal-click/internal/lz4.cr).
+In the trial, short wide matches ran before extension handling.
+Only matches of length 17 or 18 copied two more bytes after the
+16-byte store. The 0x1b and paired 0x04 cases still took precedence.
+No file, checksum, verification, error or publication rule changed.
+
+The ClickHouse reader can stop before the next compressed frame for
+an aligned boundary (`MergeTreeReaderStream.cpp`, lines 680–688 at
+the same revision). CrystalClick checks the following frame as well.
+Skipping that work would change which corruptions the current read
+reports. All trials kept that check.
+
+### Short-match controls
+
+The first trial copied the extra two bytes for every short match.
+Its single Mac window (480 reads per SDK) gave p95 8.498 to 7.599 ms,
+with the 95% block interval for the difference spanning zero. A periodic
+record with one literal and a 16-byte match at distance 17 made the
+decoder **93% slower on Graviton and 122% slower on EPYC**. Neither
+host won any of its 120 pairs. There are only 275 short matches of
+length at most 16 at that distance in the three real frames and none
+with this exact shape. This is why the GEOROC stream alone missed it.
+
+A threshold of 18 would make the extra load independent of the current
+store, but it could still cross two earlier stores. At distance 34
+this version lost 16.82% on EPYC. The same penalty did not reproduce
+at 51 or 68, or on Graviton. These timings do not establish a hardware
+cause. The final experiment therefore kept the original memory accesses
+for every distance. Timing shifts in unmodified paired-token paths also suggest
+sensitivity to code layout. Treat a gain as specific to these builds.
+
+The four LZ4 spec files cover exact margins, overlap, invalid distances,
+truncation and length extensions. The added example places a four-byte
+match before a second match in either the fast or the checked loop.
+Only the produced prefix and current literals count as history. A
+distance reaching one byte before the output must fail even if an
+earlier match stored more bytes than it logically produced. On a
+disposable copy of the restored decoder, changing the upper-bound
+test from `>` to `>=` rejected a valid match. The new example caught
+the error. Sixteen guard bytes on either side of the padded output must
+survive every trial. In a separate optimized build the two fast
+decoders and the exact decoder matched liblz4 1.11.1 on 9,938 generated
+blocks and the three real frames, with two destination fills. Forcing the
+cursor to advance by 16 or omitting the 17th byte each failed the
+oracle check.
+
+Median paired decoder time change in 120 pairs, each with three
+traversals in a separate executable. The MTA, long and near-distance
+controls on Mac overlapped a local build. All other Mac decoder trials
+ran after our builds. Concurrent unrelated work continued throughout.
+These programs can inline or lay out the decoder differently from the
+storage harness.
+
+| Input | M2 Max | Graviton | EPYC |
+| --- | ---: | ---: | ---: |
+| GEOROC, all three frames | -5.39% | -2.18% | -4.44% |
+| MTA, all seven frames | -0.42% | +4.23% | -2.60% |
+| One literal, 16-byte match, distance 17 | -0.41% | -4.89% | -17.27% |
+| Same, distance 34 | +1.39% | -9.64% | -17.59% |
+| Same, distance 51 | +1.27% | -9.66% | -17.86% |
+| Same, distance 68 | -0.37% | -9.52% | -17.81% |
+| 29-byte match, distance 64 | +1.62% | +6.71% | +12.28% |
+| 12-byte match, distance 8 | +9.31% | +2.67% | +1.33% |
+| 12-byte match, distance 1 | +5.24% | -1.96% | +0.02% |
+| Paired 0x04 tokens | -12.46% | +13.85% | +1.84% |
+| Paired 0x1b tokens | +1.17% | -0.03% | -0.10% |
+
+### Why the decoder stayed unchanged
+
+The isolated decoder improved on the real GEOROC payloads on all
+three hosts. That result did not predict the first read. Across the
+three part counts on EPYC, the trial lost 115 of 180 matched reads
+and the median paired change was +2.52%. On 29-byte matches it lost
+120 of 120 isolated pairs on EPYC and 119 on Graviton. The Mac
+replication did not establish a tail benefit that could justify a
+platform-specific change. We retained the original decoder.
+
+EPYC also lost time on GEOROC during insert (+0.69% paired median,
+52/180 wins) and merge (+0.77%, 62/180). In the two EPYC object
+files, 5,251 text symbols matched by name and order. Only the padded
+decoder changed size (3,859 to 3,786 bytes), shifting 4,405 later
+symbols by 80 bytes. We cannot attribute the observed differences
+solely to decoding work. In the separate EPYC MTA decoder control,
+the paired change was −0.99% with the base first and −4.62% with the
+trial first (60 pairs each).
+
+On M2 Max the separate 48 pairs for eight parts favored the trial
+at p50 (4.354 to 4.159 ms) but its p95 went from 6.693 to 7.808 ms.
+The observed base minus ClickHouse p95 difference also changed sign
+between the 12-triple cell and the long windows. Use the larger sample
+and its interval for the tail comparison. Across all 36 cells the
+base had a lower p50 than ClickHouse in 4 and a lower p95 in 9.
+These are descriptive counts on the fixed fixtures.
+
+### Comparison protocol
+
+The base is `4f68d6f2`. The comparator is the native ClickHouse 27.1
+harness at `5990dbac`. Each fresh process inserts the same ordered
+fixture, merges all source parts, opens the result and retains both
+columns in its first scan. No cache flush, no repeated warm scan. The
+SDK timer starts after reopening and checking the active part list.
+The ClickHouse timer wraps `readMergedPart`. Each runner verifies the
+retained values in order after timing. The matrix rechecks the input
+and merged file trees against the previous engine-specific pins.
+Checksums, frame validation and publication have their normal cost.
+
+On M2 Max, two independently shuffled windows each use every order of
+five fresh processes twice. The five are two copies of each SDK and one
+ClickHouse. Both windows were scheduled before observing either. The
+primary statistic is the change in pooled first-scan p95. Keep both
+windows visible as a consistency check. The 95% intervals resample
+16 consecutive five-process blocks, circularly within each window,
+4,000 times. An additional randomization draws two of the four SDK slots
+per block without enforcing the original balance across blocks. Its
+two-sided result is a sensitivity check. Intervals are descriptive,
+without multiple-comparison correction. Nothing is trimmed for load,
+time, order or a slow outcome.
+
+Separately, each matrix cell runs one warmup per engine followed by
+12 measured triples, twice in each possible order. Its p95 is highly
+sensitive to one observation. The GEOROC repeats use 48 additional
+SDK-only pairs for each part count and host, alternating launch order.
+The sum of merge and scan is formed per process. The Linux runs use
+Graviton CPUs 0–1 and EPYC CPUs 8–16. Graviton has a 320 MiB cgroup
+limit, zero group swap and no OOM events. It reached its memory limit
+during the run (542 max events). Host-wide swap counters increased.
+Treat small timing differences cautiously.
+
+### First scans against ClickHouse 27.1
+
+Each entry is p50 / p95 in ms for the twelve measured triples. These
+are separate from the long Mac windows. Trial means the reordered
+decoder, excluding every buffer experiment.
+
+| Host | Data | Parts | SDK base | Trial | ClickHouse 27.1 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 4 | 2.105 / 3.311 | 2.311 / 5.549 | 0.759 / 2.672 |
+| M2 Max | MTA | 8 | 2.482 / 17.596 | 2.174 / 7.001 | 0.746 / 0.914 |
+| M2 Max | MTA | 16 | 1.871 / 7.100 | 1.851 / 6.273 | 0.780 / 0.881 |
+| M2 Max | MusicBrainz | 4 | 3.619 / 9.819 | 3.304 / 7.344 | 1.319 / 6.435 |
+| M2 Max | MusicBrainz | 8 | 3.460 / 5.853 | 3.010 / 7.742 | 1.246 / 2.177 |
+| M2 Max | MusicBrainz | 16 | 3.711 / 10.636 | 3.952 / 10.533 | 1.302 / 1.736 |
+| M2 Max | GEOROC | 4 | 4.136 / 23.053 | 3.675 / 8.285 | 3.053 / 7.049 |
+| M2 Max | GEOROC | 8 | 4.586 / 7.930 | 4.181 / 9.140 | 2.821 / 9.067 |
+| M2 Max | GEOROC | 16 | 5.131 / 55.509 | 4.734 / 11.049 | 3.687 / 9.826 |
+| M2 Max | ChEMBL | 4 | 2.095 / 7.014 | 1.987 / 6.838 | 1.473 / 3.354 |
+| M2 Max | ChEMBL | 8 | 1.985 / 2.104 | 1.894 / 4.234 | 1.540 / 1.901 |
+| M2 Max | ChEMBL | 16 | 2.119 / 3.360 | 2.061 / 8.278 | 1.445 / 6.472 |
+| Graviton | MTA | 4 | 1.111 / 1.157 | 1.129 / 1.460 | 0.631 / 0.703 |
+| Graviton | MTA | 8 | 1.158 / 1.226 | 1.163 / 1.224 | 0.712 / 0.742 |
+| Graviton | MTA | 16 | 0.784 / 1.163 | 0.796 / 0.837 | 0.766 / 0.833 |
+| Graviton | MusicBrainz | 4 | 2.325 / 2.504 | 2.284 / 2.539 | 1.233 / 1.360 |
+| Graviton | MusicBrainz | 8 | 1.817 / 1.856 | 1.764 / 1.858 | 1.176 / 1.241 |
+| Graviton | MusicBrainz | 16 | 2.320 / 2.432 | 2.279 / 2.417 | 1.242 / 1.493 |
+| Graviton | GEOROC | 4 | 3.540 / 4.012 | 3.423 / 3.793 | 3.333 / 6.334 |
+| Graviton | GEOROC | 8 | 3.065 / 3.768 | 2.894 / 3.224 | 3.336 / 3.497 |
+| Graviton | GEOROC | 16 | 3.906 / 4.256 | 3.836 / 4.059 | 3.412 / 3.603 |
+| Graviton | ChEMBL | 4 | 1.408 / 1.453 | 1.373 / 1.758 | 1.059 / 1.960 |
+| Graviton | ChEMBL | 8 | 1.751 / 1.930 | 1.702 / 1.773 | 1.312 / 1.610 |
+| Graviton | ChEMBL | 16 | 1.732 / 1.807 | 1.727 / 2.324 | 1.566 / 3.381 |
+| EPYC | MTA | 4 | 2.159 / 2.251 | 2.181 / 2.302 | 1.112 / 1.134 |
+| EPYC | MTA | 8 | 1.776 / 1.891 | 1.782 / 1.846 | 1.027 / 1.117 |
+| EPYC | MTA | 16 | 1.556 / 1.888 | 1.350 / 2.069 | 1.214 / 3.334 |
+| EPYC | MusicBrainz | 4 | 4.586 / 4.808 | 4.606 / 4.767 | 1.785 / 1.874 |
+| EPYC | MusicBrainz | 8 | 2.883 / 3.735 | 2.836 / 2.951 | 1.856 / 1.887 |
+| EPYC | MusicBrainz | 16 | 2.199 / 3.021 | 2.219 / 2.247 | 2.017 / 2.099 |
+| EPYC | GEOROC | 4 | 5.002 / 6.318 | 4.483 / 6.061 | 5.138 / 7.132 |
+| EPYC | GEOROC | 8 | 3.908 / 4.737 | 4.071 / 4.400 | 5.179 / 7.170 |
+| EPYC | GEOROC | 16 | 5.225 / 5.707 | 5.334 / 5.556 | 5.190 / 5.454 |
+| EPYC | ChEMBL | 4 | 1.941 / 2.064 | 2.113 / 2.516 | 2.382 / 2.476 |
+| EPYC | ChEMBL | 8 | 2.721 / 2.880 | 2.758 / 2.967 | 2.422 / 2.560 |
+| EPYC | ChEMBL | 16 | 2.682 / 2.963 | 2.236 / 2.985 | 2.387 / 2.510 |
+
+### Matched SDK controls
+
+The following table combines the 12 matrix pairs and 48 independent
+repeat pairs at each of 4, 8 and 16 parts for GEOROC. Each other
+dataset uses only the three 12-pair cells. The intervals resample
+within part count and source. A negative paired change is faster.
+These are separate from the two Mac windows and include no ClickHouse
+samples.
+
+| Host | Dataset | Pairs | Scan wins | Median paired scan change | 95% interval, % | Median paired merge + scan change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max | MTA | 36 | 16 | +1.74% | [-3.35, +9.54] | +0.77% |
+| M2 Max | MusicBrainz | 36 | 19 | -0.60% | [-8.01, +4.63] | -1.91% |
+| M2 Max | GEOROC | 180 | 106 | -2.81% | [-5.34, -0.67] | -0.92% |
+| M2 Max | ChEMBL | 36 | 22 | -2.70% | [-7.44, +1.08] | +1.73% |
+| Graviton | MTA | 36 | 15 | +1.10% | [-0.69, +3.23] | +0.99% |
+| Graviton | MusicBrainz | 36 | 22 | -1.21% | [-3.32, +0.35] | -0.61% |
+| Graviton | GEOROC | 180 | 105 | -1.90% | [-3.12, -0.06] | -0.79% |
+| Graviton | ChEMBL | 36 | 22 | -1.71% | [-4.74, +0.33] | -1.04% |
+| EPYC | MTA | 36 | 13 | +1.96% | [-0.18, +3.08] | -0.01% |
+| EPYC | MusicBrainz | 36 | 18 | +0.05% | [-0.45, +1.37] | +0.36% |
+| EPYC | GEOROC | 180 | 65 | +2.52% | [+1.63, +3.55] | +0.79% |
+| EPYC | ChEMBL | 36 | 12 | +4.47% | [+1.55, +7.80] | +1.00% |
+
+### Rechecking this decision
+
+On the trial, Crystal 1.22.3 passed 470 examples from 64 selected
+spec files on Mac, 76 with `-Dwithout_mt` and 53 optimized LZ4
+examples. Crystal 1.21.0 passed 171 examples and semantic compilation
+for both Linux targets. Each Linux host passed 213 examples plus a
+separate single-CPU run. The SDK input and output trees matched the
+base on every host. Each runner checked retained rows in order.
+These checks cover the selected fixtures and failure cases.
+
+With the production decoder restored, the 470 selected examples,
+76 single-threaded examples and 53 LZ4 examples passed on macOS.
+The latter two runs overlap the selection. The six merge analysis
+tests and nine dataset tests also passed.
+
+The earlier 99-cell concurrent-reader study still replays. Its optional
+`scripts/benchmark_wide_merge.py --check-source` check reports
+`harness drift`. That archive records `e0fee84f` for the ClickHouse
+runner. The base commit, working tree and new native builds agree on
+`396bc5e0` for the canonical JSON source fingerprint. The 99-cell
+study is separate from the 36 comparisons here.
+
+Run `bash replay` in a fresh extraction of `wide-scan-tail.zip`
+to revalidate the recorded data and reproduce the reductions.
+The archive includes the rejected patches. It does not rerun an
+engine or re-read temporary file trees. Repeat the benchmarks before
+transferring these results to a different load, allocator, compiler,
+data shape, CPU, decoder, lifetime, verifier or timer boundary.
